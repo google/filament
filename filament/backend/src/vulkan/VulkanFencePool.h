@@ -23,6 +23,7 @@
 #include <utils/compiler.h>
 #include <utils/Mutex.h>
 
+#include <chrono>
 #include <deque>
 #include <utility>
 #include <vector>
@@ -73,10 +74,10 @@ private:
     const VkDevice mDevice;
     const uint32_t mMinPoolSize;
     utils::Mutex mMutex;
-    std::deque<std::pair<uint64_t, VkFence>> mFences UTILS_GUARDED_BY(mMutex);
+    std::deque<std::pair<std::chrono::steady_clock::time_point, VkFence>> mFences
+            UTILS_GUARDED_BY(mMutex);
     std::vector<std::weak_ptr<VulkanCmdFence>> mFenceStatuses UTILS_GUARDED_BY(mMutex);
     uint32_t mNumFences UTILS_GUARDED_BY(mMutex) = 0;
-    uint64_t mCurrFrame UTILS_GUARDED_BY(mMutex) = 0;
 };
 
 } // namespace filament::backend
