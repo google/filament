@@ -226,4 +226,8 @@ static constexpr size_t FVK_MAX_PIPELINE_COUNT = 64;
 static constexpr size_t FVK_MAX_PIPELINE_CACHE_SIZE = 16u * 1024u * 1024u;
 #endif // FVK_MAX_PIPELINE_CACHE_SIZE
 
+// Enable experimental Asynchronous features for vulkan backend
+constexpr bool ASYNC_VER_2 = true;
+
 #endif
+
