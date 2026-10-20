@@ -45,6 +45,7 @@
 
 #include "DriverBase.h"
 #include "JobQueue.h"
+#include "VulkanAsyncBackend.h"
 #include "private/backend/Driver.h"
 
 #include <utils/FixedCapacityVector.h>
@@ -244,6 +245,10 @@ private:
 
     JobQueue::Ptr mJobQueue;
     JobWorker::Ptr mJobWorker;
+
+    VulkanAsyncBackend mAsyncBackend;
+
+    uint8_t mTicksSinceLastGc = 0;
 
     // setAcquiredImage is a DECL_DRIVER_API_SYNCHRONOUS_N which means we don't necessarily have the
     // data to process it at call time. So we store it and process it during updateStreams.
