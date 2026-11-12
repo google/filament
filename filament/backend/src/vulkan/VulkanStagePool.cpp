@@ -263,6 +263,51 @@ fvkmemory::resource_ptr<VulkanStageImage::Resource> VulkanStagePool::acquireImag
     return wrapAsResource(stageImage);
 }
 
+void VulkanStagePool::reclaimCompleted() noexcept {
+    FVK_SYSTRACE_CONTEXT();
+    FVK_SYSTRACE_START("stagepool::reclaimCompleted");
+
+    decltype(mStages) stages;
+    stages.swap(mStages);
+    for (auto& pair : stages) {
+        if (pair.second->isSafeToReset()) {
+            pair.second->reset();
+            mStages.insert({ pair.second->capacity(), pair.second });
+        } else {
+            mStages.insert(pair);
+        }
+    }
+
+    FVK_SYSTRACE_END();
+}
+
+// Unlike gc(), which retains up to MAX_EMPTY_STAGES_TO_RETAIN empty stages and only evicts
+// mFreeImages older than TIME_BEFORE_EVICTION frames, evictAll() immediately destroys every empty
+// stage and every unused image regardless of age. Unlike terminate(), stages with in-flight
+// segments (!isSafeToReset()) are preserved so GPU work can finish safely.
+void VulkanStagePool::evictAll() noexcept {
+    FVK_SYSTRACE_CONTEXT();
+    FVK_SYSTRACE_START("stagepool::evictAll");
+
+    decltype(mStages) stages;
+    stages.swap(mStages);
+    for (auto& pair : stages) {
+        if (pair.second->isSafeToReset()) {
+            destroyStage(pair.second);
+        } else {
+            mStages.insert(pair);
+        }
+    }
+
+    for (auto image : mFreeImages) {
+        vmaDestroyImage(mAllocator, image->image(), image->memory());
+        delete image;
+    }
+    mFreeImages.clear();
+
+    FVK_SYSTRACE_END();
+}
+
 void VulkanStagePool::gc() noexcept {
     FVK_SYSTRACE_CONTEXT();
     FVK_SYSTRACE_START("stagepool::gc");

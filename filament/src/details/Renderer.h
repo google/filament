@@ -24,6 +24,7 @@
 #include "FrameSkipper.h"
 #include "PostProcessManager.h"
 #include "RenderPass.h"
+#include "TextureCache.h"
 
 #include "details/SwapChain.h"
 
@@ -57,8 +58,6 @@
 #endif
 
 namespace filament {
-
-class TextureCache;
 
 namespace backend {
 class Driver;
@@ -120,8 +119,15 @@ public:
 
     void setVsyncTime(uint64_t steadyClockTimeNano) noexcept;
 
+    struct SkipFramePolicy {
+        TextureCache::CachePolicy cachePolicy;
+        backend::SkipFrameFlags skipFlags;
+    };
+
+    static SkipFramePolicy getSkipFramePolicy(SkipFrameHint hint) noexcept;
+
     // skip a frame
-    void skipFrame(uint64_t vsyncSteadyClockTimeNano);
+    void skipFrame(uint64_t vsyncSteadyClockTimeNano, SkipFrameHint hint);
 
     // Whether a frame should be rendered or not.
     bool shouldRenderFrame() const noexcept;

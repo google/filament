@@ -1841,6 +1841,16 @@ using AsyncCallback = void(*)(void* user, AsyncCallStatus status);
 
 using AsynchronousMode = Platform::AsynchronousMode;
 
+/**
+ * Behavioral flags passed to DriverApi::skipFrame().
+ */
+enum class SkipFrameFlags : uint8_t {
+    NONE             = 0,
+    KEEP_CACHES      = 1u << 0,
+    EVICT_CACHES     = 1u << 1,
+    DEFER_ASYNC_WORK = 1u << 2,
+};
+
 } // namespace filament::backend
 
 template<> struct utils::EnableBitMaskOperators<filament::backend::ShaderStageFlags>
@@ -1856,6 +1866,8 @@ template<> struct utils::EnableBitMaskOperators<filament::backend::StencilFace>
 template<> struct utils::EnableBitMaskOperators<filament::backend::BufferUsage>
         : public std::true_type {};
 template<> struct utils::EnableBitMaskOperators<filament::backend::MapBufferAccessFlags>
+        : public std::true_type {};
+template<> struct utils::EnableBitMaskOperators<filament::backend::SkipFrameFlags>
         : public std::true_type {};
 
 template<> struct utils::EnableIntegerOperators<filament::backend::TextureCubemapFace>

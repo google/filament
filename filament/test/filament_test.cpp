@@ -20,6 +20,7 @@
 #include "MaterialParser.h"
 #include "RenderPrimitive.h"
 #include "ShadowMapManager.h"
+#include "TextureCache.h"
 #include "UniformBuffer.h"
 
 #include "components/RenderableManager.h"
@@ -3435,6 +3436,89 @@ TEST(FilamentTest, FrameHistoryStreamTest) {
     engine->destroy(swapChain);
     engine->destroy(renderer);
     Engine::destroy(&engine);
+}
+
+TEST(FilamentTest, RendererSkipFrameHints) {
+    Engine* engine = Engine::create(Engine::Backend::NOOP);
+    SwapChain* swapChain = engine->createSwapChain(nullptr);
+    Renderer* renderer = engine->createRenderer();
+    FrameHistoryStream history(renderer);
+
+    auto submitRenderedFrame = [&](uint64_t vsyncTime) {
+        renderer->setVsyncTime(vsyncTime);
+        ASSERT_TRUE(renderer->beginFrame(swapChain));
+        renderer->endFrame();
+    };
+
+    uint64_t constexpr kFrameDurationNs = 16666666ull;
+    uint64_t vsync = kFrameDurationNs;
+
+    // Default arguments (vsync = 0, hint = IDLE) and explicit vsync (hint = IDLE).
+    submitRenderedFrame(vsync);
+    engine->flushAndWait();
+    downcast(renderer)->waitForFrameHistory();
+    renderer->skipFrame();
+    vsync += kFrameDurationNs;
+    renderer->skipFrame(vsync);
+
+    // SPURIOUS, DISPLAY_STUFFED, and RECLAIM_MEMORY hints.
+    vsync += kFrameDurationNs;
+    renderer->skipFrame(vsync, Renderer::SkipFrameHint::SPURIOUS);
+    vsync += kFrameDurationNs;
+    renderer->skipFrame(vsync, Renderer::SkipFrameHint::DISPLAY_STUFFED);
+    vsync += kFrameDurationNs;
+    renderer->skipFrame(vsync, Renderer::SkipFrameHint::RECLAIM_MEMORY);
+
+    vsync += kFrameDurationNs;
+    submitRenderedFrame(vsync);
+    engine->flushAndWait();
+    downcast(renderer)->waitForFrameHistory();
+
+    // Advance one more frame so FrameInfoManager publishes the second rendered frame into user history.
+    vsync += kFrameDurationNs;
+    submitRenderedFrame(vsync);
+    engine->flushAndWait();
+    downcast(renderer)->waitForFrameHistory();
+
+    size_t validCount = 0;
+    size_t missingCount = 0;
+    for (auto const& frame : history.getNewFrames()) {
+        if (frame) {
+            ++validCount;
+        } else {
+            ++missingCount;
+        }
+    }
+
+    EXPECT_EQ(validCount, 2u);
+    EXPECT_EQ(missingCount, 5u);
+
+    engine->destroy(swapChain);
+    engine->destroy(renderer);
+    Engine::destroy(&engine);
+}
+
+TEST(FilamentTest, RendererSkipFrameHintPolicy) {
+    using Hint = Renderer::SkipFrameHint;
+    using CachePolicy = TextureCache::CachePolicy;
+    using Flags = backend::SkipFrameFlags;
+
+    FRenderer::SkipFramePolicy const idle = FRenderer::getSkipFramePolicy(Hint::IDLE);
+    EXPECT_EQ(idle.cachePolicy, CachePolicy::AGE);
+    EXPECT_EQ(idle.skipFlags, Flags::NONE);
+
+    FRenderer::SkipFramePolicy const spurious = FRenderer::getSkipFramePolicy(Hint::SPURIOUS);
+    EXPECT_EQ(spurious.cachePolicy, CachePolicy::KEEP);
+    EXPECT_EQ(spurious.skipFlags, Flags::KEEP_CACHES);
+
+    FRenderer::SkipFramePolicy const stuffed =
+            FRenderer::getSkipFramePolicy(Hint::DISPLAY_STUFFED);
+    EXPECT_EQ(stuffed.cachePolicy, CachePolicy::KEEP);
+    EXPECT_EQ(stuffed.skipFlags, Flags::KEEP_CACHES | Flags::DEFER_ASYNC_WORK);
+
+    FRenderer::SkipFramePolicy const reclaim = FRenderer::getSkipFramePolicy(Hint::RECLAIM_MEMORY);
+    EXPECT_EQ(reclaim.cachePolicy, CachePolicy::EVICT_ALL);
+    EXPECT_EQ(reclaim.skipFlags, Flags::EVICT_CACHES);
 }
 
 TEST(FilamentTest, FlushAndWaitDispatchesCallbacksOfPendingCommands) {
