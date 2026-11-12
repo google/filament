@@ -140,7 +140,7 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
         RenderPassKey const& config, fvkmemory::ResourceManager* resManager) noexcept {
     auto iter = mRenderPassCache.find(config);
     if (UTILS_LIKELY(iter != mRenderPassCache.end())) {
-        iter.value().timestamp = mCurrentTime;
+        iter.value().timestamp = mRenderPassTime;
         return iter->second.handle;
     }
     const bool hasSubpasses = config.subpassMask != 0;
@@ -352,7 +352,7 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
                                                       << " error=" << error;
     fvkmemory::resource_ptr<VulkanRenderPass> rph =
         fvkmemory::resource_ptr<VulkanRenderPass>::construct(resManager, mDevice, renderPass);
-    mRenderPassCache[config] = {rph, mCurrentTime};
+    mRenderPassCache[config] = {rph, mRenderPassTime};
 
 #if FVK_ENABLED(FVK_DEBUG_FBO_CACHE)
     FVK_LOGD << "Created render pass " << renderPass << " with ";
@@ -372,6 +372,23 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
     return rph;
 }
 
+void VulkanFboCache::evictAll() noexcept {
+    FVK_SYSTRACE_CONTEXT();
+    FVK_SYSTRACE_START("fbocache::evictAll");
+
+    // Only framebuffers are evicted, because they hold references to render targets and their
+    // textures. Render passes consume no GPU memory and are left to age out through gc().
+    // VulkanPipelineCache keys pipelines on the raw VkRenderPass handle, and gc() expires both on
+    // the same schedule. Destroying a render pass here would let the driver reuse its handle for
+    // an incompatible render pass while pipelines keyed on the old one are still cached.
+    for (const auto& pair: mFramebufferCache) {
+        mRenderPassRefCount[pair.first.renderPass]--;
+    }
+    mFramebufferCache.clear();
+
+    FVK_SYSTRACE_END();
+}
+
 void VulkanFboCache::terminate() noexcept {
     for (const auto& pair: mFramebufferCache) {
         mRenderPassRefCount[pair.first.renderPass]--;
@@ -382,11 +399,9 @@ void VulkanFboCache::terminate() noexcept {
     mRenderPassCache.clear();
 }
 
-// Frees up old framebuffers and render passes, then nulls out their key.  Doesn't bother removing
-// the actual map entry since it is fairly small.
-void VulkanFboCache::gc() noexcept {
+void VulkanFboCache::gcFramebuffers() noexcept {
     FVK_SYSTRACE_CONTEXT();
-    FVK_SYSTRACE_START("fbocache::gc");
+    FVK_SYSTRACE_START("fbocache::gcFramebuffers");
 
     // If this is one of the first few frames, return early to avoid wrapping unsigned integers.
     ++mCurrentTime;
@@ -406,8 +421,21 @@ void VulkanFboCache::gc() noexcept {
         }
     }
 
-    if (UTILS_UNLIKELY(mCurrentTime > TIME_BEFORE_EVICTION)) {
-        const uint32_t evictTimeRp = mCurrentTime - TIME_BEFORE_EVICTION;
+    FVK_SYSTRACE_END();
+}
+
+// Frees up old framebuffers and render passes, then nulls out their key.  Doesn't bother removing
+// the actual map entry since it is fairly small.
+void VulkanFboCache::gc() noexcept {
+    FVK_SYSTRACE_CONTEXT();
+    FVK_SYSTRACE_START("fbocache::gc");
+
+    gcFramebuffers();
+
+    ++mRenderPassTime;
+
+    if (UTILS_UNLIKELY(mRenderPassTime > TIME_BEFORE_EVICTION)) {
+        const uint32_t evictTimeRp = mRenderPassTime - TIME_BEFORE_EVICTION;
         for (RenderPassMap::iterator iter = mRenderPassCache.begin();
                 iter != mRenderPassCache.end();) {
             const VkRenderPass handle = iter->second.handle->getVkRenderPass();
