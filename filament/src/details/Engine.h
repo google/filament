@@ -843,6 +843,8 @@ public:
             // history is being rejected). Diagnostic only -- see taa.mat's
             // debugVisualizeDisocclusion constant.
             bool visualize_disocclusion = false;
+            DebugRegistry::TaaDebugFrameMetadata lastFrameMetadata{};
+            uint32_t defaultDispatchIndex = 0;
         } taa;
         struct {
             // When enabled (d.vulkan.debug_utils_names), the Vulkan backend explicitly requests the

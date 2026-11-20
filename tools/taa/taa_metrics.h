@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <vector>
 
 namespace filament::tools::taa {
@@ -99,6 +100,35 @@ SubpixelRingMetrics subpixelRingFlicker(std::vector<image::LinearImage> const& c
 // Motion transient and recovery curve metrics.
 MotionCurveMetrics computeMotionCurveMetrics(std::vector<double> const& edgeErrors,
         size_t motionFrames) noexcept;
+
+
+// ------------------------------------------------------------------------------------------------
+// Dev/debug mode tensor serialization (.npy) & quick-look preview renderers
+// ------------------------------------------------------------------------------------------------
+
+struct BufferStats {
+    double minVal = 0.0;
+    double maxVal = 0.0;
+    double meanVal = 0.0;
+    uint32_t nanCount = 0;
+    uint32_t infCount = 0;
+};
+
+float halfToFloat(uint16_t h) noexcept;
+
+// Writes an uncompressed NumPy v1.0 (.npy) tensor (descr e.g. "<f2", "<f4", "|u1").
+bool writeNpy(std::ostream& out, char const* descr, std::vector<uint32_t> const& shape,
+        void const* data, size_t byteSize);
+bool writeNpyFile(char const* path, char const* descr, std::vector<uint32_t> const& shape,
+        void const* data, size_t byteSize);
+
+// Quick-look linear RGB previews (top-left origin) alongside lossless .npy tensors.
+image::LinearImage renderHdrPreview(uint16_t const* rgba16f, uint32_t w, uint32_t h,
+        BufferStats* outStats = nullptr);
+image::LinearImage renderDepthPreview(float const* depth32f, uint32_t w, uint32_t h,
+        BufferStats* outStats = nullptr);
+image::LinearImage renderMotionVectorsPreview(uint16_t const* rg16f, uint32_t w, uint32_t h,
+        math::float2 mvScale, BufferStats* outStats = nullptr);
 
 } // namespace filament::tools::taa
 

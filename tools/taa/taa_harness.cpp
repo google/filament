@@ -169,8 +169,10 @@
 #include <filament/Options.h>
 #include <filament/RenderableManager.h>
 #include <filament/Renderer.h>
+#include <filament/RenderTarget.h>
 #include <filament/Scene.h>
 #include <filament/Skybox.h>
+#include <filament/Texture.h>
 #include <filament/TransformManager.h>
 #include <filament/View.h>
 #include <filament/Viewport.h>
@@ -363,6 +365,9 @@ struct Shot {
     uint8_t msaaSamples = 0;
     PerfPhase perfPhase = PerfPhase::NONE;
     uint32_t perfFrameIndex = 0;
+    // Dev mode: capture lossless TAA inputs, pre-tonemap HDR output, and dispatch metadata.
+    bool devCapture = false;
+    uint32_t devWarmupIndex = 0;
 };
 
 // How the camera moves during the CAMERA regime.
@@ -483,10 +488,142 @@ struct Record {
     double value;
 };
 
+struct DevFrameRecord {
+    std::string key;   // e.g. "warmup_63" or "capture_00"
+    std::string phase; // "warmup" or "capture"
+    uint32_t index = 0;
+    uint32_t dynamicFrameIndex = 0;
+    double motionTime = 0.0;
+    size_t motionFrameIndex = 0;
+    float3 cameraEye{};
+    float3 cameraTarget{};
+    float3 cameraUp{ 0.0f, 1.0f, 0.0f };
+    DebugRegistry::TaaDebugFrameMetadata meta{};
+    std::string colorNpy;
+    std::string colorPng;
+    BufferStats colorStats{};
+    std::string depthNpy;
+    std::string depthPng;
+    BufferStats depthStats{};
+    std::string mvNpy;
+    std::string mvPng;
+    BufferStats mvStats{};
+    std::string outputHdrNpy;
+    std::string outputHdrPng;
+    BufferStats outputHdrStats{};
+};
+
+// Reusable staging textures + RenderTargets owned by the harness for zero-perturbation dev mode.
+struct DevCapturePool {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    Texture* colorInput = nullptr;
+    Texture* depthInput = nullptr;
+    Texture* motionVectorsInput = nullptr;
+    Texture* colorOutput = nullptr;
+    RenderTarget* colorInputRt = nullptr;
+    RenderTarget* depthInputRt = nullptr;
+    RenderTarget* motionVectorsInputRt = nullptr;
+    RenderTarget* colorOutputRt = nullptr;
+    bool armed = false;
+
+    static uint32_t padSize(uint32_t const v) noexcept {
+        return ((v + 64u) + 15u) & ~15u;
+    }
+
+    void ensureAllocated(Engine* engine, uint32_t const reqWidth, uint32_t const reqHeight) {
+        uint32_t const needW = padSize(std::max<uint32_t>(reqWidth, 64u));
+        uint32_t const needH = padSize(std::max<uint32_t>(reqHeight, 64u));
+        if (colorInput && width >= needW && height >= needH) {
+            return;
+        }
+        destroy(engine);
+        width = std::max(width, needW);
+        height = std::max(height, needH);
+        auto const usage = Texture::Usage::COLOR_ATTACHMENT | Texture::Usage::BLIT_SRC;
+        auto makeTex = [&](Texture::InternalFormat const fmt) {
+            return Texture::Builder()
+                    .width(width)
+                    .height(height)
+                    .levels(1)
+                    .format(fmt)
+                    .usage(usage)
+                    .build(*engine);
+        };
+        auto makeRt = [&](Texture* tex) {
+            return RenderTarget::Builder()
+                    .texture(RenderTarget::AttachmentPoint::COLOR, tex)
+                    .build(*engine);
+        };
+        colorInput = makeTex(Texture::InternalFormat::RGBA16F);
+        depthInput = makeTex(Texture::InternalFormat::R32F);
+        motionVectorsInput = makeTex(Texture::InternalFormat::RG16F);
+        colorOutput = makeTex(Texture::InternalFormat::RGBA16F);
+        colorInputRt = makeRt(colorInput);
+        depthInputRt = makeRt(depthInput);
+        motionVectorsInputRt = makeRt(motionVectorsInput);
+        colorOutputRt = makeRt(colorOutput);
+    }
+
+    void armForShot(Engine* engine, bool const enable, uint32_t const reqWidth,
+            uint32_t const reqHeight) {
+        if (!enable) {
+            if (armed) {
+                engine->getDebugRegistry().setTaaDebugCapture({});
+                armed = false;
+            }
+            return;
+        }
+        ensureAllocated(engine, reqWidth, reqHeight);
+        DebugRegistry::TaaDebugCaptureTargets targets{};
+        targets.colorInput = colorInput;
+        targets.depthInput = depthInput;
+        targets.motionVectorsInput = motionVectorsInput;
+        targets.colorOutput = colorOutput;
+        targets.enabled = true;
+        engine->getDebugRegistry().setTaaDebugCapture(targets);
+        armed = true;
+    }
+
+    void destroy(Engine* engine) {
+        if (!engine) {
+            return;
+        }
+        if (armed) {
+            engine->getDebugRegistry().setTaaDebugCapture({});
+            armed = false;
+        }
+        auto dropRt = [&](RenderTarget*& rt) {
+            if (rt) {
+                engine->destroy(rt);
+                rt = nullptr;
+            }
+        };
+        auto dropTex = [&](Texture*& tex) {
+            if (tex) {
+                engine->destroy(tex);
+                tex = nullptr;
+            }
+        };
+        dropRt(colorInputRt);
+        dropRt(depthInputRt);
+        dropRt(motionVectorsInputRt);
+        dropRt(colorOutputRt);
+        dropTex(colorInput);
+        dropTex(depthInput);
+        dropTex(motionVectorsInput);
+        dropTex(colorOutput);
+        width = 0;
+        height = 0;
+    }
+};
+
 struct Run {
     RunConfig config;
     RunMetrics summary;
     bool metricsAppended = false;
+    bool devManifestWritten = false;
+    std::vector<DevFrameRecord> devFrames;
     // Accumulators for the reference phase, in linear light, summed over the jitter samples and
     // divided at the end. STATIC has a single reference shared by every captured frame, since
     // the scene state does not change.
@@ -666,6 +803,9 @@ struct Options {
     bool userSetLabel = false;
     std::vector<Path> compareFiles;
     bool benchmark = false;
+    bool dev = false;
+    bool devAllFrames = false;
+    std::vector<std::string> benchmarkFilter;
     bool perf = false;
     uint32_t perfWidth = 1920;
     uint32_t perfHeight = 1080;
@@ -792,6 +932,11 @@ struct App {
     bool shotApplied = false;
     bool timedFrameSystraceOpen = false;
     bool thermalStartRecorded = false;
+    DevCapturePool devPool;
+    float3 lastShotCameraEye{};
+    float3 lastShotCameraTarget{};
+    float3 lastShotCameraUp{ 0.0f, 1.0f, 0.0f };
+    uint32_t lastShotDynamicFrameIndex = 0;
 
     // Readbacks dispatched but not yet delivered, purely diagnostic (see printProgress). Nothing
     // in the schedule gates on this: readPixels() is fire-and-forget, camera/animation/jitter
@@ -897,6 +1042,8 @@ void addScheduledRun(App* app, RunConfig const& cfg) {
     for (uint32_t w = 0; w < o.warmupFrames; w++) {
         Shot shot;
         shot.runIndex = runIndex;
+        shot.devWarmupIndex = w;
+        shot.devCapture = o.dev && (o.devAllFrames || w + 1u == o.warmupFrames);
         app->shots.push_back(shot);
     }
 
@@ -907,6 +1054,7 @@ void addScheduledRun(App* app, RunConfig const& cfg) {
         shot.runIndex = runIndex;
         shot.destination = Destination::CAPTURE;
         shot.slot = int(k);
+        shot.devCapture = o.dev;
         app->shots.push_back(shot);
     }
 }
@@ -1046,6 +1194,26 @@ void addScheduledPerfPair(App* app, RunConfig const& upscalerCfg) {
     }
 }
 
+bool isBenchmarkScenarioEnabled(std::vector<std::string> const& filter, char const* name) {
+    if (filter.empty()) {
+        return true;
+    }
+    std::string lowerName = name ? name : "";
+    for (char& c: lowerName) {
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    }
+    for (std::string const& tok: filter) {
+        std::string lowerTok = tok;
+        for (char& c: lowerTok) {
+            c = char(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (!lowerTok.empty() && lowerName.find(lowerTok) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void buildSchedule(App* app) {
     Options const& o = app->options;
     if (!o.benchmark && !o.perf) {
@@ -1091,54 +1259,60 @@ void buildSchedule(App* app) {
                 return cfg;
             };
 
+            auto maybeAddBench = [&](RunConfig const& cfg) {
+                if (isBenchmarkScenarioEnabled(o.benchmarkFilter, cfg.label.c_str())) {
+                    addScheduledRun(app, cfg);
+                }
+            };
+
             // Asset 0: Fox.glb (hard silhouettes, rigid translation & skinned Run animation)
-            addScheduledRun(app, makeBase("fox_static", 0, Regime::STATIC));
+            maybeAddBench(makeBase("fox_static", 0, Regime::STATIC));
             {
                 RunConfig cfg = makeBase("fox_drift", 0, Regime::CAMERA);
                 cfg.cameraMotion = CameraMotion::TRANSLATE;
                 cfg.cameraTexelsPerFrame = 0.1;
                 cfg.cameraTranslationAlign = TranslationAlign::AS_REQUESTED;
-                addScheduledRun(app, cfg);
+                maybeAddBench(cfg);
             }
             {
                 RunConfig cfg = makeBase("fox_obj_translate", 0, Regime::OBJECT);
                 cfg.objectMotion = ObjectMotion::TRANSLATE;
                 cfg.objectTexelsPerFrame = 3.5;
                 cfg.cameraTranslationAlign = TranslationAlign::AS_REQUESTED;
-                addScheduledRun(app, cfg);
+                maybeAddBench(cfg);
             }
             {
                 RunConfig cfg = makeBase("fox_skinned_run", 0, Regime::OBJECT);
                 cfg.objectMotion = ObjectMotion::ANIMATION;
                 cfg.animation = 2; // Run clip (vertex deformation not covered by rigid MVs)
                 cfg.objectSpeed = 1.0;
-                addScheduledRun(app, cfg);
+                maybeAddBench(cfg);
             }
 
             // Asset 1: BoomBox.glb (normal maps, specular highlights, camera & spin motion)
-            addScheduledRun(app, makeBase("boombox_static", 1, Regime::STATIC));
+            maybeAddBench(makeBase("boombox_static", 1, Regime::STATIC));
             {
                 RunConfig cfg = makeBase("boombox_cam_rotate", 1, Regime::CAMERA);
                 cfg.cameraMotion = CameraMotion::ROTATE;
                 cfg.cameraRotateSpeedDegPerSec = 90.0;
-                addScheduledRun(app, cfg);
+                maybeAddBench(cfg);
             }
             {
                 RunConfig cfg = makeBase("boombox_cam_dolly", 1, Regime::CAMERA);
                 cfg.cameraMotion = CameraMotion::TRANSLATE;
                 cfg.cameraTexelsPerFrame = 3.5;
                 cfg.cameraTranslationAlign = TranslationAlign::SUBPIXEL;
-                addScheduledRun(app, cfg);
+                maybeAddBench(cfg);
             }
             {
                 RunConfig cfg = makeBase("boombox_obj_spin", 1, Regime::OBJECT);
                 cfg.objectMotion = ObjectMotion::SPIN;
                 cfg.objectSpeed = 90.0;
-                addScheduledRun(app, cfg);
+                maybeAddBench(cfg);
             }
 
             // Asset 2: SubpixelStar.glb (Siemens star sub-pixel geometry resolution & ring flicker)
-            addScheduledRun(app, makeBase("star_static", 2, Regime::STATIC));
+            maybeAddBench(makeBase("star_static", 2, Regime::STATIC));
 
             // Asset 3: SSRReflection.glb (view-dependent reflection sliding across a static floor)
             {
@@ -1147,7 +1321,7 @@ void buildSchedule(App* app) {
                 cfg.cameraTexelsPerFrame = 3.5;
                 cfg.cameraTranslationAlign = TranslationAlign::AS_REQUESTED;
                 cfg.ssrEnabled = true;
-                addScheduledRun(app, cfg);
+                maybeAddBench(cfg);
             }
 
             // Asset 4: ArticulatedClockwork.glb (articulated multi-node rigid animation with MVs)
@@ -1157,7 +1331,7 @@ void buildSchedule(App* app) {
                 cfg.animation = 0;
                 cfg.animationStartTime = 0.0;
                 cfg.objectSpeed = 1.0;
-                addScheduledRun(app, cfg);
+                maybeAddBench(cfg);
             }
         }
     }
@@ -1347,6 +1521,12 @@ void applyShot(App* app, Shot const& shot, bool const updateScene = true) {
     if (!updateScene) {
         return;
     }
+    app->lastShotCameraEye = eye;
+    app->lastShotCameraTarget = lookAtPoint;
+    app->lastShotCameraUp = up;
+    app->lastShotDynamicFrameIndex = shot.slot >= 0
+            ? app->options.warmupFrames + uint32_t(shot.slot)
+            : shot.devWarmupIndex;
 
     if (loaded.instance) {
         Animator& animator = *loaded.instance->getAnimator();
@@ -1383,6 +1563,7 @@ void applyShot(App* app, Shot const& shot, bool const updateScene = true) {
     app->view->setTemporalAntiAliasingOptions(taa);
     app->view->setMotionVectorsOptions({
             .enabled = rc.motionVectorsEnabled && shot.taaEnabled });
+    app->devPool.armForShot(app->engine, shot.devCapture && shot.taaEnabled, rc.width, rc.height);
 
     // Camera::setShift takes a translation in NDC, so a jitter of j texels is j/size -- the
     // convention its documentation states. Do not "fix" this to 2/size to match the arithmetic in
@@ -3391,6 +3572,444 @@ void preRender(Engine* engine, View* view, Scene*, Renderer* renderer) {
     app->shotApplied = true;
 }
 
+char const* backendName(backend::Backend const b) noexcept {
+    switch (b) {
+        case backend::Backend::OPENGL: return "opengl";
+        case backend::Backend::VULKAN: return "vulkan";
+        case backend::Backend::METAL:  return "metal";
+        case backend::Backend::WEBGPU: return "webgpu";
+        case backend::Backend::NOOP:   return "noop";
+        default:                       return "default";
+    }
+}
+
+char const* textureFormatName(uint32_t const fmtVal) noexcept {
+    using F = backend::TextureFormat;
+    switch (static_cast<F>(fmtVal)) {
+        case F::UNUSED:       return "UNUSED";
+        case F::R16F:         return "R16F";
+        case F::RG16F:        return "RG16F";
+        case F::RGB16F:       return "RGB16F";
+        case F::RGBA16F:      return "RGBA16F";
+        case F::R11F_G11F_B10F: return "R11F_G11F_B10F";
+        case F::R32F:         return "R32F";
+        case F::DEPTH32F:     return "DEPTH32F";
+        case F::DEPTH24:      return "DEPTH24";
+        case F::DEPTH32F_STENCIL8: return "DEPTH32F_STENCIL8";
+        case F::DEPTH24_STENCIL8:  return "DEPTH24_STENCIL8";
+        case F::RGBA8:        return "RGBA8";
+        case F::SRGB8_A8:     return "SRGB8_A8";
+        default:              return "OTHER";
+    }
+}
+
+std::string runDumpDirName(Run const& run) {
+    char dirName[128];
+    snprintf(dirName, sizeof(dirName), "%s_x%g", run.config.label.c_str(),
+            double(run.config.upscaling));
+    return dirName;
+}
+
+std::string buildReproCommand(App const* app, Run const& run) {
+    Options const& o = app->options;
+    std::ostringstream cmd;
+    cmd << "./out/cmake-debug/tools/taa/taa_harness";
+    if (app->engine) {
+        cmd << " -a " << backendName(app->engine->getBackend());
+    }
+    if (o.benchmark) {
+        cmd << " -b --benchmark-filter " << run.config.label
+            << " -u " << run.config.upscaling;
+    } else {
+        cmd << " -e -r " << toString(run.config.regime)
+            << " -u " << run.config.upscaling;
+    }
+    cmd << " --dev --dev-all-frames -d /tmp/repro_" << runDumpDirName(run);
+    if (!o.benchmark && !o.model.isEmpty()) {
+        cmd << " " << o.model.c_str();
+    }
+    return cmd.str();
+}
+
+void writeJsonFiniteNumber(std::ostringstream& out, double const v) {
+    if (std::isfinite(v)) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "%.9g", v);
+        out << buf;
+    } else {
+        out << "null";
+    }
+}
+
+void writeJsonFloatArray(std::ostringstream& out, float const* vals, size_t const count) {
+    out << "[";
+    for (size_t i = 0; i < count; i++) {
+        if (i > 0) {
+            out << ", ";
+        }
+        writeJsonFiniteNumber(out, double(vals[i]));
+    }
+    out << "]";
+}
+
+void writeJsonStats(std::ostringstream& out, BufferStats const& s) {
+    out << "{ \"min\": ";
+    writeJsonFiniteNumber(out, s.minVal);
+    out << ", \"max\": ";
+    writeJsonFiniteNumber(out, s.maxVal);
+    out << ", \"mean\": ";
+    writeJsonFiniteNumber(out, s.meanVal);
+    out << ", \"nan_count\": " << s.nanCount
+        << ", \"inf_count\": " << s.infCount << " }";
+}
+
+void captureDevFrame(App* app, Renderer* renderer, Run& run, Shot const& shot) {
+    Options const& o = app->options;
+    if (o.dumpDirectory.isEmpty() || !shot.taaEnabled) {
+        return;
+    }
+    auto const ds = app->engine->getDebugRegistry().getDataSource("d.taa.last_frame_metadata");
+    if (!ds.data || ds.count == 0) {
+        return;
+    }
+    auto const meta = *static_cast<DebugRegistry::TaaDebugFrameMetadata const*>(ds.data);
+    if (!meta.valid) {
+        return;
+    }
+
+    DevCapturePool const& pool = app->devPool;
+    uint32_t const srcW = std::min(meta.sourceTextureWidth, pool.width);
+    uint32_t const srcH = std::min(meta.sourceTextureHeight, pool.height);
+    uint32_t const outW = std::min(meta.outputTextureWidth, pool.width);
+    uint32_t const outH = std::min(meta.outputTextureHeight, pool.height);
+    if (srcW == 0 || srcH == 0 || outW == 0 || outH == 0) {
+        return;
+    }
+
+    Path const runDir = Path(o.dumpDirectory + runDumpDirName(run));
+    Path const devDir = Path(runDir + "dev");
+    devDir.mkdirRecursive();
+
+    DevFrameRecord rec;
+    char keyBuf[64];
+    if (shot.slot >= 0) {
+        snprintf(keyBuf, sizeof(keyBuf), "capture_%02d", shot.slot);
+        rec.phase = "capture";
+        rec.index = uint32_t(shot.slot);
+    } else {
+        snprintf(keyBuf, sizeof(keyBuf), "warmup_%02u", shot.devWarmupIndex);
+        rec.phase = "warmup";
+        rec.index = shot.devWarmupIndex;
+    }
+    rec.key = keyBuf;
+    rec.dynamicFrameIndex = app->lastShotDynamicFrameIndex;
+    rec.motionTime = shot.motionTime;
+    rec.motionFrameIndex = shot.motionFrameIndex;
+    rec.cameraEye = app->lastShotCameraEye;
+    rec.cameraTarget = app->lastShotCameraTarget;
+    rec.cameraUp = app->lastShotCameraUp;
+    rec.meta = meta;
+
+    auto issueHdrReadback = [&](RenderTarget* rt, uint32_t w, uint32_t h,
+            char const* suffix, std::string* npyName, std::string* pngName, BufferStats* stats) {
+        if (!rt) {
+            return;
+        }
+        *npyName = rec.key + "_" + suffix + ".npy";
+        *pngName = rec.key + "_" + suffix + ".png";
+        struct Ctx {
+            Path npyPath;
+            Path pngPath;
+            uint32_t w;
+            uint32_t h;
+            BufferStats* stats;
+        };
+        size_t const bytes = size_t(w) * h * 4 * sizeof(uint16_t);
+        auto* raw = new uint8_t[bytes];
+        auto* ctx = new Ctx{ Path(devDir + *npyName), Path(devDir + *pngName), w, h, stats };
+        backend::PixelBufferDescriptor pbd(raw, bytes,
+                backend::PixelBufferDescriptor::PixelDataFormat::RGBA,
+                backend::PixelBufferDescriptor::PixelDataType::HALF,
+                [](void* buffer, size_t size, void* user) {
+                    auto* c = static_cast<Ctx*>(user);
+                    auto const* f16 = static_cast<uint16_t const*>(buffer);
+                    writeNpyFile(c->npyPath.c_str(), "<f2", { c->h, c->w, 4u }, f16, size);
+                    LinearImage const preview = renderHdrPreview(f16, c->w, c->h, c->stats);
+                    writePng(preview, c->pngPath);
+                    delete[] static_cast<uint8_t*>(buffer);
+                    delete c;
+                },
+                ctx);
+        renderer->readPixels(rt, 0, 0, w, h, std::move(pbd));
+    };
+
+    // 1. Jittered HDR input color (RGBA16F)
+    issueHdrReadback(pool.colorInputRt, srcW, srcH, "color",
+            &rec.colorNpy, &rec.colorPng, &rec.colorStats);
+
+    // 2. Reversed-Z depth (R32F)
+    if (pool.depthInputRt) {
+        rec.depthNpy = rec.key + "_depth.npy";
+        rec.depthPng = rec.key + "_depth.png";
+        struct Ctx {
+            Path npyPath;
+            Path pngPath;
+            uint32_t w;
+            uint32_t h;
+            BufferStats* stats;
+        };
+        size_t const bytes = size_t(srcW) * srcH * sizeof(float);
+        auto* raw = new uint8_t[bytes];
+        auto* ctx = new Ctx{ Path(devDir + rec.depthNpy), Path(devDir + rec.depthPng),
+                srcW, srcH, &rec.depthStats };
+        backend::PixelBufferDescriptor pbd(raw, bytes,
+                backend::PixelBufferDescriptor::PixelDataFormat::R,
+                backend::PixelBufferDescriptor::PixelDataType::FLOAT,
+                [](void* buffer, size_t size, void* user) {
+                    auto* c = static_cast<Ctx*>(user);
+                    auto const* f32 = static_cast<float const*>(buffer);
+                    writeNpyFile(c->npyPath.c_str(), "<f4", { c->h, c->w }, f32, size);
+                    LinearImage const preview = renderDepthPreview(f32, c->w, c->h, c->stats);
+                    writePng(preview, c->pngPath);
+                    delete[] static_cast<uint8_t*>(buffer);
+                    delete c;
+                },
+                ctx);
+        renderer->readPixels(pool.depthInputRt, 0, 0, srcW, srcH, std::move(pbd));
+    }
+
+    // 3. Motion vectors (RG16F, when active)
+    if (meta.hasMotionVectors && pool.motionVectorsInputRt) {
+        rec.mvNpy = rec.key + "_mv.npy";
+        rec.mvPng = rec.key + "_mv.png";
+        struct Ctx {
+            Path npyPath;
+            Path pngPath;
+            uint32_t w;
+            uint32_t h;
+            float2 mvScale;
+            BufferStats* stats;
+        };
+        size_t const bytes = size_t(srcW) * srcH * 2 * sizeof(uint16_t);
+        auto* raw = new uint8_t[bytes];
+        auto* ctx = new Ctx{ Path(devDir + rec.mvNpy), Path(devDir + rec.mvPng),
+                srcW, srcH, float2{ meta.motionVectorScale[0], meta.motionVectorScale[1] },
+                &rec.mvStats };
+        backend::PixelBufferDescriptor pbd(raw, bytes,
+                backend::PixelBufferDescriptor::PixelDataFormat::RG,
+                backend::PixelBufferDescriptor::PixelDataType::HALF,
+                [](void* buffer, size_t size, void* user) {
+                    auto* c = static_cast<Ctx*>(user);
+                    auto const* f16 = static_cast<uint16_t const*>(buffer);
+                    writeNpyFile(c->npyPath.c_str(), "<f2", { c->h, c->w, 2u }, f16, size);
+                    LinearImage const preview = renderMotionVectorsPreview(
+                            f16, c->w, c->h, c->mvScale, c->stats);
+                    writePng(preview, c->pngPath);
+                    delete[] static_cast<uint8_t*>(buffer);
+                    delete c;
+                },
+                ctx);
+        renderer->readPixels(pool.motionVectorsInputRt, 0, 0, srcW, srcH, std::move(pbd));
+    }
+
+    // 4. Pre-tonemap HDR TAA output (RGBA16F)
+    issueHdrReadback(pool.colorOutputRt, outW, outH, "output_hdr",
+            &rec.outputHdrNpy, &rec.outputHdrPng, &rec.outputHdrStats);
+
+    // Drain synchronously before frame k+1 overwrites the shared DevCapturePool staging textures.
+    app->engine->flushAndWait();
+    run.devFrames.push_back(std::move(rec));
+}
+
+void writeDevFramesJson(App const* app, Run& run) {
+    Options const& o = app->options;
+    if (o.dumpDirectory.isEmpty() || run.devFrames.empty() || run.devManifestWritten) {
+        return;
+    }
+    Path const runDir = Path(o.dumpDirectory + runDumpDirName(run));
+    Path const devDir = Path(runDir + "dev");
+    devDir.mkdirRecursive();
+
+    bool hasColor = false, hasDepth = false, hasMv = false, hasOut = false;
+    size_t warmupCount = 0;
+    size_t captureCount = 0;
+    for (DevFrameRecord const& f: run.devFrames) {
+        if (!f.colorNpy.empty()) hasColor = true;
+        if (!f.depthNpy.empty()) hasDepth = true;
+        if (!f.mvNpy.empty()) hasMv = true;
+        if (!f.outputHdrNpy.empty()) hasOut = true;
+        if (f.phase == "warmup") warmupCount++;
+        else captureCount++;
+    }
+
+    std::vector<char const*> presentBuffers;
+    if (hasColor) presentBuffers.push_back("color");
+    if (hasDepth) presentBuffers.push_back("depth");
+    if (hasMv) presentBuffers.push_back("mv");
+    if (hasOut) presentBuffers.push_back("output_hdr");
+
+    std::string const reproCmd = buildReproCommand(app, run);
+
+    std::ostringstream out;
+    out << "{\n"
+        << "  \"schema_version\": \"1.0\",\n"
+        << "  \"origin\": \"top-left\",\n"
+        << "  \"capture_png_origin\": \"bottom-left\",\n"
+        << "  \"scenario\": \"" << escapeJson(runDumpDirName(run)) << "\",\n"
+        << "  \"regime\": \"" << escapeJson(run.config.label) << "\",\n"
+        << "  \"upscaling\": ";
+    writeJsonFiniteNumber(out, double(run.config.upscaling));
+    out << ",\n"
+        << "  \"backend\": \"" << (app->engine ? backendName(app->engine->getBackend()) : "unknown")
+        << "\",\n"
+        << "  \"label\": \"" << escapeJson(o.label) << "\",\n"
+        << "  \"warmup_frames_total\": " << o.warmupFrames << ",\n"
+        << "  \"capture_frames_total\": " << o.captureFrames << ",\n"
+        << "  \"warmup_frames_captured\": " << warmupCount << ",\n"
+        << "  \"capture_frames_captured\": " << captureCount << ",\n"
+        << "  \"all_warmup_captured\": " << (o.devAllFrames ? "true" : "false") << ",\n"
+        << "  \"repro_command\": \"" << escapeJson(reproCmd) << "\",\n"
+        << "  \"buffers\": [";
+    for (size_t i = 0; i < presentBuffers.size(); i++) {
+        if (i > 0) out << ", ";
+        out << "\"" << presentBuffers[i] << "\"";
+    }
+    out << "],\n"
+        << "  \"frames\": [\n";
+
+    for (size_t i = 0; i < run.devFrames.size(); i++) {
+        DevFrameRecord const& f = run.devFrames[i];
+        auto const& m = f.meta;
+        out << "    {\n"
+            << "      \"key\": \"" << escapeJson(f.key) << "\",\n"
+            << "      \"phase\": \"" << escapeJson(f.phase) << "\",\n"
+            << "      \"index\": " << f.index << ",\n"
+            << "      \"dynamic_frame_index\": " << f.dynamicFrameIndex << ",\n"
+            << "      \"motion_time\": ";
+        writeJsonFiniteNumber(out, f.motionTime);
+        out << ",\n"
+            << "      \"motion_frame_index\": " << f.motionFrameIndex << ",\n"
+            << "      \"camera\": {\n"
+            << "        \"eye\": [";
+        writeJsonFiniteNumber(out, f.cameraEye.x); out << ", ";
+        writeJsonFiniteNumber(out, f.cameraEye.y); out << ", ";
+        writeJsonFiniteNumber(out, f.cameraEye.z);
+        out << "],\n        \"target\": [";
+        writeJsonFiniteNumber(out, f.cameraTarget.x); out << ", ";
+        writeJsonFiniteNumber(out, f.cameraTarget.y); out << ", ";
+        writeJsonFiniteNumber(out, f.cameraTarget.z);
+        out << "],\n        \"up\": [";
+        writeJsonFiniteNumber(out, f.cameraUp.x); out << ", ";
+        writeJsonFiniteNumber(out, f.cameraUp.y); out << ", ";
+        writeJsonFiniteNumber(out, f.cameraUp.z);
+        out << "]\n      },\n"
+            << "      \"dispatch\": {\n"
+            << "        \"sequence_index\": " << m.sequenceIndex << ",\n"
+            << "        \"source_texture_size\": [" << m.sourceTextureWidth << ", "
+            << m.sourceTextureHeight << "],\n"
+            << "        \"output_texture_size\": [" << m.outputTextureWidth << ", "
+            << m.outputTextureHeight << "],\n"
+            << "        \"source_viewport\": [" << m.sourceViewport[0] << ", "
+            << m.sourceViewport[1] << ", " << m.sourceViewport[2] << ", "
+            << m.sourceViewport[3] << "],\n"
+            << "        \"target_viewport\": [" << m.targetViewport[0] << ", "
+            << m.targetViewport[1] << ", " << m.targetViewport[2] << ", "
+            << m.targetViewport[3] << "],\n"
+            << "        \"vk_source_view_offset\": [" << m.vkSourceViewOffset[0] << ", "
+            << m.vkSourceViewOffset[1] << "],\n"
+            << "        \"vk_target_view_offset\": [" << m.vkTargetViewOffset[0] << ", "
+            << m.vkTargetViewOffset[1] << "],\n"
+            << "        \"jitter\": ";
+        writeJsonFloatArray(out, m.jitter, 2);
+        out << ",\n        \"previous_jitter\": ";
+        writeJsonFloatArray(out, m.previousJitter, 2);
+        out << ",\n        \"motion_vector_scale\": ";
+        writeJsonFloatArray(out, m.motionVectorScale, 2);
+        out << ",\n        \"motion_vector_offset\": ";
+        writeJsonFloatArray(out, m.motionVectorOffset, 2);
+        out << ",\n        \"upscaling\": ";
+        writeJsonFiniteNumber(out, m.upscaling);
+        out << ",\n        \"sharpness\": ";
+        writeJsonFiniteNumber(out, m.sharpness);
+        out << ",\n        \"feedback\": ";
+        writeJsonFiniteNumber(out, m.feedback);
+        out << ",\n        \"variance_gamma\": ";
+        writeJsonFiniteNumber(out, m.varianceGamma);
+        out << ",\n        \"motion_hold_amount\": ";
+        writeJsonFiniteNumber(out, m.motionHoldAmount);
+        out << ",\n        \"ev100\": ";
+        writeJsonFiniteNumber(out, m.ev100);
+        out << ",\n        \"raw_exposure\": ";
+        writeJsonFiniteNumber(out, m.rawExposure);
+        out << ",\n        \"min_depth\": ";
+        writeJsonFiniteNumber(out, m.minDepth);
+        out << ",\n        \"max_depth\": ";
+        writeJsonFiniteNumber(out, m.maxDepth);
+        out << ",\n        \"color_format\": \"" << textureFormatName(m.colorFormat) << "\",\n"
+            << "        \"depth_format\": \"" << textureFormatName(m.depthFormat) << "\",\n"
+            << "        \"motion_vectors_format\": \""
+            << textureFormatName(m.motionVectorsFormat) << "\",\n"
+            << "        \"output_format\": \"" << textureFormatName(m.outputFormat) << "\",\n"
+            << "        \"has_motion_vectors\": " << (m.hasMotionVectors ? "true" : "false") << ",\n"
+            << "        \"has_depth_history\": " << (m.hasDepthHistory ? "true" : "false") << "\n"
+            << "      },\n"
+            << "      \"matrices\": {\n"
+            << "        \"projection\": ";
+        writeJsonFloatArray(out, m.projection, 16);
+        out << ",\n        \"vulkan_projection\": ";
+        writeJsonFloatArray(out, m.vulkanProjection, 16);
+        out << ",\n        \"view\": ";
+        writeJsonFloatArray(out, m.view, 16);
+        out << ",\n        \"reprojection\": ";
+        writeJsonFloatArray(out, m.reprojection, 16);
+        out << "\n      },\n"
+            << "      \"files\": {\n";
+        bool firstFile = true;
+        auto emitBufFiles = [&](char const* name, std::string const& npy, std::string const& png) {
+            if (npy.empty()) {
+                return;
+            }
+            if (!firstFile) out << ",\n";
+            firstFile = false;
+            out << "        \"" << name << "\": { \"npy\": \"" << escapeJson(npy)
+                << "\", \"png\": \"" << escapeJson(png) << "\" }";
+        };
+        emitBufFiles("color", f.colorNpy, f.colorPng);
+        emitBufFiles("depth", f.depthNpy, f.depthPng);
+        emitBufFiles("mv", f.mvNpy, f.mvPng);
+        emitBufFiles("output_hdr", f.outputHdrNpy, f.outputHdrPng);
+        out << "\n      },\n"
+            << "      \"stats\": {\n";
+        bool firstStat = true;
+        auto emitBufStats = [&](char const* name, std::string const& npy, BufferStats const& s) {
+            if (npy.empty()) {
+                return;
+            }
+            if (!firstStat) out << ",\n";
+            firstStat = false;
+            out << "        \"" << name << "\": ";
+            writeJsonStats(out, s);
+        };
+        emitBufStats("color", f.colorNpy, f.colorStats);
+        emitBufStats("depth", f.depthNpy, f.depthStats);
+        emitBufStats("mv", f.mvNpy, f.mvStats);
+        emitBufStats("output_hdr", f.outputHdrNpy, f.outputHdrStats);
+        out << "\n      }\n"
+            << "    }" << (i + 1 < run.devFrames.size() ? "," : "") << "\n";
+    }
+    out << "  ]\n}\n";
+
+    Path const manifestPath = Path(devDir + "dev_frames.json");
+    std::ofstream file(manifestPath.c_str(), std::ios::binary | std::ios::trunc);
+    if (file) {
+        std::string const str = out.str();
+        file.write(str.data(), std::streamsize(str.size()));
+    }
+    run.devManifestWritten = true;
+    printf("taa_harness: wrote %s (%zu warmup + %zu capture dev frames)\n",
+            manifestPath.c_str(), warmupCount, captureCount);
+}
+
 void postRender(Engine* engine, View* view, Scene*, Renderer* renderer) {
     App* app = g_app;
     if (app->timedFrameSystraceOpen) {
@@ -3478,12 +4097,19 @@ void postRender(Engine* engine, View* view, Scene*, Renderer* renderer) {
                 std::move(descriptor));
     }
 
+    if (shot.devCapture && shot.taaEnabled) {
+        captureDevFrame(app, renderer, run, shot);
+    }
+
     bool const runEnded = (app->nextShot >= app->shots.size()) ||
             (app->shots[app->nextShot].runIndex != shot.runIndex);
     if (runEnded && run.config.kind == RunKind::QUALITY && !run.metricsAppended) {
         engine->flushAndWait();
         appendMetrics(app, run, &app->completedRecords);
         run.metricsAppended = true;
+    }
+    if (runEnded && !run.devFrames.empty() && !run.devManifestWritten) {
+        writeDevFramesJson(app, run);
     }
 
     if (app->nextShot >= app->shots.size()) {
@@ -3498,11 +4124,15 @@ void cleanup(Engine* engine, View*, Scene*) {
     // Everything is read back by now (the schedule waits a frame at a time), but the last frame's
     // callback still has to be delivered before the images can be read.
     engine->flushAndWait();
+    app->devPool.destroy(engine);
 
     if (!app->finished) {
         app->finished = true;
         std::vector<Record> records = std::move(app->completedRecords);
         for (Run& run: app->runs) {
+            if (!run.devFrames.empty() && !run.devManifestWritten) {
+                writeDevFramesJson(app, run);
+            }
             if (run.config.kind == RunKind::QUALITY) {
                 if (!run.metricsAppended) {
                     appendMetrics(app, run, &records);
@@ -3585,6 +4215,11 @@ std::unique_ptr<FilamentApp2> createSampleApp(SampleConfig config,
     Options& o = app.options;
     o.benchmark = config.getBool("benchmark");
     o.perf = config.getBool("perf");
+    o.devAllFrames = config.getBool("dev-all-frames");
+    o.dev = config.getBool("dev") || o.devAllFrames;
+    for (std::string const& tok: split(config.getString("benchmark-filter").c_str_safe())) {
+        o.benchmarkFilter.push_back(tok);
+    }
     o.ssrEnabled = config.getBool("ssr");
     if (!config.positionalArgs.empty()) {
         o.model = Path(config.positionalArgs[0].c_str_safe());
@@ -3593,6 +4228,13 @@ std::unique_ptr<FilamentApp2> createSampleApp(SampleConfig config,
     CString const dump = config.getString("dump");
     if (!dump.empty()) {
         o.dumpDirectory = Path(dump.c_str());
+        o.dumpDirectory.mkdirRecursive();
+    } else if (o.dev) {
+        std::string outPath = o.output.getPath();
+        if (outPath.size() > 5 && outPath.compare(outPath.size() - 5, 5, ".json") == 0) {
+            outPath.resize(outPath.size() - 5);
+        }
+        o.dumpDirectory = Path(outPath + ".dev");
         o.dumpDirectory.mkdirRecursive();
     }
     for (std::string const& item: split(config.getString("compare").c_str_safe())) {
@@ -3781,6 +4423,8 @@ samples::SampleParameters createAppParameters() {
         samples::Parameter::makeBool("benchmark", 'b',
                 "Run the 11-scenario upscaler qualification benchmark and print a scorecard "
                 "(defaults to -u 2 -F box)", false),
+        samples::Parameter::makeString("benchmark-filter", '\0',
+                "Comma-separated case-insensitive substring filter for --benchmark scenarios", ""),
         samples::Parameter::makeBool("perf", '\0',
                 "Run GPU performance benchmark windows (paired render-baseline vs upscaler) and "
                 "report GPU cost in milliseconds", false),
@@ -3798,6 +4442,13 @@ samples::SampleParameters createAppParameters() {
                 "taa_metrics.json"),
         samples::Parameter::makeString("dump", 'd',
                 "Directory to write captured and reference PNGs into", ""),
+        samples::Parameter::makeBool("dev", '\0',
+                "Capture lossless .npy + preview .png TAA inputs (color, depth, mv), pre-tonemap "
+                "HDR output, and per-frame dispatch metadata (dev_frames.json) into "
+                "<dump>/<scenario>/dev/ (auto-defaults -d to <output>.dev if omitted)", false),
+        samples::Parameter::makeBool("dev-all-frames", '\0',
+                "Implies --dev and also captures every warmup frame (0..W-1) in addition to the "
+                "default final warmup frame + capture window", false),
         samples::Parameter::makeInt("size", 'S', "Output resolution (square)", 512, 16),
         samples::Parameter::makeString("resolution", '\0',
                 "Output resolution for quality runs: WxH or 720p/1080p/1440p/4k (overrides --size)",

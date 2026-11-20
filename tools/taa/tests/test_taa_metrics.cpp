@@ -28,6 +28,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -467,6 +469,72 @@ TEST(TaaMetricsTest, MotionCurveMetricsFloorSubtractionRecoveryAndFailure) {
     MotionCurveMetrics const unrec = computeMotionCurveMetrics(unrecovered, 8);
     EXPECT_DOUBLE_EQ(unrec.edgeRecoveryFrames, -1.0);
     EXPECT_NEAR(unrec.edgeTailError, 0.03, 1e-9);
+}
+
+TEST(TaaMetricsTest, HalfToFloatHandlesSpecialsAndSubnormals) {
+    EXPECT_FLOAT_EQ(halfToFloat(0x0000), 0.0f);
+    EXPECT_FLOAT_EQ(halfToFloat(0x8000), -0.0f);
+    EXPECT_FLOAT_EQ(halfToFloat(0x3C00), 1.0f);
+    EXPECT_FLOAT_EQ(halfToFloat(0xBC00), -1.0f);
+    EXPECT_FLOAT_EQ(halfToFloat(0x4000), 2.0f);
+    EXPECT_NEAR(halfToFloat(0x0001), std::ldexp(1.0f, -24), 1e-10f);
+    EXPECT_TRUE(std::isinf(halfToFloat(0x7C00)) && halfToFloat(0x7C00) > 0.0f);
+    EXPECT_TRUE(std::isinf(halfToFloat(0xFC00)) && halfToFloat(0xFC00) < 0.0f);
+    EXPECT_TRUE(std::isnan(halfToFloat(0x7E00)));
+}
+
+TEST(TaaMetricsTest, WriteNpyFormatAndAlignment) {
+    float const payload[6] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f };
+    std::ostringstream ss(std::ios::binary);
+    ASSERT_TRUE(writeNpy(ss, "<f4", { 2u, 3u }, payload, sizeof(payload)));
+    std::string const bytes = ss.str();
+    ASSERT_GE(bytes.size(), 64u + sizeof(payload));
+    EXPECT_EQ(bytes.substr(0, 6), std::string("\x93NUMPY", 6));
+    EXPECT_EQ(uint8_t(bytes[6]), 1u);
+    EXPECT_EQ(uint8_t(bytes[7]), 0u);
+    uint16_t const hdrLen = uint16_t(uint8_t(bytes[8])) | (uint16_t(uint8_t(bytes[9])) << 8);
+    EXPECT_EQ((10u + hdrLen) % 64u, 0u);
+    EXPECT_EQ(bytes.size(), 10u + hdrLen + sizeof(payload));
+    std::string const hdr = bytes.substr(10, hdrLen);
+    EXPECT_NE(hdr.find("'descr': '<f4'"), std::string::npos);
+    EXPECT_NE(hdr.find("'shape': (2, 3)"), std::string::npos);
+    EXPECT_EQ(hdr.back(), '\n');
+    float decoded[6] = {};
+    std::memcpy(decoded, bytes.data() + 10 + hdrLen, sizeof(decoded));
+    for (int i = 0; i < 6; i++) {
+        EXPECT_FLOAT_EQ(decoded[i], payload[i]);
+    }
+}
+
+TEST(TaaMetricsTest, DevPreviewRenderersAndNanDetection) {
+    // 2x1 RGBA16F: pixel 0 = (1.0, 0.0, 0.0, 1.0), pixel 1 = (NaN, 0.0, 0.0, 1.0)
+    uint16_t const hdr[8] = { 0x3C00, 0x0000, 0x0000, 0x3C00, 0x7E00, 0x0000, 0x0000, 0x3C00 };
+    BufferStats hdrStats{};
+    LinearImage const hdrImg = renderHdrPreview(hdr, 2, 1, &hdrStats);
+    ASSERT_EQ(hdrImg.getWidth(), 2u);
+    EXPECT_EQ(hdrStats.nanCount, 1u);
+    EXPECT_NEAR(hdrImg.getPixelRef(0, 0)[0], 0.5f, 1e-4f); // Reinhard(1) = 0.5
+    // NaN pixel highlighted in bright magenta (1, 0, 1)
+    EXPECT_FLOAT_EQ(hdrImg.getPixelRef(1, 0)[0], 1.0f);
+    EXPECT_FLOAT_EQ(hdrImg.getPixelRef(1, 0)[1], 0.0f);
+    EXPECT_FLOAT_EQ(hdrImg.getPixelRef(1, 0)[2], 1.0f);
+
+    // 2x1 Depth: sky (0.0) and foreground (0.25)
+    float const depth[2] = { 0.0f, 0.25f };
+    BufferStats depthStats{};
+    LinearImage const depthImg = renderDepthPreview(depth, 2, 1, &depthStats);
+    ASSERT_EQ(depthImg.getWidth(), 2u);
+    EXPECT_EQ(depthStats.nanCount, 0u);
+    EXPECT_GT(luma(depthImg.getPixelRef(1, 0)), luma(depthImg.getPixelRef(0, 0)));
+
+    // 2x1 Motion vectors: zero vs moving (+0.05 UV * -100 = -5 px)
+    uint16_t const mv[4] = { 0x0000, 0x0000, 0x2A66, 0x0000 }; // ~0.05 in f16
+    BufferStats mvStats{};
+    LinearImage const mvImg = renderMotionVectorsPreview(mv, 2, 1, { -100.0f, -100.0f }, &mvStats);
+    EXPECT_FLOAT_EQ(luma(mvImg.getPixelRef(0, 0)), 0.0f);
+    EXPECT_GT(luma(mvImg.getPixelRef(1, 0)), 0.01f);
+    EXPECT_GT(mvStats.maxVal, 4.0);
+
 }
 
 } // namespace

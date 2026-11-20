@@ -134,6 +134,17 @@ public:
         auto ds = internalRegistry.getDataSource(name);
         return { ds.data, ds.count };
     }
+
+    void setTaaDebugCapture(TaaDebugCaptureTargets const& targets) noexcept {
+        mTaaDebugCaptureTargets = targets;
+    }
+
+    TaaDebugCaptureTargets const& getTaaDebugCapture() const noexcept {
+        return mTaaDebugCaptureTargets;
+    }
+
+private:
+    TaaDebugCaptureTargets mTaaDebugCaptureTargets{};
 };
 
 FILAMENT_DOWNCAST(DebugRegistry)

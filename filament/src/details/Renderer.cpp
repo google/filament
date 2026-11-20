@@ -944,6 +944,7 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
     filament::Viewport xvp = svp;
 
     CameraInfo cameraInfo = view.computeCameraInfo(engine);
+    mat4f const unpaddedProjection{ cameraInfo.projection };
 
     // If fxaa and scaling are not enabled, we're essentially in a very fast rendering path -- in
     // this case, we would need an extra blit to "resolve" the buffer padding (because there are no
@@ -1630,6 +1631,7 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
                 blackboard.get<FrameGraphTexture>("objectMotionVectors") :
                 FrameGraphId<FrameGraphTexture>{};
         input = ppm.taa(fg, input, depth, objectMotionVectors, xvp, vp,
+                cameraInfo, unpaddedProjection,
                 view.getFrameHistory(), &FrameHistoryEntry::taa,
                 taaOptions, colorGradingConfig);
         if (taaOptions.upscaling > 1.0f) {

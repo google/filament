@@ -447,6 +447,9 @@ Fox and quietly puts the third column back up near `defaults` has broken it.
 | `--object-speed` | 0 (= mode default: 1.0 / 90) | `animation`: playback multiplier; `spin`: degrees/second |
 | `--object-texels-per-frame` | 3.5 | `translate` speed, in render-resolution texels/frame at the target's depth — same convention and default as `--camera-texels-per-frame` |
 | `-d <dir>` | off | dump captures/references/amplified diffs/mask as PNGs — use this to actually *look at* a discrepancy the numbers flag |
+| `--dev` | off | capture lossless per-frame TAA inputs (`color`, `depth`, `mv`), pre-tonemap HDR output (`output_hdr`), quick-look PNG previews, and `dev_frames.json` dispatch metadata into `<dump_dir>/<scenario>/dev/` (auto-defaults `-d` to `<output>.dev` if omitted) |
+| `--dev-all-frames` | off | with `--dev`, capture every warmup frame (`0..W-1`) in addition to the default final warmup frame (`W-1`) + capture window (`0..K-1`), enabling cold-start offline replay |
+| `--benchmark-filter <csv>` | all | case-insensitive substring filter for `--benchmark` scenarios (e.g. `fox_obj_translate,boombox_obj_spin`) |
 | `-s <settings.json>` | off | full `TemporalAntiAliasingOptions` and `MotionVectorsOptions` via the same JSON `gltf_viewer`'s viewer reads/writes (TAA `enabled`/`upscaling` are schedule-owned and ignored) |
 | `-q` | auto | suppress the progress bar (auto-on already when stderr isn't a terminal) |
 | `--visualize-disocclusion` | off | replace every frame with `taa.mat`'s disocclusion rejection mask (white = history fully rejected) -- pair with `-d`, and ignore that run's metrics |
@@ -489,6 +492,87 @@ they disagree.
   (see `lanczos2_SquaredInputApproximate`'s comment) but is still there and still the dominant
   term over the box/idealized-Lanczos gap. Re-derive the exact split before citing a number; it
   moves as the harness's own defaults (warmup, motion speed, etc.) are tuned.
+
+## Dev Mode (`--dev`) & Pipeline Inspector
+
+When a benchmark scenario scores poorly or a TAA artifact needs root-cause investigation, `--dev`
+captures every lossless GPU input and pre-tonemap output of the TAA pass alongside exact per-frame
+dispatch metadata — without perturbing image usage flags, layout transitions, or numerical outputs.
+
+### How to run
+
+```bash
+# Isolated benchmark scenario with full dev bundle:
+./out/cmake-debug/tools/taa/taa_harness -b --benchmark-filter fox_obj_translate \
+    --dev -d /tmp/dev_fox -o /tmp/dev_fox.json
+
+# Cold-start capture (every warmup frame 0..W-1 + every capture frame 0..K-1 for offline replay):
+./out/cmake-debug/tools/taa/taa_harness -b --benchmark-filter fox_obj_translate \
+    --dev --dev-all-frames -d /tmp/dev_fox_all -o /tmp/dev_fox_all.json
+
+# On Android via run_android_benchmark.py (automatically pulls dev/ bundles back to host):
+python3 tools/taa/run_android_benchmark.py --benchmark-filter fox_obj_translate --dev
+
+# Open in the localhost interactive Pipeline Inspector:
+python3 tools/taa/taa_viewer.py /tmp/dev_fox
+```
+
+### Zero-perturbation capture architecture
+
+Filament exposes an internal capture hook via `DebugRegistry::setTaaDebugCapture()` and
+`DebugRegistry::getDataSource("d.taa.last_frame_metadata")` (active in both Debug and Release builds
+on Desktop and Android). When armed, `PostProcessManager::taa()` attaches lightweight `SAMPLEABLE`-only
+shader copy passes (`taaDebugCopy.mat`) into caller-owned staging textures. Because every tapped
+FrameGraph texture already carries `SAMPLEABLE`, this adds zero `BLIT_SRC`/`TRANSFER_SRC_BIT` usage
+flags and preserves identical render-pass behavior and numerical outputs.
+
+### On-disk bundle layout (`<dump_dir>/<scenario>/dev/`)
+
+By default `--dev` captures the final warmup frame (`warmup_{W-1}`, enabling frame-0 `k-1 -> 0` warp
+verification) plus every capture frame (`capture_00..capture_{K-1}`). Add `--dev-all-frames` to also
+capture `warmup_00..warmup_{W-2}`.
+
+Every captured frame writes **lossless NumPy `.npy` tensors** at full uncropped texture extent
+(preserving GuardBand margins, **top-left row origin**) plus **quick-look 8-bit `.png` previews**
+alongside `dev_frames.json`:
+
+| Buffer | `.npy` dtype & shape | Contents |
+|---|---|---|
+| `color` | `<f2`, `(srcH, srcW, 4)` | Jittered linear HDR input color (`RGBA16F`) |
+| `depth` | `<f4`, `(srcH, srcW)` | Reversed-Z `[1, 0]` clip-space depth (`R32F`) |
+| `mv` | `<f2`, `(srcH, srcW, 2)` | Per-object motion vectors fed to TAA (when active) |
+| `output_hdr` | `<f2`, `(outH, outW, 4)` | Pre-tonemap linear HDR TAA output (`RGBA16F`) |
+
+`dev_frames.json` records `"origin": "top-left"`, `"capture_png_origin": "bottom-left"`, a
+copy-pasteable single-scenario `"repro_command"`, and for each frame: `dispatch` (`sequence_index`,
+`source_texture_size`, `output_texture_size`, `source_viewport`, `target_viewport`,
+`vk_source_view_offset`, `vk_target_view_offset`, `jitter`, `previous_jitter`, `motion_vector_scale`,
+`motion_vector_offset`, `upscaling`, `sharpness`, `feedback`, `variance_gamma`, `motion_hold_amount`,
+`ev100`, `raw_exposure`, formats, flags), `camera` pose, column-major 4x4 `matrices` (`projection`,
+`vulkan_projection`, `view`, `reprojection`), and per-buffer `stats` (`min`, `max`, `mean`,
+`nan_count`, `inf_count`).
+
+Offline Python scripting requires only NumPy:
+
+```python
+import json, numpy as np
+meta = json.load(open("/tmp/dev_fox/fox_obj_translate_x2/dev/dev_frames.json"))
+f1 = next(f for f in meta["frames"] if f["key"] == "capture_01")
+color = np.load("/tmp/dev_fox/fox_obj_translate_x2/dev/" + f1["files"]["color"]["npy"])
+depth = np.load("/tmp/dev_fox/fox_obj_translate_x2/dev/" + f1["files"]["depth"]["npy"])
+mv    = np.load("/tmp/dev_fox/fox_obj_translate_x2/dev/" + f1["files"]["mv"]["npy"])
+mv_px = mv * np.array(f1["dispatch"]["motion_vector_scale"])  # source-texel delta cur -> prev
+```
+
+### Interactive Web Viewer Dev Inspector (`taa_viewer.py`)
+
+When opening a dump directory containing `dev/dev_frames.json`, `taa_viewer.py` unlocks:
+
+- **Pipeline 6-tile Grid (`P`)**: synchronized view of `Input HDR | Depth | Motion Vectors | Pre-Tonemap HDR Out | Rendered Capture | Error Heatmap (or Warp Residual / Signed Bias / Reference)` with lockstep zoom, pan, and crosshair.
+- **Live Client-Side `.npy` Controls**: HDR Exposure (`-6..+6 EV`), Reinhard/sRGB/Linear curve, magenta `NaN/Inf` highlighting; Reversed-Z Depth (`Auto P2-P98`, `Log View-Z`, `Raw`); Optical-Flow MV HSV color wheel + zoom-adaptive `Quiver` arrows; and `Padding` (`V`) toggle switching between active viewport crop and full uncropped GuardBand texture with dashed cyan viewport border.
+- **Live `Warp(k-1) -> k` Sanity Checks**: warp previous frame's `color` into frame `k` using either MVs or `vulkan_projection * view` + `depth` (including `warmup_{W-1} -> capture_00`) and inspect `Warp Residual |Warp(k-1) - k|` to immediately isolate jitter, matrix, guardband, or MV sign/scale bugs.
+- **Warmup Timeline (`W`)**: include captured warmup frames on the frame scrubber and chart.
+- **Supercharged `16x16` Loupe & Dispatch Metadata Tab**: exact float16/float32 readouts at the hovered/pinned pixel, cyan MV and amber Camera+Depth reprojection arrows drawn on the viewport and loupe, frame-to-frame (`k-1 -> k`) metadata delta highlighting, and a one-click **Copy Repro** button.
 
 ## Debugging `depthDisocclusion` specifically
 
