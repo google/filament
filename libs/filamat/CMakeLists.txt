@@ -177,7 +177,7 @@ if (FILAMENT_BUILD_TESTING AND IS_HOST_PLATFORM)
     endif ()
 
     add_executable(${TARGET} ${SRCS})
-    target_include_directories(${TARGET} PRIVATE src)
+    target_include_directories(${TARGET} PRIVATE src ${spirv-tools_SOURCE_DIR}/include)
     target_link_libraries(${TARGET} filamat filaflat SPIRV-Headers gtest)
     set_target_properties(${TARGET} PROPERTIES FOLDER Tests)
 endif()
