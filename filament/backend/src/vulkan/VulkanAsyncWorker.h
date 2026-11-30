@@ -16,8 +16,7 @@
 #ifndef TNT_VULKANASYNCBACKEND_H
 #define TNT_VULKANASYNCBACKEND_H
 #include "VulkanCommands.h"
-#include "VulkanContext.h"
-
+#include <utils/Invocable.h>
 #include "vulkan/utils/TaskHandler.h"
 
 #include <backend/platforms/VulkanPlatform.h>
@@ -28,8 +27,10 @@ class VulkanAsyncWorker {
         explicit VulkanAsyncWorker(const VulkanPlatform* platform, const VulkanContext& context,
                 fvkmemory::ResourceManager* resourceManager, bool asyncAvailable);
 
-        void postUpdateJob(std::function<void(VulkanCommandBuffer&)> job, AsyncCallId jobId,
-            DriverBase::AsyncCompletion* completion, JobQueue* queue);
+        /*void postUpdateJob(std::function<void(VulkanCommandBuffer&)> job, AsyncCallId jobId,
+            DriverBase::AsyncCompletion* completion, JobQueue* queue);*/
+        void postUpdateJob(utils::Invocable<void(VulkanCommandBuffer&)>&& job, AsyncCallId jobId,
+            DriverBase::AsyncCompletion&& completion, JobQueue* queue);
 
         void terminate() noexcept;
 
@@ -41,7 +42,6 @@ class VulkanAsyncWorker {
         std::unique_ptr<VulkanCommands> mAsyncCommands = nullptr;
         std::unique_ptr<VulkanSemaphoreManager> mSemaphoreManager = nullptr;
         std::unique_ptr<fvkutils::TaskHandler> mTaskHandler = nullptr;
-        std::unique_ptr<fvkmemory::ResourceManager> mResourceManager = nullptr;
         void startTaskHandler();
 };
 }// namespace filament::backend
