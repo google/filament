@@ -16,10 +16,12 @@
 #ifndef TNT_VULKANASYNCBACKEND_H
 #define TNT_VULKANASYNCBACKEND_H
 #include "VulkanCommands.h"
-#include <utils/Invocable.h>
+
 #include "vulkan/utils/TaskHandler.h"
 
 #include <backend/platforms/VulkanPlatform.h>
+
+#include <utils/Invocable.h>
 
 namespace filament::backend {
 class VulkanAsyncWorker {
@@ -33,6 +35,7 @@ class VulkanAsyncWorker {
             DriverBase::AsyncCompletion&& completion, JobQueue* queue);
 
         void terminate() noexcept;
+        void terminateSemaphores() noexcept;
 
         void runUntilComplete();
 

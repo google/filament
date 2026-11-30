@@ -40,12 +40,14 @@ void VulkanAsyncWorker::terminate() noexcept{
         mAsyncCommands->terminate();
         mAsyncCommands.reset();
     }
+}
+
+void VulkanAsyncWorker::terminateSemaphores() noexcept {
     if (mSemaphoreManager) {
         mSemaphoreManager->terminate();
         mSemaphoreManager.reset();
     }
 }
-
 void VulkanAsyncWorker::gc() {
     if (mTaskHandler) {
         mTaskHandler->post([this] (bool const success){
