@@ -60,24 +60,23 @@ void VulkanAsyncWorker::runUntilComplete() {
     }
 }
 
-void VulkanAsyncWorker::postUpdateJob(std::function<void(VulkanCommandBuffer&)> job,
-    AsyncCallId jobId, DriverBase::AsyncCompletion* completion, JobQueue* queue) {
+void VulkanAsyncWorker::postUpdateJob(utils::Invocable<void(VulkanCommandBuffer&)>&& job, AsyncCallId jobId,
+        DriverBase::AsyncCompletion&& completion, JobQueue* queue) {
 
     startTaskHandler();
-    mTaskHandler->post([this, job, queue, completion] (bool const success) mutable {
-        VulkanCommandBuffer& commands = mAsyncCommands->get();
-        job(commands);
-        if (success) {
+    mTaskHandler->post([this, job = std::move(job), queue,
+                completion = std::move(completion)](bool const executed) mutable {
+            if (!executed) {
+                return;
+            }
+            VulkanCommandBuffer& commands = mAsyncCommands->get();
+            job(commands);
             mAsyncCommands->flush();
             mAsyncCommands->wait();
-            //mAsyncCommands->gc();
-            queue->push([completion]()  {
-                completion->schedule(AsyncCallStatus::COMPLETED);
-                delete completion;
+            queue->push([completion = std::move(completion)]() mutable {
+                completion.schedule(AsyncCallStatus::COMPLETED);
             });
-        }
-    });
-
+        });
 }
 
 void VulkanAsyncWorker::startTaskHandler () {

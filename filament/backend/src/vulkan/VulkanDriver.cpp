@@ -438,10 +438,6 @@ void VulkanDriver::terminate() {
     mDescriptorSetCache.terminate();
     mPipelineLayoutCache.terminate();
 
-    if constexpr(ASYNC_VER_2) {
-        mAsyncWorker.terminate();
-    }
-
     // Before terminating ResourceManager, we must make sure all of the resource_ptrs have been unset.
     mResourceManager.terminate();
 
@@ -2096,11 +2092,13 @@ void VulkanDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuff
     // pass a resource_ptr instead, which is ref-counted.
     auto ib = promoteToAsync(resource_ptr<VulkanIndexBuffer>::cast(&mResourceManager, ibh));
     if constexpr (ASYNC_VER_2) {
-        AsyncCompletion* completion = new AsyncCompletion(this, handler, callback, user);
-        auto asyncJobFunc = [this, ib, &p, byteOffset](VulkanCommandBuffer& commands) mutable {
-            updateIndexBufferCommon(ib, std::move(p), byteOffset, commands);
-        };
-        mAsyncWorker.postUpdateJob(asyncJobFunc, jobId, completion, getJobQueue());
+        mAsyncWorker.postUpdateJob(
+                [this, ib, byteOffset,
+                        bufferRelease = AsyncBufferRelease(this, std::move(p))](
+                        VulkanCommandBuffer& commands) mutable {
+                    updateIndexBufferCommon(ib, bufferRelease.detach(), byteOffset, commands);
+                },
+                jobId, AsyncCompletion(this, handler, callback, user), getJobQueue());
     } else {
         getJobQueue()->push([this, ib, byteOffset,
                 bufferRelease = AsyncBufferRelease(this, std::move(p)),
@@ -2136,11 +2134,13 @@ void VulkanDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferOb
     // pass a resource_ptr instead, which is ref-counted.
     auto bo = promoteToAsync(resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh));
     if constexpr (ASYNC_VER_2) {
-        AsyncCompletion* completion = new AsyncCompletion(this, handler, callback, user);
-        auto asyncJobFunc = [this, bo, &bd, byteOffset](VulkanCommandBuffer& commands) mutable {
-            updateBufferObjectCommon(bo, std::move(bd), byteOffset, commands);
-        };
-        mAsyncWorker.postUpdateJob(asyncJobFunc, jobId, completion, getJobQueue());
+        mAsyncWorker.postUpdateJob(
+                [this, bo, byteOffset,
+                        bufferRelease = AsyncBufferRelease(this, std::move(bd))](
+                        VulkanCommandBuffer& commands) mutable {
+                    updateBufferObjectCommon(bo, bufferRelease.detach(), byteOffset, commands);
+                },
+                jobId, AsyncCompletion(this, handler, callback, user), getJobQueue());
     } else {
         getJobQueue()->push([this, bo, byteOffset,
                 bufferRelease = AsyncBufferRelease(this, std::move(bd)),
