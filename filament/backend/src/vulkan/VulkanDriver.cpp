@@ -440,7 +440,9 @@ void VulkanDriver::terminate() {
 
     // Before terminating ResourceManager, we must make sure all of the resource_ptrs have been unset.
     mResourceManager.terminate();
-
+    if constexpr (ASYNC_VER_2) {
+        mAsyncWorker.terminateSemaphores();
+    }
     // Must come after `mResourceManager`.
     // Before terminating the memory pool, we must make sure all the VulkanBufferMemory are yielded
     // back to the pool.
