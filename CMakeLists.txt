@@ -992,6 +992,8 @@ add_subdirectory(${EXTERNAL}/robin-map/tnt)
 add_subdirectory(${EXTERNAL}/smol-v/tnt)
 set(SPIRV_HEADERS_SKIP_EXAMPLES ON)
 add_subdirectory(${EXTERNAL}/spirv-headers)
+# filair depends on header-only SPIRV-Headers.
+add_subdirectory(${LIBRARIES}/filair)
 add_subdirectory(${EXTERNAL}/benchmark/tnt)
 add_subdirectory(${EXTERNAL}/meshoptimizer/tnt)
 add_subdirectory(${EXTERNAL}/mikktspace)
