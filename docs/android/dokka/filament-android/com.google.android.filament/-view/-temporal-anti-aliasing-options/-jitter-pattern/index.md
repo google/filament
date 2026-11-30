@@ -14,6 +14,7 @@ enum [JitterPattern](index.md)
 | [HALTON_23_X8](-h-a-l-t-o-n_23_-x8/index.md) | [main]<br>[HALTON_23_X8](-h-a-l-t-o-n_23_-x8/index.md)<br>8-samples of halton 2,3 |
 | [HALTON_23_X16](-h-a-l-t-o-n_23_-x16/index.md) | [main]<br>[HALTON_23_X16](-h-a-l-t-o-n_23_-x16/index.md)<br>16-samples of halton 2,3 |
 | [HALTON_23_X32](-h-a-l-t-o-n_23_-x32/index.md) | [main]<br>[HALTON_23_X32](-h-a-l-t-o-n_23_-x32/index.md)<br>32-samples of halton 2,3 |
+| [HALTON_23_SCALED](-h-a-l-t-o-n_23_-s-c-a-l-e-d/index.md) | [main]<br>[HALTON_23_SCALED](-h-a-l-t-o-n_23_-s-c-a-l-e-d/index.md)<br>Halton 2,3 scaled by upscaling^2 in [8, 128] samples |
 
 ## Functions
 
