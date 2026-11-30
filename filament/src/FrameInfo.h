@@ -73,7 +73,7 @@ struct FrameInfoImpl : public details::FrameInfo {
     // vsync time
     time_point vsync{};
     // Actual presentation time of this frame
-    FrameTimestamps::time_point_ns displayPresent{ FrameTimestamps::INVALID };
+    FrameTimestamps::time_point_ns displayPresent{ FrameTimestamps::INITIAL };
     // deadline for queuing a frame [ns]
     CompositorTiming::time_point_ns presentDeadline{ FrameTimestamps::INVALID };
     // display refresh rate [ns]
@@ -89,6 +89,8 @@ struct FrameInfoImpl : public details::FrameInfo {
     backend::FenceHandle fence{};
     // true once backend thread has populated its data
     std::atomic_bool ready{};
+    // True when the previous display-present query failed.
+    bool initialDisplayPresentQueryFailed = false;
     explicit FrameInfoImpl(uint32_t const id) noexcept
         : frameId(id) {
     }
