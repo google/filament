@@ -378,7 +378,8 @@ void FrameInfoManager::updateUserHistory(FSwapChain* swapChain, DriverApi& drive
                 .backendEndFrame                = toTimepoint(entry.backendEndFrame),
                 .gpuFrameComplete               = toTimepoint(entry.gpuFrameComplete),
                 .vsync                          = toTimepoint(entry.vsync),
-                .displayPresent                 = entry.displayPresent,
+                .displayPresent                 = entry.displayPresent == FrameInfoImpl::INITIAL
+                                                    ? Renderer::FrameInfo::INVALID : entry.displayPresent,
                 .presentDeadline                = entry.presentDeadline,
                 .displayPresentInterval         = entry.displayPresentInterval,
                 .compositionToPresentLatency    = entry.compositionToPresentLatency,
