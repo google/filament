@@ -25,6 +25,12 @@ option(FILAIR_RUNTIME_ONLY
         "Strip encoder-only tables and helpers from filair"
         ${FILAIR_RUNTIME_ONLY_DEFAULT})
 
+if (FILAIR_RUNTIME_ONLY AND FILAMENT_BUILD_FILAMAT)
+    message(FATAL_ERROR
+            "FILAIR_RUNTIME_ONLY=ON is incompatible with FILAMENT_BUILD_FILAMAT=ON: "
+            "filamat's universal shader IR encoder requires filair's offline helper symbols.")
+endif()
+
 # Computed (non-cached) backend emitter switches so toggling FILAMENT_SUPPORTS_* re-evaluates cleanly
 if (FILAMENT_SUPPORTS_OPENGL OR FILAIR_BUILD_ALL_EMITTERS)
     set(FILAIR_ENABLE_GLSL ON)
@@ -48,6 +54,7 @@ endif()
 # Sources and headers
 # ==================================================================================================
 set(PUBLIC_HDRS
+        include/filair/EncoderHelpers.h
         include/filair/Format.h
         include/filair/Reader.h
         include/filair/Rehydrate.h
