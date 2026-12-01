@@ -19,10 +19,10 @@
 
 #include <filair/Format.h>
 #include <filair/Reader.h>
+#include <filair/Rehydrate.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <vector>
 
 namespace filair {
@@ -203,11 +203,11 @@ ExprTypePrec inferExprTypeAndPrec(
         const InferBudget* budget = nullptr) noexcept;
 
 // Fast zero-allocation text formatters (locale-safe, zero Ryu float tables)
-void appendU32(std::string& out, uint32_t v);
-void appendI32(std::string& out, int32_t v, bool safeMin = true);
-void appendPrefixedU32(std::string& out, const char* pfx, uint32_t v);
-void appendFloatLit(std::string& out, uint32_t bits, bool isMsl, bool asHalf = false);
-void appendIndent(std::string& out, uint32_t indent);
+void appendU32(TextBuffer& out, uint32_t v);
+void appendI32(TextBuffer& out, int32_t v, bool safeMin = true);
+void appendPrefixedU32(TextBuffer& out, const char* pfx, uint32_t v);
+void appendFloatLit(TextBuffer& out, uint32_t bits, bool isMsl, bool asHalf = false);
+void appendIndent(TextBuffer& out, uint32_t indent);
 
 // Optional struct/UBO field name lookup via SymbolResolver (0-overhead when nullptr)
 inline const char* resolveStructFieldName(const RehydrateOptions& opts,
@@ -224,7 +224,7 @@ inline const char* resolveStructFieldName(const RehydrateOptions& opts,
 }
 
 inline void appendStructFieldName(const RehydrateOptions& opts, uint16_t structTypeId,
-        uint32_t fieldIdx, std::string& out) {
+        uint32_t fieldIdx, TextBuffer& out) {
     if (const char* name = resolveStructFieldName(opts, structTypeId, fieldIdx)) {
         out.append(name);
         return;
@@ -233,9 +233,9 @@ inline void appendStructFieldName(const RehydrateOptions& opts, uint16_t structT
 }
 
 // Shared SpecConstOp text emission for GLSL & MSL
-void emitSpecConstOpExpr(uint16_t spvOp, const std::string& aS,
-        const std::string& bS, const std::string& cS,
-        std::string& out, TypeKind resKind = TypeKind::Int);
+void emitSpecConstOpExpr(uint16_t spvOp, const TextBuffer& aS,
+        const TextBuffer& bS, const TextBuffer& cS,
+        TextBuffer& out, TypeKind resKind = TypeKind::Int);
 
 } // namespace filair
 

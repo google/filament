@@ -46,6 +46,7 @@
 #include <cstring>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 // ============================================================================
@@ -285,6 +286,36 @@ void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcep
 namespace {
 
 using namespace filair;
+
+std::string toStdString(const TextBuffer& buf) {
+    return std::string(buf.data(), buf.size());
+}
+
+#if defined(FILAIR_ENABLE_GLSL)
+bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
+        const RehydrateOptions& opts, std::string& outGlsl) {
+    TextBuffer buf;
+    if (!outGlsl.empty()) {
+        buf.assign(outGlsl.data(), outGlsl.size());
+    }
+    const bool ok = filair::rehydrateGlsl(pkg, entryIdx, opts, buf);
+    outGlsl.assign(buf.data(), buf.size());
+    return ok;
+}
+#endif
+
+#if defined(FILAIR_ENABLE_MSL)
+bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx,
+        const RehydrateOptions& opts, std::string& outMsl) {
+    TextBuffer buf;
+    if (!outMsl.empty()) {
+        buf.assign(outMsl.data(), outMsl.size());
+    }
+    const bool ok = filair::rehydrateMsl(pkg, entryIdx, opts, buf);
+    outMsl.assign(buf.data(), buf.size());
+    return ok;
+}
+#endif
 
 // Test-local shared-slot assignments. They stand in for an encoder dictionary; filair attaches no
 // meaning to any shared slot.
@@ -2046,8 +2077,9 @@ TEST(FilairTest, AppendFloatLitRoundTripAndLocaleSafety) {
         }
         for (float f : kEdgeFloats) {
             const uint32_t bits = floatToBits(f);
-            std::string sGlsl;
-            appendFloatLit(sGlsl, bits, /*isMsl=*/false, /*asHalf=*/false);
+            TextBuffer bufGlsl;
+            appendFloatLit(bufGlsl, bits, /*isMsl=*/false, /*asHalf=*/false);
+            const std::string sGlsl = toStdString(bufGlsl);
             EXPECT_EQ(sGlsl.find(','), std::string::npos) << "loc=" << loc << " str=" << sGlsl;
             EXPECT_NE(sGlsl.find_first_of(".eE"), std::string::npos) << "str=" << sGlsl;
 
@@ -2059,9 +2091,11 @@ TEST(FilairTest, AppendFloatLitRoundTripAndLocaleSafety) {
             EXPECT_EQ(floatToBits(parsed), bits) << "str=" << sGlsl;
             std::setlocale(LC_NUMERIC, loc);
 
-            std::string sMslF, sMslH;
-            appendFloatLit(sMslF, bits, true, false);
-            appendFloatLit(sMslH, bits, true, true);
+            TextBuffer bufMslF, bufMslH;
+            appendFloatLit(bufMslF, bits, true, false);
+            appendFloatLit(bufMslH, bits, true, true);
+            const std::string sMslF = toStdString(bufMslF);
+            const std::string sMslH = toStdString(bufMslH);
             EXPECT_EQ(sMslF.back(), 'f');
             EXPECT_EQ(sMslH.back(), 'h');
             EXPECT_EQ(sMslF.find(','), std::string::npos);
@@ -2072,14 +2106,21 @@ TEST(FilairTest, AppendFloatLitRoundTripAndLocaleSafety) {
     const uint32_t nanBits = 0x7FC00000u;
     const uint32_t posInfBits = 0x7F800000u;
     const uint32_t negInfBits = 0xFF800000u;
-    std::string out;
-    appendFloatLit(out, nanBits, true, false);   EXPECT_EQ(out, "NAN");
-    out.clear(); appendFloatLit(out, nanBits, true, true);   EXPECT_EQ(out, "half(NAN)");
-    out.clear(); appendFloatLit(out, posInfBits, true, false); EXPECT_EQ(out, "INFINITY");
-    out.clear(); appendFloatLit(out, negInfBits, true, false); EXPECT_EQ(out, "(-INFINITY)");
-    out.clear(); appendFloatLit(out, nanBits, false, false);  EXPECT_EQ(out, "(0.0 / 0.0)");
-    out.clear(); appendFloatLit(out, posInfBits, false, false); EXPECT_EQ(out, "(1.0 / 0.0)");
-    out.clear(); appendFloatLit(out, negInfBits, false, false); EXPECT_EQ(out, "(-1.0 / 0.0)");
+    TextBuffer out;
+    appendFloatLit(out, nanBits, true, false);
+    EXPECT_EQ(toStdString(out), "NAN");
+    out.clear(); appendFloatLit(out, nanBits, true, true);
+    EXPECT_EQ(toStdString(out), "half(NAN)");
+    out.clear(); appendFloatLit(out, posInfBits, true, false);
+    EXPECT_EQ(toStdString(out), "INFINITY");
+    out.clear(); appendFloatLit(out, negInfBits, true, false);
+    EXPECT_EQ(toStdString(out), "(-INFINITY)");
+    out.clear(); appendFloatLit(out, nanBits, false, false);
+    EXPECT_EQ(toStdString(out), "(0.0 / 0.0)");
+    out.clear(); appendFloatLit(out, posInfBits, false, false);
+    EXPECT_EQ(toStdString(out), "(1.0 / 0.0)");
+    out.clear(); appendFloatLit(out, negInfBits, false, false);
+    EXPECT_EQ(toStdString(out), "(-1.0 / 0.0)");
 }
 
 // ============================================================================
@@ -3596,18 +3637,22 @@ TEST(FilairTest, HardeningExprExtractOobAndScalarSubTypeRejected) {
 }
 
 TEST(FilairTest, HardeningAppendI32IntMinSafe) {
-    std::string out;
-    appendI32(out, INT32_MIN, true);  EXPECT_EQ(out, "(-2147483647 - 1)");
-    out.clear(); appendI32(out, INT32_MIN, false); EXPECT_EQ(out, "-2147483648");
-    out.clear(); appendI32(out, -1, true);         EXPECT_EQ(out, "-1");
-    out.clear(); appendI32(out, 0, true);          EXPECT_EQ(out, "0");
-    out.clear(); appendI32(out, 1, true);          EXPECT_EQ(out, "1");
-    out.clear(); appendI32(out, INT32_MAX, true);  EXPECT_EQ(out, "2147483647");
+    TextBuffer out;
+    appendI32(out, INT32_MIN, true);  EXPECT_EQ(toStdString(out), "(-2147483647 - 1)");
+    out.clear(); appendI32(out, INT32_MIN, false); EXPECT_EQ(toStdString(out), "-2147483648");
+    out.clear(); appendI32(out, -1, true);         EXPECT_EQ(toStdString(out), "-1");
+    out.clear(); appendI32(out, 0, true);          EXPECT_EQ(toStdString(out), "0");
+    out.clear(); appendI32(out, 1, true);          EXPECT_EQ(toStdString(out), "1");
+    out.clear(); appendI32(out, INT32_MAX, true);  EXPECT_EQ(toStdString(out), "2147483647");
 
     // Also verify emitSpecConstOpExpr null opStr fallback does not crash!
     out.clear();
-    emitSpecConstOpExpr(uint16_t(spv::Op::OpNop), "a", "b", "c", out);
-    EXPECT_EQ(out, "0;\n");
+    TextBuffer a, b, c;
+    a.assign("a");
+    b.assign("b");
+    c.assign("c");
+    emitSpecConstOpExpr(uint16_t(spv::Op::OpNop), a, b, c, out);
+    EXPECT_EQ(toStdString(out), "0;\n");
 }
 
 TEST(FilairTest, HardeningReaderFanOutGuards) {
@@ -3925,17 +3970,17 @@ TEST(FilairTest, ZeroWarmHeapAllocations) {
     const RehydrateOptions opts{};
 #endif
 #if defined(FILAIR_ENABLE_GLSL)
-    std::string goldenGlslA, goldenGlslB, reuseGlsl;
-    ASSERT_TRUE(rehydrateGlsl(pkgA, 0u, opts, goldenGlslA));
-    ASSERT_TRUE(rehydrateGlsl(pkgB, 0u, opts, goldenGlslB));
-    EXPECT_NE(goldenGlslA, goldenGlslB);
+    TextBuffer goldenGlslA, goldenGlslB, reuseGlsl;
+    ASSERT_TRUE(filair::rehydrateGlsl(pkgA, 0u, opts, goldenGlslA));
+    ASSERT_TRUE(filair::rehydrateGlsl(pkgB, 0u, opts, goldenGlslB));
+    EXPECT_NE(toStdString(goldenGlslA), toStdString(goldenGlslB));
     reuseGlsl.reserve(std::max(goldenGlslA.size(), goldenGlslB.size()) + 8192u);
 #endif
 #if defined(FILAIR_ENABLE_MSL)
-    std::string goldenMslA, goldenMslB, reuseMsl;
-    ASSERT_TRUE(rehydrateMsl(pkgA, 0u, opts, goldenMslA));
-    ASSERT_TRUE(rehydrateMsl(pkgB, 0u, opts, goldenMslB));
-    EXPECT_NE(goldenMslA, goldenMslB);
+    TextBuffer goldenMslA, goldenMslB, reuseMsl;
+    ASSERT_TRUE(filair::rehydrateMsl(pkgA, 0u, opts, goldenMslA));
+    ASSERT_TRUE(filair::rehydrateMsl(pkgB, 0u, opts, goldenMslB));
+    EXPECT_NE(toStdString(goldenMslA), toStdString(goldenMslB));
     reuseMsl.reserve(std::max(goldenMslA.size(), goldenMslB.size()) + 8192u);
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
@@ -3971,10 +4016,10 @@ TEST(FilairTest, ZeroWarmHeapAllocations) {
         for (int i = 0; i < 3; ++i) {
             okAll = okAll && seq[i]->parseInto(warmPkg);
 #if defined(FILAIR_ENABLE_GLSL)
-            okAll = okAll && rehydrateGlsl(warmPkg, 0u, opts, reuseGlsl);
+            okAll = okAll && filair::rehydrateGlsl(warmPkg, 0u, opts, reuseGlsl);
 #endif
 #if defined(FILAIR_ENABLE_MSL)
-            okAll = okAll && rehydrateMsl(warmPkg, 0u, opts, reuseMsl);
+            okAll = okAll && filair::rehydrateMsl(warmPkg, 0u, opts, reuseMsl);
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
             okAll = okAll && rehydrateSpirv(warmPkg, 0u, opts, reuseSpv);
@@ -3986,11 +4031,11 @@ TEST(FilairTest, ZeroWarmHeapAllocations) {
     EXPECT_TRUE(okAll);
     EXPECT_EQ(warmAllocs, 0u);
 #if defined(FILAIR_ENABLE_GLSL)
-    EXPECT_EQ(reuseGlsl, goldenGlslA);
+    EXPECT_EQ(toStdString(reuseGlsl), toStdString(goldenGlslA));
     EXPECT_EQ(reuseGlsl.data(), glslPtrBefore);
 #endif
 #if defined(FILAIR_ENABLE_MSL)
-    EXPECT_EQ(reuseMsl, goldenMslA);
+    EXPECT_EQ(toStdString(reuseMsl), toStdString(goldenMslA));
     EXPECT_EQ(reuseMsl.data(), mslPtrBefore);
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
@@ -4001,13 +4046,13 @@ TEST(FilairTest, ZeroWarmHeapAllocations) {
     // 4. Post-4 MiB-bailout zero-warm-allocation recovery pass
     {
 #if defined(FILAIR_ENABLE_GLSL) || defined(FILAIR_ENABLE_MSL)
-        std::string tmpStr;
+        TextBuffer tmpStr;
 #endif
 #if defined(FILAIR_ENABLE_GLSL)
-        EXPECT_FALSE(rehydrateGlsl(pkgBig, 0u, opts, tmpStr));
+        EXPECT_FALSE(filair::rehydrateGlsl(pkgBig, 0u, opts, tmpStr));
 #endif
 #if defined(FILAIR_ENABLE_MSL)
-        EXPECT_FALSE(rehydrateMsl(pkgBig, 0u, opts, tmpStr));
+        EXPECT_FALSE(filair::rehydrateMsl(pkgBig, 0u, opts, tmpStr));
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
         std::vector<uint32_t> tmpSpv;
@@ -4022,10 +4067,10 @@ TEST(FilairTest, ZeroWarmHeapAllocations) {
         UirPackageView warmPkg;
         okPost = okPost && bpB.parseInto(warmPkg);
 #if defined(FILAIR_ENABLE_GLSL)
-        okPost = okPost && rehydrateGlsl(warmPkg, 0u, opts, reuseGlsl);
+        okPost = okPost && filair::rehydrateGlsl(warmPkg, 0u, opts, reuseGlsl);
 #endif
 #if defined(FILAIR_ENABLE_MSL)
-        okPost = okPost && rehydrateMsl(warmPkg, 0u, opts, reuseMsl);
+        okPost = okPost && filair::rehydrateMsl(warmPkg, 0u, opts, reuseMsl);
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
         okPost = okPost && rehydrateSpirv(warmPkg, 0u, opts, reuseSpv);
@@ -4036,10 +4081,10 @@ TEST(FilairTest, ZeroWarmHeapAllocations) {
     EXPECT_TRUE(okPost);
     EXPECT_EQ(postBailAllocs, 0u);
 #if defined(FILAIR_ENABLE_GLSL)
-    EXPECT_EQ(reuseGlsl, goldenGlslB);
+    EXPECT_EQ(toStdString(reuseGlsl), toStdString(goldenGlslB));
 #endif
 #if defined(FILAIR_ENABLE_MSL)
-    EXPECT_EQ(reuseMsl, goldenMslB);
+    EXPECT_EQ(toStdString(reuseMsl), toStdString(goldenMslB));
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
     EXPECT_EQ(reuseSpv, goldenSpvB);
@@ -8980,6 +9025,97 @@ TEST(FilairTest, IntrinsicSpecIdRange) {
     static_assert(SGLOB_LOCAL_INVOC_INDEX < SGLOB_FIRST_RESOURCE, "built-ins below resources");
     static_assert(sizeof(EntryRecord) == 32u, "EntryRecord size");
     SUCCEED();
+}
+
+TEST(FilairTest, TextBufferEdgeCases) {
+    TextBuffer buf;
+    ASSERT_NE(buf.data(), nullptr);
+    EXPECT_EQ(buf.c_str()[0], '\0');
+    EXPECT_EQ(buf.size(), 0u);
+    EXPECT_EQ(buf.capacity(), 0u);
+    EXPECT_TRUE(buf.empty());
+
+    // No-op operations on unallocated buffer must stay empty and safe.
+    buf.pop_back();
+    buf.clear();
+    buf.reset();
+    buf.append(nullptr, 0u);
+    buf.assign(nullptr, 0u);
+    EXPECT_TRUE(buf.empty());
+    EXPECT_EQ(buf.capacity(), 0u);
+
+    // Basic append, push_back, pop_back, NUL termination, and geometric growth.
+    buf.push_back('a');
+    buf += 'b';
+    buf += "cd";
+    EXPECT_EQ(toStdString(buf), "abcd");
+    EXPECT_STREQ(buf.c_str(), "abcd");
+    EXPECT_EQ(buf[0], 'a');
+    EXPECT_EQ(buf.back(), 'd');
+    EXPECT_GE(buf.capacity(), 32u);
+    buf.pop_back();
+    EXPECT_STREQ(buf.c_str(), "abc");
+
+    // In-place self-append (fits within existing capacity).
+    buf += buf;
+    EXPECT_STREQ(buf.c_str(), "abcabc");
+    buf.append(buf.data() + 1u, 3u);
+    EXPECT_STREQ(buf.c_str(), "abcabcbca");
+
+    // Self-append across reallocation.
+    const size_t initialCap = buf.capacity();
+    while (buf.size() <= initialCap) {
+        buf += buf;
+    }
+    EXPECT_GT(buf.capacity(), initialCap);
+    EXPECT_EQ(buf.size(), 36u);
+    EXPECT_STREQ(buf.c_str(), "abcabcbcaabcabcbcaabcabcbcaabcabcbca");
+
+    // Aliasing self-assign (pointer+len and C-string).
+    buf.assign(buf.data() + 2u, 6u);
+    EXPECT_STREQ(buf.c_str(), "cabcbc");
+    buf.assign(buf.c_str() + 1u);
+    EXPECT_STREQ(buf.c_str(), "abcbc");
+
+    // reserve() preserves contents and never shrinks; clear() keeps capacity; reset() frees it.
+    const size_t capBefore = buf.capacity();
+    buf.reserve(4u);
+    EXPECT_EQ(buf.capacity(), capBefore);
+    buf.reserve(capBefore + 100u);
+    EXPECT_GE(buf.capacity(), capBefore + 100u);
+    EXPECT_STREQ(buf.c_str(), "abcbc");
+    const size_t reservedCap = buf.capacity();
+    buf.clear();
+    EXPECT_TRUE(buf.empty());
+    EXPECT_EQ(buf.capacity(), reservedCap);
+    EXPECT_EQ(buf.c_str()[0], '\0');
+    buf.reset();
+    EXPECT_TRUE(buf.empty());
+    EXPECT_EQ(buf.capacity(), 0u);
+    EXPECT_EQ(buf.c_str()[0], '\0');
+
+    // Move construction, move assignment (including self-move), and swap.
+    buf.assign("hello");
+    TextBuffer moved(std::move(buf));
+    EXPECT_STREQ(moved.c_str(), "hello");
+    EXPECT_TRUE(buf.empty());
+    EXPECT_EQ(buf.capacity(), 0u);
+
+    TextBuffer dst;
+    dst.assign("world!");
+    dst = std::move(moved);
+    EXPECT_STREQ(dst.c_str(), "hello");
+    EXPECT_TRUE(moved.empty());
+    EXPECT_EQ(moved.capacity(), 0u);
+
+    TextBuffer& alias = dst;
+    dst = std::move(alias);
+    EXPECT_STREQ(dst.c_str(), "hello");
+
+    moved.assign("swap");
+    dst.swap(moved);
+    EXPECT_STREQ(dst.c_str(), "swap");
+    EXPECT_STREQ(moved.c_str(), "hello");
 }
 
 } // namespace

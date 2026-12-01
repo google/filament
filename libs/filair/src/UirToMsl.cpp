@@ -25,7 +25,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <vector>
 
 namespace filair {
@@ -83,12 +82,12 @@ struct MslScratch {
     std::vector<uint32_t>       setDescs;         // descIdx into profDescs
     std::vector<uint32_t>       switchCases;      // pairs: [uint32_t(val), blockIdPlus1]
     uint64_t                    dynDescBits[64] = {}; // 4096 bits: (set < 16, binding < 256)
-    std::string                 bodyBuf;
-    std::string                 structBuf;
-    std::string                 tmp[64];
-    std::string                 overflowTmp;
-    std::string*                extraTmp[kMaxTmpDepth - 64u] = {};
-    const std::string*          lastOutPtr = nullptr;
+    TextBuffer                 bodyBuf;
+    TextBuffer                 structBuf;
+    TextBuffer                 tmp[64];
+    TextBuffer                 overflowTmp;
+    TextBuffer*                extraTmp[kMaxTmpDepth - 64u] = {};
+    const TextBuffer*          lastOutPtr = nullptr;
     size_t                      liveTmpTotal = 0;
     size_t                      totalTmpWritten = 0;
     uint64_t                    trimmedTmpMask[4] = {}; // 256 bits: trimmed tmp slots
@@ -104,7 +103,7 @@ struct MslScratch {
     MslScratch& operator=(MslScratch&&) = delete;
 
     ~MslScratch() {
-        for (std::string* p : extraTmp) {
+        for (TextBuffer* p : extraTmp) {
             delete p;
         }
     }
@@ -149,16 +148,16 @@ struct MslScratch {
         totalTmpWritten = 0u;
     }
 
-    static void trimStr(std::string& s, size_t keepCap) {
+    static void trimStr(TextBuffer& s, size_t keepCap) {
         if (s.capacity() > kMaxRetainedScratchCap) {
-            std::string().swap(s);
+            s.reset();
             if (keepCap > 0u) {
                 s.reserve(keepCap);
             }
         }
     }
 
-    std::string* tmpSlot(uint32_t d) noexcept {
+    TextBuffer* tmpSlot(uint32_t d) noexcept {
         if (d < 64u) {
             return &tmp[d];
         }
@@ -201,7 +200,7 @@ struct MslScratch {
             trimmedTmpMask[w] = 0u;
             for (uint32_t b = 0u; b < 64u; ++b) {
                 if ((m & (uint64_t(1u) << b)) != 0u) {
-                    std::string* p = tmpSlot(w * 64u + b);
+                    TextBuffer* p = tmpSlot(w * 64u + b);
                     if (p && p->capacity() < 2048u) {
                         p->reserve(2048u);
                     }
@@ -239,7 +238,7 @@ struct MslScratch {
         totalTmpWritten = 0u;
         trimStr(bodyBuf, 32768u);
         trimStr(structBuf, 16384u);
-        std::string().swap(overflowTmp);
+        overflowTmp.reset();
         trimU32Vec(switchCases, 4096u, 64u);
         trimU32Vec(nameTable, 65536u, 512u);
         trimU32Vec(nameTableTmp, 65536u, 512u);
@@ -253,7 +252,7 @@ struct MslScratch {
         reReserveTrimmedTmps();
     }
 
-    std::string& pushTmp(bool& failed) {
+    TextBuffer& pushTmp(bool& failed) {
         lastOutPtr = nullptr;
         const uint32_t d = tmpDepth;
         if (FILAIR_LIKELY(d < 64u)) {
@@ -268,9 +267,9 @@ struct MslScratch {
             overflowTmp.clear();
             return overflowTmp;
         }
-        std::string*& slot = extraTmp[d - 64u];
+        TextBuffer*& slot = extraTmp[d - 64u];
         if (!slot) {
-            slot = new std::string();
+            slot = new TextBuffer();
         }
         ++tmpDepth;
         slotTrackedSz[d] = 0u;
@@ -281,7 +280,7 @@ struct MslScratch {
     void popTmp() noexcept {
         const uint32_t d = --tmpDepth;
         lastOutPtr = nullptr;
-        std::string* p = tmpSlot(d);
+        TextBuffer* p = tmpSlot(d);
         if (!p) {
             return;
         }
@@ -294,7 +293,7 @@ struct MslScratch {
         }
         const size_t maxCap = (d < 64u) ? kMaxRetainedInlineTmpCap : kMaxRetainedExtraTmpCap;
         if (FILAIR_UNLIKELY(p->capacity() > maxCap)) {
-            std::string().swap(*p);
+            p->reset();
             trimmedTmpMask[d >> 6u] |= (uint64_t(1u) << (d & 63u));
         }
     }
@@ -367,7 +366,7 @@ struct ScopedDepth {
 
 struct ScopedTmp {
     MslScratch&  scratch;
-    std::string& buf;
+    TextBuffer& buf;
 
     explicit ScopedTmp(MslEmitCtx& ctx)
             : scratch(ctx.scratch), buf(ctx.scratch.pushTmp(ctx.failed)) {}
@@ -390,8 +389,8 @@ struct ScopedTmpGroup {
         }
     }
 
-    std::string& push() {
-        std::string& ref = ctx.scratch.pushTmp(ctx.failed);
+    TextBuffer& push() {
+        TextBuffer& ref = ctx.scratch.pushTmp(ctx.failed);
         ++count;
         return ref;
     }
@@ -472,7 +471,7 @@ bool skipExprChecked(MslEmitCtx& ctx, MslCursor& cur) noexcept {
     return consumeBytes(ctx, raw);
 }
 
-bool checkSize(MslEmitCtx& ctx, const std::string& curOut) noexcept {
+bool checkSize(MslEmitCtx& ctx, const TextBuffer& curOut) noexcept {
     MslScratch& sc = ctx.scratch;
     if (FILAIR_UNLIKELY(ctx.failed || sc.totalTmpWritten > kMaxTotalTmpBytes ||
             curOut.size() > MAX_REHYDRATED_SHADER_SIZE ||
@@ -487,7 +486,7 @@ bool checkSize(MslEmitCtx& ctx, const std::string& curOut) noexcept {
             const bool maybeTmp = (&curOut != &sc.bodyBuf && &curOut != &sc.structBuf);
             uint32_t hitPlus1 = 0u;
             for (uint32_t i = n; i-- > 0u; ) {
-                const std::string* p = sc.tmpSlot(i);
+                const TextBuffer* p = sc.tmpSlot(i);
                 if (p && i >= wStart && FILAIR_UNLIKELY(!sc.syncSlot(i, p->size()))) {
                     ctx.failed = true;
                     return false;
@@ -539,7 +538,7 @@ bool getValidMatrixElem16(const UirPackageView& pkg, const TypeRecord& tr,
 }
 
 void emitMslVecTypeName(MslEmitCtx& ctx, const TypeRecord& elem, uint32_t dim,
-        PrecisionClass pc, std::string& out) {
+        PrecisionClass pc, TextBuffer& out) {
     if (FILAIR_UNLIKELY(dim < 2u || dim > 4u)) {
         ctx.failed = true;
         return;
@@ -631,7 +630,7 @@ bool findBlockTypeSlot(MslEmitCtx& ctx, const char* wantName, size_t& outSlot) n
     return false;
 }
 
-bool findSbufNameSlot(MslEmitCtx& ctx, const std::string& sbuf,
+bool findSbufNameSlot(MslEmitCtx& ctx, const TextBuffer& sbuf,
         const char* name, uint32_t len, size_t& outIdx, bool charge = true) noexcept {
     const auto& tbl = ctx.scratch.nameTable;
     if (FILAIR_UNLIKELY(tbl.size() < 2u || (charge && !consumeBytes(ctx, len)))) {
@@ -656,7 +655,7 @@ bool findSbufNameSlot(MslEmitCtx& ctx, const std::string& sbuf,
     return false;
 }
 
-void insertSbufName(MslEmitCtx& ctx, const std::string& sbuf,
+void insertSbufName(MslEmitCtx& ctx, const TextBuffer& sbuf,
         uint32_t off, uint32_t len, size_t& used, bool charge = true) {
     MslScratch& sc = ctx.scratch;
     const size_t cap = sc.nameTable.size() >> 1u;
@@ -687,7 +686,7 @@ void insertSbufName(MslEmitCtx& ctx, const std::string& sbuf,
     }
 }
 
-void emitSpecDefaultLit(const TypeRecord& tr, uint32_t defVal, bool wrap16, std::string& out) {
+void emitSpecDefaultLit(const TypeRecord& tr, uint32_t defVal, bool wrap16, TextBuffer& out) {
     if (TypeKind(tr.kind) == TypeKind::Bool) {
         out += (defVal != 0u) ? "true" : "false";
     } else if (TypeKind(tr.kind) == TypeKind::Int) {
@@ -774,7 +773,7 @@ void sortGlobalsByLoc(const UirPackageView& pkg, std::vector<uint32_t>& globals,
 }
 
 void appendStructField(const MslEmitCtx& ctx, char prefixChar, uint16_t structTyId,
-        uint32_t fieldIdx, uint16_t pushNameStrId, std::string& out) {
+        uint32_t fieldIdx, uint16_t pushNameStrId, TextBuffer& out) {
     out.push_back(prefixChar);
     if (FILAIR_UNLIKELY(structTyId == ctx.pushConstTypeId)) {
         const char* fnm = ctx.pkg.getString(pushNameStrId);
@@ -1165,7 +1164,7 @@ void computeMslSizeAndAlign(MslEmitCtx& ctx, uint16_t tyId,
 }
 
 FILAIR_NOINLINE void appendMslArrayBound(MslEmitCtx& ctx, uint16_t countConstId,
-        uint32_t litLen, std::string& out) {
+        uint32_t litLen, TextBuffer& out) {
     out += ", ";
     if (ctx.scratch.isSpecConst[countConstId] != 0u) {
         ctx.scratch.usedConsts[countConstId] = 1u;
@@ -1177,7 +1176,7 @@ FILAIR_NOINLINE void appendMslArrayBound(MslEmitCtx& ctx, uint16_t countConstId,
     out.push_back('>');
 }
 
-void emitMslType(MslEmitCtx& ctx, uint16_t typeId, PrecisionClass pc, std::string& out,
+void emitMslType(MslEmitCtx& ctx, uint16_t typeId, PrecisionClass pc, TextBuffer& out,
         bool markStruct = true, uint32_t depth = 0u) {
     if (FILAIR_UNLIKELY(!checkSize(ctx, out) || depth > kMaxTypeRecursionDepth ||
             !ctx.pkg.isTypePresent(typeId))) {
@@ -1243,7 +1242,7 @@ void emitMslType(MslEmitCtx& ctx, uint16_t typeId, PrecisionClass pc, std::strin
 }
 
 void emitMslTextureTypeFromDesc(MslEmitCtx& ctx, uint8_t kindAndFlags, bool isDepthUsed,
-        std::string& out) {
+        TextBuffer& out) {
     const uint8_t kind = kindAndFlags & 0x1Fu;
     const uint8_t fmt = (kindAndFlags >> 5u) & 0x3u;
     const char* elemT = (fmt == 1u) ? "int" : (fmt == 2u ? "uint" : "float");
@@ -1275,7 +1274,7 @@ void emitMslTextureTypeFromDesc(MslEmitCtx& ctx, uint8_t kindAndFlags, bool isDe
     out.push_back('>');
 }
 
-void emitCastOpen(MslEmitCtx& ctx, uint16_t tyId, PrecisionClass dstPc, std::string& out) {
+void emitCastOpen(MslEmitCtx& ctx, uint16_t tyId, PrecisionClass dstPc, TextBuffer& out) {
     if (FILAIR_UNLIKELY(!ctx.pkg.isTypePresent(tyId))) {
         ctx.failed = true;
         return;
@@ -1293,14 +1292,14 @@ void emitCastOpen(MslEmitCtx& ctx, uint16_t tyId, PrecisionClass dstPc, std::str
 }
 
 void emitCastToType(MslEmitCtx& ctx, uint16_t tyId, PrecisionClass dstPc,
-        const std::string& innerExpr, std::string& out) {
+        const TextBuffer& innerExpr, TextBuffer& out) {
     emitCastOpen(ctx, tyId, dstPc, out);
     out += innerExpr;
     out.push_back(')');
 }
 
 void emitConstExpr(MslEmitCtx& ctx, uint16_t constId, PrecisionClass pc, uint8_t parentPrec,
-        std::string& out, uint32_t depth = 0u) {
+        TextBuffer& out, uint32_t depth = 0u) {
     if (FILAIR_UNLIKELY(!checkSize(ctx, out) || depth > kMaxTypeRecursionDepth ||
             !ctx.pkg.isConstPresent(constId))) {
         ctx.failed = true;
@@ -1438,7 +1437,7 @@ void emitConstExpr(MslEmitCtx& ctx, uint16_t constId, PrecisionClass pc, uint8_t
     }
 }
 
-void emitVarIdentifier(const UirPackageView& pkg, uint32_t gIdx, std::string& out) {
+void emitVarIdentifier(const UirPackageView& pkg, uint32_t gIdx, TextBuffer& out) {
     const GlobalRecord& gr = pkg.global(uint16_t(gIdx));
     const char* nm = pkg.getString(gr.abiNameStrId);
     if (nm && nm[0]) {
@@ -1448,7 +1447,7 @@ void emitVarIdentifier(const UirPackageView& pkg, uint32_t gIdx, std::string& ou
     }
 }
 
-void emitGlobalAccess(MslEmitCtx& ctx, uint32_t gIdx, std::string& out,
+void emitGlobalAccess(MslEmitCtx& ctx, uint32_t gIdx, TextBuffer& out,
         bool forSamplerObj = false) {
     if (FILAIR_UNLIKELY(gIdx >= ctx.pkg.globalCount() ||
             !ctx.pkg.isGlobalPresent(uint16_t(gIdx)))) {
@@ -1572,7 +1571,7 @@ bool tryEvalConstBool(MslEmitCtx& ctx, MslCursor& cur, bool& outVal) noexcept {
 bool emitStd140Unpack(MslEmitCtx& ctx, uint16_t curType, PrecisionClass finalPc,
         bool wasPacked3, bool wasStd140MatCx2, bool pendingPaddedArrElem,
         uint32_t pendingStd140MatArr, bool castHalfFromExplicit,
-        const std::string& chain, std::string& out) {
+        const TextBuffer& chain, TextBuffer& out) {
     if (wasPacked3) {
         emitMslType(ctx, curType, finalPc, out);
         out.push_back('(');
@@ -1630,10 +1629,10 @@ bool emitStd140Unpack(MslEmitCtx& ctx, uint16_t curType, PrecisionClass finalPc,
     return false;
 }
 
-void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& out);
+void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& out);
 
 void emitStoreRhs(MslEmitCtx& ctx, MslCursor& cur, uint16_t dstTypeId, PrecisionClass dstPrec,
-        std::string& out) {
+        TextBuffer& out) {
     const TypeKind dk = TypeKind(ctx.pkg.type(dstTypeId).kind);
     if (dk != TypeKind::Struct && dk != TypeKind::Array) {
         const ExprTypePrec rhsTp = inferNext(ctx, cur);
@@ -1670,7 +1669,7 @@ bool isExpr16Bit(const UirPackageView& pkg, uint16_t tyId, PrecisionClass pc) no
 }
 
 void emitExprIntSign(MslEmitCtx& ctx, MslCursor& cur, bool wantUnsigned, bool targetIs16,
-        uint8_t parentPrec, std::string& out) {
+        uint8_t parentPrec, TextBuffer& out) {
     const ExprTypePrec src = inferNext(ctx, cur);
     if (FILAIR_UNLIKELY(ctx.failed)) {
         return;
@@ -1704,7 +1703,7 @@ void emitExprIntSign(MslEmitCtx& ctx, MslCursor& cur, bool wantUnsigned, bool ta
 }
 
 void emitAccessChainSteps(MslEmitCtx& ctx, MslCursor& cur, uint16_t baseTypeId, uint32_t numIdx,
-        bool isPushConstRoot, PrecisionClass finalPc, bool isLhsStore, std::string& out,
+        bool isPushConstRoot, PrecisionClass finalPc, bool isLhsStore, TextBuffer& out,
         uint16_t* outFinalTy = nullptr, bool* outAlreadyCast = nullptr,
         bool* outFromExplicitStruct = nullptr) {
     if (FILAIR_UNLIKELY(ctx.failed || !ctx.pkg.isTypePresent(baseTypeId))) {
@@ -1716,8 +1715,8 @@ void emitAccessChainSteps(MslEmitCtx& ctx, MslCursor& cur, uint16_t baseTypeId, 
     if (FILAIR_UNLIKELY(ctx.failed)) {
         return;
     }
-    std::string& chain = chainTmp.buf;
-    chain = out;
+    TextBuffer& chain = chainTmp.buf;
+    chain.assign(out.data(), out.size());
     out.clear();
     bool wasPacked3 = false;
     bool wasStd140MatCx2 = false;
@@ -1761,13 +1760,13 @@ void emitAccessChainSteps(MslEmitCtx& ctx, MslCursor& cur, uint16_t baseTypeId, 
             if (i == 0u && isPushConstRoot) {
                 appendStructField(ctx, '.', curType, fIdx, fr.stride, chain);
             } else if (fr.flags & FF_BUILTIN_POS) {
-                chain = "out.gl_Position";
+                chain.assign("out.gl_Position");
             } else if (fr.flags & FF_BUILTIN_PTSZ) {
                 ctx.emittedPointSize = true;
-                chain = "out.gl_PointSize";
+                chain.assign("out.gl_PointSize");
             } else if (fr.flags & FF_BUILTIN_CLIP) {
                 ctx.emittedClipDistance = true;
-                chain = "out.gl_ClipDistance";
+                chain.assign("out.gl_ClipDistance");
             } else {
                 appendStructField(ctx, '.', curType, fIdx, fr.stride, chain);
             }
@@ -1841,19 +1840,19 @@ void emitAccessChainSteps(MslEmitCtx& ctx, MslCursor& cur, uint16_t baseTypeId, 
     }
 }
 
-const std::string* readTexExtra(MslEmitCtx& ctx, MslCursor& cur, ScopedTmpGroup& tmps,
+const TextBuffer* readTexExtra(MslEmitCtx& ctx, MslCursor& cur, ScopedTmpGroup& tmps,
         bool cond, uint32_t& consumed, uint32_t extraCount) {
     if (!cond || consumed >= extraCount) {
         return nullptr;
     }
-    std::string& s = tmps.push();
+    TextBuffer& s = tmps.push();
     emitExpr(ctx, cur, 0u, s);
     ++consumed;
     return &s;
 }
 
 void emitMaybeCastChain(MslEmitCtx& ctx, uint16_t resTy, PrecisionClass srcPc,
-        PrecisionClass resPc, bool alreadyCast, const std::string& chain, std::string& out) {
+        PrecisionClass resPc, bool alreadyCast, const TextBuffer& chain, TextBuffer& out) {
     if (FILAIR_UNLIKELY(ctx.failed || combinedExceedsCap(out.size(), chain.size()))) {
         ctx.failed = true;
         return;
@@ -1868,7 +1867,7 @@ void emitMaybeCastChain(MslEmitCtx& ctx, uint16_t resTy, PrecisionClass srcPc,
     }
 }
 
-void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& out) {
+void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& out) {
     if (FILAIR_UNLIKELY(!checkSize(ctx, out) || ctx.exprDepth >= kMaxExprDepth ||
             cur.opP >= cur.opEnd)) {
         ctx.failed = true;
@@ -1965,7 +1964,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& 
             bool isPush = false;
             bool storageAlways32 = false;
             ScopedTmp chainTmp(ctx);
-            std::string& chain = chainTmp.buf;
+            TextBuffer& chain = chainTmp.buf;
             if (isLocal) {
                 if (FILAIR_UNLIKELY(idx >= ctx.fn.localVarCount)) {
                     ctx.failed = true;
@@ -2066,7 +2065,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& 
                 return;
             }
             ScopedTmp chainTmp(ctx);
-            std::string& chain = chainTmp.buf;
+            TextBuffer& chain = chainTmp.buf;
             emitExpr(ctx, cur, 14u, chain);
             if (FILAIR_UNLIKELY(ctx.failed)) {
                 return;
@@ -2167,8 +2166,8 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& 
             }
             ScopedTmp valTmp(ctx);
             ScopedTmp compTmp(ctx);
-            std::string& valS = valTmp.buf;
-            std::string& compS = compTmp.buf;
+            TextBuffer& valS = valTmp.buf;
+            TextBuffer& compS = compTmp.buf;
             emitExpr(ctx, cur, 0u, valS);
             emitExpr(ctx, cur, 14u, compS);
             if (FILAIR_UNLIKELY(ctx.failed || valS.size() > MAX_REHYDRATED_SHADER_SIZE ||
@@ -2178,7 +2177,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& 
             }
 
             auto emitInsertRec = [&](auto& self, uint16_t curTy, PrecisionClass curPc,
-                    const std::string& prefix, uint32_t depth) -> void {
+                    const TextBuffer& prefix, uint32_t depth) -> void {
                 if (FILAIR_UNLIKELY(!checkSize(ctx, out) || !ctx.pkg.isTypePresent(curTy))) {
                     ctx.failed = true;
                     return;
@@ -2249,7 +2248,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& 
                     if (FILAIR_UNLIKELY(ctx.failed)) {
                         return;
                     }
-                    std::string& dst = (c == lit) ? subTmp.buf : out;
+                    TextBuffer& dst = (c == lit) ? subTmp.buf : out;
                     dst += prefix;
                     if (tk == TypeKind::Vector) {
                         dst.push_back('.');
@@ -3103,28 +3102,28 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& 
                 return;
             }
             const uint8_t coordWidth = ctx.pkg.type(coordTy).widthOrDim;
-            std::string& coordS = tmps.push();
+            TextBuffer& coordS = tmps.push();
             emitExpr(ctx, cur, 14u, coordS);
 
-            const std::string* drefOrCompP = nullptr;
+            const TextBuffer* drefOrCompP = nullptr;
             if (isDref || spvOp == spv::Op::OpImageGather) {
-                std::string& s = tmps.push();
+                TextBuffer& s = tmps.push();
                 emitExpr(ctx, cur, 0u, s);
                 drefOrCompP = &s;
             }
 
             uint32_t consumed = 0u;
-            const std::string* biasP = readTexExtra(ctx, cur, tmps, hasBias, consumed, extraCount);
-            const std::string* lodP = readTexExtra(ctx, cur, tmps, hasLod, consumed, extraCount);
-            const std::string* dxP = nullptr;
-            const std::string* dyP = nullptr;
+            const TextBuffer* biasP = readTexExtra(ctx, cur, tmps, hasBias, consumed, extraCount);
+            const TextBuffer* lodP = readTexExtra(ctx, cur, tmps, hasLod, consumed, extraCount);
+            const TextBuffer* dxP = nullptr;
+            const TextBuffer* dyP = nullptr;
             if (hasGrad && consumed + 1u < extraCount) {
                 dxP = readTexExtra(ctx, cur, tmps, true, consumed, extraCount);
                 dyP = readTexExtra(ctx, cur, tmps, true, consumed, extraCount);
             }
-            const std::string* offP =
+            const TextBuffer* offP =
                     readTexExtra(ctx, cur, tmps, hasConstOffset, consumed, extraCount);
-            const std::string* sampleP =
+            const TextBuffer* sampleP =
                     readTexExtra(ctx, cur, tmps, hasSample, consumed, extraCount);
             while (consumed < extraCount) {
                 if (FILAIR_UNLIKELY(!skipExprChecked(ctx, cur))) {
@@ -3142,10 +3141,10 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& 
                     mulFitsBudget(coordS.size(), coordMult, estLen);
             if (okTexSz) {
                 estLen += coordS.size() * coordMult;
-                const std::string* const texExtras[7] = {
+                const TextBuffer* const texExtras[7] = {
                     drefOrCompP, biasP, lodP, dxP, dyP, offP, sampleP
                 };
-                for (const std::string* ep : texExtras) {
+                for (const TextBuffer* ep : texExtras) {
                     if (ep != nullptr && !addFitsBudget(estLen, ep->size())) {
                         okTexSz = false;
                         break;
@@ -3449,10 +3448,10 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& 
     }
 }
 
-void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, std::string& out);
+void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& out);
 
 void emitBlockWithBreak(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, uint32_t lpId,
-        std::string& out) {
+        TextBuffer& out) {
     const bool pushed = ctx.breakDepth < kMaxBlockDepth;
     if (pushed) {
         ctx.breakLpIds[ctx.breakDepth++] = lpId;
@@ -3463,7 +3462,7 @@ void emitBlockWithBreak(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, uint
     }
 }
 
-void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, std::string& out) {
+void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& out) {
     if (FILAIR_UNLIKELY(!checkSize(ctx, out) || !consumeWork(ctx, 16u) ||
             ctx.blockDepth >= kMaxBlockDepth || blockId >= ctx.blockCount)) {
         ctx.failed = true;
@@ -3738,7 +3737,7 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, std::string& 
                     if (pureStores && bodyHasCont) {
                         {
                             ScopedTmp contTmp(ctx);
-                            std::string& contStep = contTmp.buf;
+                            TextBuffer& contStep = contTmp.buf;
                             emitBlock(ctx, contBPlus1 - 1u, 0u, contStep);
                             if (FILAIR_UNLIKELY(ctx.failed ||
                                     combinedExceedsCap(out.size(), contStep.size()))) {
@@ -3828,7 +3827,7 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, std::string& 
     }
 }
 
-void emitStructFieldDecl(MslEmitCtx& ctx, uint16_t structTyId, uint32_t fIdx, std::string& out) {
+void emitStructFieldDecl(MslEmitCtx& ctx, uint16_t structTyId, uint32_t fIdx, TextBuffer& out) {
     if (FILAIR_UNLIKELY(!checkSize(ctx, out) || !ctx.pkg.isTypePresent(structTyId))) {
         ctx.failed = true;
         return;
@@ -3988,14 +3987,14 @@ bool typeBaseIsStructMsl(const UirPackageView& pkg, uint16_t tyId) noexcept {
 }
 
 void emitMslSpecHdr(MslEmitCtx& ctx, uint16_t tyId, uint32_t cid, const char* sfx,
-        std::string& out) {
+        TextBuffer& out) {
     out += "constant ";
     emitMslType(ctx, tyId, PrecisionClass::High32, out, false);
     appendPrefixedU32(out, " _sc_", cid);
     out += sfx;
 }
 
-void emitNativeSpecConsts(MslEmitCtx& ctx, bool wantStructs, size_t extraSz, std::string& outMsl) {
+void emitNativeSpecConsts(MslEmitCtx& ctx, bool wantStructs, size_t extraSz, TextBuffer& outMsl) {
     const UirPackageView& pkg = ctx.pkg;
     bool emittedAnySpec = false;
     for (uint32_t c = kBuiltinConstCount; c < pkg.constCount(); ++c) {
@@ -4064,7 +4063,7 @@ void emitNativeSpecConsts(MslEmitCtx& ctx, bool wantStructs, size_t extraSz, std
             outMsl += braceInit ? " };\n" : ");\n";
         } else {
             ScopedTmpGroup tmps(ctx);
-            std::string* args[3] = { &tmps.push(), &tmps.push(), &tmps.push() };
+            TextBuffer* args[3] = { &tmps.push(), &tmps.push(), &tmps.push() };
             for (uint16_t k = 0u; k < cr.arity && k < 3u; ++k) {
                 emitConstExpr(ctx, pkg.constChildOf(uint16_t(c), k),
                         PrecisionClass::High32, 0u, *args[k]);
@@ -4089,7 +4088,7 @@ void emitNativeSpecConsts(MslEmitCtx& ctx, bool wantStructs, size_t extraSz, std
 } // namespace
 
 bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateOptions& opts,
-        std::string& outMsl) {
+        TextBuffer& outMsl) {
     if (!pkg.valid() || entryIdx >= pkg.entryCount()) {
         outMsl.clear();
         return false;
@@ -4392,7 +4391,7 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         }
     }
 
-    std::string& sbuf = ctx.scratch.structBuf;
+    TextBuffer& sbuf = ctx.scratch.structBuf;
 
     // Topological post-order DFS struct emission (3-color cycle detection + depth guard)
     auto emitStructDefRec = [&](uint16_t tyId, uint32_t depth, auto& self) -> void {

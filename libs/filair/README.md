@@ -29,7 +29,7 @@ may still evolve before the universal IR becomes the default material format. To
 ```
 include/filair/Format.h      Wire-format structures, enums, and LEB128 helpers (irVersion = 1)
 include/filair/Reader.h      UirPackageView (zero-copy validating reader) and RehydrateOptions
-include/filair/Rehydrate.h   rehydrateGlsl(), rehydrateSpirv(), rehydrateMsl()
+include/filair/Rehydrate.h   TextBuffer, rehydrateGlsl(), rehydrateSpirv(), rehydrateMsl()
 src/UirReader.cpp            Parsing, validation, and specialization-constant evaluation
 src/UirEmitCommon.{h,cpp}    Built-in tables, type inference, and locale-safe formatters
 src/UirToGlsl.cpp            GLSL / ESSL emitter
@@ -57,7 +57,7 @@ if (entry >= 0) {
     filair::RehydrateOptions options;
     options.specMode = filair::SpecConstMode::FOLD_AND_PRUNE;
 
-    std::string glsl;
+    filair::TextBuffer glsl;
     bool const ok = filair::rehydrateGlsl(pkg, uint32_t(entry), options, glsl);
 }
 ```
@@ -113,9 +113,17 @@ The tests cover:
 - Locale independence of float formatting (for example under `de_DE.UTF-8`).
 - At least 20,000 malformed-input fuzz iterations (`MalformedWire20kIterations`).
 
-## Size budget
+## Binary size
 
-On Android (`arm64-v8a`, `-Oz`, `-DANDROID_STL=c++_static`), the linked `.text` of `filair` must stay
-within 62 KiB with the GLSL and SPIR-V emitters, and within 58 KiB with the MSL emitter only. The
-library must not pull in `std::to_chars` floating-point tables. These budgets are not enforced by
-CI yet; check them when changing the emitters.
+`filair` links into `filament.so`, so keep its code and `.rodata` footprint as small as possible.
+There is no fixed byte cap, but the following STL facilities must not be used in `include/` or
+`src/` because they pull large amounts of `libc++` code or tables into static-STL builds (such as
+Android `c++_static`):
+
+- `std::string` (`<string>`) — use `filair::TextBuffer` instead.
+- `std::iostream` / streams (`<iostream>`, `<sstream>`) — banned across `filament.so`.
+- `<charconv>` float formatting (`std::to_chars`) — use the formatters in `src/UirEmitCommon.h`.
+
+When changing the emitters, check the linked Android `arm64-v8a` (`-Oz`, `-static-libstdc++`,
+`-Wl,--gc-sections`) size and verify no `basic_string`, `to_string`, stream, or `to_chars` symbols
+are pulled in.

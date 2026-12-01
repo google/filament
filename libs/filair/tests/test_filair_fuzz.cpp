@@ -26,7 +26,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <vector>
 
 namespace {
@@ -837,7 +836,7 @@ TEST(FilairFuzzTest, ValidSeedsAllModesAndBackends) {
                 }
 #if defined(FILAIR_ENABLE_GLSL)
                 if (!isCompute) {
-                    std::string outGlsl;
+                    TextBuffer outGlsl;
                     EXPECT_TRUE(rehydrateGlsl(pkg, e, opts, outGlsl))
                             << "GLSL failed seed=" << s << " entry=" << e;
                     EXPECT_FALSE(outGlsl.empty());
@@ -845,7 +844,7 @@ TEST(FilairFuzzTest, ValidSeedsAllModesAndBackends) {
 #endif
 #if defined(FILAIR_ENABLE_MSL)
                 if (!isCompute) {
-                    std::string outMsl;
+                    TextBuffer outMsl;
                     EXPECT_TRUE(rehydrateMsl(pkg, e, opts, outMsl))
                             << "MSL failed seed=" << s << " entry=" << e;
                     EXPECT_FALSE(outMsl.empty());
@@ -871,10 +870,10 @@ TEST(FilairFuzzTest, MalformedWire20kIterations) {
 #if defined(FILAIR_ENABLE_GLSL) || defined(FILAIR_ENABLE_MSL) || defined(FILAIR_ENABLE_SPIRV)
     struct GoldenEntry {
 #if defined(FILAIR_ENABLE_GLSL)
-        std::string glsl;
+        TextBuffer glsl;
 #endif
 #if defined(FILAIR_ENABLE_MSL)
-        std::string msl;
+        TextBuffer msl;
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
         std::vector<uint32_t> spv;
@@ -919,7 +918,7 @@ TEST(FilairFuzzTest, MalformedWire20kIterations) {
     std::vector<uint8_t> mutBuf, mutSb;
     std::vector<uint32_t> evalWords, outSpv;
     std::vector<uint8_t> isSpec;
-    std::string outTxt;
+    TextBuffer outTxt;
     outTxt.reserve(65536u);
     outSpv.reserve(16384u);
 
@@ -1085,13 +1084,15 @@ TEST(FilairFuzzTest, MalformedWire20kIterations) {
 #if defined(FILAIR_ENABLE_GLSL)
         if (!seeds[s].hasComputeOnly) {
             ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, outTxt));
-            EXPECT_EQ(outTxt, goldens[s].glsl);
+            ASSERT_EQ(outTxt.size(), goldens[s].glsl.size());
+            EXPECT_EQ(std::memcmp(outTxt.data(), goldens[s].glsl.data(), outTxt.size()), 0);
         }
 #endif
 #if defined(FILAIR_ENABLE_MSL)
         if (!seeds[s].hasComputeOnly) {
             ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, outTxt));
-            EXPECT_EQ(outTxt, goldens[s].msl);
+            ASSERT_EQ(outTxt.size(), goldens[s].msl.size());
+            EXPECT_EQ(std::memcmp(outTxt.data(), goldens[s].msl.data(), outTxt.size()), 0);
         }
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)

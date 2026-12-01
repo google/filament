@@ -18,6 +18,7 @@
 
 #include <filair/Format.h>
 #include <filair/Reader.h>
+#include <filair/Rehydrate.h>
 
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp11>
@@ -27,9 +28,155 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <string>
 
 namespace filair {
+
+// ============================================================================
+// TextBuffer (minimal growable NUL-terminated buffer, replaces std::string)
+// ============================================================================
+namespace {
+
+constexpr size_t kMaxTextBufferCapacity = ~size_t(0u) - 1u;
+
+size_t nextTextCapacity(size_t curCap, size_t minCap) noexcept {
+    if (FILAIR_UNLIKELY(minCap > kMaxTextBufferCapacity)) {
+        FILAIR_TRAP();
+    }
+    size_t cap = (curCap >= 32u) ? curCap : 32u;
+    while (cap < minCap) {
+        if (cap > kMaxTextBufferCapacity / 2u) {
+            return minCap;
+        }
+        cap *= 2u;
+    }
+    return cap;
+}
+
+} // namespace
+
+TextBuffer::~TextBuffer() noexcept {
+    delete[] mData;
+}
+
+TextBuffer::TextBuffer(TextBuffer&& other) noexcept
+    : mData(other.mData), mSize(other.mSize), mCapacity(other.mCapacity) {
+    other.mData = nullptr;
+    other.mSize = 0u;
+    other.mCapacity = 0u;
+}
+
+TextBuffer& TextBuffer::operator=(TextBuffer&& other) noexcept {
+    if (this != &other) {
+        reset();
+        swap(other);
+    }
+    return *this;
+}
+
+void TextBuffer::clear() noexcept {
+    mSize = 0u;
+    if (mData != nullptr) {
+        mData[0] = '\0';
+    }
+}
+
+void TextBuffer::reset() noexcept {
+    delete[] mData;
+    mData = nullptr;
+    mSize = 0u;
+    mCapacity = 0u;
+}
+
+void TextBuffer::reserve(size_t newCapacity) {
+    if (newCapacity <= mCapacity) {
+        return;
+    }
+    if (FILAIR_UNLIKELY(newCapacity > kMaxTextBufferCapacity)) {
+        FILAIR_TRAP();
+    }
+    char* const next = new char[newCapacity + 1u];
+    if (mSize > 0u) {
+        std::memcpy(next, mData, mSize);
+    }
+    next[mSize] = '\0';
+    delete[] mData;
+    mData = next;
+    mCapacity = newCapacity;
+}
+
+void TextBuffer::swap(TextBuffer& other) noexcept {
+    char* const d = mData;
+    mData = other.mData;
+    other.mData = d;
+    const size_t s = mSize;
+    mSize = other.mSize;
+    other.mSize = s;
+    const size_t c = mCapacity;
+    mCapacity = other.mCapacity;
+    other.mCapacity = c;
+}
+
+void TextBuffer::push_back(char c) {
+    if (FILAIR_LIKELY(mSize < mCapacity)) {
+        mData[mSize++] = c;
+        mData[mSize] = '\0';
+        return;
+    }
+    append(&c, 1u);
+}
+
+void TextBuffer::pop_back() noexcept {
+    if (mSize > 0u) {
+        mData[--mSize] = '\0';
+    }
+}
+
+void TextBuffer::append(const char* s, size_t len) {
+    if (len == 0u) {
+        return;
+    }
+    if (FILAIR_UNLIKELY(len > kMaxTextBufferCapacity - mSize)) {
+        FILAIR_TRAP();
+    }
+    const size_t newSize = mSize + len;
+    if (newSize > mCapacity) {
+        const size_t newCap = nextTextCapacity(mCapacity, newSize);
+        char* const next = new char[newCap + 1u];
+        if (mSize > 0u) {
+            std::memcpy(next, mData, mSize);
+        }
+        std::memcpy(next + mSize, s, len);
+        next[newSize] = '\0';
+        delete[] mData;
+        mData = next;
+        mCapacity = newCap;
+    } else {
+        std::memmove(mData + mSize, s, len);
+        mData[newSize] = '\0';
+    }
+    mSize = newSize;
+}
+
+void TextBuffer::append(const char* s) {
+    append(s, std::strlen(s));
+}
+
+void TextBuffer::append(const TextBuffer& other) {
+    append(other.mData, other.mSize);
+}
+
+void TextBuffer::assign(const char* s, size_t len) {
+    mSize = 0u;
+    if (len > 0u) {
+        append(s, len);
+    } else if (mData != nullptr) {
+        mData[0] = '\0';
+    }
+}
+
+void TextBuffer::assign(const char* s) {
+    assign(s, std::strlen(s));
+}
 
 // ============================================================================
 // Implicit Built-in Type Table (TypeIds 0..63, 0 bytes on wire!)
@@ -1146,7 +1293,7 @@ fail:
 // ============================================================================
 // Fast Zero-Allocation Text Formatters (Locale-Safe, Zero Ryu)
 // ============================================================================
-void appendU32(std::string& out, uint32_t v) {
+void appendU32(TextBuffer& out, uint32_t v) {
     char buf[16];
     char* end = buf + sizeof(buf);
     char* p = end;
@@ -1157,7 +1304,7 @@ void appendU32(std::string& out, uint32_t v) {
     out.append(p, size_t(end - p));
 }
 
-void appendI32(std::string& out, int32_t v, bool safeMin) {
+void appendI32(TextBuffer& out, int32_t v, bool safeMin) {
     if (safeMin && v == (-2147483647 - 1)) {
         out.append("(-2147483647 - 1)", 17);
         return;
@@ -1172,12 +1319,12 @@ void appendI32(std::string& out, int32_t v, bool safeMin) {
     appendU32(out, mag);
 }
 
-void appendPrefixedU32(std::string& out, const char* pfx, uint32_t v) {
+void appendPrefixedU32(TextBuffer& out, const char* pfx, uint32_t v) {
     out += pfx;
     appendU32(out, v);
 }
 
-void appendFloatLit(std::string& out, uint32_t bits, bool isMsl, bool asHalf) {
+void appendFloatLit(TextBuffer& out, uint32_t bits, bool isMsl, bool asHalf) {
     // Fast-path common exact shader literals (0 B Ryu/snprintf overhead)
     static constexpr struct { uint32_t bits; const char* lit; } kFastFloats[] = {
         { 0x00000000u, "0.0" }, { 0x80000000u, "-0.0" }, { 0x3F800000u, "1.0" },
@@ -1246,7 +1393,7 @@ void appendFloatLit(std::string& out, uint32_t bits, bool isMsl, bool asHalf) {
     }
 }
 
-void appendIndent(std::string& out, uint32_t indent) {
+void appendIndent(TextBuffer& out, uint32_t indent) {
     static constexpr char kSpaces[65] =
             "                                                                ";
     uint32_t total = indent * 4u;
@@ -1264,7 +1411,7 @@ static const char* specScalarCtor(TypeKind k) noexcept {
     return (uint32_t(k) <= 4u) ? kCtors[uint32_t(k)] : nullptr;
 }
 
-static void appendSpecWrap(std::string& out, const char* ctor, const std::string& s) {
+static void appendSpecWrap(TextBuffer& out, const char* ctor, const TextBuffer& s) {
     if (ctor != nullptr) {
         out += ctor;
         out += s;
@@ -1274,9 +1421,9 @@ static void appendSpecWrap(std::string& out, const char* ctor, const std::string
     }
 }
 
-void emitSpecConstOpExpr(uint16_t spvOp, const std::string& aS,
-        const std::string& bS, const std::string& cS,
-        std::string& out, TypeKind resKind) {
+void emitSpecConstOpExpr(uint16_t spvOp, const TextBuffer& aS,
+        const TextBuffer& bS, const TextBuffer& cS,
+        TextBuffer& out, TypeKind resKind) {
     const auto sop = spv::Op(spvOp);
     const char* const resCtor = specScalarCtor(resKind);
     const char* wrapPfx = nullptr;
