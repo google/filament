@@ -124,4 +124,4 @@ TEST_F(FrameInfoTest, KeepsPollingPendingAfterQueryFailures) {
     updateAndExpect(PRESENT_TIME);
 }
 
-} // namespace
+}

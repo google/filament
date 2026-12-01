@@ -334,8 +334,8 @@ void FrameInfoManager::updateUserHistory(FSwapChain* swapChain, DriverApi& drive
         auto& entry = history[i];
 
         // retrieve the displayPresentTime only when we don't already have it
-            if (entry.displayPresent == Renderer::FrameInfo::INITIAL ||
-                entry.displayPresent == Renderer::FrameInfo::PENDING) {
+        if (entry.displayPresent == Renderer::FrameInfo::INITIAL ||
+            entry.displayPresent == Renderer::FrameInfo::PENDING) {
             FrameTimestamps frameTimestamps{
                 .displayPresentTime = FrameTimestamps::INVALID
             };
@@ -345,7 +345,7 @@ void FrameInfoManager::updateUserHistory(FSwapChain* swapChain, DriverApi& drive
                         entry.frameId, &frameTimestamps);
                 if (success) {
                     entry.displayPresent = frameTimestamps.displayPresentTime;
-                }  else if (entry.displayPresent == Renderer::FrameInfo::INITIAL) {
+                } else if (entry.displayPresent == Renderer::FrameInfo::INITIAL) {
                     // Retry once while waiting for the first result.
                     if (entry.initialDisplayPresentQueryFailed) {
                         entry.displayPresent = Renderer::FrameInfo::INVALID;
