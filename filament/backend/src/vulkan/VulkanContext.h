@@ -295,6 +295,7 @@ public:
         auto policy = mPipelineCacheEvictionPolicy;
         // Logic trick to just ensure that if the client asked for size, but we do not
         // have the extension, we fallback to count (still some eviction policy in place)
+        // @TODO: b/592162393
         if (mPipelineCacheEvictionPolicy == PipelineCacheEvictionPolicy::SIZE && 
             !isPipelineBinarySupported()) {
                 policy = PipelineCacheEvictionPolicy::COUNT;
