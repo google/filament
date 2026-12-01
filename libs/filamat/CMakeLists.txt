@@ -62,7 +62,10 @@ set(PRIVATE_HDRS
         src/SpirvFixup.h
         src/sca/ASTHelpers.h
         src/sca/GLSLTools.h
-        src/sca/builtinResource.h)
+        src/sca/builtinResource.h
+        src/uir/CalleeMergeReturnPass.h
+        src/uir/DualPrecisionPass.h
+        src/uir/SharedIdDictionary.h)
 
 set(SRCS
         ${COMMON_SRCS}
@@ -76,7 +79,10 @@ set(SRCS
         src/sca/GLSLTools.cpp
         src/GLSLPostProcessor.cpp
         src/ShaderMinifier.cpp
-        src/SpirvFixup.cpp)
+        src/SpirvFixup.cpp
+        src/uir/CalleeMergeReturnPass.cpp
+        src/uir/DualPrecisionPass.cpp
+        src/uir/SharedIdDictionary.cpp)
 
 if (FILAMENT_SUPPORTS_WEBGPU)
     list(APPEND PRIVATE_HDRS src/WgslExternalTextures.h)
@@ -93,7 +99,7 @@ include_directories(${CMAKE_BINARY_DIR})
 add_library(${TARGET} STATIC ${HDRS} ${PRIVATE_HDRS} ${SRCS})
 target_include_directories(${TARGET} PUBLIC ${PUBLIC_HDR_DIR})
 set_target_properties(${TARGET} PROPERTIES FOLDER Libs)
-target_link_libraries(${TARGET} backend_headers shaders filabridge utils smol-v zstd)
+target_link_libraries(${TARGET} backend_headers shaders filabridge filair utils smol-v zstd)
 
 if (FILAMENT_SUPPORTS_WEBGPU)
     target_link_libraries(${TARGET} libtint)
@@ -102,6 +108,9 @@ endif ()
 # We are being naughty and accessing private headers here
 # For spirv-tools, we're just following glslang's example
 target_include_directories(${TARGET} PRIVATE ${spirv-tools_SOURCE_DIR}/include)
+target_include_directories(${TARGET} SYSTEM PRIVATE
+        ${spirv-tools_SOURCE_DIR}
+        ${spirv-tools_BINARY_DIR})
 
 # glslang libraries have circular dependencies. To make sure the proper object are part of the link
 # we need to force archive re-scan on new symbol dependencies via start/end-group.
@@ -122,7 +131,11 @@ target_compile_options(${TARGET} PRIVATE -DAMD_EXTENSIONS -DNV_EXTENSIONS )
 if (MSVC)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /W0 /Zc:__cplusplus")
 else()
-    set_property(SOURCE src/eiff/MaterialUirChunk.cpp
+    set_property(SOURCE
+            src/eiff/MaterialUirChunk.cpp
+            src/uir/CalleeMergeReturnPass.cpp
+            src/uir/DualPrecisionPass.cpp
+            src/uir/SharedIdDictionary.cpp
             APPEND PROPERTY COMPILE_OPTIONS -Wall -Wextra -Werror)
 endif()
 

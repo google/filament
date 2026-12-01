@@ -193,6 +193,8 @@ public:
     static constexpr uint32_t METAL_DESCRIPTOR_SET_BINDING_START = 21u;
     static constexpr uint32_t METAL_DYNAMIC_OFFSET_BINDING = 25u;
 
+    static constexpr char const* PUSH_CONSTANT_STRUCT_NAME = "Constants";
+
     uint32_t getUniqueSamplerBindingPoint() const noexcept {
         return mUniqueSamplerBindingPoint++;
     }

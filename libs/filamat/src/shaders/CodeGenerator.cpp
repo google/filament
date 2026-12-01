@@ -951,7 +951,6 @@ io::sstream& CodeGenerator::generatePushConstants(io::sstream& out,
     if (UTILS_UNLIKELY(pushConstants.empty())) {
         return out;
     }
-    static constexpr char const* STRUCT_NAME = "Constants";
 
     auto const getType = [](ConstantType const& type) {
         switch (type) {
@@ -966,9 +965,9 @@ io::sstream& CodeGenerator::generatePushConstants(io::sstream& out,
     bool const outputSpirv =
             mTargetLanguage == TargetLanguage::SPIRV && mTargetApi != TargetApi::OPENGL;
     if (outputSpirv) {
-        out << "layout(push_constant) uniform " << STRUCT_NAME << " {\n";
+        out << "layout(push_constant) uniform " << PUSH_CONSTANT_STRUCT_NAME << " {\n";
     } else {
-        out << "struct " << STRUCT_NAME << " {\n";
+        out << "struct " << PUSH_CONSTANT_STRUCT_NAME << " {\n";
     }
 
     for (auto const& constant: pushConstants) {
@@ -984,8 +983,8 @@ io::sstream& CodeGenerator::generatePushConstants(io::sstream& out,
         out << "} " << PUSH_CONSTANT_STRUCT_VAR_NAME << ";\n";
     } else {
         out << "};\n";
-        out << "LAYOUT_LOCATION(" << static_cast<int>(layoutLocation) << ") uniform " << STRUCT_NAME
-            << " " << PUSH_CONSTANT_STRUCT_VAR_NAME << ";\n";
+        out << "LAYOUT_LOCATION(" << static_cast<int>(layoutLocation) << ") uniform "
+            << PUSH_CONSTANT_STRUCT_NAME << " " << PUSH_CONSTANT_STRUCT_VAR_NAME << ";\n";
     }
     return out;
 }
