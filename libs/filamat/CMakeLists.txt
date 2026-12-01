@@ -55,6 +55,7 @@ set(PRIVATE_HDRS
         src/eiff/DictionarySpirvChunk.h
         src/eiff/DictionaryMetalLibraryChunk.h
         src/eiff/MaterialBinaryChunk.h
+        src/eiff/MaterialUirChunk.h
         src/GLSLPostProcessor.h
         src/MetalArgumentBuffer.h
         src/ShaderMinifier.h
@@ -69,6 +70,7 @@ set(SRCS
         src/eiff/DictionarySpirvChunk.cpp
         src/eiff/DictionaryMetalLibraryChunk.cpp
         src/eiff/MaterialBinaryChunk.cpp
+        src/eiff/MaterialUirChunk.cpp
         src/MetalArgumentBuffer.cpp
         src/sca/ASTHelpers.cpp
         src/sca/GLSLTools.cpp
@@ -119,6 +121,9 @@ target_compile_options(${TARGET} PRIVATE -DAMD_EXTENSIONS -DNV_EXTENSIONS )
 
 if (MSVC)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /W0 /Zc:__cplusplus")
+else()
+    set_property(SOURCE src/eiff/MaterialUirChunk.cpp
+            APPEND PROPERTY COMPILE_OPTIONS -Wall -Wextra -Werror)
 endif()
 
 if (FILAMENT_ENABLE_MATDBG)

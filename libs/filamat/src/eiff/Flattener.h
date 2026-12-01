@@ -152,16 +152,19 @@ public:
         mCursor += 4;
     }
 
-    // This writes 0 to 7 (inclusive) zeroes, and the subsequent write is guaranteed to be on a
-    // 8-byte boundary. Note that the reader must perform a similar calculation to figure out
-    // how many bytes to skip.
-    void writeAlignmentPadding() {
-        const intptr_t offset = mCursor - mStart;
-        const uint8_t padSize = (8 - (offset % 8)) % 8;
-        for (uint8_t i = 0; i < padSize; i++) {
+    // This writes 0 to (alignment - 1) (inclusive) zeroes, and the subsequent write is guaranteed
+    // to be on an `alignment`-byte boundary relative to mStart. `alignment` must be a power of
+    // two. Note that the reader must perform a similar calculation to figure out how many bytes
+    // to skip.
+    void writeAlignmentPadding(size_t alignment = 8) {
+        assert_invariant(alignment != 0 && (alignment & (alignment - 1)) == 0);
+        assert_invariant(mCursor >= mStart);
+        const size_t offset = static_cast<size_t>(mCursor - mStart);
+        const size_t padSize = (alignment - (offset % alignment)) % alignment;
+        for (size_t i = 0; i < padSize; i++) {
             writeUint8(0);
         }
-        assert_invariant(0 == ((mCursor - mStart) % 8));
+        assert_invariant(0u == (static_cast<size_t>(mCursor - mStart) % alignment));
     }
 
     uint32_t writeSize() {
