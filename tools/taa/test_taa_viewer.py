@@ -59,8 +59,7 @@ def _write_mock_run(
     label: str,
     edge_frames: list[float],
     spatial_db: float = 31.0,
-    hotspot_top10: float = 0.080,
-    qual_sig: str = "sig_v2_1",
+    reference_filter: str = "box",
 ) -> tuple[Path, Path]:
     dump_dir = root / f"dump_{name}"
     sc_dir = dump_dir / "helmet_obj_spin_x2"
@@ -74,7 +73,6 @@ def _write_mock_run(
 
     records = [
         {"regime": "helmet_obj_spin", "upscaling": 2, "metric": "edge_rmse_mean", "value": sum(edge_frames) / len(edge_frames)},
-        {"regime": "helmet_obj_spin", "upscaling": 2, "metric": "gmsd_mean", "value": 0.042},
         {"regime": "perf_helmet_obj_spin", "upscaling": 2, "metric": "upscaler_gpu_ms_p50", "value": 0.78},
     ]
     for k, val in enumerate(edge_frames):
@@ -83,24 +81,23 @@ def _write_mock_run(
         )
 
     payload = {
-        "protocol_version": "2.1",
-        "schedule_signature": qual_sig,
-        "quality_schedule_signature": qual_sig,
         "label": label,
         "dump_directory": f"dump_{name}",
         "benchmark": True,
         "perf": True,
         "size": 512,
+        "width": 512,
+        "height": 512,
+        "warmup_frames": 64,
         "capture_frames": len(edge_frames),
-        "reference_filter": "box",
+        "reference_filter": reference_filter,
+        "reference_samples": 32,
         "benchmark_summary": [
             {
                 "upscaling": 2,
                 "spatial_quality_db": spatial_db,
-                "spatial_hotspot_top10_rmse": hotspot_top10,
                 "temporal_stability_db": 33.5,
                 "motion_robustness_db": 28.4,
-                "motion_hotspot_top10_rmse": 0.095,
                 "perf_upscaler_gpu_ms": 0.78,
                 "cts_valid": True,
             }
@@ -116,7 +113,7 @@ def _write_mock_run(
 
 
 class TaaViewerTest(unittest.TestCase):
-    def test_discovery_and_manifest_diagnostics(self) -> None:
+    def test_discovery_and_manifest_schedule_warnings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             base_frames = [0.050] * 8
@@ -127,15 +124,15 @@ class TaaViewerTest(unittest.TestCase):
                 label="Filament TAA",
                 edge_frames=base_frames,
                 spatial_db=31.0,
-                hotspot_top10=0.080,
+                reference_filter="box",
             )
             _write_mock_run(
                 root,
                 "candidate",
                 label="Candidate Upscaler",
                 edge_frames=cand_frames,
-                spatial_db=32.1,  # +1.1 dB global gain
-                hotspot_top10=0.095,  # +18.75% hotspot regression -> rank reversal!
+                spatial_db=32.1,
+                reference_filter="lanczos",
             )
 
             # Discovering from parent folder deduplicates taa_*.json and dump_*/results.json
@@ -153,12 +150,10 @@ class TaaViewerTest(unittest.TestCase):
             self.assertAlmostEqual(sc0["scalars"]["upscaler_gpu_ms_p50"], 0.78)
             self.assertEqual(len(sc0["assets"]["frame_indices"]), 8)
 
-            # 4-frame worst-window localization and hotspot rank reversal detected
-            loc = manifest["localizations"]["run_1"]["helmet_obj_spin_x2"]["regression"]
-            self.assertEqual((loc["t_start"], loc["t_end"]), (2, 5))
-            self.assertEqual(loc["peak_frame"], 4)
+            # Direct header field mismatch warning surfaced in manifest
             self.assertTrue(
-                any("HOTSPOT_RANK_REVERSAL" in w for w in manifest["hotspot_warnings"]["run_1"])
+                any("reference_filter" in w for w in manifest["schedule_warnings"]),
+                f"Expected reference_filter mismatch warning, got {manifest['schedule_warnings']}",
             )
 
     def test_legacy_raw_dump_dir_discovery(self) -> None:

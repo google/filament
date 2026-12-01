@@ -126,7 +126,6 @@
     threshold: 0.02, // in linear [0..1] (or converted for LSB)
     gain: 8,
     maskMode: "off", // 'off' | 'outline' | 'gate'
-    showHotspots: false,
 
     frameIndex: 0,
     frameCount: 1,
@@ -156,7 +155,6 @@
     referenceBuffers: new Map(), // Map<k, ImageEntry>
     maskBuffer: null, // Uint8Array(W*H) 0 or 255
     flickerCache: new Map(),
-    hotspotCache: new Map(),
     processedCanvasCache: new Map(),
 
     tileViews: [], // [{ sourceId, sourceIdB, canvas, badgeEl }]
@@ -227,7 +225,6 @@
     state.referenceBuffers.clear();
     state.maskBuffer = null;
     state.flickerCache.clear();
-    state.hotspotCache.clear();
     clearDerivedCaches();
 
     // Determine frame count from series & assets across all runs
@@ -371,7 +368,6 @@
 
     loadingEl.classList.add("hidden");
     state.flickerCache.clear();
-    state.hotspotCache.clear();
     clearDerivedCaches();
     rebuildTiles();
     renderAll();
@@ -473,63 +469,6 @@
     const res = { width: w, height: h, sigma, top1Rms };
     state.flickerCache.set(cacheKey, res);
     return res;
-  }
-
-  // Exact 10x10 grid (8x8 inner core) P95 hotspot computation matching taa_metrics.cpp
-  function sortedPercentile(sortedArr, q) {
-    const n = sortedArr.length;
-    if (n === 0) return 0;
-    if (n === 1) return sortedArr[0];
-    const pos = q * (n - 1);
-    const lo = Math.floor(pos);
-    const hi = Math.min(n - 1, lo + 1);
-    const frac = pos - lo;
-    return sortedArr[lo] * (1 - frac) + sortedArr[hi] * frac;
-  }
-
-  function getHotspotCells(sourceId, frameIdx) {
-    if (sourceId === REF_SOURCE_ID) return null;
-    const cacheKey = `${sourceId}|${frameIdx}|${state.compareRefId}`;
-    if (state.hotspotCache.has(cacheKey)) {
-      return state.hotspotCache.get(cacheKey);
-    }
-    const cap = getCaptureEntry(sourceId, frameIdx);
-    const ref = getCaptureEntry(state.compareRefId, frameIdx);
-    if (!cap || !ref || cap.width !== ref.width || cap.height !== ref.height) {
-      return null;
-    }
-    const w = cap.width;
-    const h = cap.height;
-    const mask = state.maskBuffer;
-    const cells = [];
-
-    for (let gr = 1; gr <= 8; gr++) {
-      const y0 = Math.floor((gr * h) / 10);
-      const y1 = Math.floor(((gr + 1) * h) / 10);
-      for (let gc = 1; gc <= 8; gc++) {
-        const x0 = Math.floor((gc * w) / 10);
-        const x1 = Math.floor(((gc + 1) * w) / 10);
-        const vals = [];
-        for (let y = y0; y < y1; y++) {
-          for (let x = x0; x < x1; x++) {
-            const p = y * w + x;
-            const off = p * 4;
-            const isFg = (mask && mask[p] > 0) || linearLumaAt(ref.rgba, off) > 1e-4;
-            if (!isFg) continue;
-            vals.push(pixelRmseLinear(cap.rgba, ref.rgba, off));
-          }
-        }
-        if (vals.length >= 10) {
-          vals.sort((a, b) => a - b);
-          const p95 = sortedPercentile(vals, 0.95);
-          cells.push({ gr, gc, x0, y0, x1, y1, p95 });
-        }
-      }
-    }
-    cells.sort((a, b) => b.p95 - a.p95);
-    const top10 = cells.slice(0, 10);
-    state.hotspotCache.set(cacheKey, top10);
-    return top10;
   }
 
   // Synthesize displayable offscreen canvas for (sourceId, frameIdx) under current layer settings
@@ -744,40 +683,6 @@
             const sx = rect.ox + x * rect.scale;
             const sy = rect.oy + y * rect.scale;
             ctx.fillRect(sx, sy, Math.max(1, rect.scale), Math.max(1, rect.scale));
-          }
-        }
-      }
-    }
-
-    // 8x8 inner-core P95 hotspot grid overlay
-    if (state.showHotspots && sourceId !== REF_SOURCE_ID) {
-      const top10 = getHotspotCells(sourceId, state.frameIndex);
-      // Draw faint 8x8 inner grid boundary
-      const innerX = rect.ox + Math.floor(imgW / 10) * rect.scale;
-      const innerY = rect.oy + Math.floor(imgH / 10) * rect.scale;
-      const innerW = (Math.floor((9 * imgW) / 10) - Math.floor(imgW / 10)) * rect.scale;
-      const innerH = (Math.floor((9 * imgH) / 10) - Math.floor(imgH / 10)) * rect.scale;
-      ctx.strokeStyle = "rgba(168, 182, 204, 0.25)";
-      ctx.lineWidth = 1;
-      ctx.strokeRect(innerX, innerY, innerW, innerH);
-
-      if (top10) {
-        ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
-        for (let idx = top10.length - 1; idx >= 0; idx--) {
-          const cell = top10[idx];
-          const cx = rect.ox + cell.x0 * rect.scale;
-          const cy = rect.oy + cell.y0 * rect.scale;
-          const cellW = (cell.x1 - cell.x0) * rect.scale;
-          const cellH = (cell.y1 - cell.y0) * rect.scale;
-          const isPeak = idx === 0;
-          ctx.strokeStyle = isPeak ? "#ff5c77" : "#ffd166";
-          ctx.lineWidth = isPeak ? 2 : 1.25;
-          ctx.strokeRect(cx, cy, cellW, cellH);
-          if (cellW >= 34 && cellH >= 16) {
-            ctx.fillStyle = "rgba(11, 14, 20, 0.78)";
-            ctx.fillRect(cx + 1, cy + 1, Math.min(cellW - 2, 44), 13);
-            ctx.fillStyle = isPeak ? "#ff5c77" : "#ffd166";
-            ctx.fillText(`#${idx + 1} ${cell.p95.toFixed(3)}`, cx + 3, cy + 11);
           }
         }
       }
@@ -1272,24 +1177,6 @@
       ctx.fillText("Static Recovery", midX + 5, padT + 10);
     }
 
-    // Highlight 4-frame worst regression window if comparing >=2 runs on edge_rmse
-    if (metric === "edge_rmse" && state.manifest.localizations) {
-      for (const r of state.runs.slice(1)) {
-        if (!state.enabledRunIds.has(r.id)) continue;
-        const loc = state.manifest.localizations[r.id]?.[state.selectedScenarioKey]?.regression;
-        if (loc) {
-          const wx0 = xFor(loc.t_start);
-          const wx1 = xFor(loc.t_end);
-          ctx.fillStyle = "rgba(255, 92, 119, 0.13)";
-          ctx.fillRect(wx0, padT, Math.max(2, wx1 - wx0), plotH);
-          ctx.fillStyle = "#ff5c77";
-          ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
-          ctx.fillText(`t*=${loc.peak_frame}`, xFor(loc.peak_frame) - 10, padT + plotH - 3);
-          break;
-        }
-      }
-    }
-
     // Y-axis gridlines & labels
     ctx.strokeStyle = "#1c2433";
     ctx.lineWidth = 1;
@@ -1601,11 +1488,8 @@
     const metricRows = [
       ["edge_rmse_mean", "Edge RMSE", false],
       ["rmse_mean", "Whole RMSE", false],
-      ["gmsd_mean", "GMSD (3x3)", false],
-      ["hotspot_top10_rmse", "Hotspot Top10", false],
-      ["hotspot_peak_rmse", "Hotspot Peak", false],
       ["edge_ghost_peak", "Ghost Peak", false],
-      ["wake_ghosting_rms", "Wake Ghosting", false],
+      ["edge_end_rmse", "End RMSE", false],
       ["edge_tail_error", "Tail Error", false],
       ["edge_recovery_frames", "Recovery Frms", false],
       ["detail_transfer_mean", "Detail Xfer", true],
@@ -1714,15 +1598,9 @@
     });
     pillsHost.replaceChildren(...pills);
 
-    // Warning banner (schedule mismatches + hotspot rank reversals)
+    // Warning banner (schedule mismatches)
     const banner = document.getElementById("warning-banner");
     const warnings = [...(state.manifest.schedule_warnings || [])];
-    if (state.manifest.hotspot_warnings) {
-      for (const [rid, wList] of Object.entries(state.manifest.hotspot_warnings)) {
-        const lbl = getSourceLabel(rid);
-        for (const w of wList) warnings.push(`[${lbl}] ${w}`);
-      }
-    }
     if (warnings.length > 0) {
       banner.textContent = warnings.join("   |   ");
       banner.classList.remove("hidden");
@@ -1747,14 +1625,14 @@
 
     const cols = [
       ["spatial_quality_db", "Spatial (dB)", true, 2],
-      ["spatial_gmsd", "GMSD", false, 4],
+      ["spatial_rmse", "Spatial RMSE", false, 4],
       ["spatial_detail_transfer_pct", "Detail %", true, 1],
-      ["spatial_hotspot_top10_rmse", "Sp.Hotspot", false, 4],
+      ["spatial_spurious_hf_pct", "Ringing %", false, 1],
       ["temporal_stability_db", "Temporal (dB)", true, 2],
       ["temporal_flicker_rms", "Flicker 1%", false, 4],
       ["motion_robustness_db", "Motion (dB)", true, 2],
-      ["motion_wake_ghosting_rms", "Wake Ghost", false, 4],
-      ["motion_hotspot_top10_rmse", "Mo.Hotspot", false, 4],
+      ["motion_tracked_db", "Tracked (dB)", true, 2],
+      ["motion_unmodeled_db", "Unmod. (dB)", true, 2],
       ["perf_upscaler_gpu_ms", "Upscaler ms", false, 3],
       ["perf_frame_gpu_ms", "Frame ms", false, 3],
     ];
@@ -1929,7 +1807,6 @@
     for (const btn of document.querySelectorAll("#layout-buttons .seg-btn")) {
       btn.classList.toggle("active", btn.dataset.layout === state.layout);
     }
-    document.getElementById("btn-hotspots").classList.toggle("active", state.showHotspots);
 
     const tauEl = document.getElementById("readout-threshold");
     if (state.layer === "heatmap" && state.errorMode === "srgb_lsb") {
@@ -2081,7 +1958,6 @@
     });
     document.getElementById("select-compare-ref").addEventListener("change", (ev) => {
       state.compareRefId = ev.target.value;
-      state.hotspotCache.clear();
       clearDerivedCaches();
       renderAll();
     });
@@ -2133,11 +2009,6 @@
       clearDerivedCaches();
       renderAllViewports();
       renderInspector();
-    });
-    document.getElementById("btn-hotspots").addEventListener("click", () => {
-      state.showHotspots = !state.showHotspots;
-      syncToolbarVisibility();
-      renderAllViewports();
     });
 
     for (const btn of document.querySelectorAll("#zoom-buttons .seg-btn")) {
@@ -2345,10 +2216,6 @@
       document.getElementById("select-layer").value = state.layer;
       clearDerivedCaches();
       renderAll();
-    } else if (lower === "h") {
-      state.showHotspots = !state.showHotspots;
-      syncToolbarVisibility();
-      renderAllViewports();
     } else if (lower === "m") {
       const order = ["off", "outline", "gate"];
       state.maskMode = order[(order.indexOf(state.maskMode) + 1) % order.length];

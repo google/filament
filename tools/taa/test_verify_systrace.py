@@ -385,83 +385,57 @@ class VerifySystraceTest(unittest.TestCase):
 def _make_quality_compare_json(
     label: str,
     *,
-    protocol_version: str = "2.1",
-    quality_desc: str = (
-        "protocol=2.1;mode=benchmark_suite;"
-        "scenarios=fox_static,fox_drift,fox_obj_translate,fox_skinned_run,helmet_static,"
-        "helmet_cam_rotate,helmet_cam_dolly,helmet_obj_spin,star_static,ssr_reflection,"
-        "buster_drone_anim;size=512;warmup_frames=64;capture_frames=16;"
-        "reference_filter=box;reference_samples=32;jitter_pattern=halton_23_x16;"
-        "edge_threshold=0.0800;upscalings=2.0000"
-    ),
+    reference_filter: str = "box",
+    size: int = 512,
+    warmup_frames: int = 64,
+    capture_frames: int = 16,
+    reference_samples: int = 32,
     spatial_db: float = 31.0,
-    spatial_gmsd: float = 0.028,
-    spatial_hotspot_top10: float = 0.080,
-    spatial_hotspot_peak: float = 0.110,
     motion_db: float = 24.5,
-    motion_wake_rms: float = 0.032,
-    motion_hotspot_top10: float = 0.140,
-    motion_hotspot_peak: float = 0.210,
-    fox_skinned_frames: list[float] | None = None,
-    star_static_frames: list[float] | None = None,
 ) -> dict:
-    import hashlib
-
-    q_sig = hashlib.sha256(quality_desc.encode("utf-8")).hexdigest()
     records = [
         {"regime": "benchmark", "upscaling": 2, "metric": "spatial_quality_db", "value": spatial_db},
         {"regime": "benchmark", "upscaling": 2, "metric": "spatial_rmse", "value": 0.028},
-        {"regime": "benchmark", "upscaling": 2, "metric": "spatial_gmsd", "value": spatial_gmsd},
         {"regime": "benchmark", "upscaling": 2, "metric": "spatial_detail_transfer_pct", "value": 72.0},
         {"regime": "benchmark", "upscaling": 2, "metric": "spatial_spurious_hf_pct", "value": 55.0},
-        {"regime": "benchmark", "upscaling": 2, "metric": "spatial_hotspot_top10_rmse", "value": spatial_hotspot_top10},
-        {"regime": "benchmark", "upscaling": 2, "metric": "spatial_hotspot_peak_rmse", "value": spatial_hotspot_peak},
         {"regime": "benchmark", "upscaling": 2, "metric": "temporal_stability_db", "value": 30.5},
         {"regime": "benchmark", "upscaling": 2, "metric": "temporal_flicker_rms", "value": 0.030},
         {"regime": "benchmark", "upscaling": 2, "metric": "temporal_subpixel_flicker_rms", "value": 0.040},
         {"regime": "benchmark", "upscaling": 2, "metric": "temporal_drift_flicker_rms", "value": 0.035},
         {"regime": "benchmark", "upscaling": 2, "metric": "motion_robustness_db", "value": motion_db},
         {"regime": "benchmark", "upscaling": 2, "metric": "motion_robustness_rmse", "value": 0.059},
-        {"regime": "benchmark", "upscaling": 2, "metric": "motion_wake_ghosting_rms", "value": motion_wake_rms},
-        {"regime": "benchmark", "upscaling": 2, "metric": "motion_hotspot_top10_rmse", "value": motion_hotspot_top10},
-        {"regime": "benchmark", "upscaling": 2, "metric": "motion_hotspot_peak_rmse", "value": motion_hotspot_peak},
         {"regime": "benchmark", "upscaling": 2, "metric": "motion_tracked_db", "value": 24.8},
         {"regime": "benchmark", "upscaling": 2, "metric": "motion_tracked_rmse", "value": 0.057},
         {"regime": "benchmark", "upscaling": 2, "metric": "motion_unmodeled_db", "value": 24.1},
         {"regime": "benchmark", "upscaling": 2, "metric": "motion_unmodeled_rmse", "value": 0.062},
     ]
-    if fox_skinned_frames is not None:
-        for k, v in enumerate(fox_skinned_frames):
-            records.append(
-                {"regime": "fox_skinned_run", "upscaling": 2, "metric": f"edge_rmse_frame_{k}", "value": v}
-            )
-    if star_static_frames is not None:
-        for k, v in enumerate(star_static_frames):
-            records.append(
-                {"regime": "star_static", "upscaling": 2, "metric": f"edge_rmse_frame_{k}", "value": v}
-            )
     return {
-        "protocol_version": protocol_version,
-        "schedule_signature": q_sig,
-        "schedule_descriptor": quality_desc,
-        "quality_schedule_signature": q_sig,
-        "quality_schedule_descriptor": quality_desc,
         "label": label,
         "benchmark": True,
         "perf": False,
-        "reference_filter": "box",
+        "size": size,
+        "width": size,
+        "height": size,
+        "warmup_frames": warmup_frames,
+        "capture_frames": capture_frames,
+        "reference_filter": reference_filter,
+        "reference_samples": reference_samples,
         "records": records,
     }
 
 
-class TestCompareProtocolAndDiagnostics(unittest.TestCase):
+class TestCompareCompatibilityAndTable(unittest.TestCase):
     def setUp(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
-        self.harness_bin = repo_root / "out/cmake-debug/tools/taa/taa_harness"
-        if not self.harness_bin.is_file():
-            self.skipTest(f"{self.harness_bin} not built")
+        candidates = [
+            repo_root / "out/cmake-debug/tools/taa/taa_harness",
+            repo_root / "out/cmake-release/tools/taa/taa_harness",
+        ]
+        self.harness_bin = next((p for p in candidates if p.is_file()), None)
+        if self.harness_bin is None:
+            self.skipTest("taa_harness not built in out/cmake-debug or out/cmake-release")
 
-    def test_compare_rejects_mismatched_protocol_version(self) -> None:
+    def test_compare_rejects_mismatched_reference_filter(self) -> None:
         import subprocess
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -470,7 +444,7 @@ class TestCompareProtocolAndDiagnostics(unittest.TestCase):
             b_path = tmp_dir / "b.json"
             a_path.write_text(json.dumps(_make_quality_compare_json("Baseline")), encoding="utf-8")
             b_path.write_text(
-                json.dumps(_make_quality_compare_json("LegacyV20", protocol_version="2.0")),
+                json.dumps(_make_quality_compare_json("LanczosRun", reference_filter="lanczos")),
                 encoding="utf-8",
             )
             proc = subprocess.run(
@@ -480,9 +454,9 @@ class TestCompareProtocolAndDiagnostics(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("protocol_version mismatch", proc.stderr)
+            self.assertIn("reference_filter mismatch", proc.stderr)
 
-    def test_compare_rejects_mismatched_schedule_signature(self) -> None:
+    def test_compare_rejects_mismatched_warmup_frames(self) -> None:
         import subprocess
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -490,16 +464,8 @@ class TestCompareProtocolAndDiagnostics(unittest.TestCase):
             a_path = tmp_dir / "a.json"
             b_path = tmp_dir / "b.json"
             a_path.write_text(json.dumps(_make_quality_compare_json("Baseline")), encoding="utf-8")
-            mismatched_desc = (
-                "protocol=2.1;mode=benchmark_suite;"
-                "scenarios=fox_static,fox_drift,fox_obj_translate,fox_skinned_run,helmet_static,"
-                "helmet_cam_rotate,helmet_cam_dolly,helmet_obj_spin,star_static,ssr_reflection;"
-                "size=512;warmup_frames=16;capture_frames=16;"
-                "reference_filter=box;reference_samples=32;jitter_pattern=halton_23_x16;"
-                "edge_threshold=0.0800;upscalings=2.0000"
-            )
             b_path.write_text(
-                json.dumps(_make_quality_compare_json("ShortWarmup", quality_desc=mismatched_desc)),
+                json.dumps(_make_quality_compare_json("ShortWarmup", warmup_frames=16)),
                 encoding="utf-8",
             )
             proc = subprocess.run(
@@ -509,57 +475,23 @@ class TestCompareProtocolAndDiagnostics(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("quality schedule_signature mismatch", proc.stderr)
-            self.assertIn("parameter 'warmup_frames': '64' vs '16'", proc.stderr)
-            self.assertIn("parameter 'scenarios':", proc.stderr)
+            self.assertIn("warmup_frames mismatch", proc.stderr)
 
-    def test_compare_hotspot_rank_reversal_and_per_frame_localization(self) -> None:
+    def test_compare_prints_clean_comparison_table(self) -> None:
         import subprocess
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             a_path = tmp_dir / "base.json"
             b_path = tmp_dir / "cand.json"
-
-            base_fox = [0.050] * 16
-            cand_fox = list(base_fox)
-            cand_fox[4] += 0.020
-            cand_fox[5] += 0.022
-            cand_fox[6] += 0.030  # peak regression frame t*=6
-            cand_fox[7] += 0.024
-
-            base_star = [0.040] * 16
-            cand_star = list(base_star)
-            cand_star[0] -= 0.008
-            cand_star[1] -= 0.009
-            cand_star[2] -= 0.012  # peak improvement frame t*=2
-            cand_star[3] -= 0.007
-
             a_path.write_text(
-                json.dumps(
-                    _make_quality_compare_json(
-                        "Baseline",
-                        spatial_db=31.00,
-                        spatial_hotspot_top10=0.0800,
-                        fox_skinned_frames=base_fox,
-                        star_static_frames=base_star,
-                    )
-                ),
+                json.dumps(_make_quality_compare_json("Baseline", spatial_db=31.00)),
                 encoding="utf-8",
             )
             b_path.write_text(
-                json.dumps(
-                    _make_quality_compare_json(
-                        "Candidate",
-                        spatial_db=32.20,  # +1.20 dB global gain
-                        spatial_hotspot_top10=0.0960,  # +20% localized hotspot regression
-                        fox_skinned_frames=cand_fox,
-                        star_static_frames=cand_star,
-                    )
-                ),
+                json.dumps(_make_quality_compare_json("Candidate", spatial_db=32.20)),
                 encoding="utf-8",
             )
-
             proc = subprocess.run(
                 [str(self.harness_bin), "--compare", f"{a_path},{b_path}"],
                 capture_output=True,
@@ -567,15 +499,10 @@ class TestCompareProtocolAndDiagnostics(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
-            self.assertIn("Interior Texture GMSD", proc.stdout)
-            self.assertIn("Hotspot Top-10 P95 RMSE", proc.stdout)
-            self.assertIn("Wake Ghosting RMS", proc.stdout)
-            self.assertIn("WARNING [HOTSPOT_RANK_REVERSAL]", proc.stdout)
-            self.assertIn("Per-Frame Edge RMSE Localization: Candidate vs Baseline", proc.stdout)
-            self.assertIn("Regression  fox_skinned_run    window [ 4.. 7]", proc.stdout)
-            self.assertIn("peak t*= 6 (+0.0300)", proc.stdout)
-            self.assertIn("Improvement star_static        window [ 0.. 3]", proc.stdout)
-            self.assertIn("peak t*= 2 (-0.0120)", proc.stdout)
+            self.assertIn("1. Spatial Quality (dB)", proc.stdout)
+            self.assertIn("2. Temporal Stability (dB)", proc.stdout)
+            self.assertIn("3. Motion Robustness (dB)", proc.stdout)
+            self.assertIn("32.20 dB *", proc.stdout)
 
 
 class AndroidFlagBuilderTest(unittest.TestCase):

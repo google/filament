@@ -437,9 +437,6 @@ struct RunConfig {
 struct RunMetrics {
     double rmseMean = 0.0;
     double edgeRmseMean = 0.0;
-    double gmsdMean = 0.0;
-    double hotspotTop10Rmse = 0.0;
-    double hotspotPeakRmse = 0.0;
     double sharpnessMean = 0.0;
     double edgeSharpnessMean = 0.0;
     double detailTransferMean = 0.0;
@@ -455,7 +452,6 @@ struct RunMetrics {
     double edgeTailError = 0.0;
     double edgeEndRmse = 0.0;
     double edgeRecoveryFrames = 0.0;
-    double wakeGhostingRms = 0.0;
     // GPU performance metrics (milliseconds, lower is better)
     double frameGpuMsP50 = 0.0;
     double frameGpuMsP95 = 0.0;
@@ -501,7 +497,6 @@ struct Run {
     // integral is not exactly one.
     std::vector<double> referenceWeight;
     std::vector<LinearImage> captures;
-    std::vector<CapturePose> capturePoses;
     // An independent reference rendered by hardware MSAA, when --msaa asks for one. Not a
     // replacement for the accumulated reference -- MSAA supersamples coverage but not shading, so
     // it says nothing about texture or specular aliasing, caps out at a handful of samples, and
@@ -845,7 +840,6 @@ void addScheduledRun(App* app, RunConfig const& cfg) {
     run.references.resize(referenceCount);
     run.referenceWeight.assign(referenceCount, 0.0);
     run.captures.resize(o.captureFrames);
-    run.capturePoses.resize(o.captureFrames);
     app->runs.push_back(std::move(run));
 
     // SSR reads the previous frame's colour history, so prime one uncaptured frame at the initial
@@ -1407,23 +1401,6 @@ void applyShot(App* app, Shot const& shot, bool const updateScene = true) {
                 double(shot.jitter.y) / double(vp.height) });
     } else {
         camera.setShift({ 0.0, 0.0 });
-        if (shot.destination == Destination::CAPTURE && shot.slot >= 0) {
-            Run& mutRun = app->runs[shot.runIndex];
-            if (size_t(shot.slot) < mutRun.capturePoses.size()) {
-                CapturePose& pose = mutRun.capturePoses[size_t(shot.slot)];
-                mat4 const proj = camera.getProjectionMatrix();
-                mat4 const viewMat = camera.getViewMatrix();
-                pose.viewProj = proj * viewMat;
-                pose.invViewProj = inverse(pose.viewProj);
-                pose.objectTransform = mat4(objectTransform);
-                pose.invObjectTransform = inverse(pose.objectTransform);
-                pose.eye = double3(eye);
-                pose.target = double3(loaded.target);
-                pose.radius = double(loaded.radius);
-                pose.distance = distance;
-                pose.valid = true;
-            }
-        }
     }
 }
 
@@ -1437,11 +1414,8 @@ struct BenchmarkSummary {
     bool hasPerf = false;
     double spatialQualityDb = 0.0;
     double spatialRmse = 0.0;
-    double spatialGmsd = 0.0;
     double detailTransferPct = 0.0;
     double spuriousHfPct = 0.0;
-    double spatialHotspotTop10Rmse = 0.0;
-    double spatialHotspotPeakRmse = 0.0;
     double temporalStabilityDb = 0.0;
     double temporalFlickerRms = 0.0;
     double subpixelFlickerRms = 0.0;
@@ -1452,9 +1426,6 @@ struct BenchmarkSummary {
     double trackedMotionRmse = 0.0;
     double unmodeledMotionDb = 0.0;
     double unmodeledMotionRmse = 0.0;
-    double motionWakeGhostingRms = 0.0;
-    double motionHotspotTop10Rmse = 0.0;
-    double motionHotspotPeakRmse = 0.0;
     // 4. GPU Performance (milliseconds, lower is better)
     double perfUpscalerGpuMs = 0.0;
     double perfUpscalerGpuP95Ms = 0.0;
@@ -1509,27 +1480,15 @@ void appendMetrics(App* app, Run& run, std::vector<Record>* records) {
     // so the per-frame series stops being comparable frame to frame, which is the one thing the
     // series exists to be. A fixed union covers both where the edge was -- where stale history
     // sits -- and where it went.
-    std::vector<std::vector<uint8_t>> perRefEdgeMasks;
-    perRefEdgeMasks.reserve(run.references.size());
-    for (size_t r = 0; r < run.references.size(); r++) {
-        perRefEdgeMasks.push_back(edgeMask(run.references[r], o.edgeThreshold));
-    }
-    std::vector<uint8_t> mask = perRefEdgeMasks.front();
-    for (size_t r = 1; r < perRefEdgeMasks.size(); r++) {
+    std::vector<uint8_t> mask = edgeMask(run.references.front(), o.edgeThreshold);
+    for (size_t r = 1; r < run.references.size(); r++) {
+        std::vector<uint8_t> const current = edgeMask(run.references[r], o.edgeThreshold);
         for (size_t i = 0; i < mask.size(); i++) {
-            mask[i] |= perRefEdgeMasks[r][i];
+            mask[i] |= current[i];
         }
     }
     size_t const maskedTexels = size_t(std::count(mask.begin(), mask.end(), uint8_t(1)));
     emit("edge_fraction", double(maskedTexels) / double(mask.size()));
-
-    std::vector<uint8_t> fgMask = foregroundMask(referenceFor(0), mask);
-    for (size_t r = 1; r < run.references.size(); r++) {
-        std::vector<uint8_t> const currentFg = foregroundMask(run.references[r], mask);
-        for (size_t i = 0; i < fgMask.size(); i++) {
-            fgMask[i] |= currentFg[i];
-        }
-    }
 
     double const referenceEnergy = highFrequencyEnergy(referenceFor(0));
 
@@ -1539,9 +1498,6 @@ void appendMetrics(App* app, Run& run, std::vector<Record>* records) {
     // ghosting lasts" are different questions and conflating them is what prose reports do.
     double errorSum = 0.0;
     double edgeErrorSum = 0.0;
-    double gmsdSum = 0.0;
-    double hotspotTop10Sum = 0.0;
-    double hotspotPeakSum = 0.0;
     double sharpnessSum = 0.0;
     double edgeSharpnessSum = 0.0;
     double detailTransferSum = 0.0;
@@ -1551,8 +1507,6 @@ void appendMetrics(App* app, Run& run, std::vector<Record>* records) {
         LinearImage const& reference = referenceFor(k);
         double const e = rmse(run.captures[k], reference, nullptr);
         double const edgeError = rmse(run.captures[k], reference, &mask);
-        double const gmsdVal = computeGmsd(run.captures[k], reference, &fgMask);
-        HotspotMetrics const hotspots = computeInnerGridHotspots(run.captures[k], reference, fgMask);
         double const sharpness = referenceEnergy > 0.0
                 ? highFrequencyEnergy(run.captures[k]) / referenceEnergy : 0.0;
         // Unlike sharpness_mean's fixed frame-0 denominator, this is normalized against THIS
@@ -1568,15 +1522,10 @@ void appendMetrics(App* app, Run& run, std::vector<Record>* records) {
         LaplacianComparison const edgeLap = compareLaplacians(run.captures[k], reference, &mask);
         emit("rmse_frame_" + std::to_string(k), e);
         emit("edge_rmse_frame_" + std::to_string(k), edgeError);
-        emit("gmsd_frame_" + std::to_string(k), gmsdVal);
-        emit("hotspot_top10_rmse_frame_" + std::to_string(k), hotspots.top10Rmse);
         emit("sharpness_frame_" + std::to_string(k), sharpness);
         emit("edge_sharpness_frame_" + std::to_string(k), edgeSharpness);
         errorSum += e;
         edgeErrorSum += edgeError;
-        gmsdSum += gmsdVal;
-        hotspotTop10Sum += hotspots.top10Rmse;
-        hotspotPeakSum += hotspots.peakRmse;
         sharpnessSum += sharpness;
         edgeSharpnessSum += edgeSharpness;
         detailTransferSum += lap.detailTransfer;
@@ -1586,9 +1535,6 @@ void appendMetrics(App* app, Run& run, std::vector<Record>* records) {
     double const n = double(run.captures.size());
     run.summary.rmseMean = errorSum / n;
     run.summary.edgeRmseMean = edgeErrorSum / n;
-    run.summary.gmsdMean = gmsdSum / n;
-    run.summary.hotspotTop10Rmse = hotspotTop10Sum / n;
-    run.summary.hotspotPeakRmse = hotspotPeakSum / n;
     run.summary.sharpnessMean = sharpnessSum / n;
     run.summary.edgeSharpnessMean = edgeSharpnessSum / n;
     run.summary.detailTransferMean = detailTransferSum / n;
@@ -1596,9 +1542,6 @@ void appendMetrics(App* app, Run& run, std::vector<Record>* records) {
     run.summary.spuriousHfMean = spuriousHfSum / n;
     emit("rmse_mean", run.summary.rmseMean);
     emit("edge_rmse_mean", run.summary.edgeRmseMean);
-    emit("gmsd_mean", run.summary.gmsdMean);
-    emit("hotspot_top10_rmse", run.summary.hotspotTop10Rmse);
-    emit("hotspot_peak_rmse", run.summary.hotspotPeakRmse);
     emit("sharpness_mean", run.summary.sharpnessMean);
     emit("edge_sharpness_mean", run.summary.edgeSharpnessMean);
     emit("detail_transfer_mean", run.summary.detailTransferMean);
@@ -1700,36 +1643,8 @@ void appendMetrics(App* app, Run& run, std::vector<Record>* records) {
     run.summary.edgeRecoveryFrames = motionCurve.edgeRecoveryFrames;
     emit("edge_ghost_peak", run.summary.edgeGhostPeak);
     emit("edge_tail_error", run.summary.edgeTailError);
+    emit("edge_end_rmse", run.summary.edgeEndRmse);
     emit("edge_recovery_frames", run.summary.edgeRecoveryFrames);
-
-    if (run.config.regime != Regime::STATIC && run.captures.size() >= 2) {
-        double wakeGhostSqSum = 0.0;
-        size_t wakeFrameCount = 0;
-        size_t const maxMovingFrame = std::min(motionFrames, run.captures.size() - 1);
-        bool const isSpinObject = run.config.regime == Regime::OBJECT &&
-                run.config.objectMotion == ObjectMotion::SPIN;
-        for (size_t k = 1; k <= maxMovingFrame; k++) {
-            size_t const refCurrIdx = std::min(k, run.references.size() - 1);
-            size_t const refPrevIdx = std::min(k - 1, run.references.size() - 1);
-            bool const hasPoses = k < run.capturePoses.size() &&
-                    run.capturePoses[k].valid && run.capturePoses[k - 1].valid;
-            CapturePose const* poseCurr = hasPoses ? &run.capturePoses[k] : nullptr;
-            CapturePose const* posePrev = hasPoses ? &run.capturePoses[k - 1] : nullptr;
-            double const wGhost = computeWakeGhostingFrame(
-                    false, isSpinObject, poseCurr, posePrev,
-                    run.captures[k], run.references[refCurrIdx], run.references[refPrevIdx],
-                    perRefEdgeMasks[refCurrIdx], perRefEdgeMasks[refPrevIdx]);
-            emit("wake_ghosting_frame_" + std::to_string(k), wGhost);
-            wakeGhostSqSum += wGhost * wGhost;
-            wakeFrameCount++;
-        }
-        run.summary.wakeGhostingRms = wakeFrameCount > 0
-                ? std::sqrt(wakeGhostSqSum / double(wakeFrameCount))
-                : 0.0;
-    } else {
-        run.summary.wakeGhostingRms = 0.0;
-    }
-    emit("wake_ghosting_rms", run.summary.wakeGhostingRms);
 
     if (!o.dumpDirectory.isEmpty()) {
         // One directory per run, holding everything needed to see what a number is describing:
@@ -1770,7 +1685,6 @@ void appendMetrics(App* app, Run& run, std::vector<Record>* records) {
     run.references.shrink_to_fit();
     run.captures.clear();
     run.captures.shrink_to_fit();
-    run.capturePoses.clear();
     run.aliasedReference = {};
     run.msaaReference = {};
 }
@@ -1982,7 +1896,7 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
         if (app->options.benchmark) {
             s.hasQuality = true;
 
-            // 1. Spatial Quality: static converged L2 accuracy + Prewitt GMSD on real content
+            // 1. Spatial Quality: static converged L2 accuracy on real content
             // (`fox_static`, `helmet_static`) + phase-correlated Laplacian detail across all
             // static scenes. (`star_static` is excluded from raw L2 MSE because its sub-texel
             // Siemens star core lies past the 2x-upscaling Nyquist limit, where a 0.5 grey blur
@@ -1990,18 +1904,11 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
             // cancels out Moire cleanly.)
             char const* const kSpatialMseRuns[] = { "fox_static", "helmet_static" };
             double spatialMseSum = 0.0;
-            double gmsdSum = 0.0;
-            double spatialHotspotTop10SqSum = 0.0;
-            double spatialHotspotPeakMax = 0.0;
             int spatialMseCount = 0;
             for (char const* name: kSpatialMseRuns) {
                 if (RunMetrics const* m = findQualityRun(name)) {
-                    spatialMseSum += 0.40 * m->edgeRmseMean * m->edgeRmseMean
-                            + 0.35 * m->rmseMean * m->rmseMean
-                            + 0.25 * m->gmsdMean * m->gmsdMean;
-                    gmsdSum += m->gmsdMean;
-                    spatialHotspotTop10SqSum += m->hotspotTop10Rmse * m->hotspotTop10Rmse;
-                    spatialHotspotPeakMax = std::max(spatialHotspotPeakMax, m->hotspotPeakRmse);
+                    spatialMseSum += 0.50 * m->edgeRmseMean * m->edgeRmseMean
+                            + 0.50 * m->rmseMean * m->rmseMean;
                     spatialMseCount++;
                 }
             }
@@ -2009,10 +1916,6 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
                 double const mse = spatialMseSum / double(spatialMseCount);
                 s.spatialRmse = std::sqrt(mse);
                 s.spatialQualityDb = mseToDb(mse);
-                s.spatialGmsd = gmsdSum / double(spatialMseCount);
-                s.spatialHotspotTop10Rmse =
-                        std::sqrt(spatialHotspotTop10SqSum / double(spatialMseCount));
-                s.spatialHotspotPeakRmse = spatialHotspotPeakMax;
             }
 
             char const* const kStaticDetailRuns[] = {
@@ -2061,15 +1964,13 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
             }
 
             // 3. Motion Robustness: dynamic edge RMSE + transient ghost peak + unrecovered tail
-            // error + analytical backward-motion wake ghosting RMS
+            // error
             auto motionMse = [](RunMetrics const& m) {
                 double const peak = std::max(0.0, m.edgeGhostPeak);
                 double const tail = std::max(0.0, m.edgeTailError);
-                double const wake = std::max(0.0, m.wakeGhostingRms);
-                return 0.40 * m.edgeRmseMean * m.edgeRmseMean
-                        + 0.30 * peak * peak
-                        + 0.15 * tail * tail
-                        + 0.15 * wake * wake;
+                return 0.50 * m.edgeRmseMean * m.edgeRmseMean
+                        + 0.35 * peak * peak
+                        + 0.15 * tail * tail;
             };
 
             char const* const kTrackedRuns[] = {
@@ -2080,16 +1981,10 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
                 "buster_drone_anim"
             };
             double trackedSum = 0.0;
-            double wakeSqSum = 0.0;
-            double motionHotspotTop10SqSum = 0.0;
-            double motionHotspotPeakMax = 0.0;
             int trackedCount = 0;
             for (char const* name: kTrackedRuns) {
                 if (RunMetrics const* m = findQualityRun(name)) {
                     trackedSum += motionMse(*m);
-                    wakeSqSum += m->wakeGhostingRms * m->wakeGhostingRms;
-                    motionHotspotTop10SqSum += m->hotspotTop10Rmse * m->hotspotTop10Rmse;
-                    motionHotspotPeakMax = std::max(motionHotspotPeakMax, m->hotspotPeakRmse);
                     trackedCount++;
                 }
             }
@@ -2103,9 +1998,6 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
             for (char const* name: kUnmodeledRuns) {
                 if (RunMetrics const* m = findQualityRun(name)) {
                     unmodeledSum += motionMse(*m);
-                    wakeSqSum += m->wakeGhostingRms * m->wakeGhostingRms;
-                    motionHotspotTop10SqSum += m->hotspotTop10Rmse * m->hotspotTop10Rmse;
-                    motionHotspotPeakMax = std::max(motionHotspotPeakMax, m->hotspotPeakRmse);
                     unmodeledCount++;
                 }
             }
@@ -2119,27 +2011,18 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
                 double const combined = (trackedSum + unmodeledSum) / double(totalMotion);
                 s.motionRobustnessRmse = std::sqrt(combined);
                 s.motionRobustnessDb = mseToDb(combined);
-                s.motionWakeGhostingRms = std::sqrt(wakeSqSum / double(totalMotion));
-                s.motionHotspotTop10Rmse = std::sqrt(motionHotspotTop10SqSum / double(totalMotion));
-                s.motionHotspotPeakRmse = motionHotspotPeakMax;
             }
 
             emitBench("spatial_quality_db", s.spatialQualityDb);
             emitBench("spatial_rmse", s.spatialRmse);
-            emitBench("spatial_gmsd", s.spatialGmsd);
             emitBench("spatial_detail_transfer_pct", s.detailTransferPct);
             emitBench("spatial_spurious_hf_pct", s.spuriousHfPct);
-            emitBench("spatial_hotspot_top10_rmse", s.spatialHotspotTop10Rmse);
-            emitBench("spatial_hotspot_peak_rmse", s.spatialHotspotPeakRmse);
             emitBench("temporal_stability_db", s.temporalStabilityDb);
             emitBench("temporal_flicker_rms", s.temporalFlickerRms);
             emitBench("temporal_subpixel_flicker_rms", s.subpixelFlickerRms);
             emitBench("temporal_drift_flicker_rms", s.slowDriftFlickerRms);
             emitBench("motion_robustness_db", s.motionRobustnessDb);
             emitBench("motion_robustness_rmse", s.motionRobustnessRmse);
-            emitBench("motion_wake_ghosting_rms", s.motionWakeGhostingRms);
-            emitBench("motion_hotspot_top10_rmse", s.motionHotspotTop10Rmse);
-            emitBench("motion_hotspot_peak_rmse", s.motionHotspotPeakRmse);
             emitBench("motion_tracked_db", s.trackedMotionDb);
             emitBench("motion_tracked_rmse", s.trackedMotionRmse);
             emitBench("motion_unmodeled_db", s.unmodeledMotionDb);
@@ -2227,28 +2110,21 @@ void printBenchmarkScorecard(App const* app, std::vector<BenchmarkSummary> const
                "================\n");
         if (s.hasQuality) {
             printf("  1. Spatial Quality     : %6.2f dB   "
-                   "(RMSE: %.4f | GMSD: %.4f | Detail: %5.1f%% | Ringing: %4.1f%%)\n",
-                    s.spatialQualityDb, s.spatialRmse, s.spatialGmsd, s.detailTransferPct,
-                    s.spuriousHfPct);
-            printf("       - Spatial Hotspots:             "
-                   "(8x8 Core Top-10 P95: %.4f | Peak Cell P95: %.4f)\n",
-                    s.spatialHotspotTop10Rmse, s.spatialHotspotPeakRmse);
+                   "(RMSE: %.4f | Detail: %5.1f%% | Ringing: %4.1f%%)\n",
+                    s.spatialQualityDb, s.spatialRmse, s.detailTransferPct, s.spuriousHfPct);
             printf("  2. Temporal Stability  : %6.2f dB   "
                    "(Top-1%% RMS: %.4f | Star: %.4f | Drift: %.4f)\n",
                     s.temporalStabilityDb, s.temporalFlickerRms,
                     s.subpixelFlickerRms, s.slowDriftFlickerRms);
             printf("  3. Motion Robustness   : %6.2f dB   "
-                   "(Dynamic Edge RMSE: %.4f | Wake Ghosting RMS: %.4f)\n",
-                    s.motionRobustnessDb, s.motionRobustnessRmse, s.motionWakeGhostingRms);
+                   "(Dynamic Edge RMSE: %.4f)\n",
+                    s.motionRobustnessDb, s.motionRobustnessRmse);
             printf("       - Tracked Motion  : %6.2f dB   "
                    "(Camera + Rigid MVs, RMSE: %.4f)\n",
                     s.trackedMotionDb, s.trackedMotionRmse);
             printf("       - Unmodeled Motion: %6.2f dB   "
                    "(Skinned + SSR,      RMSE: %.4f)\n",
                     s.unmodeledMotionDb, s.unmodeledMotionRmse);
-            printf("       - Motion Hotspots :             "
-                   "(8x8 Core Top-10 P95: %.4f | Peak Cell P95: %.4f)\n",
-                    s.motionHotspotTop10Rmse, s.motionHotspotPeakRmse);
         }
         if (s.hasPerf) {
             printf("  4. GPU Performance     : %6.2f ms   "
@@ -2267,9 +2143,8 @@ void printBenchmarkScorecard(App const* app, std::vector<BenchmarkSummary> const
         if (s.hasQuality) {
             printf("----------------------------------------------------------------------------"
                    "--------------------\n");
-            printf("  %-18s %9s %8s %9s %9s %11s %10s %10s\n",
-                    "Scenario", "Edge RMSE", "GMSD", "Hotspot10", "Detail %", "Flicker RMS",
-                    "Ghost Peak", "Wake RMS");
+            printf("  %-18s %11s %11s %13s %12s %12s\n",
+                    "Scenario", "Edge RMSE", "Detail %", "Flicker RMS", "Ghost Peak", "End RMSE");
             for (Run const& run: app->runs) {
                 if (run.config.kind != RunKind::QUALITY ||
                         std::abs(run.config.upscaling - s.upscaling) >= 1e-4f) {
@@ -2285,14 +2160,14 @@ void printBenchmarkScorecard(App const* app, std::vector<BenchmarkSummary> const
                                                : m.residualFlickerTop1PctRms);
                 }
                 char ghostBuf[24] = "-";
-                char wakeBuf[24] = "-";
+                char endBuf[24] = "-";
                 if (!isStatic) {
                     snprintf(ghostBuf, sizeof(ghostBuf), "%.4f", m.edgeGhostPeak);
-                    snprintf(wakeBuf, sizeof(wakeBuf), "%.4f", m.wakeGhostingRms);
+                    snprintf(endBuf, sizeof(endBuf), "%.4f", m.edgeEndRmse);
                 }
-                printf("  %-18s %9.4f %8.4f %9.4f %8.1f%% %11s %10s %10s\n",
-                        run.config.label.c_str(), m.edgeRmseMean, m.gmsdMean, m.hotspotTop10Rmse,
-                        m.detailTransferMean * 100.0, flickerBuf, ghostBuf, wakeBuf);
+                printf("  %-18s %11.4f %10.1f%% %13s %12s %12s\n",
+                        run.config.label.c_str(), m.edgeRmseMean,
+                        m.detailTransferMean * 100.0, flickerBuf, ghostBuf, endBuf);
             }
         }
         if (s.hasPerf) {
@@ -2332,102 +2207,6 @@ void printBenchmarkScorecard(App const* app, std::vector<BenchmarkSummary> const
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// Normative Protocol Version & SHA-256 Schedule Signature
-// ------------------------------------------------------------------------------------------------
-
-char const* jitterPatternName(TemporalAntiAliasingOptions::JitterPattern const pattern) {
-    using JP = TemporalAntiAliasingOptions::JitterPattern;
-    switch (pattern) {
-        case JP::RGSS_X4: return "rgss_x4";
-        case JP::UNIFORM_HELIX_X4: return "uniform_helix_x4";
-        case JP::HALTON_23_X8: return "halton_23_x8";
-        case JP::HALTON_23_X16: return "halton_23_x16";
-        case JP::HALTON_23_X32: return "halton_23_x32";
-        case JP::HALTON_23_SCALED: return "halton_23_scaled";
-    }
-    return "halton_23_x16";
-}
-
-std::string formatUpscalingsList(std::vector<float> const& upscalings) {
-    std::ostringstream oss;
-    for (size_t i = 0; i < upscalings.size(); i++) {
-        if (i > 0) {
-            oss << ",";
-        }
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%.4f", double(upscalings[i]));
-        oss << buf;
-    }
-    return oss.str();
-}
-
-std::string formatScenarioLabels(std::vector<Run> const& runs, RunKind const kind) {
-    std::vector<std::string> seen;
-    std::ostringstream oss;
-    for (Run const& run: runs) {
-        if (run.config.kind != kind) {
-            continue;
-        }
-        if (std::find(seen.begin(), seen.end(), run.config.label) != seen.end()) {
-            continue;
-        }
-        if (!seen.empty()) {
-            oss << ",";
-        }
-        seen.push_back(run.config.label);
-        oss << run.config.label;
-    }
-    return oss.str();
-}
-
-std::string buildQualityScheduleDescriptor(App const* app) {
-    Options const& o = app->options;
-    char buf[1024];
-    std::string const ups = formatUpscalingsList(o.upscalings);
-    std::string const scenarios = formatScenarioLabels(app->runs, RunKind::QUALITY);
-    int written = snprintf(buf, sizeof(buf),
-            "protocol=%s;mode=%s;scenarios=%s;size=%u;warmup_frames=%u;capture_frames=%u;"
-            "reference_filter=%s;reference_samples=%u;jitter_pattern=%s;"
-            "edge_threshold=%.4f;upscalings=%s",
-            kBenchmarkProtocolVersion,
-            o.benchmark ? "benchmark_suite" : "custom",
-            scenarios.c_str(),
-            o.size,
-            o.warmupFrames,
-            o.captureFrames,
-            referenceFilterName(o.referenceFilter),
-            o.referenceSamples,
-            jitterPatternName(o.taaOptions.jitterPattern),
-            double(o.edgeThreshold),
-            ups.c_str());
-    std::string out(buf, written > 0 ? size_t(std::min<int>(written, int(sizeof(buf) - 1))) : 0u);
-    if (!o.benchmark && std::abs(o.animationStartTime) > 1e-6) {
-        char startBuf[64];
-        snprintf(startBuf, sizeof(startBuf), ";animation_start=%.4f", o.animationStartTime);
-        out += startBuf;
-    }
-    return out;
-}
-
-std::string buildPerfScheduleDescriptor(App const* app) {
-    Options const& o = app->options;
-    char buf[1024];
-    std::string const ups = formatUpscalingsList(o.upscalings);
-    std::string const scenarios = formatScenarioLabels(app->runs, RunKind::PERF_UPSCALER);
-    snprintf(buf, sizeof(buf),
-            "protocol=%s;scenarios=%s;perf_width=%u;perf_height=%u;perf_warmup_frames=%u;"
-            "perf_frames=%u;upscalings=%s",
-            kBenchmarkProtocolVersion,
-            scenarios.c_str(),
-            o.perfWidth,
-            o.perfHeight,
-            o.perfWarmupFrames,
-            o.perfFrames,
-            ups.c_str());
-    return std::string(buf);
-}
-
 std::string computeDumpDirForJson(Path const& outputPath, Path const& dumpDirectory) {
     if (dumpDirectory.isEmpty()) {
         return {};
@@ -2456,34 +2235,8 @@ std::string computeDumpDirForJson(Path const& outputPath, Path const& dumpDirect
 std::string serializeBenchmarkJson(App* app, std::vector<Record> const& records,
         std::vector<BenchmarkSummary> const& summaries, std::string const& dumpDirField) {
     Options const& o = app->options;
-    bool const hasQualitySchedule = o.benchmark || !o.perf;
-    bool const hasPerfSchedule = o.perf;
-    std::string const qualityDesc =
-            hasQualitySchedule ? buildQualityScheduleDescriptor(app) : std::string();
-    std::string const qualitySig =
-            hasQualitySchedule ? sha256Hex(qualityDesc) : std::string();
-    std::string const perfDesc =
-            hasPerfSchedule ? buildPerfScheduleDescriptor(app) : std::string();
-    std::string const perfSig =
-            hasPerfSchedule ? sha256Hex(perfDesc) : std::string();
-    std::string const combinedDesc = (hasQualitySchedule && hasPerfSchedule)
-            ? (qualityDesc + "|" + perfDesc)
-            : (hasQualitySchedule ? qualityDesc : perfDesc);
-    std::string const combinedSig = sha256Hex(combinedDesc);
-
     std::ostringstream json;
     json << "{\n";
-    json << "  \"protocol_version\": \"" << kBenchmarkProtocolVersion << "\",\n";
-    json << "  \"schedule_signature\": \"" << combinedSig << "\",\n";
-    json << "  \"schedule_descriptor\": \"" << escapeJson(combinedDesc) << "\",\n";
-    if (hasQualitySchedule) {
-        json << "  \"quality_schedule_signature\": \"" << qualitySig << "\",\n";
-        json << "  \"quality_schedule_descriptor\": \"" << escapeJson(qualityDesc) << "\",\n";
-    }
-    if (hasPerfSchedule) {
-        json << "  \"perf_schedule_signature\": \"" << perfSig << "\",\n";
-        json << "  \"perf_schedule_descriptor\": \"" << escapeJson(perfDesc) << "\",\n";
-    }
     if (!o.label.empty()) {
         json << "  \"label\": \"" << escapeJson(o.label) << "\",\n";
     }
@@ -2556,20 +2309,14 @@ std::string serializeBenchmarkJson(App* app, std::vector<Record> const& records,
                  << "      \"upscaling\": " << s.upscaling << ",\n"
                  << "      \"spatial_quality_db\": " << s.spatialQualityDb << ",\n"
                  << "      \"spatial_rmse\": " << s.spatialRmse << ",\n"
-                 << "      \"spatial_gmsd\": " << s.spatialGmsd << ",\n"
                  << "      \"spatial_detail_transfer_pct\": " << s.detailTransferPct << ",\n"
                  << "      \"spatial_spurious_hf_pct\": " << s.spuriousHfPct << ",\n"
-                 << "      \"spatial_hotspot_top10_rmse\": " << s.spatialHotspotTop10Rmse << ",\n"
-                 << "      \"spatial_hotspot_peak_rmse\": " << s.spatialHotspotPeakRmse << ",\n"
                  << "      \"temporal_stability_db\": " << s.temporalStabilityDb << ",\n"
                  << "      \"temporal_flicker_rms\": " << s.temporalFlickerRms << ",\n"
                  << "      \"temporal_subpixel_flicker_rms\": " << s.subpixelFlickerRms << ",\n"
                  << "      \"temporal_drift_flicker_rms\": " << s.slowDriftFlickerRms << ",\n"
                  << "      \"motion_robustness_db\": " << s.motionRobustnessDb << ",\n"
                  << "      \"motion_robustness_rmse\": " << s.motionRobustnessRmse << ",\n"
-                 << "      \"motion_wake_ghosting_rms\": " << s.motionWakeGhostingRms << ",\n"
-                 << "      \"motion_hotspot_top10_rmse\": " << s.motionHotspotTop10Rmse << ",\n"
-                 << "      \"motion_hotspot_peak_rmse\": " << s.motionHotspotPeakRmse << ",\n"
                  << "      \"motion_tracked_db\": " << s.trackedMotionDb << ",\n"
                  << "      \"motion_tracked_rmse\": " << s.trackedMotionRmse << ",\n"
                  << "      \"motion_unmodeled_db\": " << s.unmodeledMotionDb << ",\n"
@@ -2625,17 +2372,18 @@ void writeJson(App* app, std::vector<Record> const& records,
 struct ParsedBenchmarkFile {
     Path path;
     std::string label;
-    std::string protocolVersion;
-    std::string scheduleSignature;
-    std::string scheduleDescriptor;
-    std::string qualityScheduleSignature;
-    std::string qualityScheduleDescriptor;
-    std::string perfScheduleSignature;
-    std::string perfScheduleDescriptor;
     std::string referenceFilter;
+    uint32_t size = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t warmupFrames = 0;
+    uint32_t captureFrames = 0;
+    uint32_t referenceSamples = 0;
+    uint32_t perfWidth = 0;
+    uint32_t perfHeight = 0;
+    uint32_t perfWarmupFrames = 0;
+    uint32_t perfFrames = 0;
     std::vector<BenchmarkSummary> summaries;
-    // Key: regime + "@" + upscaling (formatted "%.4f") -> per-frame edge_rmse_frame_k series
-    std::map<std::string, std::vector<double>> edgeRmseFrames;
 };
 
 struct JsonCursor {
@@ -2740,12 +2488,6 @@ struct JsonCursor {
     }
 };
 
-std::string makeScenarioUpscalingKey(std::string const& regime, float const upscaling) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "@%.4f", double(upscaling));
-    return regime + buf;
-}
-
 bool loadBenchmarkFile(Path const& path, ParsedBenchmarkFile* out) {
     std::ifstream in(path.c_str(), std::ios::binary);
     std::string const text((std::istreambuf_iterator<char>(in)),
@@ -2776,6 +2518,15 @@ bool loadBenchmarkFile(Path const& path, ParsedBenchmarkFile* out) {
         return out->summaries.back();
     };
 
+    auto parseUintField = [&](uint32_t* dst) {
+        double v = 0.0;
+        if (!cur.parseNumber(&v) || v < 0.0) {
+            return false;
+        }
+        *dst = uint32_t(v);
+        return true;
+    };
+
     if (!cur.consume('}')) {
         do {
             std::string key;
@@ -2791,38 +2542,30 @@ bool loadBenchmarkFile(Path const& path, ParsedBenchmarkFile* out) {
                 if (!label.empty()) {
                     out->label = label;
                 }
-            } else if (key == "protocol_version") {
-                if (!cur.parseString(&out->protocolVersion)) {
-                    return false;
-                }
-            } else if (key == "schedule_signature") {
-                if (!cur.parseString(&out->scheduleSignature)) {
-                    return false;
-                }
-            } else if (key == "schedule_descriptor") {
-                if (!cur.parseString(&out->scheduleDescriptor)) {
-                    return false;
-                }
-            } else if (key == "quality_schedule_signature") {
-                if (!cur.parseString(&out->qualityScheduleSignature)) {
-                    return false;
-                }
-            } else if (key == "quality_schedule_descriptor") {
-                if (!cur.parseString(&out->qualityScheduleDescriptor)) {
-                    return false;
-                }
-            } else if (key == "perf_schedule_signature") {
-                if (!cur.parseString(&out->perfScheduleSignature)) {
-                    return false;
-                }
-            } else if (key == "perf_schedule_descriptor") {
-                if (!cur.parseString(&out->perfScheduleDescriptor)) {
-                    return false;
-                }
             } else if (key == "reference_filter") {
                 if (!cur.parseString(&out->referenceFilter)) {
                     return false;
                 }
+            } else if (key == "size") {
+                if (!parseUintField(&out->size)) return false;
+            } else if (key == "width") {
+                if (!parseUintField(&out->width)) return false;
+            } else if (key == "height") {
+                if (!parseUintField(&out->height)) return false;
+            } else if (key == "warmup_frames") {
+                if (!parseUintField(&out->warmupFrames)) return false;
+            } else if (key == "capture_frames") {
+                if (!parseUintField(&out->captureFrames)) return false;
+            } else if (key == "reference_samples") {
+                if (!parseUintField(&out->referenceSamples)) return false;
+            } else if (key == "perf_width") {
+                if (!parseUintField(&out->perfWidth)) return false;
+            } else if (key == "perf_height") {
+                if (!parseUintField(&out->perfHeight)) return false;
+            } else if (key == "perf_warmup_frames") {
+                if (!parseUintField(&out->perfWarmupFrames)) return false;
+            } else if (key == "perf_frames") {
+                if (!parseUintField(&out->perfFrames)) return false;
             } else if (key == "records") {
                 if (!cur.consume('[')) {
                     return false;
@@ -2865,16 +2608,10 @@ bool loadBenchmarkFile(Path const& path, ParsedBenchmarkFile* out) {
                                 s.hasQuality = true;
                             } else if (metric == "spatial_rmse") {
                                 s.spatialRmse = value;
-                            } else if (metric == "spatial_gmsd") {
-                                s.spatialGmsd = value;
                             } else if (metric == "spatial_detail_transfer_pct") {
                                 s.detailTransferPct = value;
                             } else if (metric == "spatial_spurious_hf_pct") {
                                 s.spuriousHfPct = value;
-                            } else if (metric == "spatial_hotspot_top10_rmse") {
-                                s.spatialHotspotTop10Rmse = value;
-                            } else if (metric == "spatial_hotspot_peak_rmse") {
-                                s.spatialHotspotPeakRmse = value;
                             } else if (metric == "temporal_stability_db") {
                                 s.temporalStabilityDb = value;
                             } else if (metric == "temporal_flicker_rms") {
@@ -2887,12 +2624,6 @@ bool loadBenchmarkFile(Path const& path, ParsedBenchmarkFile* out) {
                                 s.motionRobustnessDb = value;
                             } else if (metric == "motion_robustness_rmse") {
                                 s.motionRobustnessRmse = value;
-                            } else if (metric == "motion_wake_ghosting_rms") {
-                                s.motionWakeGhostingRms = value;
-                            } else if (metric == "motion_hotspot_top10_rmse") {
-                                s.motionHotspotTop10Rmse = value;
-                            } else if (metric == "motion_hotspot_peak_rmse") {
-                                s.motionHotspotPeakRmse = value;
                             } else if (metric == "motion_tracked_db") {
                                 s.trackedMotionDb = value;
                             } else if (metric == "motion_tracked_rmse") {
@@ -2922,24 +2653,6 @@ bool loadBenchmarkFile(Path const& path, ParsedBenchmarkFile* out) {
                             } else if (metric == "perf_cts_valid") {
                                 s.ctsValid = value >= 0.5;
                             }
-                        } else {
-                            constexpr char const* kEdgeRmseFramePrefix = "edge_rmse_frame_";
-                            constexpr size_t kPrefixLen = 16u;
-                            if (metric.compare(0, kPrefixLen, kEdgeRmseFramePrefix) == 0) {
-                                char* endPtr = nullptr;
-                                unsigned long const frameIdx = std::strtoul(
-                                        metric.c_str() + kPrefixLen, &endPtr, 10);
-                                if (endPtr != metric.c_str() + kPrefixLen && *endPtr == '\0' &&
-                                        frameIdx < 4096ul) {
-                                    std::string const sKey =
-                                            makeScenarioUpscalingKey(regime, float(upscaling));
-                                    std::vector<double>& vec = out->edgeRmseFrames[sKey];
-                                    if (vec.size() <= size_t(frameIdx)) {
-                                        vec.resize(size_t(frameIdx) + 1u, 0.0);
-                                    }
-                                    vec[size_t(frameIdx)] = value;
-                                }
-                            }
                         }
                     } while (cur.consume(','));
                     if (!cur.consume(']')) {
@@ -2959,45 +2672,6 @@ bool loadBenchmarkFile(Path const& path, ParsedBenchmarkFile* out) {
         return false;
     }
     return true;
-}
-
-void printDescriptorMismatches(std::string const& descA, std::string const& descB) {
-    auto splitFields = [](std::string const& desc) {
-        std::map<std::string, std::string> fields;
-        size_t start = 0;
-        while (start < desc.size()) {
-            size_t const semi = desc.find(';', start);
-            std::string const token = (semi == std::string::npos)
-                    ? desc.substr(start)
-                    : desc.substr(start, semi - start);
-            size_t const eq = token.find('=');
-            if (eq != std::string::npos) {
-                fields[token.substr(0, eq)] = token.substr(eq + 1);
-            }
-            if (semi == std::string::npos) {
-                break;
-            }
-            start = semi + 1;
-        }
-        return fields;
-    };
-
-    auto const fieldsA = splitFields(descA);
-    auto const fieldsB = splitFields(descB);
-    for (auto const& [k, vA]: fieldsA) {
-        auto const it = fieldsB.find(k);
-        if (it == fieldsB.end()) {
-            fprintf(stderr, "  - parameter '%s': '%s' vs <missing>\n", k.c_str(), vA.c_str());
-        } else if (it->second != vA) {
-            fprintf(stderr, "  - parameter '%s': '%s' vs '%s'\n",
-                    k.c_str(), vA.c_str(), it->second.c_str());
-        }
-    }
-    for (auto const& [k, vB]: fieldsB) {
-        if (fieldsA.find(k) == fieldsA.end()) {
-            fprintf(stderr, "  - parameter '%s': <missing> vs '%s'\n", k.c_str(), vB.c_str());
-        }
-    }
 }
 
 bool compareBenchmarkFiles(std::vector<Path> const& files) {
@@ -3028,7 +2702,7 @@ bool compareBenchmarkFiles(std::vector<Path> const& files) {
         }
     }
 
-    // Normative protocol version & schedule signature verification.
+    // Direct field compatibility verification across compared runs.
     auto fileHasQuality = [](ParsedBenchmarkFile const& p) {
         for (BenchmarkSummary const& s: p.summaries) {
             if (s.hasQuality) {
@@ -3049,68 +2723,90 @@ bool compareBenchmarkFiles(std::vector<Path> const& files) {
     ParsedBenchmarkFile const* refQualityFile = nullptr;
     ParsedBenchmarkFile const* refPerfFile = nullptr;
     for (ParsedBenchmarkFile const& p: parsed) {
-        if (p.protocolVersion != kBenchmarkProtocolVersion) {
-            fprintf(stderr,
-                    "taa_harness: ERROR -- protocol_version mismatch in '%s' "
-                    "(expected '%s', got '%s')\n",
-                    p.path.c_str(), kBenchmarkProtocolVersion,
-                    p.protocolVersion.empty() ? "<missing>" : p.protocolVersion.c_str());
-            return false;
-        }
         if (fileHasQuality(p)) {
-            std::string const& sig = !p.qualityScheduleSignature.empty()
-                    ? p.qualityScheduleSignature
-                    : p.scheduleSignature;
-            if (sig.empty()) {
-                fprintf(stderr,
-                        "taa_harness: ERROR -- missing quality schedule_signature in '%s'\n",
-                        p.path.c_str());
-                return false;
-            }
             if (!refQualityFile) {
                 refQualityFile = &p;
             } else {
-                std::string const& refSig = !refQualityFile->qualityScheduleSignature.empty()
-                        ? refQualityFile->qualityScheduleSignature
-                        : refQualityFile->scheduleSignature;
-                if (sig != refSig) {
+                uint32_t const refW = refQualityFile->width ? refQualityFile->width : refQualityFile->size;
+                uint32_t const refH = refQualityFile->height ? refQualityFile->height : refQualityFile->size;
+                uint32_t const curW = p.width ? p.width : p.size;
+                uint32_t const curH = p.height ? p.height : p.size;
+                if (!refQualityFile->referenceFilter.empty() && !p.referenceFilter.empty() &&
+                        refQualityFile->referenceFilter != p.referenceFilter) {
                     fprintf(stderr,
-                            "taa_harness: ERROR -- quality schedule_signature mismatch between "
-                            "'%s' (%s) and '%s' (%s)\n",
-                            refQualityFile->label.c_str(), refSig.c_str(),
-                            p.label.c_str(), sig.c_str());
-                    printDescriptorMismatches(
-                            refQualityFile->qualityScheduleDescriptor,
-                            p.qualityScheduleDescriptor);
+                            "taa_harness: ERROR -- reference_filter mismatch between '%s' (%s) "
+                            "and '%s' (%s)\n",
+                            refQualityFile->label.c_str(), refQualityFile->referenceFilter.c_str(),
+                            p.label.c_str(), p.referenceFilter.c_str());
+                    return false;
+                }
+                if (refW > 0 && curW > 0 && (refW != curW || refH != curH)) {
+                    fprintf(stderr,
+                            "taa_harness: ERROR -- resolution mismatch between '%s' (%ux%u) "
+                            "and '%s' (%ux%u)\n",
+                            refQualityFile->label.c_str(), refW, refH,
+                            p.label.c_str(), curW, curH);
+                    return false;
+                }
+                if (refQualityFile->warmupFrames > 0 && p.warmupFrames > 0 &&
+                        refQualityFile->warmupFrames != p.warmupFrames) {
+                    fprintf(stderr,
+                            "taa_harness: ERROR -- warmup_frames mismatch between '%s' (%u) "
+                            "and '%s' (%u)\n",
+                            refQualityFile->label.c_str(), refQualityFile->warmupFrames,
+                            p.label.c_str(), p.warmupFrames);
+                    return false;
+                }
+                if (refQualityFile->captureFrames > 0 && p.captureFrames > 0 &&
+                        refQualityFile->captureFrames != p.captureFrames) {
+                    fprintf(stderr,
+                            "taa_harness: ERROR -- capture_frames mismatch between '%s' (%u) "
+                            "and '%s' (%u)\n",
+                            refQualityFile->label.c_str(), refQualityFile->captureFrames,
+                            p.label.c_str(), p.captureFrames);
+                    return false;
+                }
+                if (refQualityFile->referenceSamples > 0 && p.referenceSamples > 0 &&
+                        refQualityFile->referenceSamples != p.referenceSamples) {
+                    fprintf(stderr,
+                            "taa_harness: ERROR -- reference_samples mismatch between '%s' (%u) "
+                            "and '%s' (%u)\n",
+                            refQualityFile->label.c_str(), refQualityFile->referenceSamples,
+                            p.label.c_str(), p.referenceSamples);
                     return false;
                 }
             }
         }
         if (fileHasPerf(p)) {
-            std::string const& sig = !p.perfScheduleSignature.empty()
-                    ? p.perfScheduleSignature
-                    : p.scheduleSignature;
-            if (sig.empty()) {
-                fprintf(stderr,
-                        "taa_harness: ERROR -- missing perf schedule_signature in '%s'\n",
-                        p.path.c_str());
-                return false;
-            }
             if (!refPerfFile) {
                 refPerfFile = &p;
             } else {
-                std::string const& refSig = !refPerfFile->perfScheduleSignature.empty()
-                        ? refPerfFile->perfScheduleSignature
-                        : refPerfFile->scheduleSignature;
-                if (sig != refSig) {
+                if (refPerfFile->perfWidth > 0 && p.perfWidth > 0 &&
+                        (refPerfFile->perfWidth != p.perfWidth ||
+                         refPerfFile->perfHeight != p.perfHeight)) {
                     fprintf(stderr,
-                            "taa_harness: ERROR -- perf schedule_signature mismatch between "
-                            "'%s' (%s) and '%s' (%s)\n",
-                            refPerfFile->label.c_str(), refSig.c_str(),
-                            p.label.c_str(), sig.c_str());
-                    printDescriptorMismatches(
-                            refPerfFile->perfScheduleDescriptor,
-                            p.perfScheduleDescriptor);
+                            "taa_harness: ERROR -- perf resolution mismatch between '%s' (%ux%u) "
+                            "and '%s' (%ux%u)\n",
+                            refPerfFile->label.c_str(), refPerfFile->perfWidth,
+                            refPerfFile->perfHeight, p.label.c_str(), p.perfWidth, p.perfHeight);
+                    return false;
+                }
+                if (refPerfFile->perfWarmupFrames > 0 && p.perfWarmupFrames > 0 &&
+                        refPerfFile->perfWarmupFrames != p.perfWarmupFrames) {
+                    fprintf(stderr,
+                            "taa_harness: ERROR -- perf_warmup_frames mismatch between '%s' (%u) "
+                            "and '%s' (%u)\n",
+                            refPerfFile->label.c_str(), refPerfFile->perfWarmupFrames,
+                            p.label.c_str(), p.perfWarmupFrames);
+                    return false;
+                }
+                if (refPerfFile->perfFrames > 0 && p.perfFrames > 0 &&
+                        refPerfFile->perfFrames != p.perfFrames) {
+                    fprintf(stderr,
+                            "taa_harness: ERROR -- perf_frames mismatch between '%s' (%u) "
+                            "and '%s' (%u)\n",
+                            refPerfFile->label.c_str(), refPerfFile->perfFrames,
+                            p.label.c_str(), p.perfFrames);
                     return false;
                 }
             }
@@ -3120,6 +2816,7 @@ bool compareBenchmarkFiles(std::vector<Path> const& files) {
     std::string const& baseFilter =
             refQualityFile ? refQualityFile->referenceFilter : parsed.front().referenceFilter;
 
+    bool comparedAny = false;
     for (BenchmarkSummary const& baseSummary: parsed.front().summaries) {
         float const upscaling = baseSummary.upscaling;
         std::vector<BenchmarkSummary const*> cols;
@@ -3143,6 +2840,7 @@ bool compareBenchmarkFiles(std::vector<Path> const& files) {
         if (cols.size() != parsed.size()) {
             continue;
         }
+        comparedAny = true;
 
         int const colWidth = 18;
         size_t const lineWidth = 34 + cols.size() * size_t(colWidth + 1);
@@ -3150,9 +2848,8 @@ bool compareBenchmarkFiles(std::vector<Path> const& files) {
         std::string const sepDash(lineWidth, '-');
 
         printf("\n%s\n", sepEq.c_str());
-        printf("  Upscaler Qualification Comparison (x%g, ref: %s, protocol: v%s)\n",
-                double(upscaling), baseFilter.empty() ? "-" : baseFilter.c_str(),
-                kBenchmarkProtocolVersion);
+        printf("  Upscaler Qualification Comparison (x%g, ref: %s)\n",
+                double(upscaling), baseFilter.empty() ? "-" : baseFilter.c_str());
         printf("%s\n", sepEq.c_str());
         printf("  %-32s", "Metric");
         for (ParsedBenchmarkFile const& p: parsed) {
@@ -3229,16 +2926,10 @@ bool compareBenchmarkFiles(std::vector<Path> const& files) {
                     [](BenchmarkSummary const& s) { return s.spatialQualityDb; });
             printValRow("     Static Spatial RMSE", "%.4f  ",
                     [](BenchmarkSummary const& s) { return s.spatialRmse; });
-            printValRow("     Interior Texture GMSD", "%.4f  ",
-                    [](BenchmarkSummary const& s) { return s.spatialGmsd; });
             printValRow("     Correlated Detail (%)", "%.1f%%  ",
                     [](BenchmarkSummary const& s) { return s.detailTransferPct; });
             printValRow("     Spurious HF / Ringing (%)", "%.1f%%  ",
                     [](BenchmarkSummary const& s) { return s.spuriousHfPct; });
-            printValRow("     Hotspot Top-10 P95 RMSE", "%.4f  ",
-                    [](BenchmarkSummary const& s) { return s.spatialHotspotTop10Rmse; });
-            printValRow("     Hotspot Peak Cell P95 RMSE", "%.4f  ",
-                    [](BenchmarkSummary const& s) { return s.spatialHotspotPeakRmse; });
 
             printDbRow("2. Temporal Stability (dB)",
                     [](BenchmarkSummary const& s) { return s.temporalStabilityDb; });
@@ -3257,12 +2948,6 @@ bool compareBenchmarkFiles(std::vector<Path> const& files) {
                     [](BenchmarkSummary const& s) { return s.unmodeledMotionDb; });
             printValRow("     Dynamic Edge RMSE", "%.4f  ",
                     [](BenchmarkSummary const& s) { return s.motionRobustnessRmse; });
-            printValRow("     Wake Ghosting RMS", "%.4f  ",
-                    [](BenchmarkSummary const& s) { return s.motionWakeGhostingRms; });
-            printValRow("     Hotspot Top-10 P95 RMSE", "%.4f  ",
-                    [](BenchmarkSummary const& s) { return s.motionHotspotTop10Rmse; });
-            printValRow("     Hotspot Peak Cell P95 RMSE", "%.4f  ",
-                    [](BenchmarkSummary const& s) { return s.motionHotspotPeakRmse; });
         }
 
         if (anyPerf) {
@@ -3286,186 +2971,14 @@ bool compareBenchmarkFiles(std::vector<Path> const& files) {
 
         printf("%s\n", sepEq.c_str());
 
-        if (anyQuality && cols.size() > 1) {
-            // 1. Hotspot Rank-Reversal Detector (Improvement 5.1)
-            for (size_t i = 0; i < cols.size(); i++) {
-                if (!cols[i]->hasQuality) {
-                    continue;
-                }
-                for (size_t j = 0; j < cols.size(); j++) {
-                    if (i == j || !cols[j]->hasQuality) {
-                        continue;
-                    }
-                    double const spatialDbGain =
-                            cols[j]->spatialQualityDb - cols[i]->spatialQualityDb;
-                    double const spatialHotspotBase = cols[i]->spatialHotspotTop10Rmse;
-                    double const spatialHotspotDelta =
-                            cols[j]->spatialHotspotTop10Rmse - spatialHotspotBase;
-                    if (spatialDbGain >= 0.05 && spatialHotspotBase > 0.0 &&
-                            spatialHotspotDelta > std::max(0.0005, 0.02 * spatialHotspotBase)) {
-                        printf("  WARNING [HOTSPOT_RANK_REVERSAL] %s vs %s (Spatial Quality): "
-                               "global score improved (+%.2f dB) while 8x8 inner-core Top-10 "
-                               "hotspot P95 RMSE worsened (%.4f -> %.4f, +%.1f%%)\n",
-                                parsed[j].label.c_str(), parsed[i].label.c_str(),
-                                spatialDbGain, spatialHotspotBase,
-                                cols[j]->spatialHotspotTop10Rmse,
-                                100.0 * spatialHotspotDelta / spatialHotspotBase);
-                    }
-
-                    double const motionDbGain =
-                            cols[j]->motionRobustnessDb - cols[i]->motionRobustnessDb;
-                    double const motionHotspotBase = cols[i]->motionHotspotTop10Rmse;
-                    double const motionHotspotDelta =
-                            cols[j]->motionHotspotTop10Rmse - motionHotspotBase;
-                    if (motionDbGain >= 0.05 && motionHotspotBase > 0.0 &&
-                            motionHotspotDelta > std::max(0.0005, 0.02 * motionHotspotBase)) {
-                        printf("  WARNING [HOTSPOT_RANK_REVERSAL] %s vs %s (Motion Robustness): "
-                               "global score improved (+%.2f dB) while 8x8 inner-core Top-10 "
-                               "hotspot P95 RMSE worsened (%.4f -> %.4f, +%.1f%%)\n",
-                                parsed[j].label.c_str(), parsed[i].label.c_str(),
-                                motionDbGain, motionHotspotBase,
-                                cols[j]->motionHotspotTop10Rmse,
-                                100.0 * motionHotspotDelta / motionHotspotBase);
-                    }
-                }
-            }
-
-            // 2. Per-Frame Worst-Window ([t_start..t_end]) & Peak-Frame (t*) Localization
-            //    against parsed[0] (Improvement 5.5)
-            char upsSuffix[64];
-            snprintf(upsSuffix, sizeof(upsSuffix), "@%.4f", double(upscaling));
-            std::string const suffixStr(upsSuffix);
-
-            struct ScenarioWindowLocalization {
-                std::string scenario;
-                size_t worstWinStart = 0;
-                size_t worstWinEnd = 0;
-                double worstWinMeanDelta = 0.0;
-                size_t worstPeakFrame = 0;
-                double worstPeakDelta = 0.0;
-                size_t bestWinStart = 0;
-                size_t bestWinEnd = 0;
-                double bestWinMeanDelta = 0.0;
-                size_t bestPeakFrame = 0;
-                double bestPeakDelta = 0.0;
-            };
-
-            for (size_t c = 1; c < parsed.size(); c++) {
-                if (!cols[0]->hasQuality || !cols[c]->hasQuality) {
-                    continue;
-                }
-                std::vector<ScenarioWindowLocalization> locs;
-                for (auto const& [key, baseFrames]: parsed[0].edgeRmseFrames) {
-                    if (key.size() <= suffixStr.size() ||
-                            key.compare(key.size() - suffixStr.size(), suffixStr.size(),
-                                    suffixStr) != 0) {
-                        continue;
-                    }
-                    auto const it = parsed[c].edgeRmseFrames.find(key);
-                    if (it == parsed[c].edgeRmseFrames.end()) {
-                        continue;
-                    }
-                    std::vector<double> const& candFrames = it->second;
-                    size_t const n = std::min(baseFrames.size(), candFrames.size());
-                    if (n == 0) {
-                        continue;
-                    }
-
-                    ScenarioWindowLocalization loc;
-                    loc.scenario = key.substr(0, key.size() - suffixStr.size());
-                    loc.worstPeakDelta = -1e30;
-                    loc.bestPeakDelta = 1e30;
-
-                    std::vector<double> deltas(n, 0.0);
-                    for (size_t k = 0; k < n; k++) {
-                        double const d = candFrames[k] - baseFrames[k];
-                        deltas[k] = d;
-                        if (d > loc.worstPeakDelta) {
-                            loc.worstPeakDelta = d;
-                            loc.worstPeakFrame = k;
-                        }
-                        if (d < loc.bestPeakDelta) {
-                            loc.bestPeakDelta = d;
-                            loc.bestPeakFrame = k;
-                        }
-                    }
-
-                    size_t const winLen = std::min<size_t>(4u, n);
-                    loc.worstWinMeanDelta = -1e30;
-                    loc.bestWinMeanDelta = 1e30;
-                    for (size_t sIdx = 0; sIdx + winLen <= n; sIdx++) {
-                        double sum = 0.0;
-                        for (size_t w = 0; w < winLen; w++) {
-                            sum += deltas[sIdx + w];
-                        }
-                        double const meanDelta = sum / double(winLen);
-                        if (meanDelta > loc.worstWinMeanDelta) {
-                            loc.worstWinMeanDelta = meanDelta;
-                            loc.worstWinStart = sIdx;
-                            loc.worstWinEnd = sIdx + winLen - 1u;
-                        }
-                        if (meanDelta < loc.bestWinMeanDelta) {
-                            loc.bestWinMeanDelta = meanDelta;
-                            loc.bestWinStart = sIdx;
-                            loc.bestWinEnd = sIdx + winLen - 1u;
-                        }
-                    }
-                    locs.push_back(std::move(loc));
-                }
-
-                if (!locs.empty()) {
-                    printf("  Per-Frame Edge RMSE Localization: %s vs %s\n",
-                            parsed[c].label.c_str(), parsed[0].label.c_str());
-
-                    std::vector<ScenarioWindowLocalization> worstSorted = locs;
-                    std::sort(worstSorted.begin(), worstSorted.end(),
-                            [](ScenarioWindowLocalization const& a,
-                                    ScenarioWindowLocalization const& b) {
-                                return a.worstWinMeanDelta > b.worstWinMeanDelta;
-                            });
-                    size_t printedRegressions = 0;
-                    for (ScenarioWindowLocalization const& l: worstSorted) {
-                        if (l.worstWinMeanDelta <= 1e-5 && l.worstPeakDelta <= 1e-5) {
-                            break;
-                        }
-                        if (printedRegressions >= 3u) {
-                            break;
-                        }
-                        printf("    Regression  %-18s window [%2zu..%2zu] mean %+.4f "
-                               "| peak t*=%2zu (%+.4f)\n",
-                                l.scenario.c_str(), l.worstWinStart, l.worstWinEnd,
-                                l.worstWinMeanDelta, l.worstPeakFrame, l.worstPeakDelta);
-                        printedRegressions++;
-                    }
-
-                    std::vector<ScenarioWindowLocalization> bestSorted = locs;
-                    std::sort(bestSorted.begin(), bestSorted.end(),
-                            [](ScenarioWindowLocalization const& a,
-                                    ScenarioWindowLocalization const& b) {
-                                return a.bestWinMeanDelta < b.bestWinMeanDelta;
-                            });
-                    size_t printedImprovements = 0;
-                    for (ScenarioWindowLocalization const& l: bestSorted) {
-                        if (l.bestWinMeanDelta >= -1e-5 && l.bestPeakDelta >= -1e-5) {
-                            break;
-                        }
-                        if (printedImprovements >= 3u) {
-                            break;
-                        }
-                        printf("    Improvement %-18s window [%2zu..%2zu] mean %+.4f "
-                               "| peak t*=%2zu (%+.4f)\n",
-                                l.scenario.c_str(), l.bestWinStart, l.bestWinEnd,
-                                l.bestWinMeanDelta, l.bestPeakFrame, l.bestPeakDelta);
-                        printedImprovements++;
-                    }
-                }
-            }
-        }
-
         if (cols.size() > 1) {
             printf("  (* marks best score: highest dB on quality axes 1-3, lowest ms on GPU "
                    "performance)\n\n");
         }
+    }
+    if (!comparedAny) {
+        fprintf(stderr, "taa_harness: ERROR -- no common upscaling factor across compared files\n");
+        return false;
     }
     return true;
 }

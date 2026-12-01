@@ -37,23 +37,17 @@ scenes (`Fox.glb`, `DamagedHelmet.glb`, `SubpixelStar.glb`, `SSRReflection.glb`,
 qualification metrics** in decibels (dB, where higher is always better: `+3 dB` = 2x less error
 energy, `+6 dB` = 2x lower RMS error) alongside their direct physical units:
 
-1. **`Spatial Quality` (dB, GMSD & Correlated Detail %)** — Static converged accuracy combining
-   silhouette MSE (`0.40`), whole-frame MSE (`0.35`), and foreground-masked $3\times 3$ Prewitt
-   Gradient Magnitude Similarity Deviation (`gmsd_mean`, `0.25`) on real geometry (`fox_static`,
+1. **`Spatial Quality` (dB & Correlated Detail %)** — Static converged accuracy combining
+   silhouette MSE (`0.50`) and whole-frame MSE (`0.50`) on real geometry (`fox_static`,
    `helmet_static`) with phase-correlated Laplacian detail transfer (`detail_transfer_mean`,
-   including `star_static`) and $10\times 10$ inner-grid ($8\times 8$ core) hotspot pooling
-   (`spatial_hotspot_top10_rmse`, `spatial_hotspot_peak_rmse`), so neither interior texture blur,
-   localized hotspot failure, nor ghosting/ringing overshoot (`spurious_hf_mean`) can game the
-   score.
+   including `star_static`), so neither blur nor ghosting/ringing overshoot (`spurious_hf_mean`)
+   can game the score.
 2. **`Temporal Stability` (dB & Top-1% / Sub-Pixel Flicker RMS)** — Worst-1% pixel residual
    temporal shimmer (`residual_flicker_top1pct_rms`) and `SubpixelStar` ring flicker
    (`subpixel_ring_flicker_rms`) across static scenes plus a `0.1` render-texel/frame slow camera
    drift (`fox_drift`).
-3. **`Motion Robustness` (dB, Dynamic Edge RMSE & Wake Ghosting RMS)** — Combines `edge_rmse_mean`
-   (`0.40`), `edge_ghost_peak` (`0.30`), unrecovered post-motion `edge_tail_error` (`0.15`), and
-   in-motion analytical backward-velocity wake ghosting (`wake_ghosting_rms`, `0.15`), plus
-   $8\times 8$ inner-core hotspot pooling (`motion_hotspot_top10_rmse`, `motion_hotspot_peak_rmse`),
-   across:
+3. **`Motion Robustness` (dB & Dynamic Edge RMSE)** — Combines `edge_rmse_mean` (`0.50`),
+   `edge_ghost_peak` (`0.35`), and unrecovered post-motion `edge_tail_error` (`0.15`) across:
    - **Tracked Motion** (`helmet_cam_rotate`, `helmet_cam_dolly`, `fox_obj_translate`,
      `helmet_obj_spin`, and `buster_drone_anim` articulated multi-node rigid animation, all with
      `motionVectors = true`)
@@ -100,11 +94,11 @@ python3 tools/taa/taa_viewer.py /tmp/bench_taa.json /tmp/bench_adaptive.json
   crosshairs across `Grid (N-up)`, draggable `Split A|B` curtain, and instant `Flip` (`1..9`, `R`, `B`).
 - **Live Compute Heatmaps & Overlays**: Interactive `Thresholded Error Heatmap` (`|Error| > tau`
   over dimmed monochrome scene context, with `Auto Floor` seeded from `msaa_vs_reference_edge_rmse`),
-  `Signed Luma Bias (+/-)`, per-pixel `Temporal Flicker (sigma_t)` across the capture window,
-  silhouette `Mask` outline/gating, and `8x8` inner-core P95 hotspot cell overlays.
+  `Signed Luma Bias (+/-)`, per-pixel `Temporal Flicker (sigma_t)` across the capture window, and
+  silhouette `Mask` outline/gating.
 - **Metric-Linked Scrubber & Pixel Loupe**: Interactive multi-engine per-frame metric plot marking
-  active motion vs static recovery and the 4-frame worst regression window `[t_start..t_end]`, plus
-  a `16x16` texel loupe and click-to-pin per-frame pixel luminance trace.
+  active motion vs static recovery, plus a `16x16` texel loupe and click-to-pin per-frame pixel
+  luminance trace.
 
 ### Android APK (`:samples:sample-taa-harness`), ADPF Fixed Performance Mode & Systrace Verification
 
@@ -136,9 +130,8 @@ adb shell 'am instrument -w -e fixed_perf "1" -e args "-b -a vulkan" com.google.
 ```
 
 You can run both the C++ analytical metric unit test suite (`test_taa_metrics`, which verifies every
-spatial, gradient, hotspot, temporal, motion-curve, analytical wake-ghosting, and SHA-256 kernel
-against closed-form synthetic ground truth) and the offline Systrace / `--compare` unit test suite on
-desktop at any time:
+spatial, temporal, and motion-curve kernel against closed-form synthetic ground truth) and the
+offline Systrace / `--compare` unit test suite on desktop at any time:
 
 ```bash
 ninja -C out/cmake-debug test_taa_metrics && ./out/cmake-debug/tools/taa/test_taa_metrics
@@ -342,28 +335,7 @@ Fox and quietly puts the third column back up near `defaults` has broken it.
   subtracted out**. This is "how bad did it get," isolated from reference-definition noise.
 - **`edge_tail_error`** — residual edge error above the frame-0 floor on the final captured frame
   (half a capture window after motion stopped); isolates unrecovered stale-history lock.
-- **`wake_ghosting_rms`** / **`wake_ghosting_frame_N`** / **`motion_wake_ghosting_rms`** —
-  in-motion trailing ghost-wake persistence along the analytical negative screen-space velocity
-  vector $-\hat{\mathbf{v}}(\mathbf{x})$ at backward offsets $d \in \{2, 4, 6, 8\}\text{ px}$ on
-  disoccluded trailing edges (where $\lvert Y_{\text{ref},k} - Y_{\text{ref},k-1}\rvert > 0.015$
-  and backward wake samples lie in newly disoccluded regions with background contrast against the
-  edge). Separates trailing ghost wakes during active motion ($1 \le k \le N_{\text{motion}}$) from
-  symmetric leading-edge spatial blur and post-motion tail lock.
-- **`gmsd_mean`** / **`gmsd_frame_N`** / **`spatial_gmsd`** — Gradient Magnitude Similarity
-  Deviation (Xue et al., 2014) computed with $3\times 3$ Prewitt horizontal and vertical filters on
-  linear luminance ($c = 0.0026$) over the foreground/silhouette mask. Measures spatial standard
-  deviation of first-order local gradient structure similarity (`0.0` = identical gradient
-  structure; lower is better), complementing second-order Laplacian `detail_transfer_mean` on
-  continuous interior normal-map and albedo texture gradients.
-- **`hotspot_top10_rmse`** / **`hotspot_peak_rmse`** / **`hotspot_top10_rmse_frame_N`** —
-  localized spatial error concentration over a $10\times 10$ viewport grid restricted to the inner
-  $8\times 8$ core ($1 \le r, c \le 8$, discarding the outer viewport border ring) and gated to
-  active cells ($\ge 10$ foreground/silhouette texels). Computes the $95\text{th}$-percentile pixel
-  RMSE within each active cell; `hotspot_top10_rmse` is the mean of the worst 10 cells' P95 and
-  `hotspot_peak_rmse` is the single worst cell's P95. In `--compare`, if a candidate improves global
-  `Spatial Quality (dB)` or `Motion Robustness (dB)` ($\ge +0.05\text{ dB}$) while worsening the
-  corresponding `hotspot_top10_rmse` ($> 2\%$ and $> 0.0005$), `--compare` prints a
-  `WARNING [HOTSPOT_RANK_REVERSAL]` diagnostic.
+- **`edge_end_rmse`** — silhouette RMSE on the final captured frame after motion stops.
 - **`detail_transfer_mean`** / **`edge_detail_transfer_mean`** — phase-correlated Laplacian
   projection $\langle \nabla^2 I, \nabla^2 R \rangle / \|\nabla^2 R\|^2$. Unlike `sharpness_mean`,
   only high-frequency detail that is *in phase* with the reference counts positively (`1.0` =
@@ -484,13 +456,8 @@ Fox and quietly puts the third column back up near `defaults` has broken it.
 
 ```json
 {
-  "protocol_version": "2.1",
-  "schedule_signature": "<64-char sha256 hex>",
-  "schedule_descriptor": "protocol=2.1;mode=...",
-  "quality_schedule_signature": "<64-char sha256 hex>",
-  "quality_schedule_descriptor": "protocol=2.1;mode=...",
   "model": "...", "backend": "3",   // 3 = Metal; see backend::Backend in DriverEnums.h
-  "size": 512, "warmup_frames": 64, "capture_frames": 16,
+  "size": 512, "width": 512, "height": 512, "warmup_frames": 64, "capture_frames": 16,
   "reference_filter": "lanczos-filament", "reference_samples": 256, "msaa": 4,
   "camera_motion": "rotate", "camera_speed_deg_per_sec": 90,
   "object_motion": "animation", "animation": 0, "object_speed": 1,   // or object_texels_per_frame / object_speed_deg_per_sec
@@ -502,11 +469,10 @@ Fox and quietly puts the third column back up near `defaults` has broken it.
 ```
 
 Flat `(regime, upscaling, metric) -> value` rows — trivial to load and filter with any JSON
-library; no nested schema to navigate. `--compare` enforces that all compared JSON files share
-`protocol_version: "2.1"` and identical `quality_schedule_signature` / `perf_schedule_signature` on
-overlapping modes (exiting with status `1` and listing any mismatched schedule parameters if they
-disagree), and automatically localizes the top per-frame regressions and improvements to a 4-frame
-sliding window `[t_start..t_end]` and peak frame `t*`.
+library; no nested schema to navigate. `--compare` verifies that compared JSON files share
+compatible parameters (reference filter, resolution, warmup/capture frame counts, reference sample
+count, perf resolution/frame counts, and matching upscaling factors), exiting with status `1` if
+they disagree.
 
 ## Things that look like bugs and aren't
 

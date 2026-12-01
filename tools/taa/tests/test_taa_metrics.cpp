@@ -18,11 +18,9 @@
 
 #include <image/LinearImage.h>
 
-#include <math/mat4.h>
 #include <math/scalar.h>
 #include <math/vec2.h>
 #include <math/vec3.h>
-#include <math/vec4.h>
 
 #include <gtest/gtest.h>
 
@@ -30,7 +28,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <vector>
 
 namespace {
@@ -74,68 +71,6 @@ void fillRect(LinearImage& img, uint32_t const x0, uint32_t const y0, uint32_t c
             p[2] = rgb.z;
         }
     }
-}
-
-LinearImage boxBlur3x3(LinearImage const& src, uint32_t const rx0, uint32_t const ry0,
-        uint32_t const rx1, uint32_t const ry1) {
-    uint32_t const w = src.getWidth();
-    uint32_t const h = src.getHeight();
-    LinearImage dst = cloneImage(src);
-    for (uint32_t y = std::max(1u, ry0); y < std::min(h - 1, ry1); y++) {
-        for (uint32_t x = std::max(1u, rx0); x < std::min(w - 1, rx1); x++) {
-            float sum[3] = { 0.0f, 0.0f, 0.0f };
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    float const* p = src.getPixelRef(uint32_t(int(x) + dx), uint32_t(int(y) + dy));
-                    sum[0] += p[0];
-                    sum[1] += p[1];
-                    sum[2] += p[2];
-                }
-            }
-            float* out = dst.getPixelRef(x, y);
-            out[0] = sum[0] / 9.0f;
-            out[1] = sum[1] / 9.0f;
-            out[2] = sum[2] / 9.0f;
-        }
-    }
-    return dst;
-}
-
-CapturePose makeOrthoPose(double const halfExtent, double3 const eye, double3 const target,
-        mat4 const& objTransform = mat4()) {
-    // Note: mat4::lookAt returns the camera model matrix; inverse() gives the view matrix.
-    mat4 const view = inverse(mat4::lookAt(eye, target, double3{ 0.0, 1.0, 0.0 }));
-    mat4 const proj = mat4::ortho(-halfExtent, halfExtent, -halfExtent, halfExtent, 0.1, 100.0);
-    mat4 const vp = proj * view;
-    CapturePose pose;
-    pose.viewProj = vp;
-    pose.invViewProj = inverse(vp);
-    pose.objectTransform = objTransform;
-    pose.invObjectTransform = inverse(objTransform);
-    pose.eye = eye;
-    pose.target = target;
-    pose.radius = halfExtent * 0.5;
-    pose.distance = length(target - eye);
-    pose.valid = true;
-    return pose;
-}
-
-CapturePose makePerspectivePose(double const fovDeg, double3 const eye, double3 const target,
-        mat4 const& objTransform = mat4()) {
-    mat4 const view = inverse(mat4::lookAt(eye, target, double3{ 0.0, 1.0, 0.0 }));
-    mat4 const proj = mat4::perspective(fovDeg, 1.0, 0.1, 100.0);
-    mat4 const vp = proj * view;
-    CapturePose pose;
-    pose.viewProj = vp;
-    pose.invViewProj = inverse(vp);
-    pose.objectTransform = objTransform;
-    pose.invObjectTransform = inverse(objTransform);
-    pose.eye = eye;
-    pose.target = target;
-    pose.radius = 1.0;
-    pose.distance = length(target - eye);
-    pose.valid = true;
-    return pose;
 }
 
 // ================================================================================================
@@ -430,134 +365,7 @@ TEST(TaaMetricsTest, CompareLaplaciansSeparatesTrueDetailBlurOvershootAndGhostEd
 }
 
 // ================================================================================================
-// 5. Gradient Magnitude Similarity Deviation (GMSD)
-// ================================================================================================
-
-TEST(TaaMetricsTest, GmsdZeroOnIdenticalAndMonotonicWithInteriorTextureSmoothing) {
-    // 64x64 scene: dark background (0.05) with a [12..52)x[12..52) bright foreground square (0.80)
-    // containing gentle interior texture (+/- 0.08) inside [18..46)x[18..46), leaving the outer
-    // silhouette [12..18) untouched.
-    LinearImage ref = makeSolidImage(64, 64, { 0.05f, 0.05f, 0.05f });
-    fillRect(ref, 12, 12, 52, 52, { 0.80f, 0.80f, 0.80f });
-    for (uint32_t y = 18; y < 46; y++) {
-        for (uint32_t x = 18; x < 46; x++) {
-            float const tex = 0.80f + 0.08f * std::sin(float(x) * 1.3f) * std::cos(float(y) * 1.1f);
-            float* p = ref.getPixelRef(x, y);
-            p[0] = p[1] = p[2] = tex;
-        }
-    }
-
-    // Outer step silhouette mask (threshold 0.50 > max interior gradient ~0.22, < outer step 0.75).
-    std::vector<uint8_t> const outerSil = edgeMask(ref, 0.50f);
-    std::vector<uint8_t> const fg = foregroundMask(ref, outerSil);
-
-    EXPECT_DOUBLE_EQ(computeGmsd(ref, ref, &fg), 0.0);
-
-    // Smooth ONLY the deep interior [20..44)x[20..44) so the outer silhouette is 100% untouched.
-    LinearImage const mildBlur = boxBlur3x3(ref, 20, 20, 44, 44);
-    LinearImage const heavyBlur = boxBlur3x3(boxBlur3x3(mildBlur, 20, 20, 44, 44), 20, 20, 44, 44);
-
-    // Outer silhouette RMSE is completely blind to this interior texture loss (0.0),
-    // whereas foreground-masked GMSD strictly increases with blur severity!
-    EXPECT_DOUBLE_EQ(rmse(mildBlur, ref, &outerSil), 0.0);
-    EXPECT_DOUBLE_EQ(rmse(heavyBlur, ref, &outerSil), 0.0);
-
-    double const gmsdMild = computeGmsd(mildBlur, ref, &fg);
-    double const gmsdHeavy = computeGmsd(heavyBlur, ref, &fg);
-    EXPECT_GT(gmsdMild, 0.002);
-    EXPECT_GT(gmsdHeavy, gmsdMild);
-
-    // Corrupting pixels strictly outside `fg` must not affect masked GMSD.
-    LinearImage bgCorrupted = cloneImage(ref);
-    fillRect(bgCorrupted, 1, 1, 8, 8, { 1.0f, 0.0f, 1.0f });
-    EXPECT_DOUBLE_EQ(computeGmsd(bgCorrupted, ref, &fg), 0.0);
-}
-
-// ================================================================================================
-// 6. 10x10 Inner-Grid (8x8 Core) Hotspot Pooling
-// ================================================================================================
-
-TEST(TaaMetricsTest, HotspotsIgnoreOuterBorderRingAndGateInactiveCells) {
-    // 100x100 viewport -> each cell in the 10x10 grid is an exact 10x10 pixel block.
-    LinearImage const ref = makeSolidImage(100, 100, { 0.2f, 0.2f, 0.2f });
-    LinearImage cap = cloneImage(ref);
-    std::vector<uint8_t> fg(100 * 100, 1);
-
-    // Inject huge error (0.8) across ALL 36 outer-ring border cells (r in {0,9} or c in {0,9}).
-    for (uint32_t y = 0; y < 100; y++) {
-        for (uint32_t x = 0; x < 100; x++) {
-            bool const inBorder = (x < 10 || x >= 90 || y < 10 || y >= 90);
-            if (inBorder) {
-                float* p = cap.getPixelRef(x, y);
-                p[0] = p[1] = p[2] = 1.0f;
-            }
-        }
-    }
-    HotspotMetrics const borderOnly = computeInnerGridHotspots(cap, ref, fg);
-    EXPECT_DOUBLE_EQ(borderOnly.top10Rmse, 0.0);
-    EXPECT_DOUBLE_EQ(borderOnly.peakRmse, 0.0);
-
-    // Now test active-cell gating (>= 10 foreground pixels required):
-    // Clear fg everywhere, mark 10 inner cells active (fgCount = 100) with error = 0.10, and mark
-    // cell (r=5, c=5) inactive with only 9 foreground pixels and huge error = 0.75.
-    cap = cloneImage(ref);
-    std::fill(fg.begin(), fg.end(), uint8_t(0));
-    for (uint32_t c = 1; c <= 8; c++) {
-        for (uint32_t y = 10; y < 20; y++) {
-            for (uint32_t x = c * 10; x < (c + 1) * 10; x++) {
-                fg[y * 100 + x] = 1;
-                float* p = cap.getPixelRef(x, y);
-                p[0] = p[1] = p[2] = 0.3f; // error = 0.10
-            }
-        }
-    }
-    for (uint32_t c = 1; c <= 2; c++) {
-        for (uint32_t y = 20; y < 30; y++) {
-            for (uint32_t x = c * 10; x < (c + 1) * 10; x++) {
-                fg[y * 100 + x] = 1;
-                float* p = cap.getPixelRef(x, y);
-                p[0] = p[1] = p[2] = 0.3f; // error = 0.10 (total 10 active cells)
-            }
-        }
-    }
-    // Inactive cell (r=5, c=5) -> [50..60)x[50..60): 9 fg pixels (< 10), error = 0.75.
-    for (uint32_t i = 0; i < 9; i++) {
-        fg[(50 + i / 3) * 100 + (50 + i % 3)] = 1;
-    }
-    fillRect(cap, 50, 50, 60, 60, { 0.95f, 0.95f, 0.95f });
-
-    HotspotMetrics const gated = computeInnerGridHotspots(cap, ref, fg);
-    EXPECT_NEAR(gated.peakRmse, 0.10, 1e-6);
-    EXPECT_NEAR(gated.top10Rmse, 0.10, 1e-6);
-
-    // Adding the 10th foreground pixel in cell (5, 5) activates it -> becomes the new peak!
-    fg[53 * 100 + 50] = 1;
-    HotspotMetrics const activated = computeInnerGridHotspots(cap, ref, fg);
-    EXPECT_NEAR(activated.peakRmse, 0.75, 1e-6);
-    // Top-10 mean is now (0.75 + 9 * 0.10) / 10 = 0.165.
-    EXPECT_NEAR(activated.top10Rmse, 0.165, 1e-6);
-}
-
-TEST(TaaMetricsTest, HotspotsExactCellP95AndTop10Ranking) {
-    LinearImage const ref = makeSolidImage(100, 100, { 0.0f, 0.0f, 0.0f });
-    LinearImage cap = cloneImage(ref);
-    std::vector<uint8_t> const fg(100 * 100, 1);
-
-    // Populate 12 inner cells with uniform errors 0.01, 0.02, ..., 0.12.
-    // Top-10 cells are 0.03..0.12 -> mean = (0.03 + 0.12) * 5 / 10 = 0.075, peak = 0.12.
-    for (uint32_t idx = 0; idx < 12; idx++) {
-        uint32_t const r = 1 + idx / 8;
-        uint32_t const c = 1 + idx % 8;
-        float const err = float(idx + 1) * 0.01f;
-        fillRect(cap, c * 10, r * 10, (c + 1) * 10, (r + 1) * 10, { err, err, err });
-    }
-    HotspotMetrics const m = computeInnerGridHotspots(cap, ref, fg);
-    EXPECT_NEAR(m.peakRmse, 0.12, 1e-6);
-    EXPECT_NEAR(m.top10Rmse, 0.075, 1e-6);
-}
-
-// ================================================================================================
-// 7. Temporal Stability: Whole-Frame Variance, Top-1% RMS, Residual Drift RMS & SubpixelStar Rings
+// 5. Temporal Stability: Whole-Frame Variance, Top-1% RMS, Residual Drift RMS & SubpixelStar Rings
 // ================================================================================================
 
 TEST(TaaMetricsTest, TemporalVarianceAndTop1PctIsolationAndDriftCancellation) {
@@ -635,7 +443,7 @@ TEST(TaaMetricsTest, SubpixelStarRingsIsolateConcentricAnnuli) {
 }
 
 // ================================================================================================
-// 8. Motion Ghost Peak, Tail Error & Recovery Curve
+// 6. Motion Ghost Peak, Tail Error & Recovery Curve
 // ================================================================================================
 
 TEST(TaaMetricsTest, MotionCurveMetricsFloorSubtractionRecoveryAndFailure) {
@@ -659,133 +467,6 @@ TEST(TaaMetricsTest, MotionCurveMetricsFloorSubtractionRecoveryAndFailure) {
     MotionCurveMetrics const unrec = computeMotionCurveMetrics(unrecovered, 8);
     EXPECT_DOUBLE_EQ(unrec.edgeRecoveryFrames, -1.0);
     EXPECT_NEAR(unrec.edgeTailError, 0.03, 1e-9);
-}
-
-// ================================================================================================
-// 9. Analytical Backward-Motion Wake Ghosting (Horizontal, Vertical NDC Sign & Fallback)
-// ================================================================================================
-
-TEST(TaaMetricsTest, WakeGhostingHorizontalTrailingWakeVsLeadingBlur) {
-    // 64x64 viewport with orthographic camera spanning [-32, +32]^2 -> 1 world unit == 1 pixel!
-    // Object translates +10 units in +X (screen right, +vx = +10 px) between k-1 and k:
-    //   refPrev: bright square [0.9] at x in [16..32), y in [20..44) on [0.1] background.
-    //   refCurr: bright square [0.9] at x in [26..42), y in [20..44) on [0.1] background.
-    uint32_t const w = 64, h = 64;
-    LinearImage refPrev = makeSolidImage(w, h, { 0.1f, 0.1f, 0.1f });
-    fillRect(refPrev, 16, 20, 32, 44, { 0.9f, 0.9f, 0.9f });
-
-    LinearImage refCurr = makeSolidImage(w, h, { 0.1f, 0.1f, 0.1f });
-    fillRect(refCurr, 26, 20, 42, 44, { 0.9f, 0.9f, 0.9f });
-
-    std::vector<uint8_t> const prevMask = edgeMask(refPrev, 0.08f);
-    std::vector<uint8_t> const currMask = edgeMask(refCurr, 0.08f);
-
-    CapturePose const posePrev = makeOrthoPose(32.0, { 0.0, 0.0, 10.0 }, { 0.0, 0.0, 0.0 },
-            mat4::translation(double3{ 0.0, 0.0, 0.0 }));
-    CapturePose const poseCurr = makeOrthoPose(32.0, { 0.0, 0.0, 10.0 }, { 0.0, 0.0, 0.0 },
-            mat4::translation(double3{ 10.0, 0.0, 0.0 }));
-
-    // 1. Clean capture == refCurr -> zero wake ghosting.
-    EXPECT_DOUBLE_EQ(computeWakeGhostingFrame(false, false, &poseCurr, &posePrev,
-            refCurr, refCurr, refPrev, currMask, prevMask), 0.0);
-
-    // 2. Trailing ghost wake behind -vx (left of x = 26, in the newly disoccluded [16..26) region):
-    //    Inject ghost intensity 0.5 in [16..26) x [20..44).
-    //    Analytical wake residual: capWake (0.5) - refWakeCurr (0.1) = +0.40 everywhere in wake!
-    LinearImage capTrailingGhost = cloneImage(refCurr);
-    fillRect(capTrailingGhost, 16, 20, 26, 44, { 0.5f, 0.5f, 0.5f });
-    double const trailingScore = computeWakeGhostingFrame(false, false, &poseCurr, &posePrev,
-            capTrailingGhost, refCurr, refPrev, currMask, prevMask);
-    EXPECT_NEAR(trailingScore, 0.40, 1e-5);
-
-    // 3a. Leading-edge halo/blur ahead of +vx (right of x = 42, in [42..52) x [20..44)):
-    //     Must NOT be conflated with trailing wake ghosting -> score == 0.0!
-    LinearImage capLeadingHalo = cloneImage(refCurr);
-    fillRect(capLeadingHalo, 42, 20, 52, 44, { 0.5f, 0.5f, 0.5f });
-    double const leadingScore = computeWakeGhostingFrame(false, false, &poseCurr, &posePrev,
-            capLeadingHalo, refCurr, refPrev, currMask, prevMask);
-    EXPECT_DOUBLE_EQ(leadingScore, 0.0);
-
-    // 3b. Leading-edge inward blur (softening [38..42) inside the arriving right edge to 0.5):
-    //     Must ALSO return 0.0 (not a trailing disoccluded wake)!
-    LinearImage capLeadingInwardBlur = cloneImage(refCurr);
-    fillRect(capLeadingInwardBlur, 38, 20, 42, 44, { 0.5f, 0.5f, 0.5f });
-    EXPECT_DOUBLE_EQ(computeWakeGhostingFrame(false, false, &poseCurr, &posePrev,
-            capLeadingInwardBlur, refCurr, refPrev, currMask, prevMask), 0.0);
-
-    // 4. Static regime flag always returns 0.0.
-    EXPECT_DOUBLE_EQ(computeWakeGhostingFrame(true, false, &poseCurr, &posePrev,
-            capTrailingGhost, refCurr, refPrev, currMask, prevMask), 0.0);
-
-    // 5. Un-vectored fallback (poseCurr == nullptr): SAD block-matching recovers +vx and detects
-    //    the trailing ghost while still rejecting the leading halo!
-    double const fallbackTrailing = computeWakeGhostingFrame(false, false, nullptr, nullptr,
-            capTrailingGhost, refCurr, refPrev, currMask, prevMask);
-    double const fallbackLeading = computeWakeGhostingFrame(false, false, nullptr, nullptr,
-            capLeadingHalo, refCurr, refPrev, currMask, prevMask);
-    EXPECT_GT(fallbackTrailing, 0.25);
-    EXPECT_DOUBLE_EQ(fallbackLeading, 0.0);
-}
-
-TEST(TaaMetricsTest, WakeGhostingVerticalPerspectiveMotionVerifiesNdcYConvention) {
-    // Regression guard for clip-space NDC (+Y up) vs top-down LinearImage (+y down):
-    // Move object in world -Y -> moves DOWNWARD on screen (+vy > 0, increasing row index y).
-    //   refPrev: bright square at y in [16..32), x in [20..44)
-    //   refCurr: bright square at y in [26..42), x in [20..44)
-    // Therefore:
-    //   - TOP edge (y = 26) is the TRAILING disoccluded edge; wake is ABOVE it (y in [16..26)).
-    //   - BOTTOM edge (y = 42) is the LEADING edge; region BELOW it (y in [42..52)) is ahead of +v.
-    uint32_t const w = 64, h = 64;
-    LinearImage refPrev = makeSolidImage(w, h, { 0.1f, 0.1f, 0.1f });
-    fillRect(refPrev, 20, 16, 44, 32, { 0.9f, 0.9f, 0.9f });
-
-    LinearImage refCurr = makeSolidImage(w, h, { 0.1f, 0.1f, 0.1f });
-    fillRect(refCurr, 20, 26, 44, 42, { 0.9f, 0.9f, 0.9f });
-
-    std::vector<uint8_t> const prevMask = edgeMask(refPrev, 0.08f);
-    std::vector<uint8_t> const currMask = edgeMask(refCurr, 0.08f);
-
-    // Perspective camera at z = +10 with 90 deg FOV (at z = 0, frustum spans [-10, +10]^2, so
-    // moving -3.125 world units in Y moves +10 pixels in top-down screen y).
-    CapturePose const posePrev = makePerspectivePose(90.0, { 0.0, 0.0, 10.0 }, { 0.0, 0.0, 0.0 },
-            mat4::translation(double3{ 0.0, 0.0, 0.0 }));
-    CapturePose const poseCurr = makePerspectivePose(90.0, { 0.0, 0.0, 10.0 }, { 0.0, 0.0, 0.0 },
-            mat4::translation(double3{ 0.0, -3.125, 0.0 }));
-
-    // Ghost wake ABOVE top trailing edge (y in [16..26)) MUST be detected:
-    LinearImage capTopTrailingGhost = cloneImage(refCurr);
-    fillRect(capTopTrailingGhost, 20, 16, 44, 26, { 0.5f, 0.5f, 0.5f });
-    EXPECT_GT(computeWakeGhostingFrame(false, false, &poseCurr, &posePrev,
-            capTopTrailingGhost, refCurr, refPrev, currMask, prevMask), 0.25);
-
-    // Halo BELOW bottom leading edge (y in [42..52)) MUST return 0.0 (would fire if NDC Y flipped!):
-    LinearImage capBottomLeadingHalo = cloneImage(refCurr);
-    fillRect(capBottomLeadingHalo, 20, 42, 44, 52, { 0.5f, 0.5f, 0.5f });
-    EXPECT_DOUBLE_EQ(computeWakeGhostingFrame(false, false, &poseCurr, &posePrev,
-            capBottomLeadingHalo, refCurr, refPrev, currMask, prevMask), 0.0);
-}
-
-// ================================================================================================
-// 10. Normative Protocol SHA-256 Digest (NIST FIPS 180-4 Test Vectors)
-// ================================================================================================
-
-TEST(TaaMetricsTest, Sha256MatchesNistFips180TestVectors) {
-    // 1. Empty string
-    EXPECT_EQ(sha256Hex(""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-
-    // 2. "abc"
-    EXPECT_EQ(sha256Hex("abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-
-    // 3. 56-byte two-block padding boundary vector from NIST FIPS 180-4
-    EXPECT_EQ(sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
-
-    // 4. 112-byte multi-block NIST vector
-    EXPECT_EQ(sha256Hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
-                        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
-            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
 }
 
 } // namespace

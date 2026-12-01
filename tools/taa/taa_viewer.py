@@ -59,11 +59,8 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 FRAME_SERIES_PREFIXES: dict[str, str] = {
     "rmse_frame_": "rmse",
     "edge_rmse_frame_": "edge_rmse",
-    "gmsd_frame_": "gmsd",
-    "hotspot_top10_rmse_frame_": "hotspot_top10_rmse",
     "sharpness_frame_": "sharpness",
     "edge_sharpness_frame_": "edge_sharpness",
-    "wake_ghosting_frame_": "wake_ghosting",
     "frame_gpu_ms_": "frame_gpu_ms",
 }
 
@@ -308,13 +305,6 @@ def _load_run_from_json(run_id: str, json_path: Path, explicit_dump_dir: Path | 
             label = json_path.stem
 
     header_keys = [
-        "protocol_version",
-        "schedule_signature",
-        "schedule_descriptor",
-        "quality_schedule_signature",
-        "quality_schedule_descriptor",
-        "perf_schedule_signature",
-        "perf_schedule_descriptor",
         "benchmark",
         "perf",
         "perf_width",
@@ -327,6 +317,8 @@ def _load_run_from_json(run_id: str, json_path: Path, explicit_dump_dir: Path | 
         "model",
         "backend",
         "size",
+        "width",
+        "height",
         "warmup_frames",
         "capture_frames",
         "reference_filter",
@@ -565,83 +557,26 @@ def discover_runs(input_paths: Sequence[Path]) -> list[LoadedRun]:
     return runs
 
 
-def compute_window_localization(
-    base_series: Sequence[float | None],
-    cand_series: Sequence[float | None],
-    window: int = 4,
-) -> dict[str, Any] | None:
-    """Finds the worst regression and best improvement 4-frame windows (matching --compare)."""
-    n = min(len(base_series), len(cand_series))
-    if n == 0:
-        return None
-    deltas: list[float] = []
-    for k in range(n):
-        b = base_series[k]
-        c = cand_series[k]
-        if b is None or c is None:
-            return None
-        deltas.append(c - b)
-
-    w = min(window, n)
-    worst_start = 0
-    worst_mean = -math.inf
-    best_start = 0
-    best_mean = math.inf
-    for start in range(0, n - w + 1):
-        mean_d = sum(deltas[start : start + w]) / float(w)
-        if mean_d > worst_mean:
-            worst_mean = mean_d
-            worst_start = start
-        if mean_d < best_mean:
-            best_mean = mean_d
-            best_start = start
-
-    worst_peak_t = max(range(worst_start, worst_start + w), key=lambda t: deltas[t])
-    best_peak_t = min(range(best_start, best_start + w), key=lambda t: deltas[t])
-
-    result: dict[str, Any] = {}
-    if worst_mean > 1e-6:
-        result["regression"] = {
-            "t_start": worst_start,
-            "t_end": worst_start + w - 1,
-            "window_mean_delta": worst_mean,
-            "peak_frame": worst_peak_t,
-            "peak_delta": deltas[worst_peak_t],
-        }
-    if best_mean < -1e-6:
-        result["improvement"] = {
-            "t_start": best_start,
-            "t_end": best_start + w - 1,
-            "window_mean_delta": best_mean,
-            "peak_frame": best_peak_t,
-            "peak_delta": deltas[best_peak_t],
-        }
-    return result or None
+def _quality_schedule_fields(header: dict[str, Any]) -> dict[str, Any]:
+    w = header.get("width") or header.get("size")
+    h = header.get("height") or header.get("size")
+    return {
+        "reference_filter": header.get("reference_filter"),
+        "width": w,
+        "height": h,
+        "warmup_frames": header.get("warmup_frames"),
+        "capture_frames": header.get("capture_frames"),
+        "reference_samples": header.get("reference_samples"),
+    }
 
 
-def detect_hotspot_rank_reversals(
-    base_summary: dict[str, Any], cand_summary: dict[str, Any]
-) -> list[str]:
-    warnings: list[str] = []
-    checks = [
-        ("Spatial Quality", "spatial_quality_db", "spatial_hotspot_top10_rmse"),
-        ("Motion Robustness", "motion_robustness_db", "motion_hotspot_top10_rmse"),
-    ]
-    for axis_name, db_key, hs_key in checks:
-        b_db = base_summary.get(db_key)
-        c_db = cand_summary.get(db_key)
-        b_hs = base_summary.get(hs_key)
-        c_hs = cand_summary.get(hs_key)
-        if all(isinstance(v, (int, float)) for v in (b_db, c_db, b_hs, c_hs)) and b_hs > 0:
-            db_gain = float(c_db) - float(b_db)
-            hs_delta = float(c_hs) - float(b_hs)
-            hs_rel = hs_delta / float(b_hs)
-            if db_gain >= 0.05 and hs_rel > 0.02 and hs_delta > 0.0005:
-                warnings.append(
-                    f"HOTSPOT_RANK_REVERSAL ({axis_name}): global +{db_gain:.2f} dB, "
-                    f"but Hotspot Top-10 P95 RMSE worsened +{hs_rel * 100.0:.1f}%"
-                )
-    return warnings
+def _perf_schedule_fields(header: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "perf_width": header.get("perf_width"),
+        "perf_height": header.get("perf_height"),
+        "perf_warmup_frames": header.get("perf_warmup_frames"),
+        "perf_frames": header.get("perf_frames"),
+    }
 
 
 def build_manifest(runs: Sequence[LoadedRun]) -> dict[str, Any]:
@@ -663,55 +598,32 @@ def build_manifest(runs: Sequence[LoadedRun]) -> dict[str, Any]:
         for k, (reg, ups, cat) in sorted(all_scenario_keys.items(), key=scenario_sort_key)
     ]
 
-    # Schedule signature compatibility check across loaded runs
+    # Direct schedule parameter compatibility check across loaded runs
     schedule_warnings: list[str] = []
     if len(runs) >= 2:
-        base_q = runs[0].header.get("quality_schedule_signature")
-        base_p = runs[0].header.get("perf_schedule_signature")
+        base_q = _quality_schedule_fields(runs[0].header)
+        base_p = _perf_schedule_fields(runs[0].header)
         for cand in runs[1:]:
-            cand_q = cand.header.get("quality_schedule_signature")
-            if base_q and cand_q and base_q != cand_q:
+            cand_q = _quality_schedule_fields(cand.header)
+            q_diffs = [
+                k for k in base_q
+                if base_q[k] is not None and cand_q[k] is not None and base_q[k] != cand_q[k]
+            ]
+            if q_diffs:
                 schedule_warnings.append(
-                    f"Quality schedule mismatch between '{runs[0].label}' and '{cand.label}'"
+                    f"Quality schedule mismatch between '{runs[0].label}' and '{cand.label}' "
+                    f"({', '.join(q_diffs)})"
                 )
-            cand_p = cand.header.get("perf_schedule_signature")
-            if base_p and cand_p and base_p != cand_p:
+            cand_p = _perf_schedule_fields(cand.header)
+            p_diffs = [
+                k for k in base_p
+                if base_p[k] is not None and cand_p[k] is not None and base_p[k] != cand_p[k]
+            ]
+            if p_diffs:
                 schedule_warnings.append(
-                    f"Perf schedule mismatch between '{runs[0].label}' and '{cand.label}'"
+                    f"Perf schedule mismatch between '{runs[0].label}' and '{cand.label}' "
+                    f"({', '.join(p_diffs)})"
                 )
-
-    # Pairwise localization and hotspot rank reversal diagnostics vs Run 0 (baseline)
-    localizations: dict[str, dict[str, Any]] = {}
-    hotspot_warnings: dict[str, list[str]] = {}
-    if len(runs) >= 2:
-        base = runs[0]
-        base_sum_by_u = {
-            format_upscaling_tag(float(s.get("upscaling", 2.0))): s
-            for s in base.benchmark_summaries
-        }
-        for cand in runs[1:]:
-            per_scenario_loc: dict[str, Any] = {}
-            for s_key, base_sc in base.scenarios.items():
-                cand_sc = cand.scenarios.get(s_key)
-                if cand_sc is None:
-                    continue
-                b_edge = base_sc.series.get("edge_rmse")
-                c_edge = cand_sc.series.get("edge_rmse")
-                if b_edge and c_edge:
-                    loc = compute_window_localization(b_edge, c_edge)
-                    if loc:
-                        per_scenario_loc[s_key] = loc
-            if per_scenario_loc:
-                localizations[cand.run_id] = per_scenario_loc
-
-            cand_warns: list[str] = []
-            for cs in cand.benchmark_summaries:
-                u_tag = format_upscaling_tag(float(cs.get("upscaling", 2.0)))
-                bs = base_sum_by_u.get(u_tag)
-                if bs:
-                    cand_warns.extend(detect_hotspot_rank_reversals(bs, cs))
-            if cand_warns:
-                hotspot_warnings[cand.run_id] = cand_warns
 
     runs_payload: list[dict[str, Any]] = []
     for r in runs:
@@ -762,8 +674,6 @@ def build_manifest(runs: Sequence[LoadedRun]) -> dict[str, Any]:
         "scenarios": ordered_scenarios,
         "runs": runs_payload,
         "schedule_warnings": schedule_warnings,
-        "localizations": localizations,
-        "hotspot_warnings": hotspot_warnings,
     }
 
 

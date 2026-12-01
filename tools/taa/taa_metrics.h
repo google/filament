@@ -19,19 +19,14 @@
 
 #include <image/LinearImage.h>
 
-#include <math/mat4.h>
 #include <math/vec2.h>
 #include <math/vec3.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
-#include <string_view>
 #include <vector>
 
 namespace filament::tools::taa {
-
-constexpr char const* kBenchmarkProtocolVersion = "2.1";
 
 enum class ReferenceFilter : uint8_t {
     BOX,
@@ -39,26 +34,9 @@ enum class ReferenceFilter : uint8_t {
     LANCZOS_FILAMENT,
 };
 
-struct CapturePose {
-    math::mat4 viewProj;
-    math::mat4 invViewProj;
-    math::mat4 objectTransform;
-    math::mat4 invObjectTransform;
-    math::double3 eye = {};
-    math::double3 target = {};
-    double radius = 1.0;
-    double distance = 1.0;
-    bool valid = false;
-};
-
 struct LaplacianComparison {
     double detailTransfer = 0.0;
     double spuriousHfRms = 0.0;
-};
-
-struct HotspotMetrics {
-    double top10Rmse = 0.0;
-    double peakRmse = 0.0;
 };
 
 struct SubpixelRingMetrics {
@@ -95,7 +73,7 @@ image::LinearImage maskImage(std::vector<uint8_t> const& mask, uint32_t w, uint3
 image::LinearImage differenceImage(image::LinearImage const& a, image::LinearImage const& b,
         float gain);
 
-// Spatial accuracy, alignment, detail, gradient, and hotspot metrics.
+// Spatial accuracy, alignment, and detail metrics.
 double mseToDb(double mse) noexcept;
 double sortedPercentile(std::vector<double> const& sorted, double q) noexcept;
 void computeDistributionStats(std::vector<double> values, double* outP50, double* outP95,
@@ -110,10 +88,6 @@ double highFrequencyEnergy(image::LinearImage const& img,
         std::vector<uint8_t> const* mask = nullptr) noexcept;
 LaplacianComparison compareLaplacians(image::LinearImage const& capture,
         image::LinearImage const& reference, std::vector<uint8_t> const* mask = nullptr) noexcept;
-double computeGmsd(image::LinearImage const& capture, image::LinearImage const& reference,
-        std::vector<uint8_t> const* mask = nullptr);
-HotspotMetrics computeInnerGridHotspots(image::LinearImage const& capture,
-        image::LinearImage const& reference, std::vector<uint8_t> const& fgMask);
 
 // Temporal stability metrics.
 double temporalVariance(std::vector<image::LinearImage> const& frames,
@@ -122,17 +96,9 @@ double topFractionTemporalRms(std::vector<image::LinearImage> const& captures,
         std::vector<image::LinearImage> const* references, double fraction = 0.01);
 SubpixelRingMetrics subpixelRingFlicker(std::vector<image::LinearImage> const& captures) noexcept;
 
-// Motion transient, recovery curve, and analytical backward-motion wake ghosting metrics.
+// Motion transient and recovery curve metrics.
 MotionCurveMetrics computeMotionCurveMetrics(std::vector<double> const& edgeErrors,
         size_t motionFrames) noexcept;
-double computeWakeGhostingFrame(bool isStatic, bool isSpinObject,
-        CapturePose const* poseCurr, CapturePose const* posePrev,
-        image::LinearImage const& capture, image::LinearImage const& refCurr,
-        image::LinearImage const& refPrev, std::vector<uint8_t> const& currEdgeMask,
-        std::vector<uint8_t> const& prevEdgeMask) noexcept;
-
-// Normative protocol SHA-256 hashing.
-std::string sha256Hex(std::string_view input);
 
 } // namespace filament::tools::taa
 

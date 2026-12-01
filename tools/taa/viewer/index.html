@@ -97,9 +97,6 @@
           <option value="outline">Silhouette Outline</option>
           <option value="gate">Gate Error to Silhouette</option>
         </select>
-        <button id="btn-hotspots" type="button" class="btn btn-xs" title="Toggle 8x8 inner-core P95 hotspot grid (H)">
-          8x8 Hotspots
-        </button>
       </div>
 
       <div class="toolbar-group toolbar-group-right">
@@ -178,9 +175,6 @@
               <select id="select-chart-metric" class="ctrl-select ctrl-select-xs">
                 <option value="edge_rmse">edge_rmse</option>
                 <option value="rmse">rmse</option>
-                <option value="gmsd">gmsd</option>
-                <option value="hotspot_top10_rmse">hotspot_top10_rmse</option>
-                <option value="wake_ghosting">wake_ghosting</option>
                 <option value="sharpness">sharpness</option>
                 <option value="edge_sharpness">edge_sharpness</option>
                 <option value="frame_gpu_ms">frame_gpu_ms</option>
@@ -245,7 +239,6 @@
         <div class="sc-key">R</div><div class="sc-desc">Switch to Ground Truth Reference (Flip mode)</div>
         <div class="sc-key">B</div><div class="sc-desc">Swap A / B sources in Flip or Split mode</div>
         <div class="sc-key">E</div><div class="sc-desc">Toggle Rendered Capture vs Thresholded Error Heatmap</div>
-        <div class="sc-key">H</div><div class="sc-desc">Toggle 8x8 inner-core P95 Hotspot Grid overlay</div>
         <div class="sc-key">M</div><div class="sc-desc">Cycle Silhouette Mask (Off / Outline / Gate)</div>
         <div class="sc-key">Wheel / Drag</div><div class="sc-desc">Pixel-exact zoom around cursor / synchronized pan</div>
         <div class="sc-key">Click Canvas</div><div class="sc-desc">Pin / unpin pixel (x, y) for Loupe &amp; Luma trace</div>

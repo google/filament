@@ -66,41 +66,31 @@ $H --compare bench_default.json,bench_adaptive.json
 ```
 
 ```text
-=============================================================================================
-  Upscaler Qualification Comparison (x2, ref: box, protocol: v2.1)
-=============================================================================================
-  Metric                                   Filament TAA       TAA (Adaptive)
----------------------------------------------------------------------------------------------
-  1. Spatial Quality (dB)                      31.84 dB *           29.62 dB
-       Static Spatial RMSE                       0.0256               0.0330  
-       Interior Texture GMSD                     0.0284               0.0351  
-       Correlated Detail (%)                      72.1%                57.9%  
-       Spurious HF / Ringing (%)                  56.0%                52.5%  
-       Hotspot Top-10 P95 RMSE                   0.0891               0.1120  
-       Hotspot Peak Cell P95 RMSE                0.1240               0.1510  
-  2. Temporal Stability (dB)                   30.14 dB             33.07 dB *
-       Top-1% Flicker RMS                        0.0311               0.0222  
-       Sub-pixel Star Ring RMS                   0.0434               0.0114  
-       Slow Camera Drift RMS                     0.0396               0.0421  
-  3. Motion Robustness (dB)                    24.68 dB *           23.41 dB
-       - Tracked Motion (dB)                   24.71 dB             24.89 dB *
-       - Unmodeled Motion (dB)                 24.62 dB *           21.48 dB
-       Dynamic Edge RMSE                         0.0583               0.0675  
-       Wake Ghosting RMS                         0.0342               0.0418  
-       Hotspot Top-10 P95 RMSE                   0.1480               0.1720  
-       Hotspot Peak Cell P95 RMSE                0.2190               0.2580  
-=============================================================================================
-  Per-Frame Edge RMSE Localization: TAA (Adaptive) vs Filament TAA
-    Regression  fox_skinned_run    window [ 4.. 7] mean +0.0241 | peak t*= 6 (+0.0294)
-    Improvement star_static        window [ 0.. 3] mean -0.0082 | peak t*= 2 (-0.0095)
+========================================================================
+  Upscaler Qualification Comparison (x2, ref: box)
+========================================================================
+  Metric                                 Filament TAA     TAA (Adaptive)
+------------------------------------------------------------------------
+  1. Spatial Quality (dB)                  32.03 dB *         29.58 dB  
+       Static Spatial RMSE                   0.0250             0.0332  
+       Correlated Detail (%)                  72.1%              57.9%  
+       Spurious HF / Ringing (%)              56.0%              52.5%  
+  2. Temporal Stability (dB)               30.14 dB           33.07 dB *
+       Top-1% Flicker RMS                    0.0311             0.0222  
+       Sub-pixel Star Ring RMS               0.0434             0.0114  
+       Slow Camera Drift RMS                 0.0396             0.0421  
+  3. Motion Robustness (dB)                24.23 dB *         23.00 dB  
+       - Tracked Motion (dB)               24.24 dB           24.46 dB *
+       - Unmodeled Motion (dB)             24.22 dB *         21.05 dB  
+       Dynamic Edge RMSE                     0.0614             0.0708  
+========================================================================
   (* marks best score: highest dB on quality axes 1-3, lowest ms on GPU performance)
 ```
 
-> **Important:** `--compare` enforces a normative protocol signature (`protocol_version: "2.1"` and
-> a 64-character SHA-256 `schedule_signature` over all frame-schedule parameters: scenario roster,
-> resolution, warmup/capture frame counts, reference filter, reference sample count, jitter pattern,
-> edge threshold, and upscaling factors). Attempting to compare JSON files produced under mismatched
-> schedules exits with status `1` and lists the exact mismatched parameters.
+> **Important:** `--compare` verifies that compared JSON files share compatible parameters
+> (reference filter, resolution, warmup/capture frame counts, reference sample count, perf
+> resolution/frame counts, and matching upscaling factors). Attempting to compare mismatched
+> runs exits with status `1` and reports the mismatched parameter.
 
 ---
 
@@ -126,18 +116,12 @@ percentages) so you can see *why* an upscaler scored higher or lower.
 ### 1. Spatial Quality (dB)
 
 Measures **how sharp, accurate, and artifact-free still scenes look** once the upscaler has
-converged. The headline dB score combines silhouette edge MSE (`0.40`), whole-frame MSE (`0.35`),
-and foreground-masked Prewitt GMSD (`0.25`) on `fox_static` and `helmet_static`.
+converged. The headline dB score combines silhouette edge MSE (`0.50`) and whole-frame MSE (`0.50`)
+on `fox_static` and `helmet_static`.
 
 - **`Static Spatial RMSE`** *(lower is better; `0.0` = identical to ground truth)*
-  Combined linear-light pixel and gradient error on detailed static 3D scenes. Increases when an
-  upscaler blurs textures, softens silhouettes, or shifts edges away from their true position.
-- **`Interior Texture GMSD`** *(lower is better; `0.0` = identical gradient structure)*
-  Gradient Magnitude Similarity Deviation (Xue et al., 2014) computed via $3\times 3$ Prewitt
-  filters over foreground geometry and silhouettes. Measures the spatial standard deviation of
-  first-order local gradient similarity, catching selective interior texture smoothing on normal
-  maps and albedo detail that whole-frame $L_2$ averages and second-order Laplacian step-edge
-  metrics can under-weight.
+  Average linear-light pixel error on detailed static 3D scenes. Increases when an upscaler blurs
+  textures, softens silhouettes, or shifts edges away from their true position.
 - **`Correlated Detail (%)`** *(higher toward `100%` is better)*
   Percentage of genuine fine detail from the native-resolution reference that survives upscaling. A
   soft upscaler drops into the `50–60%` range; a sharp upscaler reaches `75%+`. Unlike naive
@@ -148,14 +132,6 @@ and foreground-masked Prewitt GMSD (`0.25`) on `fox_static` and `helmet_static`.
   halos, ringing around bright highlights, or jagged aliasing. Read this alongside *Correlated
   Detail*: if an upscaler increases *Correlated Detail* without spiking *Spurious HF*, the extra
   sharpness is genuine.
-- **`Hotspot Top-10 P95 RMSE` & `Hotspot Peak Cell P95 RMSE`** *(lower is better)*
-  Localized spatial error concentration over a $10\times 10$ viewport grid restricted to the inner
-  $8\times 8$ core ($64$ cells, discarding the outer viewport border ring) and gated to active
-  cells ($\ge 10$ foreground/silhouette pixels). Within each active cell, the $95\text{th}$
-  percentile pixel RMSE is computed; *Hotspot Top-10 P95 RMSE* averages the worst 10 cells and
-  *Hotspot Peak Cell P95 RMSE* reports the single worst cell. If a candidate upscaler improves the
-  global headline dB score ($\ge +0.05\text{ dB}$) while worsening *Hotspot Top-10 P95 RMSE*
-  ($> 2\%$ and $> 0.0005$), `--compare` emits a `WARNING [HOTSPOT_RANK_REVERSAL]` alert.
 
 ---
 
@@ -185,9 +161,8 @@ these metrics focus specifically on the pixels that actually shimmer.
 
 Measures **how cleanly the upscaler handles moving cameras, moving objects, animations, and
 reflections** without leaving ghost trails, smearing detail, or locking onto stale history after
-motion stops. The headline dB score combines dynamic silhouette `edge_rmse_mean` (`0.40`),
-`edge_ghost_peak` (`0.30`), post-motion `edge_tail_error` (`0.15`), and in-motion analytical
-backward-velocity `wake_ghosting_rms` (`0.15`).
+motion stops. The headline dB score combines dynamic silhouette `edge_rmse_mean` (`0.50`),
+`edge_ghost_peak` (`0.35`), and post-motion `edge_tail_error` (`0.15`).
 
 Because upscalers behave very differently depending on whether moving pixels carry accurate motion
 vectors, this score is split into two sub-scores:
@@ -203,23 +178,8 @@ vectors, this score is split into two sub-scores:
   particles, or sliding specular reflections (SSR) on static floors. Tests whether the upscaler
   rejects outdated history fast enough to prevent ghost trails.
 - **`Dynamic Edge RMSE`** *(lower is better)*
-  Combined dynamic error across moving silhouettes, transient ghost peaks, post-motion recovery
-  tails, and trailing ghost wakes.
-- **`Wake Ghosting RMS`** *(lower is better)*
-  In-motion trailing ghost-wake persistence sampled at $d \in \{2, 4, 6, 8\}\text{ px}$ along the
-  analytical negative screen-space velocity vector $-\hat{\mathbf{v}}(\mathbf{x})$ behind
-  disoccluded trailing edges during active motion ($1 \le k \le N_{\text{motion}}$). Isolates
-  directional ghost trails during continuous motion from symmetric leading-edge spatial blur and
-  static post-motion hold errors.
-- **`Hotspot Top-10 P95 RMSE` & `Hotspot Peak Cell P95 RMSE`** *(lower is better)*
-  Inner $8\times 8$ core localized error concentration across all motion scenarios, paired with
-  automatic `HOTSPOT_RANK_REVERSAL` detection in `--compare`.
-- **Per-Frame Localization (`window [t_start..t_end]` & `peak t*`)**
-  When comparing two or more runs with `--compare`, the harness automatically convolves the
-  per-frame `edge_rmse_frame_k` difference series with a 4-frame sliding window and prints the top
-  scenario regressions and improvements along with the exact frame interval `[t_start..t_end]` and
-  peak frame `t*`, so you know immediately which `capture_NN.png` and `diff_NN.png` files to
-  inspect in a `--dump` directory.
+  Combined dynamic error across moving silhouettes, transient ghost peaks, and post-motion recovery
+  tails.
 
 ---
 
@@ -313,12 +273,10 @@ feed into the three headline scores:
 | Column | Meaning |
 | :--- | :--- |
 | **`Edge RMSE`** | Average pixel error around object silhouettes during the scenario (lower is better). |
-| **`GMSD`** | First-order Prewitt Gradient Magnitude Similarity Deviation over foreground geometry and silhouettes (lower is better; `0.0` = identical gradient structure). |
-| **`Hotspot10`** | Mean $95\text{th}$-percentile pixel RMSE across the worst 10 active cells of the inner $8\times 8$ core grid (lower is better). |
 | **`Detail %`** | Genuine fine detail preserved during the scenario (higher is better; drops naturally under fast motion blur/smear). |
 | **`Flicker RMS`** | Worst-pixel temporal shimmer, reported on the four stability scenarios (lower is better). |
 | **`Ghost Peak`** | Worst single-frame ghosting/smearing spike during motion, with the static error floor subtracted out (lower = fainter/shorter ghost trails). |
-| **`Wake RMS`** | In-motion trailing ghost-wake persistence sampled along $-\hat{\mathbf{v}}$ behind disoccluded trailing edges (lower = cleaner trailing edge wakes). |
+| **`End RMSE`** | Residual silhouette error several frames *after* motion stops (lower = faster recovery; high values mean ghost trails linger on screen). |
 
 The 11 scenarios cover:
 - **Static & Stability**: `fox_static` (hard silhouettes), `helmet_static` (normal maps & specular
@@ -386,7 +344,7 @@ and a self-describing `results.json`.
 
 To scrub sequences across multiple configurations side-by-side in your browser (with synchronized
 pan/zoom, `Split A|B` wipe, `1..9` instant flip, live thresholded error / signed-bias / temporal-flicker
-heatmaps, `8x8` P95 hotspot overlays, metric-linked timeline scrubbing, and a `16x16` pixel loupe):
+heatmaps, silhouette mask overlays, metric-linked timeline scrubbing, and a `16x16` pixel loupe):
 
 ```bash
 python3 tools/taa/taa_viewer.py /tmp/bench_default.json /tmp/bench_adaptive.json

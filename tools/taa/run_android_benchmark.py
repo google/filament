@@ -688,7 +688,6 @@ def main() -> int:
         help="Graphics backend to benchmark on Android (default: vulkan)",
     )
     parser.add_argument(
-        "-s",
         "--settings",
         default="",
         help="Optional comma-separated device/host settings JSON paths to benchmark alongside default",
