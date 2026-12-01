@@ -606,7 +606,7 @@ uint32_t SpvEmitCtx::needPtrType(spv::StorageClass sc, uint16_t pointeeUirTy,
     if (cached == 0u && !ptrTypesIndexed) {
         ptrTypesIndexed = true;
         const uint32_t tc = pkg.typeCount();
-        for (uint32_t i = kMaterialTypeBase; i < tc; ++i) {
+        for (uint32_t i = kSharedTypeBase; i < tc; ++i) {
             const uint16_t tid = uint16_t(i);
             if (!pkg.isTypePresent(tid)) {
                 continue;
@@ -1953,7 +1953,7 @@ ValRes emitExpr(SpvEmitCtx& ctx, BytecodeCursor& cur, uint32_t exprDepth) {
             }
             return { id, resTy, rel };
         }
-        case IrOp::ExprAdjustClipSpace: {
+        case IrOp::ExprClipSpaceFixup: {
             (void)cur.readOpnd();
             (void)cur.readOpnd();
             const ValRes pos = emitExpr(ctx, cur, exprDepth + 1u);

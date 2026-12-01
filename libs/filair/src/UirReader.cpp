@@ -121,7 +121,7 @@ bool UirPackageView::parse(const uint8_t* data, size_t size,
             hdr->globalCount < kMaterialGlobalBase || hdr->globalCount > 0xFFFFu) {
         return false;
     }
-    static constexpr uint8_t kSecAlignMask[SEC_COUNT] = { 0, 1, 3, 3, 7, 3, 3, 0, 0, 0 };
+    static constexpr uint8_t kSecAlignMask[SEC_COUNT] = { 0, 3, 3, 3, 7, 3, 3, 0, 0, 0 };
     for (uint32_t i = 0; i < SEC_COUNT; ++i) {
         const uint64_t end =
                 uint64_t(hdr->sections[i].byteOffset) + uint64_t(hdr->sections[i].countOrByteLen);
@@ -136,39 +136,37 @@ bool UirPackageView::parse(const uint8_t* data, size_t size,
         goto fail;
     }
 
-    // SEC_TYPES: [uint16_t canonStructMask, uint16_t storedTypeCount] +
+    // SEC_TYPES: [uint32_t sharedTypeMask, uint32_t storedTypeCount] +
     //            TypeRecord[storedTypeCount] + StructFieldRecord[]
-    uint16_t canonStructTids[kCanonicalStructCount] = {};
     {
         const uint32_t typesBytes = hdr->sections[SEC_TYPES].countOrByteLen;
-        if (typesBytes < 4u) {
+        if (typesBytes < 8u) {
             goto fail;
         }
         const uint8_t* tbase = data + hdr->sections[SEC_TYPES].byteOffset;
-        uint16_t mask = 0;
-        uint16_t storedCnt = 0;
-        std::memcpy(&mask, tbase, 2);
-        std::memcpy(&storedCnt, tbase + 2, 2);
-        uint32_t canonPresent = 0;
-        for (uint32_t b = 0; b < kCanonicalStructCount; ++b) {
+        uint32_t mask = 0;
+        uint32_t storedCnt = 0;
+        std::memcpy(&mask, tbase, 4);
+        std::memcpy(&storedCnt, tbase + 4, 4);
+        uint32_t present = 0;
+        for (uint32_t b = 0; b < kSharedTypeCount; ++b) {
             if (mask & (1u << b)) {
-                canonStructTids[canonPresent] = uint16_t(kCanonicalStructBase + b);
-                mCanonStructMap[b] = uint16_t(canonPresent++);
+                mSharedTypeMap[b] = uint8_t(present++);
             } else {
-                mCanonStructMap[b] = 0xFFFFu;
+                mSharedTypeMap[b] = 0xFFu;
             }
         }
-        const uint32_t expectedStored = canonPresent + (hdr->typeCount - kMaterialTypeBase);
+        const uint32_t expectedStored = present + (hdr->typeCount - kMaterialTypeBase);
         if (storedCnt != expectedStored) {
             goto fail;
         }
-        const uint64_t typeRecBytes = 4ull + uint64_t(storedCnt) * sizeof(TypeRecord);
+        const uint64_t typeRecBytes = 8ull + uint64_t(storedCnt) * sizeof(TypeRecord);
         if (typeRecBytes > typesBytes) {
             goto fail;
         }
-        mCanonStructPresentCount = canonPresent;
+        mSharedTypePresentCount = present;
         mStoredTypeCount = storedCnt;
-        mStoredTypes = reinterpret_cast<const TypeRecord*>(tbase + 4);
+        mStoredTypes = reinterpret_cast<const TypeRecord*>(tbase + 8);
         mFieldCount = uint32_t((typesBytes - uint32_t(typeRecBytes)) / sizeof(StructFieldRecord));
         mFields = reinterpret_cast<const StructFieldRecord*>(mStoredTypes + storedCnt);
     }
@@ -196,37 +194,37 @@ bool UirPackageView::parse(const uint8_t* data, size_t size,
         mConstChildren = reinterpret_cast<const uint16_t*>(mConstLit32 + mConstLitCount);
     }
 
-    // SEC_GLOBALS: [uint32_t canonGlobalMask, uint32_t storedGlobalCount] +
+    // SEC_GLOBALS: [uint64_t sharedGlobalMask, uint32_t storedGlobalCount] +
     //              GlobalRecord[storedGlobalCount] + uint16_t ifaceGlobals[]
     {
         const uint32_t globBytes = hdr->sections[SEC_GLOBALS].countOrByteLen;
-        if (globBytes < 8u) {
+        if (globBytes < 12u) {
             goto fail;
         }
         const uint8_t* gbase = data + hdr->sections[SEC_GLOBALS].byteOffset;
-        uint32_t mask = 0;
+        uint64_t mask = 0;
         uint32_t storedCnt = 0;
-        std::memcpy(&mask, gbase, 4);
-        std::memcpy(&storedCnt, gbase + 4, 4);
-        uint32_t canonPresent = 0;
-        for (uint32_t b = 0; b < kCanonicalGlobalCount; ++b) {
-            if (mask & (1u << b)) {
-                mCanonGlobalMap[b] = uint16_t(canonPresent++);
+        std::memcpy(&mask, gbase, 8);
+        std::memcpy(&storedCnt, gbase + 8, 4);
+        uint32_t present = 0;
+        for (uint32_t b = 0; b < kSharedGlobalCount; ++b) {
+            if (mask & (1ull << b)) {
+                mSharedGlobalMap[b] = uint8_t(present++);
             } else {
-                mCanonGlobalMap[b] = 0xFFFFu;
+                mSharedGlobalMap[b] = 0xFFu;
             }
         }
-        const uint32_t expectedStored = canonPresent + (hdr->globalCount - kMaterialGlobalBase);
+        const uint32_t expectedStored = present + (hdr->globalCount - kMaterialGlobalBase);
         if (storedCnt != expectedStored) {
             goto fail;
         }
-        const uint64_t globRecBytes = 8ull + uint64_t(storedCnt) * sizeof(GlobalRecord);
+        const uint64_t globRecBytes = 12ull + uint64_t(storedCnt) * sizeof(GlobalRecord);
         if (globRecBytes > globBytes) {
             goto fail;
         }
-        mCanonGlobalPresentCount = canonPresent;
+        mSharedGlobalPresentCount = present;
         mStoredGlobalCount = storedCnt;
-        mStoredGlobals = reinterpret_cast<const GlobalRecord*>(gbase + 8);
+        mStoredGlobals = reinterpret_cast<const GlobalRecord*>(gbase + 12);
         mIfaceGlobalCount = (globBytes - uint32_t(globRecBytes)) / 2u;
         mIfaceGlobals = reinterpret_cast<const uint16_t*>(mStoredGlobals + storedCnt);
     }
@@ -331,16 +329,13 @@ bool UirPackageView::parse(const uint8_t* data, size_t size,
 
     uint32_t totalStructFieldRefs = 0u;
     for (uint32_t i = 0; i < mStoredTypeCount; ++i) {
-        const uint16_t curTid = (i < mCanonStructPresentCount)
-                ? canonStructTids[i]
-                : uint16_t(kMaterialTypeBase + (i - mCanonStructPresentCount));
         const TypeRecord& tr = mStoredTypes[i];
         if (tr.kind > uint8_t(TypeKind::RuntimeArray)) {
             goto fail;
         }
         const uint32_t km = 1u << tr.kind;
         if ((km & kWrapperKinds) != 0u &&
-                (!isTypePresent(tr.subTypeId) || tr.subTypeId == curTid)) {
+                !isTypePresent(tr.subTypeId)) {
             goto fail;
         }
         switch (TypeKind(tr.kind)) {
@@ -353,7 +348,7 @@ bool UirPackageView::parse(const uint8_t* data, size_t size,
                 totalStructFieldRefs += tr.rowsOrFmt;
                 for (uint32_t f = 0; f < tr.rowsOrFmt; ++f) {
                     const uint16_t ft = mFields[tr.subTypeId + f].fieldTypeId;
-                    if (!isTypePresent(ft) || ft == curTid ||
+                    if (!isTypePresent(ft) ||
                             TypeKind(type(ft).kind) == TypeKind::Void) {
                         goto fail;
                     }
@@ -425,13 +420,13 @@ bool UirPackageView::parse(const uint8_t* data, size_t size,
     }
 
     // Multi-hop type-graph cycle and excessive-nesting rejection (zero heap allocations).
-    // Accepts valid non-cyclic out-of-order DAGs and canonical structs 64..79 -> material >= 80.
+    // Accepts valid non-cyclic out-of-order DAGs, including shared <-> material references.
     {
         auto typeIdToStoredIdx = [&](uint16_t tid) noexcept -> uint32_t {
             if (tid < kMaterialTypeBase) {
-                return mCanonStructMap[tid - kCanonicalStructBase];
+                return mSharedTypeMap[tid - kSharedTypeBase];
             }
-            return mCanonStructPresentCount + uint32_t(tid - kMaterialTypeBase);
+            return mSharedTypePresentCount + uint32_t(tid - kMaterialTypeBase);
         };
         if (mStoredTypeCount <= 2048u) {
             // Exact O(V + E) 3-color + longest-chain-depth iterative DFS:
@@ -1040,7 +1035,7 @@ void skipExprSubtree(const uint8_t*& opP, const uint8_t* opEnd,
                 (void)skipUlebs(tagP, tagEnd, 1u);
                 add = skipUlebs(opndP, opndEnd, 4u);
                 break;
-            case IrOp::ExprAdjustClipSpace:
+            case IrOp::ExprClipSpaceFixup:
                 (void)skipUlebs(opndP, opndEnd, 2u);
                 add = 1u;
                 break;

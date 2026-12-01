@@ -372,37 +372,6 @@ int findBuiltinTypeId(const TypeRecord& tr) noexcept {
     return -1;
 }
 
-int findCanonicalStructSlot(const char* name, bool isPerVertex) noexcept {
-    if (isPerVertex) {
-        return CSTRUCT_GL_PER_VERTEX;
-    }
-    if (!name || !name[0]) {
-        return -1;
-    }
-    static const char* const kCanonNames[14] = {
-        "ObjectUniforms_S0",
-        "BonesUniforms_S0",
-        "ShadowUniforms_S0",
-        "LightsUniforms_S0",
-        "FrameUniforms",
-        "ObjectUniforms",
-        "BonesUniforms",
-        "ShadowUniforms",
-        "LightsUniforms",
-        "MorphingUniforms",
-        "FroxelsUniforms",
-        "FroxelRecordUniforms",
-        "MaterialParams",
-        "PushConstants",
-    };
-    for (int i = 0; i < 14; ++i) {
-        if (std::strcmp(name, kCanonNames[i]) == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 int findBuiltinConstId(const ConstRecord& cr, uint32_t lit32Word,
         const uint16_t* children, uint16_t childCnt) noexcept {
     const ConstKind ck = ConstKind(cr.kind);
@@ -477,59 +446,70 @@ int findBuiltinConstId(const ConstRecord& cr, uint32_t lit32Word,
     return -1;
 }
 
-int findCanonicalGlobalSlot(const GlobalRecord& gr, const char* abiName,
+int findSharedTypeSlot(const SharedIdDictionary& dict, const char* name,
+        bool isPerVertex) noexcept {
+    if (isPerVertex) {
+        return kSharedTypeSlotPerVertex;
+    }
+    if (!name || !name[0]) {
+        return -1;
+    }
+    const uint32_t n = dict.structCount < kSharedTypeCount ? dict.structCount : kSharedTypeCount;
+    for (uint32_t i = 0; i < n; ++i) {
+        const char* const s = dict.structNames[i];
+        if (i != kSharedTypeSlotPerVertex && s && std::strcmp(name, s) == 0) {
+            return int(i);
+        }
+    }
+    return -1;
+}
+
+int findSharedGlobalSlot(const SharedIdDictionary& dict, const GlobalRecord& gr,
         bool isPerVertex, bool isDepthImg) noexcept {
     const auto sc = spv::StorageClass(gr.storageClass);
     if (isPerVertex && sc == spv::StorageClass::Output) {
-        return CGLOB_GL_POSITION;
+        return SGLOB_POSITION;
     }
     if (gr.flags & GF_HAS_BUILTIN) {
         switch (spv::BuiltIn(gr.builtIn())) {
-            case spv::BuiltIn::Position:             return CGLOB_GL_POSITION;
+            case spv::BuiltIn::Position:             return SGLOB_POSITION;
             case spv::BuiltIn::VertexId:
-            case spv::BuiltIn::VertexIndex:          return CGLOB_GL_VERTEX_INDEX;
+            case spv::BuiltIn::VertexIndex:          return SGLOB_VERTEX_INDEX;
             case spv::BuiltIn::InstanceId:
-            case spv::BuiltIn::InstanceIndex:        return CGLOB_GL_INSTANCE_INDEX;
-            case spv::BuiltIn::FragCoord:            return CGLOB_GL_FRAG_COORD;
-            case spv::BuiltIn::FrontFacing:          return CGLOB_GL_FRONT_FACING;
-            case spv::BuiltIn::ViewIndex:            return CGLOB_GL_VIEW_INDEX;
-            case spv::BuiltIn::ClipDistance:         return CGLOB_GL_CLIP_DISTANCE;
-            case spv::BuiltIn::FragDepth:            return CGLOB_GL_FRAG_DEPTH;
-            case spv::BuiltIn::PointSize:            return CGLOB_GL_POINT_SIZE;
-            case spv::BuiltIn::WorkgroupId:          return CGLOB_GL_WORKGROUP_ID;
-            case spv::BuiltIn::NumWorkgroups:        return CGLOB_GL_NUM_WORKGROUPS;
-            case spv::BuiltIn::LocalInvocationId:    return CGLOB_GL_LOCAL_INVOC_ID;
-            case spv::BuiltIn::GlobalInvocationId:   return CGLOB_GL_GLOBAL_INVOC_ID;
-            case spv::BuiltIn::LocalInvocationIndex: return CGLOB_GL_LOCAL_INVOC_INDEX;
+            case spv::BuiltIn::InstanceIndex:        return SGLOB_INSTANCE_INDEX;
+            case spv::BuiltIn::FragCoord:            return SGLOB_FRAG_COORD;
+            case spv::BuiltIn::FrontFacing:          return SGLOB_FRONT_FACING;
+            case spv::BuiltIn::ViewIndex:            return SGLOB_VIEW_INDEX;
+            case spv::BuiltIn::ClipDistance:         return SGLOB_CLIP_DISTANCE;
+            case spv::BuiltIn::FragDepth:            return SGLOB_FRAG_DEPTH;
+            case spv::BuiltIn::PointSize:            return SGLOB_POINT_SIZE;
+            case spv::BuiltIn::WorkgroupId:          return SGLOB_WORKGROUP_ID;
+            case spv::BuiltIn::NumWorkgroups:        return SGLOB_NUM_WORKGROUPS;
+            case spv::BuiltIn::LocalInvocationId:    return SGLOB_LOCAL_INVOC_ID;
+            case spv::BuiltIn::GlobalInvocationId:   return SGLOB_GLOBAL_INVOC_ID;
+            case spv::BuiltIn::LocalInvocationIndex: return SGLOB_LOCAL_INVOC_INDEX;
             default:                                 return -1;
         }
     }
-    if (sc == spv::StorageClass::PushConstant) {
-        return CGLOB_PUSH_CONSTANTS;
-    }
-    if (sc == spv::StorageClass::Uniform && (gr.flags & GF_HAS_SET_BND)) {
-        const uint8_t s = uint8_t(gr.setOrBuiltIn & 0x0Fu);
-        const uint8_t b = gr.bindingOrLoc;
-        if (s == 0u && b == 0u) return CGLOB_FRAME_UNIFORMS;
-        if (s == 1u && b == 0u) return CGLOB_OBJECT_UNIFORMS;
-        if (s == 1u && b == 1u) return CGLOB_BONES_UNIFORMS;
-        if (s == 1u && b == 2u) return CGLOB_MORPHING_UNIFORMS;
-        if (s == 0u && b == 2u) return CGLOB_LIGHTS_UNIFORMS;
-        if (s == 0u && b == 1u) return CGLOB_SHADOW_UNIFORMS;
-        if (s == 0u && b == 4u) return CGLOB_FROXELS_UNIFORMS;
-        if (s == 0u && b == 3u) return CGLOB_FROXEL_REC_UNIFORMS;
-        if (s == 2u && b == 0u) return CGLOB_MATERIAL_PARAMS;
-    }
-    if (sc == spv::StorageClass::UniformConstant && abiName && abiName[0]) {
-        if (std::strcmp(abiName, "sampler0_iblDFG") == 0)      return CGLOB_SAMPLER_IBL_DFG;
-        if (std::strcmp(abiName, "sampler0_iblSpecular") == 0) return CGLOB_SAMPLER_IBL_SPECULAR;
-        if (std::strcmp(abiName, "sampler0_shadowMap") == 0) {
-            return isDepthImg ? CGLOB_SAMPLER_SHADOW_PCF : CGLOB_SAMPLER_SHADOW_VSM;
+    const bool hasSetBinding = (gr.flags & GF_HAS_SET_BND) != 0u;
+    const uint8_t set = uint8_t(gr.setOrBuiltIn & 0x0Fu);
+    for (uint32_t i = 0; i < dict.resourceCount; ++i) {
+        const SharedIdDictionary::Resource& r = dict.resources[i];
+        if (r.storageClass != gr.storageClass || r.globalSlot < SGLOB_FIRST_RESOURCE ||
+                r.globalSlot >= kSharedGlobalCount) {
+            continue;
         }
-        if (std::strcmp(abiName, "sampler0_ssao") == 0)        return CGLOB_SAMPLER_SSAO;
-        if (std::strcmp(abiName, "sampler0_ssr") == 0)         return CGLOB_SAMPLER_SSR;
-        if (std::strcmp(abiName, "sampler0_structure") == 0)   return CGLOB_SAMPLER_STRUCTURE;
-        if (std::strcmp(abiName, "sampler0_fog") == 0)         return CGLOB_SAMPLER_FOG;
+        if ((r.set != SharedIdDictionary::kAny || r.binding != SharedIdDictionary::kAny) &&
+                (!hasSetBinding ||
+                        (r.set != SharedIdDictionary::kAny && r.set != set) ||
+                        (r.binding != SharedIdDictionary::kAny && r.binding != gr.bindingOrLoc))) {
+            continue;
+        }
+        if ((r.depth == SharedIdDictionary::DEPTH_ONLY && !isDepthImg) ||
+                (r.depth == SharedIdDictionary::NON_DEPTH_ONLY && isDepthImg)) {
+            continue;
+        }
+        return r.globalSlot;
     }
     return -1;
 }
@@ -1053,7 +1033,7 @@ ExprTypePrec inferExprTypeAndPrec(
                 post[postCount++] = { 0u, pk, pc, 0u, 0u };
                 break;
             }
-            case IrOp::ExprAdjustClipSpace:
+            case IrOp::ExprClipSpaceFixup:
                 curTy = TYPE_VEC4;
                 curPrec = PrecisionClass::High32;
                 haveLeaf = true;

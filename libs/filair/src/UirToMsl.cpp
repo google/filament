@@ -42,6 +42,10 @@ constexpr uint32_t kMaxWorkOps = 8u * 1024u * 1024u;
 constexpr uint32_t kMaxLayoutBytes = 0x7FFFFFFFu;
 constexpr uint32_t kVisitingAlign = 0xFFFFFFFFu;
 constexpr size_t   kMaxLiveTmpBytes = size_t(MAX_REHYDRATED_SHADER_SIZE) * 2u;
+// Descriptor sets are argument buffers at [[buffer(21 + set)]]; push constants use buffer(20) and
+// dynamic offsets buffer(25). These must match filament/backend/src/metal/MetalState.h and
+// libs/filamat/src/shaders/CodeGenerator.h.
+constexpr uint8_t  kMslMaxDescriptorSets = 4u;
 constexpr size_t   kMaxTotalTmpBytes = size_t(MAX_REHYDRATED_SHADER_SIZE) * 8u;
 constexpr size_t   kMaxRetainedScratchCap = 256u * 1024u;
 constexpr size_t   kMaxRetainedInlineTmpCap = 16u * 1024u + 256u;
@@ -3430,7 +3434,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, std::string& 
             out.push_back(')');
             return;
         }
-        case IrOp::ExprAdjustClipSpace: {
+        case IrOp::ExprClipSpaceFixup: {
             (void)readOpnd(ctx, cur);
             (void)readOpnd(ctx, cur);
             if (FILAIR_UNLIKELY(!consumeWork(ctx, 1u))) {
@@ -4229,7 +4233,7 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
             }
         }
         uint32_t blockCount = 0u;
-        for (uint32_t t = kCanonicalStructBase; t < pkg.typeCount(); ++t) {
+        for (uint32_t t = kSharedTypeBase; t < pkg.typeCount(); ++t) {
             if (!pkg.isTypePresent(uint16_t(t))) {
                 continue;
             }
@@ -4242,7 +4246,7 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
             const uint32_t bmCap = nextPow2U32(blockCount * 2u);
             auto& bm = ctx.scratch.blockTypeMap;
             bm.assign(bmCap, 0xFFFFFFFFu);
-            for (uint32_t t = kCanonicalStructBase; t < pkg.typeCount() && !ctx.failed; ++t) {
+            for (uint32_t t = kSharedTypeBase; t < pkg.typeCount() && !ctx.failed; ++t) {
                 if (!pkg.isTypePresent(uint16_t(t))) {
                     continue;
                 }
@@ -4269,7 +4273,7 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
             }
         }
     }
-    for (uint32_t t = kCanonicalStructBase; t < pkg.typeCount() && !ctx.failed; ++t) {
+    for (uint32_t t = kSharedTypeBase; t < pkg.typeCount() && !ctx.failed; ++t) {
         if (ctx.scratch.structInUbo[t]) {
             markStructReach(ctx, uint16_t(t), true, true);
         }
@@ -4300,8 +4304,8 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         ctx.scratch.usedStructTypes[ctx.pushConstTypeId] |= 1u;
     }
 
-    bool setReferenced[3] = { false, false, false };
-    uint64_t refDynBits[12] = {}; // 3 sets * 256 bindings = 768 bits
+    bool setReferenced[kMslMaxDescriptorSets] = {};
+    uint64_t refDynBits[kMslMaxDescriptorSets * 4u] = {}; // 256 bindings per set
     for (uint32_t i = 0u; i < entry.ifaceCount; ++i) {
         const uint16_t gId = pkg.ifaceGlobalId(entry.ifaceStart + i);
         if (!ctx.scratch.bodyUsedGlobals[gId]) {
@@ -4313,12 +4317,13 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         if ((sc == spv::StorageClass::Uniform || sc == spv::StorageClass::StorageBuffer ||
                 sc == spv::StorageClass::UniformConstant) && (gr.flags & GF_HAS_SET_BND)) {
             const uint8_t s = gr.setOrBuiltIn & 0xFu;
-            if (s < 3u) {
-                setReferenced[s] = true;
-                if (sc == spv::StorageClass::Uniform || sc == spv::StorageClass::StorageBuffer) {
-                    const uint32_t bit = uint32_t(s) * 256u + uint32_t(gr.bindingOrLoc);
-                    refDynBits[bit >> 6u] |= (uint64_t(1u) << (bit & 63u));
-                }
+            if (FILAIR_UNLIKELY(s >= kMslMaxDescriptorSets)) {
+                return failExit(); // no argument-buffer slot for this set: fail loudly
+            }
+            setReferenced[s] = true;
+            if (sc == spv::StorageClass::Uniform || sc == spv::StorageClass::StorageBuffer) {
+                const uint32_t bit = uint32_t(s) * 256u + uint32_t(gr.bindingOrLoc);
+                refDynBits[bit >> 6u] |= (uint64_t(1u) << (bit & 63u));
             }
         }
         if ((sc == spv::StorageClass::Uniform || sc == spv::StorageClass::StorageBuffer) &&
@@ -4328,7 +4333,8 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
     }
     for (uint32_t d = 0u; d < profDescCount && !ctx.failed; ++d) {
         const MslSidebandDesc& sd = profDescs[d];
-        if (sd.set >= 3u || !setReferenced[sd.set] || (sd.stageMask & myStageBit) == 0u) {
+        if (sd.set >= kMslMaxDescriptorSets || !setReferenced[sd.set] ||
+                (sd.stageMask & myStageBit) == 0u) {
             continue;
         }
         const uint8_t kind = sd.kindAndFlags & 0x1Fu;
@@ -4340,7 +4346,7 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         }
     }
 
-    for (uint32_t t = kCanonicalStructBase; t < pkg.typeCount() && !ctx.failed; ++t) {
+    for (uint32_t t = kSharedTypeBase; t < pkg.typeCount() && !ctx.failed; ++t) {
         if (ctx.scratch.usedStructTypes[t]) {
             markStructReach(ctx, uint16_t(t), ctx.scratch.structInUbo[t] != 0u, false);
         }
@@ -4473,7 +4479,7 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         sbuf += "};\n\n";
         ctx.scratch.emittedStructTypes[tyId] = 2u;
     };
-    for (uint32_t i = kCanonicalStructBase; i < pkg.typeCount() && checkSize(ctx, sbuf); ++i) {
+    for (uint32_t i = kSharedTypeBase; i < pkg.typeCount() && checkSize(ctx, sbuf); ++i) {
         if (ctx.scratch.usedStructTypes[i]) {
             emitStructDefRec(uint16_t(i), 0u, emitStructDefRec);
         }
@@ -4489,7 +4495,8 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         }
         for (uint32_t d = 0u; d < profDescCount && checkSize(ctx, sbuf); ++d) {
             const MslSidebandDesc& sd = profDescs[d];
-            if (sd.set >= 3u || !setReferenced[sd.set] || (sd.stageMask & myStageBit) == 0u) {
+            if (sd.set >= kMslMaxDescriptorSets || !setReferenced[sd.set] ||
+                    (sd.stageMask & myStageBit) == 0u) {
                 continue;
             }
             const uint8_t kind = sd.kindAndFlags & 0x1Fu;
@@ -4520,14 +4527,14 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         }
     }
 
-    bool setPresent[3] = { false, false, false };
+    bool setPresent[kMslMaxDescriptorSets] = {};
     auto& dynBufParams = ctx.scratch.dynBufParams;
     auto isReferencedDynamicUbo = [&](uint8_t s, uint8_t b) noexcept -> bool {
         const uint32_t bit = uint32_t(s) * 256u + uint32_t(b);
         return (refDynBits[bit >> 6u] & (uint64_t(1u) << (bit & 63u))) != 0u;
     };
 
-    for (uint8_t setIdx = 0u; setIdx < 3u && checkSize(ctx, sbuf); ++setIdx) {
+    for (uint8_t setIdx = 0u; setIdx < kMslMaxDescriptorSets && checkSize(ctx, sbuf); ++setIdx) {
         if (!setReferenced[setIdx]) {
             continue;
         }
@@ -4866,7 +4873,7 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         comma();
         outMsl += "constant PushConstants& pushConstants [[buffer(20)]]";
     }
-    for (uint8_t setIdx = 0u; setIdx < 3u; ++setIdx) {
+    for (uint8_t setIdx = 0u; setIdx < kMslMaxDescriptorSets; ++setIdx) {
         if (!setPresent[setIdx]) {
             continue;
         }

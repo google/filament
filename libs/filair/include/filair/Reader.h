@@ -34,6 +34,8 @@ struct SpecConstOverride {
 
 // Optional hook for resolving human-readable struct/UBO field names during rehydration (e.g. from
 // MAT_UDBG or matdbg). Returning nullptr or "" falls back to synthetic "_f<fieldIdx>" names.
+// The callback runs in the middle of rehydration and must not call rehydrate*() on the same thread
+// (the emitters use thread_local scratch storage). The returned string is copied verbatim.
 struct SymbolResolver {
     using FieldNameFn = const char* (*)(void* user, uint16_t structTypeId,
             uint32_t fieldIdx) noexcept;
@@ -51,9 +53,10 @@ struct RehydrateOptions {
     size_t specOverrideCount = 0;
     bool forceDesktopGlsl = false;       // Force desktop GLSL (#version 410/430) even on ShaderModel::MOBILE
     const SymbolResolver* symbolResolver = nullptr;
+    uint8_t multiviewViewCount = 2;      // GLSL num_views for FEAT_USES_MULTIVIEW vertex entries
 };
 
-// Built-in canonical tables (defined in UirEmitCommon.cpp)
+// Built-in type/const tables (defined in UirEmitCommon.cpp)
 extern const TypeRecord  kBuiltinTypes[kBuiltinTypeCount];
 extern const ConstRecord kBuiltinConsts[kBuiltinConstCount];
 extern const uint32_t    kBuiltinConstLit32[kBuiltinConstCount];
@@ -101,7 +104,7 @@ public:
             return false;
         }
         if (id < kMaterialTypeBase) {
-            return mCanonStructMap[id - kCanonicalStructBase] != 0xFFFFu;
+            return mSharedTypeMap[id - kSharedTypeBase] != 0xFFu;
         }
         return id < mHeader->typeCount;
     }
@@ -110,11 +113,11 @@ public:
             return kBuiltinTypes[id];
         }
         if (id < kMaterialTypeBase) {
-            const uint16_t slot = mCanonStructMap[id - kCanonicalStructBase];
-            FILAIR_ASSERT(slot != 0xFFFFu && "Unpopulated canonical struct TypeId");
+            const uint8_t slot = mSharedTypeMap[id - kSharedTypeBase];
+            FILAIR_ASSERT(slot != 0xFFu && "Unpopulated shared TypeId");
             return mStoredTypes[slot];
         }
-        const uint32_t idx = mCanonStructPresentCount + uint32_t(id - kMaterialTypeBase);
+        const uint32_t idx = mSharedTypePresentCount + uint32_t(id - kMaterialTypeBase);
         FILAIR_ASSERT(idx < mStoredTypeCount);
         return mStoredTypes[idx];
     }
@@ -152,22 +155,37 @@ public:
         if (!mHeader) {
             return false;
         }
-        if (id < kCanonicalGlobalCount) {
-            return mCanonGlobalMap[id] != 0xFFFFu;
+        if (id < kSharedGlobalCount) {
+            return mSharedGlobalMap[id] != 0xFFu;
         }
         return id < mHeader->globalCount;
     }
     const GlobalRecord& global(uint16_t id) const noexcept {
-        if (id < kCanonicalGlobalCount) {
-            const uint16_t slot = mCanonGlobalMap[id];
-            FILAIR_ASSERT(slot != 0xFFFFu && "Unpopulated canonical GlobalId");
+        if (id < kSharedGlobalCount) {
+            const uint8_t slot = mSharedGlobalMap[id];
+            FILAIR_ASSERT(slot != 0xFFu && "Unpopulated shared GlobalId");
             return mStoredGlobals[slot];
         }
-        const uint32_t idx = mCanonGlobalPresentCount + uint32_t(id - kMaterialGlobalBase);
+        const uint32_t idx = mSharedGlobalPresentCount + uint32_t(id - kMaterialGlobalBase);
         FILAIR_ASSERT(idx < mStoredGlobalCount);
         return mStoredGlobals[idx];
     }
     uint16_t ifaceGlobalId(uint32_t idx) const noexcept { return mIfaceGlobals[idx]; }
+
+    // i-th spec-constant ConstId of entry `e` (i < e.specConstCount). parse() does not inspect
+    // the list; this accessor validates on read and returns kInvalidConstId if the element lies
+    // outside the SEC_CONSTS child pool or is not a stored SpecBool / SpecScalar constant.
+    uint16_t entrySpecConstId(const EntryRecord& e, uint32_t i) const noexcept {
+        const uint64_t pos = uint64_t(e.specConstStart) + i;
+        if (pos >= mConstChildCount) {
+            return kInvalidConstId;
+        }
+        const uint16_t cid = mConstChildren[pos];
+        const uint32_t idx = uint32_t(cid) - kBuiltinConstCount;
+        // SpecBool = 4, SpecScalar = 5
+        return (idx < mStoredConstCount && (mStoredConsts[idx].kind | 1u) == 5u)
+                ? cid : kInvalidConstId;
+    }
 
     const FuncRecord& func(uint16_t id) const noexcept { return mFuncs[id]; }
     const LocalVarDecl& localVar(uint32_t idx) const noexcept { return mLocalVars[idx]; }
@@ -221,9 +239,9 @@ private:
     const uint8_t*           mStrings = nullptr;
     uint32_t                 mStringsLen = 0;
 
-    // Sparse canonical struct map (32 bytes inline, 0 heap allocs)
-    uint16_t                 mCanonStructMap[kCanonicalStructCount] = {};
-    uint32_t                 mCanonStructPresentCount = 0;
+    // Sparse shared TypeId -> stored index map (0xFF = absent; 32 bytes inline, 0 heap allocs)
+    uint8_t                  mSharedTypeMap[kSharedTypeCount] = {};
+    uint32_t                 mSharedTypePresentCount = 0;
     const TypeRecord*        mStoredTypes = nullptr;
     uint32_t                 mStoredTypeCount = 0;
     const StructFieldRecord* mFields = nullptr;
@@ -236,9 +254,9 @@ private:
     const uint16_t*          mConstChildren = nullptr;
     uint32_t                 mConstChildCount = 0;
 
-    // Sparse canonical global map (64 bytes inline, 0 heap allocs)
-    uint16_t                 mCanonGlobalMap[kCanonicalGlobalCount] = {};
-    uint32_t                 mCanonGlobalPresentCount = 0;
+    // Sparse shared GlobalId -> stored index map (0xFF = absent; 64 bytes inline, 0 heap allocs)
+    uint8_t                  mSharedGlobalMap[kSharedGlobalCount] = {};
+    uint32_t                 mSharedGlobalPresentCount = 0;
     const GlobalRecord*      mStoredGlobals = nullptr;
     uint32_t                 mStoredGlobalCount = 0;
     const uint16_t*          mIfaceGlobals = nullptr;

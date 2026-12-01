@@ -91,15 +91,45 @@ extern const ExtOpInfo    kExtOpTable[EOP_COUNT];
 int spvToUirBinaryOp(uint32_t spvOp) noexcept;
 
 #if !defined(FILAIR_RUNTIME_ONLY)
-// Encoder-only mapping & canonical pool ID discovery helpers
+// Encoder-only mapping & pool ID discovery helpers
 int spvToUirUnaryOp(uint32_t spvOp) noexcept;
 int glsl450ToUirExtOp(uint32_t extOp) noexcept;
 
 int findBuiltinTypeId(const TypeRecord& tr) noexcept;
-int findCanonicalStructSlot(const char* name, bool isPerVertex) noexcept;
 int findBuiltinConstId(const ConstRecord& cr, uint32_t lit32Word,
         const uint16_t* children, uint16_t childCnt) noexcept;
-int findCanonicalGlobalSlot(const GlobalRecord& gr, const char* abiName,
+
+// Encoder-supplied dictionary that assigns shared TypeIds / GlobalIds. filair itself has no
+// knowledge of any engine's blocks: the encoder builds this table (e.g. generated from the
+// engine's uniform/sampler interface descriptions) so equal engine blocks get equal shared IDs
+// across materials. Anything not in the dictionary is simply stored as material-local.
+struct SharedIdDictionary {
+    static constexpr uint8_t kAny = 0xFFu;
+    enum Depth : uint8_t { DEPTH_ANY = 0, DEPTH_ONLY = 1, NON_DEPTH_ONLY = 2 };
+    struct Resource {
+        uint8_t storageClass;   // spv::StorageClass
+        uint8_t set;            // descriptor set, or kAny
+        uint8_t binding;        // binding, or kAny
+        uint8_t depth;          // Depth (image depth-ness filter for UniformConstant)
+        uint8_t globalSlot;     // shared GlobalId in [SGLOB_FIRST_RESOURCE, kSharedGlobalCount)
+    };
+    // structNames[i] is the struct assigned shared TypeId kSharedTypeBase + i (nullptr = unused).
+    // Slot kSharedTypeSlotPerVertex is reserved for the gl_PerVertex block.
+    const char* const* structNames = nullptr;
+    uint32_t           structCount = 0;     // <= kSharedTypeCount
+    // First match wins. Each matched global must get a distinct slot: a (kAny, kAny) entry must
+    // therefore only be used for a storage class with at most one global (push constants).
+    const Resource*    resources = nullptr;
+    uint32_t           resourceCount = 0;
+};
+
+// Shared struct slot (TypeId - kSharedTypeBase) for `name`, or -1 if material-local.
+int findSharedTypeSlot(const SharedIdDictionary& dict, const char* name,
+        bool isPerVertex) noexcept;
+// Shared GlobalId for `gr`, or -1 if material-local. Language built-ins follow the
+// SharedGlobalSlot convention; resources are matched by (storage class, set, binding, depth),
+// never by name, so renaming an engine resource does not change its shared ID.
+int findSharedGlobalSlot(const SharedIdDictionary& dict, const GlobalRecord& gr,
         bool isPerVertex, bool isDepthImg) noexcept;
 #endif // !defined(FILAIR_RUNTIME_ONLY)
 

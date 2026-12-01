@@ -86,12 +86,12 @@ public:
         return off;
     }
 
-    uint16_t addCanonStruct(CanonicalStructSlot slot, uint8_t flags,
+    uint16_t addSharedStruct(uint8_t slot, uint8_t flags,
             uint16_t fStart, uint8_t fCount, uint16_t nmId = 0u) {
         const uint8_t b = uint8_t(slot);
-        mCanonStructMask = uint16_t(mCanonStructMask | (1u << b));
-        mCanonStructs[b] = { uint8_t(TypeKind::Struct), 0u, fCount, flags, fStart, nmId };
-        return uint16_t(kCanonicalStructBase + b);
+        mSharedTypeMask |= (1u << b);
+        mSharedTypes[b] = { uint8_t(TypeKind::Struct), 0u, fCount, flags, fStart, nmId };
+        return uint16_t(kSharedTypeBase + b);
     }
 
     uint16_t addType(const TypeRecord& tr) {
@@ -175,10 +175,10 @@ public:
         return addConst({ uint8_t(ConstKind::Composite), uint8_t(kids.size()), ty, 0u, st });
     }
 
-    uint16_t addCanonGlobal(CanonicalGlobalSlot slot, const GlobalRecord& gr) {
+    uint16_t addSharedGlobal(uint8_t slot, const GlobalRecord& gr) {
         const uint8_t b = uint8_t(slot);
-        mCanonGlobalMask |= (1u << b);
-        mCanonGlobals[b] = gr;
+        mSharedGlobalMask |= (uint64_t(1u) << b);
+        mSharedGlobals[b] = gr;
         return uint16_t(b);
     }
 
@@ -213,7 +213,7 @@ public:
         return addGlobal(gr);
     }
 
-    uint16_t addBuiltIn(CanonicalGlobalSlot slot, spv::StorageClass sc, uint16_t valTy,
+    uint16_t addBuiltIn(uint8_t slot, spv::StorageClass sc, uint16_t valTy,
             spv::BuiltIn bi) {
         GlobalRecord gr{};
         gr.storageClass = uint8_t(sc);
@@ -221,7 +221,7 @@ public:
         gr.valueTypeId = valTy;
         gr.ptrTypeId = addPtr(sc, valTy);
         gr.flags = GF_HAS_BUILTIN;
-        return addCanonGlobal(slot, gr);
+        return addSharedGlobal(slot, gr);
     }
 
     uint32_t addIface(std::initializer_list<uint16_t> gids) {
@@ -246,6 +246,13 @@ public:
         const uint16_t idx = uint16_t(mComputeMeta.size());
         mComputeMeta.push_back({ { x, y, z }, mask, { 0, 0, 0 } });
         return idx;
+    }
+
+    // Points the most recently added entry's spec-constant slice at `cids` (child pool).
+    void setLastEntrySpecConsts(const std::vector<uint16_t>& cids) {
+        mEntries.back().specConstStart = uint32_t(mChildren.size());
+        mEntries.back().specConstCount = uint16_t(cids.size());
+        mChildren.insert(mChildren.end(), cids.begin(), cids.end());
     }
 
     void addEntry(uint8_t model, uint8_t stage, uint8_t variant, uint16_t fnId,
@@ -316,17 +323,17 @@ public:
         hdr.sections[SEC_STRINGS] = { uint32_t(out.size()), uint32_t(mStrings.size()) };
         put(mStrings.data(), mStrings.size());
 
-        alignTo(2u);
+        alignTo(4u);
         const uint32_t ts = uint32_t(out.size());
-        uint16_t ct = 0u;
-        for (uint32_t b = 0; b < kCanonicalStructCount; ++b) {
-            if (mCanonStructMask & (1u << b)) ++ct;
+        uint32_t ct = 0u;
+        for (uint32_t b = 0; b < kSharedTypeCount; ++b) {
+            if (mSharedTypeMask & (1u << b)) ++ct;
         }
-        const uint16_t stCnt = uint16_t(ct + mMatTypes.size());
-        put(&mCanonStructMask, 2u);
-        put(&stCnt, 2u);
-        for (uint32_t b = 0; b < kCanonicalStructCount; ++b) {
-            if (mCanonStructMask & (1u << b)) put(&mCanonStructs[b], sizeof(TypeRecord));
+        const uint32_t stCnt = uint32_t(ct + mMatTypes.size());
+        put(&mSharedTypeMask, 4u);
+        put(&stCnt, 4u);
+        for (uint32_t b = 0; b < kSharedTypeCount; ++b) {
+            if (mSharedTypeMask & (1u << b)) put(&mSharedTypes[b], sizeof(TypeRecord));
         }
         put(mMatTypes.data(), mMatTypes.size() * sizeof(TypeRecord));
         put(mFields.data(), mFields.size() * sizeof(StructFieldRecord));
@@ -345,14 +352,16 @@ public:
         alignTo(4u);
         const uint32_t gs = uint32_t(out.size());
         uint32_t cg = 0u;
-        for (uint32_t b = 0; b < kCanonicalGlobalCount; ++b) {
-            if (mCanonGlobalMask & (1u << b)) ++cg;
+        for (uint32_t b = 0; b < kSharedGlobalCount; ++b) {
+            if (mSharedGlobalMask & (uint64_t(1u) << b)) ++cg;
         }
         const uint32_t sgCnt = cg + uint32_t(mMatGlobals.size());
-        put(&mCanonGlobalMask, 4u);
+        put(&mSharedGlobalMask, 8u);
         put(&sgCnt, 4u);
-        for (uint32_t b = 0; b < kCanonicalGlobalCount; ++b) {
-            if (mCanonGlobalMask & (1u << b)) put(&mCanonGlobals[b], sizeof(GlobalRecord));
+        for (uint32_t b = 0; b < kSharedGlobalCount; ++b) {
+            if (mSharedGlobalMask & (uint64_t(1u) << b)) {
+                put(&mSharedGlobals[b], sizeof(GlobalRecord));
+            }
         }
         put(mMatGlobals.data(), mMatGlobals.size() * sizeof(GlobalRecord));
         put(mIface.data(), mIface.size() * 2u);
@@ -413,15 +422,15 @@ public:
 
 private:
     std::vector<uint8_t> mStrings;
-    uint16_t mCanonStructMask = 0u;
-    TypeRecord mCanonStructs[kCanonicalStructCount] = {};
+    uint32_t mSharedTypeMask = 0u;
+    TypeRecord mSharedTypes[kSharedTypeCount] = {};
     std::vector<TypeRecord> mMatTypes;
     std::vector<StructFieldRecord> mFields;
     std::vector<ConstRecord> mConsts;
     std::vector<uint32_t> mLit32;
     std::vector<uint16_t> mChildren;
-    uint32_t mCanonGlobalMask = 0u;
-    GlobalRecord mCanonGlobals[kCanonicalGlobalCount] = {};
+    uint64_t mSharedGlobalMask = 0u;
+    GlobalRecord mSharedGlobals[kSharedGlobalCount] = {};
     std::vector<GlobalRecord> mMatGlobals;
     std::vector<uint16_t> mIface;
     std::vector<EntryRecord> mEntries;
@@ -437,13 +446,13 @@ private:
     std::vector<MslSidebandDesc> mDescs;
 };
 
-// Seed 0: Graphics VS + FS with FrameUniforms, sampler2D, PushConstants, ExprAdjustClipSpace,
+// Seed 0: Graphics VS + FS with FrameUniforms, sampler2D, PushConstants, ExprClipSpaceFixup,
 // ExprTexOp, StmtIfElse, StmtLet, ExprSwizzle, SpecBool(2045) + SpecOp + SpecConstantComposite.
 FuzzSeed makeSeed0() {
     FuzzSeedBuilder b;
     const uint16_t fuF0 = b.addField(TYPE_VEC4, 0u);
     const uint16_t fuTypeNm = b.addString("FrameUniforms");
-    const uint16_t fuTy = b.addCanonStruct(CSTRUCT_FRAME_UNIFORMS, TF_IS_BLOCK, fuF0, 1u, fuTypeNm);
+    const uint16_t fuTy = b.addSharedStruct(kSharedTypeCount - 1u, TF_IS_BLOCK, fuF0, 1u, fuTypeNm);
     const uint16_t fuGlobNm = b.addString("frameUniforms");
     GlobalRecord fuGr{};
     fuGr.storageClass = uint8_t(spv::StorageClass::Uniform);
@@ -451,21 +460,21 @@ FuzzSeed makeSeed0() {
     fuGr.ptrTypeId = b.addPtr(spv::StorageClass::Uniform, fuTy);
     fuGr.abiNameStrId = fuGlobNm;
     fuGr.flags = GF_HAS_SET_BND;
-    const uint16_t fuG = b.addCanonGlobal(CGLOB_FRAME_UNIFORMS, fuGr);
+    const uint16_t fuG = b.addSharedGlobal(kSharedGlobalCount - 1u, fuGr);
 
     const uint16_t pcF0 = b.addField(TYPE_VEC4, 0u, b.addString("pcOffset"));
-    const uint16_t pcTy = b.addCanonStruct(CSTRUCT_PUSH_CONSTANTS, TF_IS_BLOCK, pcF0, 1u,
+    const uint16_t pcTy = b.addSharedStruct(7u, TF_IS_BLOCK, pcF0, 1u,
             b.addString("PushConstants"));
     GlobalRecord pcGr{};
     pcGr.storageClass = uint8_t(spv::StorageClass::PushConstant);
     pcGr.valueTypeId = pcTy;
     pcGr.ptrTypeId = b.addPtr(spv::StorageClass::PushConstant, pcTy);
-    const uint16_t pcG = b.addCanonGlobal(CGLOB_PUSH_CONSTANTS, pcGr);
+    const uint16_t pcG = b.addSharedGlobal(SGLOB_FIRST_RESOURCE, pcGr);
 
     const uint16_t texNm = b.addString("seedTex");
     const uint16_t texG = b.addSetBndGlobal(spv::StorageClass::UniformConstant,
             TYPE_SIMG_2D, 2u, 0u, "seedTex");
-    const uint16_t glPos = b.addBuiltIn(CGLOB_GL_POSITION, spv::StorageClass::Output,
+    const uint16_t glPos = b.addBuiltIn(SGLOB_POSITION, spv::StorageClass::Output,
             TYPE_VEC4, spv::BuiltIn::Position);
     const uint16_t uvIn = b.addIoGlobal(spv::StorageClass::Input, TYPE_VEC2, 0u, GF_NONE, "uv");
     const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "outC");
@@ -479,7 +488,7 @@ FuzzSeed makeSeed0() {
     // VS block
     const uint32_t vsB = b.beginBlock();
     b.op(IrOp::StmtStoreGlobal); b.uleb(glPos);
-    b.op(IrOp::ExprAdjustClipSpace); b.uleb(fuG + 1u); b.uleb(0u);
+    b.op(IrOp::ExprClipSpaceFixup); b.uleb(fuG + 1u); b.uleb(0u);
     b.op(IrOp::ExprSpvBinary); b.uleb(uint32_t(BOP_FADD) << 2u);
     b.op(IrOp::ExprLoadChainGlobal); b.uleb(pcG); b.uleb(1u << 2u);
     b.op(IrOp::ExprConst); b.uleb(CONST_I0 << 1u);
@@ -511,6 +520,7 @@ FuzzSeed makeSeed0() {
     });
     b.addEntry(1u, 0u, 0u, vsFn, b.addIface({ fuG, pcG, glPos }), 3u, FEAT_NONE, 0xFFFFu, prof);
     b.addEntry(1u, 1u, 0u, fsFn, b.addIface({ texG, uvIn, outC }), 3u, FEAT_NONE, 0xFFFFu, prof);
+    b.setLastEntrySpecConsts({ scEm, sc5 });
     return b.finalize();
 }
 
@@ -642,7 +652,7 @@ FuzzSeed makeSeed3() {
             b.addString("ComputeSsbo"));
     const uint16_t ssG = b.addSetBndGlobal(spv::StorageClass::StorageBuffer, ssTy, 0u, 0u,
             "computeSsbo");
-    const uint16_t gidG = b.addBuiltIn(CGLOB_GL_GLOBAL_INVOC_ID, spv::StorageClass::Input,
+    const uint16_t gidG = b.addBuiltIn(SGLOB_GLOBAL_INVOC_ID, spv::StorageClass::Input,
             TYPE_UVEC3, spv::BuiltIn::GlobalInvocationId);
 
     const uint16_t scX = b.addSpecScalar(TYPE_UINT, 10u, 8u);

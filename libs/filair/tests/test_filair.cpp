@@ -286,6 +286,19 @@ namespace {
 
 using namespace filair;
 
+// Test-local shared-slot assignments. They stand in for an encoder dictionary; filair attaches no
+// meaning to any shared slot.
+enum TestSharedTypeSlot : uint8_t {
+    TSTRUCT_FRAME_UNIFORMS = 1,
+    TSTRUCT_PUSH_CONSTANTS = 2,
+    TSTRUCT_LAST           = kSharedTypeCount - 1u,
+};
+enum TestSharedGlobalSlot : uint8_t {
+    TGLOB_FRAME_UNIFORMS = SGLOB_FIRST_RESOURCE,
+    TGLOB_PUSH_CONSTANTS = SGLOB_FIRST_RESOURCE + 1u,
+    TGLOB_LAST           = kSharedGlobalCount - 1u,
+};
+
 // ============================================================================
 // Aligned Buffer Helpers (Deterministic 8B / 4B Alignment & EIFF Pad Prefixes)
 // ============================================================================
@@ -607,18 +620,18 @@ public:
         return off;
     }
 
-    uint16_t addCanonStruct(CanonicalStructSlot slot, uint8_t flags,
+    uint16_t addSharedStruct(uint8_t slot, uint8_t flags,
             uint16_t fieldStart, uint8_t fieldCount, uint16_t nameStrId = 0u) {
-        const uint8_t b = uint8_t(slot);
-        mCanonStructMask = uint16_t(mCanonStructMask | (1u << b));
+        const uint8_t b = slot;
+        mSharedTypeMask |= (1u << b);
         TypeRecord tr{};
         tr.kind = uint8_t(TypeKind::Struct);
         tr.rowsOrFmt = fieldCount;
         tr.flags = flags;
         tr.subTypeId = fieldStart;
         tr.countOrNameId = nameStrId;
-        mCanonStructs[b] = tr;
-        return uint16_t(kCanonicalStructBase + b);
+        mSharedTypes[b] = tr;
+        return uint16_t(kSharedTypeBase + b);
     }
 
     uint16_t addType(const TypeRecord& tr) {
@@ -785,10 +798,10 @@ public:
         return addConst({ uint8_t(ConstKind::Composite), ar, ty, bigAr, start });
     }
 
-    uint16_t addCanonGlobal(CanonicalGlobalSlot slot, const GlobalRecord& gr) {
-        const uint8_t b = uint8_t(slot);
-        mCanonGlobalMask |= (1u << b);
-        mCanonGlobals[b] = gr;
+    uint16_t addSharedGlobal(uint8_t slot, const GlobalRecord& gr) {
+        const uint8_t b = slot;
+        mSharedGlobalMask |= (uint64_t(1u) << b);
+        mSharedGlobals[b] = gr;
         return uint16_t(b);
     }
 
@@ -827,7 +840,7 @@ public:
         return addGlobal(gr);
     }
 
-    uint16_t addBuiltInGlobal(CanonicalGlobalSlot slot, spv::StorageClass sc, uint16_t valTy,
+    uint16_t addBuiltInGlobal(uint8_t slot, spv::StorageClass sc, uint16_t valTy,
             spv::BuiltIn bi, uint16_t extraFlags = GF_NONE) {
         GlobalRecord gr{};
         gr.storageClass = uint8_t(sc);
@@ -836,7 +849,15 @@ public:
         gr.valueTypeId = valTy;
         gr.ptrTypeId = addPtrType(sc, valTy);
         gr.flags = uint16_t(GF_HAS_BUILTIN | extraFlags);
-        return addCanonGlobal(slot, gr);
+        return addSharedGlobal(slot, gr);
+    }
+
+    // Appends ConstIds to the SEC_CONSTS u16 child pool and points entry `entryIdx`'s spec-constant
+    // slice at them.
+    void setEntrySpecConsts(uint32_t entryIdx, const std::vector<uint16_t>& cids) {
+        mEntries[entryIdx].specConstStart = uint32_t(mConstChildren.size());
+        mEntries[entryIdx].specConstCount = uint16_t(cids.size());
+        mConstChildren.insert(mConstChildren.end(), cids.begin(), cids.end());
     }
 
     uint32_t addIfaceSlice(const std::vector<uint16_t>& gids) {
@@ -1094,14 +1115,15 @@ public:
         emitUleb(imgTy);
         emitUleb(hasLod);
     }
-    void exprAdjustClipSpace(uint32_t fuGlobPlus1, uint32_t clipFieldIdx) {
-        emitOp(IrOp::ExprAdjustClipSpace);
-        emitUleb(fuGlobPlus1);
-        emitUleb(clipFieldIdx);
+    void exprClipSpaceFixup(uint32_t uboGlobPlus1, uint32_t vec4FieldIdx) {
+        emitOp(IrOp::ExprClipSpaceFixup);
+        emitUleb(uboGlobPlus1);
+        emitUleb(vec4FieldIdx);
     }
 
     // Mutate raw pools before finalize() for adversarial/malformed tests.
     std::vector<TypeRecord>& rawMatTypes() { return mMatTypes; }
+    EntryRecord& rawEntry(uint32_t idx) { return mEntries[idx]; }
     std::vector<StructFieldRecord>& rawFields() { return mFields; }
     std::vector<ConstRecord>& rawConsts() { return mConsts; }
     std::vector<uint32_t>& rawConstLit32() { return mConstLit32; }
@@ -1146,21 +1168,21 @@ public:
         hdr.sections[SEC_STRINGS] = { uint32_t(out.size()), uint32_t(mStrings.size()) };
         appendBytes(mStrings.data(), mStrings.size());
 
-        // 1: SEC_TYPES (align 2)
-        alignTo(2u);
+        // 1: SEC_TYPES (align 4)
+        alignTo(4u);
         const uint32_t typesStart = uint32_t(out.size());
-        uint16_t canonTypeCnt = 0u;
-        for (uint32_t b = 0; b < kCanonicalStructCount; ++b) {
-            if (mCanonStructMask & (1u << b)) {
-                ++canonTypeCnt;
+        uint32_t sharedTypeCnt = 0u;
+        for (uint32_t b = 0; b < kSharedTypeCount; ++b) {
+            if (mSharedTypeMask & (1u << b)) {
+                ++sharedTypeCnt;
             }
         }
-        const uint16_t storedTypeCnt = uint16_t(canonTypeCnt + mMatTypes.size());
-        appendBytes(&mCanonStructMask, 2u);
-        appendBytes(&storedTypeCnt, 2u);
-        for (uint32_t b = 0; b < kCanonicalStructCount; ++b) {
-            if (mCanonStructMask & (1u << b)) {
-                appendBytes(&mCanonStructs[b], sizeof(TypeRecord));
+        const uint32_t storedTypeCnt = uint32_t(sharedTypeCnt + mMatTypes.size());
+        appendBytes(&mSharedTypeMask, 4u);
+        appendBytes(&storedTypeCnt, 4u);
+        for (uint32_t b = 0; b < kSharedTypeCount; ++b) {
+            if (mSharedTypeMask & (1u << b)) {
+                appendBytes(&mSharedTypes[b], sizeof(TypeRecord));
             }
         }
         appendBytes(mMatTypes.data(), mMatTypes.size() * sizeof(TypeRecord));
@@ -1182,18 +1204,18 @@ public:
         // 3: SEC_GLOBALS (align 4)
         alignTo(4u);
         const uint32_t globsStart = uint32_t(out.size());
-        uint32_t canonGlobCnt = 0u;
-        for (uint32_t b = 0; b < kCanonicalGlobalCount; ++b) {
-            if (mCanonGlobalMask & (1u << b)) {
-                ++canonGlobCnt;
+        uint32_t sharedGlobCnt = 0u;
+        for (uint32_t b = 0; b < kSharedGlobalCount; ++b) {
+            if (mSharedGlobalMask & (uint64_t(1u) << b)) {
+                ++sharedGlobCnt;
             }
         }
-        const uint32_t storedGlobCnt = canonGlobCnt + uint32_t(mMatGlobals.size());
-        appendBytes(&mCanonGlobalMask, 4u);
+        const uint32_t storedGlobCnt = sharedGlobCnt + uint32_t(mMatGlobals.size());
+        appendBytes(&mSharedGlobalMask, 8u);
         appendBytes(&storedGlobCnt, 4u);
-        for (uint32_t b = 0; b < kCanonicalGlobalCount; ++b) {
-            if (mCanonGlobalMask & (1u << b)) {
-                appendBytes(&mCanonGlobals[b], sizeof(GlobalRecord));
+        for (uint32_t b = 0; b < kSharedGlobalCount; ++b) {
+            if (mSharedGlobalMask & (uint64_t(1u) << b)) {
+                appendBytes(&mSharedGlobals[b], sizeof(GlobalRecord));
             }
         }
         appendBytes(mMatGlobals.data(), mMatGlobals.size() * sizeof(GlobalRecord));
@@ -1264,15 +1286,15 @@ public:
 
 private:
     std::vector<uint8_t> mStrings;
-    uint16_t mCanonStructMask = 0u;
-    TypeRecord mCanonStructs[kCanonicalStructCount] = {};
+    uint32_t mSharedTypeMask = 0u;
+    TypeRecord mSharedTypes[kSharedTypeCount] = {};
     std::vector<TypeRecord> mMatTypes;
     std::vector<StructFieldRecord> mFields;
     std::vector<ConstRecord> mConsts;
     std::vector<uint32_t> mConstLit32;
     std::vector<uint16_t> mConstChildren;
-    uint32_t mCanonGlobalMask = 0u;
-    GlobalRecord mCanonGlobals[kCanonicalGlobalCount] = {};
+    uint64_t mSharedGlobalMask = 0u;
+    GlobalRecord mSharedGlobals[kSharedGlobalCount] = {};
     std::vector<GlobalRecord> mMatGlobals;
     std::vector<uint16_t> mIfaceGlobals;
     std::vector<EntryRecord> mEntries;
@@ -1291,7 +1313,7 @@ private:
 // Shared minimal valid VS builder
 BuiltPackage buildMinimalVsPackage() {
     UirTestBuilder b;
-    const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+    const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
             spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
     b.beginBlock();
     b.stmtStoreGlobal(glPos);
@@ -1698,7 +1720,7 @@ TEST(FilairTest, BlockStructPreservesHasHighpMember) {
 
     const uint16_t highG = b.addSetBndGlobal(spv::StorageClass::Uniform, highUbo, 0u, 0u, "myUbo");
     const uint16_t medG = b.addSetBndGlobal(spv::StorageClass::Uniform, medUbo, 0u, 1u, "medUbo");
-    const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+    const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
             spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
 
     const uint32_t rootB = b.beginBlock();
@@ -1761,7 +1783,7 @@ TEST(FilairTest, NestedNonBlockStructHighpFlagIndependent) {
 
     const uint16_t uboFieldNm = b.addString("nestedUbo");
     const uint16_t uboG = b.addSetBndGlobal(spv::StorageClass::Uniform, uboTy, 0u, 0u, "nestedUbo");
-    const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+    const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
             spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
 
     const uint32_t rootB = b.beginBlock();
@@ -1807,14 +1829,14 @@ TEST(FilairTest, NestedNonBlockStructHighpFlagIndependent) {
 TEST(FilairTest, InvariantGlobalAndPerVertexPreserved) {
     UirTestBuilder b;
     const uint16_t pvF0 = b.addField(TYPE_VEC4, 0xFFFFu, 0u, FF_BUILTIN_POS | FF_INVARIANT);
-    const uint16_t pvTy = b.addCanonStruct(CSTRUCT_GL_PER_VERTEX, TF_IS_BLOCK, pvF0, 1u,
+    const uint16_t pvTy = b.addSharedStruct(kSharedTypeSlotPerVertex, TF_IS_BLOCK, pvF0, 1u,
             b.addString("gl_PerVertex"));
     GlobalRecord pvGr{};
     pvGr.storageClass = uint8_t(spv::StorageClass::Output);
     pvGr.precClass = uint8_t(PrecisionClass::High32);
     pvGr.valueTypeId = pvTy;
     pvGr.ptrTypeId = b.addPtrType(spv::StorageClass::Output, pvTy);
-    const uint16_t pvG = b.addCanonGlobal(CGLOB_GL_POSITION, pvGr);
+    const uint16_t pvG = b.addSharedGlobal(SGLOB_POSITION, pvGr);
     const uint16_t outV = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
             GF_INVARIANT, "outV");
 
@@ -1926,7 +1948,7 @@ TEST(FilairTest, ComputeGroupSizeSpecOp) {
 
 TEST(FilairTest, SpecConstantCompositeNativeAndFold) {
     UirTestBuilder b;
-    const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+    const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
             spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
     const uint16_t scX = b.addSpecFloat(10u, 1.0f);
     const uint16_t scVec = b.addComposite(TYPE_VEC4, { scX, CONST_F0, CONST_F0, scX });
@@ -2321,7 +2343,7 @@ TEST(FilairTest, ComputeGroupSizeFullSemanticsAndGraphicsZeroOverhead) {
     // (1) Graphics-only VS + FS: 0 B ComputeEntryMeta overhead
     {
         UirTestBuilder b;
-        const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
                 spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
         const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
         const uint32_t vsB = b.beginBlock();
@@ -2458,16 +2480,16 @@ TEST(FilairTest, Std140AndStd430LayoutsAndPushConstants) {
     // PushConstants
     const uint16_t pcFieldNm = b.addString("morphOffset");
     const uint16_t pcF0 = b.addField(TYPE_VEC4, 0u, pcFieldNm, FF_NONE);
-    const uint16_t pcTy = b.addCanonStruct(CSTRUCT_PUSH_CONSTANTS, TF_IS_BLOCK, pcF0, 1u,
+    const uint16_t pcTy = b.addSharedStruct(TSTRUCT_PUSH_CONSTANTS, TF_IS_BLOCK, pcF0, 1u,
             b.addString("PushConstants"));
     GlobalRecord pcGr{};
     pcGr.storageClass = uint8_t(spv::StorageClass::PushConstant);
     pcGr.valueTypeId = pcTy;
     pcGr.ptrTypeId = b.addPtrType(spv::StorageClass::PushConstant, pcTy);
     pcGr.abiNameStrId = b.addString("pushConstants");
-    const uint16_t pcG = b.addCanonGlobal(CGLOB_PUSH_CONSTANTS, pcGr);
+    const uint16_t pcG = b.addSharedGlobal(TGLOB_PUSH_CONSTANTS, pcGr);
 
-    const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+    const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
             spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
 
     const uint32_t rootB = b.beginBlock();
@@ -2545,7 +2567,8 @@ TEST(FilairTest, SymbolResolverAllSitesAndFallback) {
     b.addField(TYPE_VEC4, 16u);
     b.addField(TYPE_VEC4, 32u);
     const uint16_t fuTypeNm = b.addString("FrameUniforms");
-    const uint16_t fuTy = b.addCanonStruct(CSTRUCT_FRAME_UNIFORMS, TF_IS_BLOCK, fuF0, 3u, fuTypeNm);
+    const uint16_t fuTy = b.addSharedStruct(TSTRUCT_FRAME_UNIFORMS, TF_IS_BLOCK, fuF0, 3u,
+            fuTypeNm);
     const uint16_t fuGlobNm = b.addString("frameUniforms");
     GlobalRecord fuGr{};
     fuGr.storageClass = uint8_t(spv::StorageClass::Uniform);
@@ -2555,7 +2578,7 @@ TEST(FilairTest, SymbolResolverAllSitesAndFallback) {
     fuGr.ptrTypeId = b.addPtrType(spv::StorageClass::Uniform, fuTy);
     fuGr.abiNameStrId = fuGlobNm;
     fuGr.flags = GF_HAS_SET_BND;
-    const uint16_t fuG = b.addCanonGlobal(CGLOB_FRAME_UNIFORMS, fuGr);
+    const uint16_t fuG = b.addSharedGlobal(TGLOB_FRAME_UNIFORMS, fuGr);
 
     // 2. SSBO with 2 fields (0: ssboData, 1: nullptr -> _f1)
     const uint16_t ssF0 = b.addField(TYPE_VEC4, 0u);
@@ -2574,16 +2597,16 @@ TEST(FilairTest, SymbolResolverAllSitesAndFallback) {
 
     // 4. PushConstants (MSL intentionally preserves pcField via fr.stride, NOT SymbolResolver!)
     const uint16_t pcF0 = b.addField(TYPE_VEC4, 0u, b.addString("pcField"));
-    const uint16_t pcTy = b.addCanonStruct(CSTRUCT_PUSH_CONSTANTS, TF_IS_BLOCK, pcF0, 1u,
+    const uint16_t pcTy = b.addSharedStruct(TSTRUCT_PUSH_CONSTANTS, TF_IS_BLOCK, pcF0, 1u,
             b.addString("PushConstants"));
     GlobalRecord pcGr{};
     pcGr.storageClass = uint8_t(spv::StorageClass::PushConstant);
     pcGr.valueTypeId = pcTy;
     pcGr.ptrTypeId = b.addPtrType(spv::StorageClass::PushConstant, pcTy);
     pcGr.abiNameStrId = b.addString("pushConstants");
-    const uint16_t pcG = b.addCanonGlobal(CGLOB_PUSH_CONSTANTS, pcGr);
+    const uint16_t pcG = b.addSharedGlobal(TGLOB_PUSH_CONSTANTS, pcGr);
 
-    const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+    const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
             spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
 
     const uint32_t rootB = b.beginBlock();
@@ -2596,7 +2619,7 @@ TEST(FilairTest, SymbolResolverAllSitesAndFallback) {
     b.exprConst(CONST_F2);
 
     b.stmtStoreGlobal(glPos);
-    b.exprAdjustClipSpace(fuG + 1u, 0u); // references FrameUniforms field 0 ("viewFromWorld")!
+    b.exprClipSpaceFixup(fuG + 1u, 0u); // reads .xy of vec4 field 0 (resolved as "viewFromWorld")
     b.exprBinary(BOP_FADD);
     b.exprBinary(BOP_FADD);
     b.exprBinary(BOP_FADD);
@@ -2718,7 +2741,7 @@ TEST(FilairTest, SymbolResolverAllSitesAndFallback) {
 // across GLSL, MSL, and SPIR-V via a 14-level binary DAG of StmtIfElse(CONST_TRUE, ...).
 BuiltPackage buildOversized4MiBPackage() {
     UirTestBuilder b;
-    const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+    const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
             spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
 
     // Leaf block: 40 statements of StmtStoreGlobal(glPos, ExprConstruct(vec4, 1, 1, 1, 1))
@@ -3179,9 +3202,9 @@ TEST(FilairTest, ExternalSamplerAndPowerVrInstanceIdAndDeepNesting) {
     // (2) PowerVR InstanceIndex workaround + (3) Deep nesting > 70 concurrent pushTmp slots
     {
         UirTestBuilder b;
-        const uint16_t instG = b.addBuiltInGlobal(CGLOB_GL_INSTANCE_INDEX,
+        const uint16_t instG = b.addBuiltInGlobal(SGLOB_INSTANCE_INDEX,
                 spv::StorageClass::Input, TYPE_INT, spv::BuiltIn::InstanceIndex);
-        const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
                 spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
 
         const uint32_t rootB = b.beginBlock();
@@ -3642,19 +3665,19 @@ TEST(FilairTest, HardeningSpirvPushConstantsStrideAlias) {
     {
         UirTestBuilder b;
         const uint16_t pcF0 = b.addField(TYPE_VEC4, 0u, b.addString("pcVec"));
-        const uint16_t pcTy = b.addCanonStruct(CSTRUCT_PUSH_CONSTANTS, TF_IS_BLOCK, pcF0, 1u,
+        const uint16_t pcTy = b.addSharedStruct(TSTRUCT_PUSH_CONSTANTS, TF_IS_BLOCK, pcF0, 1u,
                 b.addString("PushConstants"));
         GlobalRecord pcGr{};
         pcGr.storageClass = uint8_t(spv::StorageClass::PushConstant);
         pcGr.valueTypeId = pcTy;
         pcGr.ptrTypeId = b.addPtrType(spv::StorageClass::PushConstant, pcTy);
-        const uint16_t pcG = b.addCanonGlobal(CGLOB_PUSH_CONSTANTS, pcGr);
+        const uint16_t pcG = b.addSharedGlobal(TGLOB_PUSH_CONSTANTS, pcGr);
 
         const uint16_t uboF0 = b.addField(TYPE_MAT4X4, 0u, 16u, FF_COL_MAJOR);
         const uint16_t uboTy = b.addStructType(TF_IS_BLOCK, uboF0, 1u, b.addString("MatUbo"));
         const uint16_t uboG = b.addSetBndGlobal(spv::StorageClass::Uniform, uboTy, 0u, 0u,
                 "matUbo");
-        const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
                 spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
 
         const uint32_t rootB = b.beginBlock();
@@ -3688,14 +3711,14 @@ TEST(FilairTest, HardeningSpirvPushConstantsStrideAlias) {
         ASSERT_EQ(pcMatStr, 7u);
         const uint16_t pcF0 = b.addField(TYPE_VEC4, 0u, pcVecStr, FF_NONE);
         b.addField(TYPE_MAT4X4, 16u, pcMatStr, FF_COL_MAJOR);
-        const uint16_t pcTy = b.addCanonStruct(CSTRUCT_PUSH_CONSTANTS, TF_IS_BLOCK, pcF0, 2u,
+        const uint16_t pcTy = b.addSharedStruct(TSTRUCT_PUSH_CONSTANTS, TF_IS_BLOCK, pcF0, 2u,
                 b.addString("PushConstants"));
         GlobalRecord pcGr{};
         pcGr.storageClass = uint8_t(spv::StorageClass::PushConstant);
         pcGr.valueTypeId = pcTy;
         pcGr.ptrTypeId = b.addPtrType(spv::StorageClass::PushConstant, pcTy);
-        const uint16_t pcG = b.addCanonGlobal(CGLOB_PUSH_CONSTANTS, pcGr);
-        const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+        const uint16_t pcG = b.addSharedGlobal(TGLOB_PUSH_CONSTANTS, pcGr);
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
                 spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
 
         const uint32_t rootB = b.beginBlock();
@@ -4057,21 +4080,34 @@ TEST(FilairTest, adv_EncoderHelpersExhaustive) {
     customF16.widthOrDim = 16u;
     EXPECT_EQ(findBuiltinTypeId(customF16), -1);
 
-    // 4. All 15 canonical struct slots (14 names + isPerVertex) + nullptr/""/unknown
-    static constexpr const char* kStructNames[14] = {
-        "ObjectUniforms_S0", "BonesUniforms_S0", "ShadowUniforms_S0", "LightsUniforms_S0",
-        "FrameUniforms", "ObjectUniforms", "BonesUniforms", "ShadowUniforms",
-        "LightsUniforms", "MorphingUniforms", "FroxelsUniforms", "FroxelRecordUniforms",
-        "MaterialParams", "PushConstants",
+    // 4. Shared struct slots come from the encoder-supplied dictionary only (filair has no
+    //    built-in engine names). Slot kSharedTypeSlotPerVertex is reserved for gl_PerVertex.
+    static constexpr const char* kStructNames[kSharedTypeCount] = {
+        "ShouldNeverMatch", "BlockA", nullptr, "BlockC",
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "BlockLast",
     };
-    for (int i = 0; i < 14; ++i) {
-        EXPECT_EQ(findCanonicalStructSlot(kStructNames[i], false), i) << kStructNames[i];
+    SharedIdDictionary dict{};
+    dict.structNames = kStructNames;
+    dict.structCount = kSharedTypeCount;
+    EXPECT_EQ(findSharedTypeSlot(dict, "BlockA", false), 1);
+    EXPECT_EQ(findSharedTypeSlot(dict, "BlockC", false), 3);
+    EXPECT_EQ(findSharedTypeSlot(dict, "BlockLast", false), int(kSharedTypeCount - 1u));
+    EXPECT_EQ(findSharedTypeSlot(dict, "ShouldNeverMatch", false), -1); // reserved slot
+    EXPECT_EQ(findSharedTypeSlot(dict, "gl_PerVertex", true), int(kSharedTypeSlotPerVertex));
+    EXPECT_EQ(findSharedTypeSlot(dict, nullptr, true), int(kSharedTypeSlotPerVertex));
+    EXPECT_EQ(findSharedTypeSlot(dict, nullptr, false), -1);
+    EXPECT_EQ(findSharedTypeSlot(dict, "", false), -1);
+    EXPECT_EQ(findSharedTypeSlot(dict, "CustomUserStruct", false), -1);
+    // No engine name is known without a dictionary.
+    EXPECT_EQ(findSharedTypeSlot(SharedIdDictionary{}, "FrameUniforms", false), -1);
+    // structCount larger than kSharedTypeCount is clamped.
+    {
+        SharedIdDictionary big = dict;
+        big.structCount = 1000u;
+        EXPECT_EQ(findSharedTypeSlot(big, "BlockLast", false), int(kSharedTypeCount - 1u));
     }
-    EXPECT_EQ(findCanonicalStructSlot("gl_PerVertex", true), int(CSTRUCT_GL_PER_VERTEX));
-    EXPECT_EQ(findCanonicalStructSlot(nullptr, true), int(CSTRUCT_GL_PER_VERTEX));
-    EXPECT_EQ(findCanonicalStructSlot(nullptr, false), -1);
-    EXPECT_EQ(findCanonicalStructSlot("", false), -1);
-    EXPECT_EQ(findCanonicalStructSlot("CustomUserStruct", false), -1);
 
     // 5. All 28 built-in ConstIds + nullptr children crash regression + -0.0f != +0.0f + Null fold
     EXPECT_EQ(findBuiltinConstId({ uint8_t(ConstKind::Bool), 0u, TYPE_BOOL, 0u, 0u },
@@ -4117,85 +4153,107 @@ TEST(FilairTest, adv_EncoderHelpersExhaustive) {
     EXPECT_EQ(findBuiltinConstId({ uint8_t(ConstKind::Composite), 2u, TYPE_VEC2, 0u, 0u },
             0u, nullptr, 2u), -1);
 
-    // 6. All 32 canonical global slots + nullptr/unknown rejections
+    // 6. Shared GlobalIds: language built-ins follow the SharedGlobalSlot convention; resources
+    //    come only from the dictionary and match by (storage class, set, binding, depth).
     GlobalRecord pvGr{};
     pvGr.storageClass = uint8_t(spv::StorageClass::Output);
-    EXPECT_EQ(findCanonicalGlobalSlot(pvGr, nullptr, true, false), int(CGLOB_GL_POSITION));
+    EXPECT_EQ(findSharedGlobalSlot(dict, pvGr, true, false), int(SGLOB_POSITION));
 
-    static constexpr struct { spv::BuiltIn bi; CanonicalGlobalSlot slot; } kBiSlots[] = {
-        { spv::BuiltIn::Position,             CGLOB_GL_POSITION },
-        { spv::BuiltIn::VertexId,             CGLOB_GL_VERTEX_INDEX },
-        { spv::BuiltIn::VertexIndex,          CGLOB_GL_VERTEX_INDEX },
-        { spv::BuiltIn::InstanceId,           CGLOB_GL_INSTANCE_INDEX },
-        { spv::BuiltIn::InstanceIndex,        CGLOB_GL_INSTANCE_INDEX },
-        { spv::BuiltIn::FragCoord,            CGLOB_GL_FRAG_COORD },
-        { spv::BuiltIn::FrontFacing,          CGLOB_GL_FRONT_FACING },
-        { spv::BuiltIn::ViewIndex,            CGLOB_GL_VIEW_INDEX },
-        { spv::BuiltIn::ClipDistance,         CGLOB_GL_CLIP_DISTANCE },
-        { spv::BuiltIn::FragDepth,            CGLOB_GL_FRAG_DEPTH },
-        { spv::BuiltIn::PointSize,            CGLOB_GL_POINT_SIZE },
-        { spv::BuiltIn::WorkgroupId,          CGLOB_GL_WORKGROUP_ID },
-        { spv::BuiltIn::NumWorkgroups,        CGLOB_GL_NUM_WORKGROUPS },
-        { spv::BuiltIn::LocalInvocationId,    CGLOB_GL_LOCAL_INVOC_ID },
-        { spv::BuiltIn::GlobalInvocationId,   CGLOB_GL_GLOBAL_INVOC_ID },
-        { spv::BuiltIn::LocalInvocationIndex, CGLOB_GL_LOCAL_INVOC_INDEX },
+    static constexpr struct { spv::BuiltIn bi; SharedGlobalSlot slot; } kBiSlots[] = {
+        { spv::BuiltIn::Position,             SGLOB_POSITION },
+        { spv::BuiltIn::VertexId,             SGLOB_VERTEX_INDEX },
+        { spv::BuiltIn::VertexIndex,          SGLOB_VERTEX_INDEX },
+        { spv::BuiltIn::InstanceId,           SGLOB_INSTANCE_INDEX },
+        { spv::BuiltIn::InstanceIndex,        SGLOB_INSTANCE_INDEX },
+        { spv::BuiltIn::FragCoord,            SGLOB_FRAG_COORD },
+        { spv::BuiltIn::FrontFacing,          SGLOB_FRONT_FACING },
+        { spv::BuiltIn::ViewIndex,            SGLOB_VIEW_INDEX },
+        { spv::BuiltIn::ClipDistance,         SGLOB_CLIP_DISTANCE },
+        { spv::BuiltIn::FragDepth,            SGLOB_FRAG_DEPTH },
+        { spv::BuiltIn::PointSize,            SGLOB_POINT_SIZE },
+        { spv::BuiltIn::WorkgroupId,          SGLOB_WORKGROUP_ID },
+        { spv::BuiltIn::NumWorkgroups,        SGLOB_NUM_WORKGROUPS },
+        { spv::BuiltIn::LocalInvocationId,    SGLOB_LOCAL_INVOC_ID },
+        { spv::BuiltIn::GlobalInvocationId,   SGLOB_GLOBAL_INVOC_ID },
+        { spv::BuiltIn::LocalInvocationIndex, SGLOB_LOCAL_INVOC_INDEX },
     };
     for (const auto& e : kBiSlots) {
         GlobalRecord gr{};
         gr.flags = GF_HAS_BUILTIN;
         gr.setBuiltIn(uint16_t(e.bi));
-        EXPECT_EQ(findCanonicalGlobalSlot(gr, nullptr, false, false), int(e.slot));
+        EXPECT_EQ(findSharedGlobalSlot(dict, gr, false, false), int(e.slot));
+        EXPECT_LT(int(e.slot), int(SGLOB_FIRST_RESOURCE));
     }
     {
         GlobalRecord badBi{};
         badBi.flags = GF_HAS_BUILTIN;
         badBi.setBuiltIn(uint16_t(spv::BuiltIn::SampleId));
-        EXPECT_EQ(findCanonicalGlobalSlot(badBi, nullptr, false, false), -1);
+        EXPECT_EQ(findSharedGlobalSlot(dict, badBi, false, false), -1);
     }
+
+    using Res = SharedIdDictionary::Resource;
+    constexpr uint8_t kAny = SharedIdDictionary::kAny;
+    const uint8_t kUbo = uint8_t(spv::StorageClass::Uniform);
+    const uint8_t kTex = uint8_t(spv::StorageClass::UniformConstant);
+    const Res kResources[] = {
+        { uint8_t(spv::StorageClass::PushConstant), kAny, kAny,
+                SharedIdDictionary::DEPTH_ANY, TGLOB_PUSH_CONSTANTS },
+        { kUbo, 0u, 0u, SharedIdDictionary::DEPTH_ANY, TGLOB_FRAME_UNIFORMS },
+        { kUbo, 1u, 1u, SharedIdDictionary::DEPTH_ANY, 20u },
+        { kUbo, 3u, 7u, SharedIdDictionary::DEPTH_ANY, 63u },              // highest shared slot
+        { kTex, 0u, 5u, SharedIdDictionary::DEPTH_ONLY, 30u },             // e.g. PCF shadow map
+        { kTex, 0u, 5u, SharedIdDictionary::NON_DEPTH_ONLY, 31u },         // e.g. VSM shadow map
+        { kTex, 0u, 6u, SharedIdDictionary::DEPTH_ANY, 32u },
+        { kUbo, 2u, 0u, SharedIdDictionary::DEPTH_ANY, uint8_t(kSharedGlobalCount) }, // invalid
+    };
+    dict.resources = kResources;
+    dict.resourceCount = uint32_t(sizeof(kResources) / sizeof(kResources[0]));
+    auto setBnd = [](uint8_t sc, uint8_t set, uint8_t bnd, const char* nameForDoc) {
+        (void)nameForDoc; // names never participate in matching
+        GlobalRecord gr{};
+        gr.storageClass = sc;
+        gr.flags = GF_HAS_SET_BND;
+        gr.setOrBuiltIn = set;
+        gr.bindingOrLoc = bnd;
+        return gr;
+    };
     {
         GlobalRecord pc{};
         pc.storageClass = uint8_t(spv::StorageClass::PushConstant);
-        EXPECT_EQ(findCanonicalGlobalSlot(pc, nullptr, false, false), int(CGLOB_PUSH_CONSTANTS));
+        EXPECT_EQ(findSharedGlobalSlot(dict, pc, false, false), int(TGLOB_PUSH_CONSTANTS));
     }
-    static constexpr struct { uint8_t set; uint8_t bnd; CanonicalGlobalSlot slot; } kUboSlots[] = {
-        { 0u, 0u, CGLOB_FRAME_UNIFORMS },
-        { 1u, 0u, CGLOB_OBJECT_UNIFORMS },
-        { 1u, 1u, CGLOB_BONES_UNIFORMS },
-        { 1u, 2u, CGLOB_MORPHING_UNIFORMS },
-        { 0u, 2u, CGLOB_LIGHTS_UNIFORMS },
-        { 0u, 1u, CGLOB_SHADOW_UNIFORMS },
-        { 0u, 4u, CGLOB_FROXELS_UNIFORMS },
-        { 0u, 3u, CGLOB_FROXEL_REC_UNIFORMS },
-        { 2u, 0u, CGLOB_MATERIAL_PARAMS },
-    };
-    for (const auto& u : kUboSlots) {
-        GlobalRecord gr{};
-        gr.storageClass = uint8_t(spv::StorageClass::Uniform);
-        gr.flags = GF_HAS_SET_BND;
-        gr.setOrBuiltIn = u.set;
-        gr.bindingOrLoc = u.bnd;
-        EXPECT_EQ(findCanonicalGlobalSlot(gr, nullptr, false, false), int(u.slot));
-    }
-    static constexpr struct { const char* nm; bool depth; CanonicalGlobalSlot slot; } kSamp[] = {
-        { "sampler0_iblDFG",      false, CGLOB_SAMPLER_IBL_DFG },
-        { "sampler0_iblSpecular", false, CGLOB_SAMPLER_IBL_SPECULAR },
-        { "sampler0_shadowMap",   true,  CGLOB_SAMPLER_SHADOW_PCF },
-        { "sampler0_shadowMap",   false, CGLOB_SAMPLER_SHADOW_VSM },
-        { "sampler0_ssao",        false, CGLOB_SAMPLER_SSAO },
-        { "sampler0_ssr",         false, CGLOB_SAMPLER_SSR },
-        { "sampler0_structure",   false, CGLOB_SAMPLER_STRUCTURE },
-        { "sampler0_fog",         false, CGLOB_SAMPLER_FOG },
-    };
-    for (const auto& s : kSamp) {
-        GlobalRecord gr{};
-        gr.storageClass = uint8_t(spv::StorageClass::UniformConstant);
-        EXPECT_EQ(findCanonicalGlobalSlot(gr, s.nm, false, s.depth), int(s.slot));
-    }
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kUbo, 0u, 0u, "frameUniforms"), false, false),
+            int(TGLOB_FRAME_UNIFORMS));
+    // Rename-proof: the slot follows (set, binding), whatever the block is called.
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kUbo, 0u, 0u, "renamedFrame"), false, false),
+            int(TGLOB_FRAME_UNIFORMS));
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kUbo, 1u, 1u, "bones"), false, false), 20);
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kUbo, 3u, 7u, "newBlock"), false, false), 63);
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kUbo, 1u, 2u, "unknown"), false, false), -1);
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kUbo, 2u, 0u, "badSlot"), false, false), -1);
+    // Storage class must match: a sampler at a UBO's (set, binding) is not that UBO.
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kTex, 0u, 0u, "tex"), false, false), -1);
+    // Depth filter splits one (set, binding) into two slots.
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kTex, 0u, 5u, "shadowMap"), false, true), 30);
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kTex, 0u, 5u, "shadowMap"), false, false), 31);
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kTex, 0u, 6u, "any"), false, true), 32);
+    EXPECT_EQ(findSharedGlobalSlot(dict, setBnd(kTex, 0u, 6u, "any"), false, false), 32);
+    // Resources with a concrete set/binding never match globals without GF_HAS_SET_BND.
     GlobalRecord ucGr{};
-    ucGr.storageClass = uint8_t(spv::StorageClass::UniformConstant);
-    EXPECT_EQ(findCanonicalGlobalSlot(ucGr, nullptr, false, false), -1);
-    EXPECT_EQ(findCanonicalGlobalSlot(ucGr, "", false, false), -1);
-    EXPECT_EQ(findCanonicalGlobalSlot(ucGr, "customTex", false, false), -1);
+    ucGr.storageClass = kTex;
+    ucGr.bindingOrLoc = 6u;
+    EXPECT_EQ(findSharedGlobalSlot(dict, ucGr, false, false), -1);
+    // No resources without a dictionary.
+    EXPECT_EQ(findSharedGlobalSlot(SharedIdDictionary{}, setBnd(kUbo, 0u, 0u, "f"), false, false),
+            -1);
+    // Resource slots may not collide with the language built-in slots.
+    {
+        const Res kBad[] = { { kUbo, 0u, 9u, SharedIdDictionary::DEPTH_ANY, SGLOB_POSITION } };
+        SharedIdDictionary bad{};
+        bad.resources = kBad;
+        bad.resourceCount = 1u;
+        EXPECT_EQ(findSharedGlobalSlot(bad, setBnd(kUbo, 0u, 9u, "x"), false, false), -1);
+    }
 }
 #endif // !defined(FILAIR_RUNTIME_ONLY)
 
@@ -5076,10 +5134,11 @@ TEST(FilairTest, adv_SelectConstPruningAndSkipExprAllOps) {
         b.exprSelect(TYPE_VEC4);
         b.exprConst(CONST_TRUE);
         // Nested CONST_FALSE select: dead arm has ExprTexOp + ExprImageQuery + ExprSwizzle2Vec +
-        // ExprVecDynInsert/Extract + ExprInsert + ExprWidthCast + ExprAdjustClipSpace; live arm is inV
+        // ExprVecDynInsert/Extract + ExprInsert + ExprWidthCast + ExprClipSpaceFixup;
+        // live arm is inV
         b.exprSelect(TYPE_VEC4);
         b.exprConst(CONST_FALSE);
-        b.exprAdjustClipSpace(0u, 0u);
+        b.exprClipSpaceFixup(0u, 0u);
         b.exprWidthCast(TYPE_VEC4);
         b.exprInsert(TYPE_VEC4, { 0u });
         b.exprVecDynExtract();
@@ -5441,7 +5500,7 @@ TEST(FilairTest, adv_UnaryOpsDiscardAndInferExplicit16) {
 #if defined(FILAIR_ENABLE_SPIRV)
     {
         UirTestBuilder b;
-        const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
                 spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
         const uint32_t rootB = b.beginBlock();
         b.stmtStoreGlobal(glPos); b.exprConst(CONST_VEC4_0001);
@@ -5959,11 +6018,11 @@ TEST(FilairTest, adv_BuiltInsPointSizeClipSubpassInvariant) {
     {
         UirTestBuilder b;
         const uint16_t arrF2 = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 0u);
-        const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
                 spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
-        const uint16_t glPsz = b.addBuiltInGlobal(CGLOB_GL_POINT_SIZE,
+        const uint16_t glPsz = b.addBuiltInGlobal(SGLOB_POINT_SIZE,
                 spv::StorageClass::Output, TYPE_FLOAT, spv::BuiltIn::PointSize);
-        const uint16_t glClip = b.addBuiltInGlobal(CGLOB_GL_CLIP_DISTANCE,
+        const uint16_t glClip = b.addBuiltInGlobal(SGLOB_CLIP_DISTANCE,
                 spv::StorageClass::Output, arrF2, spv::BuiltIn::ClipDistance);
 
         const uint32_t rootB = b.beginBlock();
@@ -6311,19 +6370,19 @@ TEST(FilairTest, adv_MalformedRejectionsAndDupIfaceDedup) {
         expectAllEmittersFail(b.finalize(), "overlong_6byte_uleb");
     }
 
-    // ExprAdjustClipSpace OOB ccFieldIdx & non-vec4 pos
+    // ExprClipSpaceFixup OOB ccFieldIdx & non-vec4 pos
     {
         UirTestBuilder b;
         const uint16_t f0 = b.addField(TYPE_VEC4, 0u);
-        const uint16_t fuTy = b.addCanonStruct(CSTRUCT_FRAME_UNIFORMS, TF_IS_BLOCK, f0, 1u,
+        const uint16_t fuTy = b.addSharedStruct(TSTRUCT_FRAME_UNIFORMS, TF_IS_BLOCK, f0, 1u,
                 b.addString("FrameUniforms"));
         const uint16_t fuG = b.addSetBndGlobal(spv::StorageClass::Uniform, fuTy, 0u, 0u,
                 "frameUniforms");
-        const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
                 spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
         const uint32_t rootB = b.beginBlock();
         b.stmtStoreGlobal(glPos);
-        b.exprAdjustClipSpace(fuG + 1u, 999u); // OOB field index!
+        b.exprClipSpaceFixup(fuG + 1u, 999u); // OOB field index!
         b.exprConst(CONST_VEC4_0001);
         b.endBlock();
         b.addEntry(2u, 0u, 0u, b.addFunc(rootB), b.addIfaceSlice({ fuG, glPos }), 2u);
@@ -6333,7 +6392,7 @@ TEST(FilairTest, adv_MalformedRejectionsAndDupIfaceDedup) {
 #if defined(FILAIR_ENABLE_GLSL)
         { std::string s = "X"; EXPECT_FALSE(rehydrateGlsl(pkg, 0u, {}, s)); EXPECT_TRUE(s.empty()); }
 #endif
-        // Note: MSL uses [0, 1] clip space natively so ExprAdjustClipSpace is a pass-through.
+        // Note: MSL uses [0, 1] clip space natively so ExprClipSpaceFixup is a pass-through.
     }
 
     // Vector ExprSelect mismatched dims (bvec2 vs ivec4)
@@ -6389,7 +6448,7 @@ TEST(FilairTest, adv_MalformedRejectionsAndDupIfaceDedup) {
 
     // SPIR-V specific rejections: bad OpTypeArray len (0, -1, float, bool), ExprInsert OOB/scalar,
     // OpAccessChain struct spec/float/bool, gl_PerVertex pruned field 2, ExprConstruct scalar,
-    // ExprAdjustClipSpace non-vec4
+    // ExprClipSpaceFixup non-vec4
 #if defined(FILAIR_ENABLE_SPIRV)
     auto expectSpvFail = [](const BuiltPackage& bp, const char* label,
             SpecConstMode mode = SpecConstMode::FOLD_AND_PRUNE) {
@@ -6418,7 +6477,7 @@ TEST(FilairTest, adv_MalformedRejectionsAndDupIfaceDedup) {
     expectSpvFail(makeBadArrLen(CONST_F1), "arr_len_float");
     expectSpvFail(makeBadArrLen(CONST_TRUE), "arr_len_bool");
 
-    // ExprInsert OOB struct/vec4 & scalar, ExprConstruct scalar, ExprAdjustClipSpace non-vec4
+    // ExprInsert OOB struct/vec4 & scalar, ExprConstruct scalar, ExprClipSpaceFixup non-vec4
     {
         UirTestBuilder b;
         const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
@@ -6441,10 +6500,10 @@ TEST(FilairTest, adv_MalformedRejectionsAndDupIfaceDedup) {
     }
     {
         UirTestBuilder b;
-        const uint16_t glPos = b.addBuiltInGlobal(CGLOB_GL_POSITION,
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
                 spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
         const uint32_t rootB = b.beginBlock();
-        b.stmtLet(); b.exprAdjustClipSpace(0u, 0u); b.exprConst(CONST_F1);
+        b.stmtLet(); b.exprClipSpaceFixup(0u, 0u); b.exprConst(CONST_F1);
         b.stmtStoreGlobal(glPos); b.exprConst(CONST_VEC4_0001);
         b.endBlock();
         b.addEntry(2u, 0u, 0u, b.addFunc(rootB), b.addIfaceSlice({ glPos }), 1u);
@@ -6485,13 +6544,13 @@ TEST(FilairTest, adv_MalformedRejectionsAndDupIfaceDedup) {
         const uint16_t f0 = b.addField(TYPE_VEC4, 0xFFFFu, 0u, FF_BUILTIN_POS);
         b.addField(TYPE_FLOAT, 0xFFFFu, 0u, FF_BUILTIN_PTSZ);
         b.addField(arrF2, 0xFFFFu, 0u, FF_BUILTIN_CLIP);
-        const uint16_t pvTy = b.addCanonStruct(CSTRUCT_GL_PER_VERTEX, TF_IS_BLOCK, f0, 3u,
+        const uint16_t pvTy = b.addSharedStruct(kSharedTypeSlotPerVertex, TF_IS_BLOCK, f0, 3u,
                 b.addString("gl_PerVertex"));
         GlobalRecord pvGr{};
         pvGr.storageClass = uint8_t(spv::StorageClass::Output);
         pvGr.valueTypeId = pvTy;
         pvGr.ptrTypeId = b.addPtrType(spv::StorageClass::Output, pvTy);
-        const uint16_t pvG = b.addCanonGlobal(CGLOB_GL_POSITION, pvGr);
+        const uint16_t pvG = b.addSharedGlobal(SGLOB_POSITION, pvGr);
         const uint32_t rootB = b.beginBlock();
         b.stmtStoreChainGlobal(pvG, 2u);
         b.exprConst(CONST_I2); b.exprConst(CONST_I0);
@@ -7386,10 +7445,10 @@ TEST(FilairTest, adv_GlslSelfTrackedViewIndexAndQueryLevels) {
     // Part A: BuiltIn::ViewIndex with FEAT_NONE (Vertex + Fragment across ES300/ES310/Desk410/430)
     for (uint8_t stage : { uint8_t(0u), uint8_t(1u) }) {
         UirTestBuilder b;
-        const uint16_t viewIdx = b.addBuiltInGlobal(CGLOB_GL_VIEW_INDEX,
+        const uint16_t viewIdx = b.addBuiltInGlobal(SGLOB_VIEW_INDEX,
                 spv::StorageClass::Input, TYPE_INT, spv::BuiltIn::ViewIndex);
         const uint16_t outG = (stage == 0u)
-                ? b.addBuiltInGlobal(CGLOB_GL_POSITION, spv::StorageClass::Output,
+                ? b.addBuiltInGlobal(SGLOB_POSITION, spv::StorageClass::Output,
                         TYPE_VEC4, spv::BuiltIn::Position)
                 : b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "outC");
         const uint32_t rootB = b.beginBlock();
@@ -7433,6 +7492,14 @@ TEST(FilairTest, adv_GlslSelfTrackedViewIndexAndQueryLevels) {
             } else {
                 EXPECT_EQ(glsl.find("layout(num_views = 2) in;"), std::string::npos) << glsl;
             }
+        }
+        if (stage == 0u) {
+            // The view count is a rehydration option, not baked into filair.
+            RehydrateOptions opts{};
+            opts.multiviewViewCount = 4u;
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+            EXPECT_NE(glsl.find("layout(num_views = 4) in;"), std::string::npos) << glsl;
         }
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
@@ -7668,7 +7735,7 @@ TEST(FilairTest, adv_SpirvSelfTrackedFragDepth) {
     // entry.featureFlags == FEAT_NONE must self-track CAP_FRAG_DEPTH and emit
     // OpExecutionMode %main DepthReplacing so Vulkan 1.1 validation (VUID-FragDepth-04216) passes.
     UirTestBuilder b;
-    const uint16_t fragDepthG = b.addBuiltInGlobal(CGLOB_GL_FRAG_DEPTH,
+    const uint16_t fragDepthG = b.addBuiltInGlobal(SGLOB_FRAG_DEPTH,
             spv::StorageClass::Output, TYPE_FLOAT, spv::BuiltIn::FragDepth);
     const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "outC");
     const uint32_t rootB = b.beginBlock();
@@ -7718,7 +7785,7 @@ TEST(FilairTest, adv_GlslViewIndexIntUsage) {
     for (uint8_t stage : { uint8_t(0u), uint8_t(1u) }) {
         UirTestBuilder b;
         const uint16_t viewFlags = (stage == 1u) ? GF_FLAT : GF_NONE;
-        const uint16_t viewIdx = b.addBuiltInGlobal(CGLOB_GL_VIEW_INDEX,
+        const uint16_t viewIdx = b.addBuiltInGlobal(SGLOB_VIEW_INDEX,
                 spv::StorageClass::Input, TYPE_INT, spv::BuiltIn::ViewIndex, viewFlags);
         const uint16_t matArrTy = b.addArrayTypeInline(TYPE_MAT4X4, CONST_U2, 64u);
         const uint16_t uboF0 = b.addField(matArrTy, 0u, 16u, FF_COL_MAJOR);
@@ -7727,7 +7794,7 @@ TEST(FilairTest, adv_GlslViewIndexIntUsage) {
         const uint16_t uboG = b.addSetBndGlobal(spv::StorageClass::Uniform, uboTy, 0u, 0u,
                 "frameUniforms");
         const uint16_t outG = (stage == 0u)
-                ? b.addBuiltInGlobal(CGLOB_GL_POSITION, spv::StorageClass::Output,
+                ? b.addBuiltInGlobal(SGLOB_POSITION, spv::StorageClass::Output,
                         TYPE_VEC4, spv::BuiltIn::Position)
                 : b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "outC");
         const uint16_t lvInt = b.addLocalVar(TYPE_INT);
@@ -7783,6 +7850,14 @@ TEST(FilairTest, adv_GlslViewIndexIntUsage) {
             } else {
                 EXPECT_EQ(glsl.find("layout(num_views = 2) in;"), std::string::npos) << glsl;
             }
+        }
+        if (stage == 0u) {
+            // The view count is a rehydration option, not baked into filair.
+            RehydrateOptions opts{};
+            opts.multiviewViewCount = 4u;
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+            EXPECT_NE(glsl.find("layout(num_views = 4) in;"), std::string::npos) << glsl;
         }
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
@@ -8541,6 +8616,370 @@ TEST(FilairTest, adv_PushConstValueTypedDecls) {
         }
 #endif
     }
+}
+
+// ============================================================================
+// Engine decoupling: generic shared IDs, per-entry spec-constant slices, intrinsic specIds
+// ============================================================================
+
+// A VS whose only engine-like resource is a UBO in the highest shared type/global slots.
+BuiltPackage buildHighSharedSlotPackage(uint8_t uboSet, bool withMaterialGlobal = true) {
+    UirTestBuilder b;
+    const uint16_t f0 = b.addField(TYPE_VEC4, 0u, b.addString("anyField"));
+    const uint16_t tyNm = b.addString("AnyBlock");
+    const uint16_t blkTy = b.addSharedStruct(TSTRUCT_LAST, TF_IS_BLOCK, f0, 1u, tyNm);
+    const uint16_t gNm = b.addString("anyBlock");
+    GlobalRecord gr{};
+    gr.storageClass = uint8_t(spv::StorageClass::Uniform);
+    gr.setOrBuiltIn = uboSet;
+    gr.bindingOrLoc = 7u;
+    gr.valueTypeId = blkTy;
+    gr.ptrTypeId = b.addPtrType(spv::StorageClass::Uniform, blkTy);
+    gr.abiNameStrId = gNm;
+    gr.flags = GF_HAS_SET_BND;
+    const uint16_t blkG = b.addSharedGlobal(TGLOB_LAST, gr);
+    const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
+            spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
+    std::vector<uint16_t> iface = { blkG, glPos };
+    b.beginBlock();
+    b.stmtStoreGlobal(glPos);
+    b.exprLoadChainGlobal(blkG, 1u);
+    b.exprConst(CONST_I0);
+    if (withMaterialGlobal) {
+        const uint16_t outV = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE,
+                "outV");
+        iface.push_back(outV);
+        b.stmtStoreGlobal(outV);
+        b.exprConst(CONST_VEC4_0001);
+    }
+    const uint32_t blk = b.endBlock();
+    const uint16_t fn = b.addFunc(blk);
+    const uint32_t ifs = b.addIfaceSlice(iface);
+    const uint8_t prof = b.addMslProfile({ { uboSet, 7u, 0x03u, 0u, gNm, tyNm } });
+    b.addEntry(1u, 0u, 0u, fn, ifs, uint16_t(iface.size()), FEAT_NONE, 0xFFFFu, prof);
+    return b.finalize();
+}
+
+TEST(FilairTest, SharedSlotsUseFullMaskWidth) {
+    // Shared TypeId 95 and GlobalId 63 (top bits of the u32 / u64 masks) coexist with low shared
+    // slots and material IDs; readers and emitters attach no meaning to slot numbers.
+    const BuiltPackage bp = buildHighSharedSlotPackage(0u);
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    const uint16_t blkTy = uint16_t(kSharedTypeBase + TSTRUCT_LAST);
+    EXPECT_EQ(blkTy, kMaterialTypeBase - 1u);
+    EXPECT_TRUE(pkg.isTypePresent(blkTy));
+    EXPECT_FALSE(pkg.isTypePresent(uint16_t(kSharedTypeBase + 1u)));
+    EXPECT_EQ(TypeKind(pkg.type(blkTy).kind), TypeKind::Struct);
+    EXPECT_TRUE(pkg.isGlobalPresent(TGLOB_LAST));
+    EXPECT_TRUE(pkg.isGlobalPresent(SGLOB_POSITION));
+    EXPECT_FALSE(pkg.isGlobalPresent(SGLOB_FRAG_COORD));
+    EXPECT_FALSE(pkg.isGlobalPresent(TGLOB_LAST - 1u));
+    EXPECT_EQ(pkg.global(TGLOB_LAST).bindingOrLoc, 7u);
+    EXPECT_EQ(pkg.global(TGLOB_LAST).valueTypeId, blkTy);
+    ASSERT_TRUE(pkg.isGlobalPresent(kMaterialGlobalBase));
+    EXPECT_EQ(spv::StorageClass(pkg.global(kMaterialGlobalBase).storageClass),
+            spv::StorageClass::Output);
+    EXPECT_FALSE(pkg.isGlobalPresent(kMaterialGlobalBase + 1u));
+
+    RehydrateOptions opts{};
+    opts.es310 = true;
+    std::string glsl;
+    ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+    EXPECT_NE(glsl.find("AnyBlock"), std::string::npos) << glsl;
+    std::string msl;
+    ASSERT_TRUE(rehydrateMsl(pkg, 0u, opts, msl));
+    EXPECT_NE(msl.find("[[buffer(21)]]"), std::string::npos) << msl;
+#if defined(FILAIR_ENABLE_SPIRV)
+    std::vector<uint32_t> spirv;
+    ASSERT_TRUE(rehydrateSpirv(pkg, 0u, opts, spirv));
+    std::string diag;
+    EXPECT_TRUE(validateSpirvVk11(spirv, diag)) << diag;
+#endif
+}
+
+TEST(FilairTest, SharedMaskCountMismatchRejected) {
+    // Setting an extra mask bit without storing its record must be rejected for both pools.
+    {
+        BuiltPackage bp = buildHighSharedSlotPackage(0u);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        UirHeader hdr{};
+        std::memcpy(&hdr, bp.mainBuf.data(), sizeof(hdr));
+        uint8_t* types = bp.mainBuf.mutableData() + hdr.sections[SEC_TYPES].byteOffset;
+        uint32_t mask = 0u;
+        std::memcpy(&mask, types, 4u);
+        mask |= 1u << 5u;
+        std::memcpy(types, &mask, 4u);
+        EXPECT_FALSE(bp.parseInto(pkg));
+        EXPECT_FALSE(pkg.valid());
+    }
+    {
+        BuiltPackage bp = buildHighSharedSlotPackage(0u);
+        UirPackageView pkg;
+        UirHeader hdr{};
+        std::memcpy(&hdr, bp.mainBuf.data(), sizeof(hdr));
+        uint8_t* globs = bp.mainBuf.mutableData() + hdr.sections[SEC_GLOBALS].byteOffset;
+        uint64_t mask = 0u;
+        std::memcpy(&mask, globs, 8u);
+        mask |= uint64_t(1u) << 40u;
+        std::memcpy(globs, &mask, 8u);
+        EXPECT_FALSE(bp.parseInto(pkg));
+    }
+    {
+        // SEC_TYPES must be 4-byte aligned now that its header is two u32 words.
+        BuiltPackage bp = buildHighSharedSlotPackage(0u);
+        UirPackageView pkg;
+        UirHeader hdr{};
+        std::memcpy(&hdr, bp.mainBuf.data(), sizeof(hdr));
+        hdr.sections[SEC_TYPES].byteOffset += 2u;
+        std::memcpy(bp.mainBuf.mutableData(), &hdr, sizeof(hdr));
+        EXPECT_FALSE(bp.parseInto(pkg));
+    }
+}
+
+TEST(FilairTest, MslDescriptorSetLimit) {
+    // Set 3 maps to the last argument-buffer slot; anything above fails loudly instead of being
+    // silently dropped. GLSL/SPIR-V have no such limit.
+    RehydrateOptions opts{};
+    opts.es310 = true;
+    {
+        const BuiltPackage bp = buildHighSharedSlotPackage(3u);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, opts, msl));
+        EXPECT_NE(msl.find("spvDescriptorSet3 [[buffer(24)]]"), std::string::npos) << msl;
+    }
+    {
+        const BuiltPackage bp = buildHighSharedSlotPackage(4u);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl;
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, opts, msl));
+        std::string glsl;
+        EXPECT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+    }
+}
+
+TEST(FilairTest, EntrySpecConstSliceValidation) {
+    enum class Slice { Valid, Empty, OutOfBounds, NonSpecKind, BuiltinConst, PastConstCount };
+    auto build = [](Slice mode, uint16_t* outSpecB, uint16_t* outSpecS) {
+        UirTestBuilder b;
+        const uint16_t specB = b.addSpecBool(3u, true);
+        const uint16_t specS = b.addSpecScalar(TYPE_INT, 1000u, 7u);
+        const uint16_t plain = b.addConstScalar32(TYPE_INT, 42u);
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
+                spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
+        b.beginBlock();
+        b.stmtStoreGlobal(glPos);
+        b.exprConst(CONST_VEC4_0001);
+        const uint32_t blk = b.endBlock();
+        const uint16_t fn = b.addFunc(blk);
+        const uint32_t ifs = b.addIfaceSlice({ glPos });
+        const uint32_t e = b.addEntry(1u, 0u, 0u, fn, ifs, 1u);
+        switch (mode) {
+            case Slice::Valid:          b.setEntrySpecConsts(e, { specB, specS }); break;
+            case Slice::Empty:          break;
+            case Slice::OutOfBounds:    b.setEntrySpecConsts(e, { specB });
+                                        b.rawEntry(e).specConstCount = 50u; break;
+            case Slice::NonSpecKind:    b.setEntrySpecConsts(e, { specB, plain }); break;
+            case Slice::BuiltinConst:   b.setEntrySpecConsts(e, { CONST_TRUE }); break;
+            case Slice::PastConstCount: b.setEntrySpecConsts(e, { uint16_t(plain + 1u) }); break;
+        }
+        if (outSpecB) *outSpecB = specB;
+        if (outSpecS) *outSpecS = specS;
+        return b.finalize();
+    };
+    {
+        uint16_t specB = 0u;
+        uint16_t specS = 0u;
+        const BuiltPackage bp = build(Slice::Valid, &specB, &specS);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        const EntryRecord& e = pkg.entry(0u);
+        ASSERT_EQ(e.specConstCount, 2u);
+        EXPECT_EQ(pkg.entrySpecConstId(e, 0u), specB);
+        EXPECT_EQ(pkg.entrySpecConstId(e, 1u), specS);
+        // specIds are unrestricted (no 0..63 window): 1000 is listed like any other.
+        EXPECT_EQ(pkg.constant(pkg.entrySpecConstId(e, 1u)).specIdOrOp, 1000u);
+    }
+    {
+        const BuiltPackage bp = build(Slice::Empty, nullptr, nullptr);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        EXPECT_EQ(pkg.entry(0u).specConstCount, 0u);
+    }
+    // parse() does not inspect the list; the accessor validates every element on read.
+    {
+        uint16_t specB = 0u;
+        const BuiltPackage bp = build(Slice::OutOfBounds, &specB, nullptr);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        const EntryRecord& e = pkg.entry(0u);
+        EXPECT_EQ(pkg.entrySpecConstId(e, 0u), specB);
+        EXPECT_EQ(pkg.entrySpecConstId(e, 49u), kInvalidConstId); // past the child pool
+        EXPECT_EQ(pkg.entrySpecConstId(e, 0xFFFFFFFFu), kInvalidConstId);
+    }
+    {
+        uint16_t specB = 0u;
+        const BuiltPackage bp = build(Slice::NonSpecKind, &specB, nullptr);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        EXPECT_EQ(pkg.entrySpecConstId(pkg.entry(0u), 0u), specB);
+        EXPECT_EQ(pkg.entrySpecConstId(pkg.entry(0u), 1u), kInvalidConstId); // Scalar32
+    }
+    for (Slice bad : { Slice::BuiltinConst, Slice::PastConstCount }) {
+        const BuiltPackage bp = build(bad, nullptr, nullptr);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg)) << "mode=" << int(bad);
+        EXPECT_EQ(pkg.entrySpecConstId(pkg.entry(0u), 0u), kInvalidConstId) << "mode=" << int(bad);
+    }
+    {
+        // A slice start beyond the pool is safe too.
+        const BuiltPackage bp = build(Slice::Empty, nullptr, nullptr);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        EntryRecord e = pkg.entry(0u);
+        e.specConstStart = 0xFFFFFFFFu;
+        e.specConstCount = 3u;
+        EXPECT_EQ(pkg.entrySpecConstId(e, 2u), kInvalidConstId);
+    }
+}
+
+TEST(FilairTest, EntrySpecConstSliceOverlapAndKinds) {
+    // Slices may overlap freely; parse() never walks them, so its cost does not depend on them.
+    auto build = [](uint32_t entryCount, bool specOpElement) {
+        UirTestBuilder b;
+        const uint16_t specB = b.addSpecBool(3u, true);
+        const uint16_t specOp = b.addSpecOp(TYPE_BOOL, spv::Op::OpLogicalNot, { specB });
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
+                spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
+        b.beginBlock();
+        b.stmtStoreGlobal(glPos);
+        b.exprConst(CONST_VEC4_0001);
+        const uint32_t blk = b.endBlock();
+        const uint16_t fn = b.addFunc(blk);
+        const uint32_t ifs = b.addIfaceSlice({ glPos });
+        for (uint32_t v = 0; v < entryCount; ++v) {
+            const uint32_t e = b.addEntry(1u, 0u, uint8_t(v), fn, ifs, 1u);
+            if (v == 0u) {
+                if (specOpElement) {
+                    b.setEntrySpecConsts(e, { specB, specOp });
+                } else {
+                    b.setEntrySpecConsts(e, std::vector<uint16_t>(65535u, specB));
+                }
+            } else {
+                b.rawEntry(e).specConstStart = b.rawEntry(0u).specConstStart;
+                b.rawEntry(e).specConstCount = b.rawEntry(0u).specConstCount;
+            }
+        }
+        return b.finalize();
+    };
+    UirPackageView pkg;
+    {
+        const BuiltPackage bp = build(64u, false); // 64 entries share one 65,535-element slice
+        ASSERT_TRUE(bp.parseInto(pkg));
+        EXPECT_EQ(pkg.entry(63u).specConstCount, 65535u);
+        EXPECT_NE(pkg.entrySpecConstId(pkg.entry(63u), 65534u), kInvalidConstId);
+    }
+    {
+        const BuiltPackage bp = build(1u, true);  // SpecOp is not a spec-constant leaf
+        ASSERT_TRUE(bp.parseInto(pkg));
+        EXPECT_NE(pkg.entrySpecConstId(pkg.entry(0u), 0u), kInvalidConstId);
+        EXPECT_EQ(pkg.entrySpecConstId(pkg.entry(0u), 1u), kInvalidConstId);
+    }
+}
+
+TEST(FilairTest, SharedMaterialTypeGraphCrossReferences) {
+    // Shared and material types may reference each other in both directions; cycles through a
+    // shared slot are still rejected.
+    {
+        UirTestBuilder b;
+        const uint16_t elemF = b.addField(TYPE_VEC4, 0u);
+        const uint16_t elemTy = b.addSharedStruct(3u, TF_NONE, elemF, 1u, b.addString("Elem"));
+        const uint16_t arrTy = b.addArrayTypeInline(elemTy, CONST_U2, 16u);      // material
+        const uint16_t blkF = b.addField(arrTy, 0u);
+        const uint16_t blkTy = b.addSharedStruct(TSTRUCT_LAST, TF_IS_BLOCK, blkF, 1u,
+                b.addString("Blk"));                                               // shared
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        EXPECT_EQ(pkg.type(arrTy).subTypeId, elemTy);
+        EXPECT_EQ(pkg.field(pkg.type(blkTy).subTypeId).fieldTypeId, arrTy);
+    }
+    {
+        // shared struct -> material array -> same shared struct
+        UirTestBuilder b;
+        const uint16_t sharedTy = uint16_t(kSharedTypeBase + 5u);
+        const uint16_t arrTy = b.addArrayTypeInline(sharedTy, CONST_U2, 16u);
+        const uint16_t f = b.addField(arrTy, 0u);
+        EXPECT_EQ(b.addSharedStruct(5u, TF_NONE, f, 1u), sharedTy);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        EXPECT_FALSE(bp.parseInto(pkg));
+    }
+}
+
+TEST(FilairTest, ClipSpaceFixupFieldType) {
+    // Filament's clipControl is a vec2: any float vector is accepted, other field types fail.
+    auto build = [](uint16_t fieldTy) {
+        UirTestBuilder b;
+        const uint16_t f0 = b.addField(TYPE_MAT4X4, 0u);
+        b.addField(fieldTy, 64u);
+        const uint16_t tyNm = b.addString("Ubo");
+        const uint16_t uboTy = b.addSharedStruct(TSTRUCT_FRAME_UNIFORMS, TF_IS_BLOCK, f0, 2u, tyNm);
+        GlobalRecord gr{};
+        gr.storageClass = uint8_t(spv::StorageClass::Uniform);
+        gr.valueTypeId = uboTy;
+        gr.ptrTypeId = b.addPtrType(spv::StorageClass::Uniform, uboTy);
+        gr.abiNameStrId = b.addString("ubo");
+        gr.flags = GF_HAS_SET_BND;
+        const uint16_t uboG = b.addSharedGlobal(TGLOB_FRAME_UNIFORMS, gr);
+        const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
+                spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
+        b.beginBlock();
+        b.stmtStoreGlobal(glPos);
+        b.exprClipSpaceFixup(uboG + 1u, 1u);
+        b.exprConst(CONST_VEC4_0001);
+        const uint32_t blk = b.endBlock();
+        const uint16_t fn = b.addFunc(blk);
+        b.addEntry(1u, 0u, 0u, fn, b.addIfaceSlice({ uboG, glPos }), 2u);
+        return b.finalize();
+    };
+    RehydrateOptions opts{};
+    for (uint16_t ty : { uint16_t(TYPE_VEC2), uint16_t(TYPE_VEC4) }) {
+        const BuiltPackage bp = build(ty);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl)) << ty;
+        EXPECT_NE(glsl.find(".x + "), std::string::npos) << glsl;
+    }
+    for (uint16_t ty : { uint16_t(TYPE_MAT4X4), uint16_t(TYPE_FLOAT), uint16_t(TYPE_IVEC2) }) {
+        const BuiltPackage bp = build(ty);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string glsl;
+        EXPECT_FALSE(rehydrateGlsl(pkg, 0u, opts, glsl)) << ty;
+    }
+}
+
+TEST(FilairTest, IntrinsicSpecIdRange) {
+    static_assert(kIntrinsicSpecIdFirst <= SPEC_ID_EMULATE_TEXTURE_GATHER &&
+            SPEC_ID_EMULATE_TEXTURE_GATHER <= kIntrinsicSpecIdLast, "intrinsic range");
+    static_assert(kIntrinsicSpecIdFirst <= SPEC_ID_FLIP_RT_Y &&
+            SPEC_ID_FLIP_RT_Y <= kIntrinsicSpecIdLast, "intrinsic range");
+    static_assert(kIntrinsicSpecIdLast < 0x7FFu, "glslang 11-bit layoutSpecConstantId");
+    static_assert(kIntrinsicSpecIdLast - kIntrinsicSpecIdFirst + 1u == 15u, "15 reserved ids");
+    // Layout invariants of the shared pools.
+    static_assert(kSharedTypeBase == kBuiltinTypeCount, "shared types follow built-ins");
+    static_assert(kMaterialTypeBase == kSharedTypeBase + kSharedTypeCount, "type pools");
+    static_assert(kMaterialGlobalBase == kSharedGlobalCount, "global pools");
+    static_assert(kSharedTypeCount <= 32u && kSharedGlobalCount <= 64u, "mask widths");
+    static_assert(SGLOB_LOCAL_INVOC_INDEX < SGLOB_FIRST_RESOURCE, "built-ins below resources");
+    static_assert(sizeof(EntryRecord) == 32u, "EntryRecord size");
+    SUCCEED();
 }
 
 } // namespace

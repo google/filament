@@ -57,7 +57,8 @@ namespace filair {
 
 // ============================================================================
 // MAT_UIR (irVersion = 1) Binary Format Specification
-//   - Canonical Reserved Pool IDs (TypeId 0..79, ConstId 0..31, GlobalId 0..31)
+//   - Built-in pools (TypeId 0..63, ConstId 0..31) + encoder-assigned shared slots
+//     (TypeId 64..95, GlobalId 0..63) that readers and emitters never interpret
 //   - Deducible-Type Elision in SEC_TYPETAGS via opNeedsExplicitTag()
 //   - Compact dense Unary / Binary / GLSL.std.450 opcodes & packed swizzles
 //   - Compute Shader Future-Proofing Hooks (0 B overhead on graphics materials)
@@ -69,21 +70,30 @@ inline constexpr size_t   MAX_REHYDRATED_SHADER_SIZE = 4u * 1024u * 1024u; // 4 
 inline constexpr uint32_t kMaxInlineArrayStride = 0xFFFFu * 4u;          // 262,140 B
 inline constexpr uint32_t kMaxArrayStrideBytes = 16u * 1024u * 1024u;    // 16 MiB
 
-// Internal reserved specIds resolved by the rehydrator (even in SpecConstMode::NATIVE where
-// required). Must stay < 0x7FF (2047) because glslang's TQualifier::layoutSpecConstantId is an
-// 11-bit field (third_party/glslang/glslang/Include/Types.h: layoutSpecConstantIdEnd = 0x7FF).
+// Intrinsic specIds resolved by the rehydrator (even in SpecConstMode::NATIVE where required).
+// The whole range [kIntrinsicSpecIdFirst, kIntrinsicSpecIdLast] is reserved for filair; encoders
+// must not assign any other specId in it. Must stay < 0x7FF (2047) because glslang's
+// TQualifier::layoutSpecConstantId is an 11-bit field
+// (third_party/glslang/glslang/Include/Types.h: layoutSpecConstantIdEnd = 0x7FF).
+inline constexpr uint16_t kIntrinsicSpecIdFirst          = 0x07F0u; // 2032
+inline constexpr uint16_t kIntrinsicSpecIdLast           = 0x07FEu; // 2046
 inline constexpr uint16_t SPEC_ID_EMULATE_TEXTURE_GATHER = 0x07FDu; // 2045: true on ES 3.00 or PowerVR VK
 inline constexpr uint16_t SPEC_ID_FLIP_RT_Y              = 0x07FEu; // 2046: false on GL/ESSL3, true on VK/MSL/WGSL
 
 // ============================================================================
-// Canonical Reserved Pool ID Layout
+// Pool ID Layout
 // ============================================================================
+//
+// Built-in pools are fixed by this format and are never stored. Shared slots are assigned by the
+// encoder (typically from a dictionary of engine blocks, so equal blocks get equal IDs across
+// materials); their records are always stored and readers/emitters attach no meaning to a slot.
 
 // Implicit Built-in TypeIds 0..63 (0 bytes stored in SEC_TYPES)
-inline constexpr uint16_t kBuiltinTypeCount     = 64u;
-inline constexpr uint16_t kCanonicalStructBase  = 64u;
-inline constexpr uint16_t kCanonicalStructCount = 16u;
-inline constexpr uint16_t kMaterialTypeBase     = 80u;
+inline constexpr uint16_t kBuiltinTypeCount = 64u;
+// Shared TypeIds 64..95 (sparse via uint32_t mask in SEC_TYPES)
+inline constexpr uint16_t kSharedTypeBase   = 64u;
+inline constexpr uint16_t kSharedTypeCount  = 32u;
+inline constexpr uint16_t kMaterialTypeBase = 96u;
 
 enum BuiltinTypeId : uint16_t {
     TYPE_VOID           = 0,
@@ -143,29 +153,13 @@ enum BuiltinTypeId : uint16_t {
     // 54..63 reserved for f16/i16/u16 & canonical storage images
 };
 
-// Canonical Engine Struct Slots (TypeIds 64..79, sparse via uint16_t mask in SEC_TYPES).
-// Nested element structs precede parent UBO blocks so ascending TypeId order is naturally topological.
-enum CanonicalStructSlot : uint8_t {
-    CSTRUCT_PER_RENDERABLE_DATA = 0,  // TypeId 64: ObjectUniforms_S0 (PerRenderableData)
-    CSTRUCT_BONE_DATA           = 1,  // TypeId 65: BonesUniforms_S0 (BoneData)
-    CSTRUCT_SHADOW_DATA         = 2,  // TypeId 66: ShadowUniforms_S0 (ShadowData)
-    CSTRUCT_LIGHT_DATA          = 3,  // TypeId 67: LightsUniforms_S0 (LightData)
-    CSTRUCT_FRAME_UNIFORMS      = 4,  // TypeId 68: FrameUniforms
-    CSTRUCT_OBJECT_UNIFORMS     = 5,  // TypeId 69: ObjectUniforms
-    CSTRUCT_BONES_UNIFORMS      = 6,  // TypeId 70: BonesUniforms
-    CSTRUCT_SHADOW_UNIFORMS     = 7,  // TypeId 71: ShadowUniforms
-    CSTRUCT_LIGHTS_UNIFORMS     = 8,  // TypeId 72: LightsUniforms
-    CSTRUCT_MORPHING_UNIFORMS   = 9,  // TypeId 73: MorphingUniforms
-    CSTRUCT_FROXELS_UNIFORMS    = 10, // TypeId 74: FroxelsUniforms
-    CSTRUCT_FROXEL_REC_UNIFORMS = 11, // TypeId 75: FroxelRecordUniforms
-    CSTRUCT_MATERIAL_PARAMS     = 12, // TypeId 76: MaterialParams
-    CSTRUCT_PUSH_CONSTANTS      = 13, // TypeId 77: PushConstants
-    CSTRUCT_GL_PER_VERTEX       = 14, // TypeId 78: gl_PerVertex
-    CSTRUCT_RESERVED_15         = 15, // TypeId 79: reserved
-};
+// Recommended encoder convention (informative): the gl_PerVertex output block, when present, uses
+// shared TypeId kSharedTypeBase + kSharedTypeSlotPerVertex. Engine structs use the remaining slots.
+inline constexpr uint16_t kSharedTypeSlotPerVertex = 0u;
 
 // Implicit Built-in ConstIds 0..31 (0 bytes stored in SEC_CONSTS)
 inline constexpr uint16_t kBuiltinConstCount = 32u;
+inline constexpr uint16_t kInvalidConstId    = 0xFFFFu; // never a valid ConstId
 
 enum BuiltinConstId : uint16_t {
     CONST_FALSE        = 0,
@@ -199,47 +193,30 @@ enum BuiltinConstId : uint16_t {
     // 28..31 reserved
 };
 
-// Canonical Engine GlobalIds 0..31 (sparse via uint32_t mask in SEC_GLOBALS)
-inline constexpr uint16_t kCanonicalGlobalCount = 32u;
-inline constexpr uint16_t kMaterialGlobalBase   = 32u;
+// Shared GlobalIds 0..63 (sparse via uint64_t mask in SEC_GLOBALS)
+inline constexpr uint16_t kSharedGlobalCount  = 64u;
+inline constexpr uint16_t kMaterialGlobalBase = 64u;
 
-enum CanonicalGlobalSlot : uint8_t {
-    // Engine UBOs & PushConstants (0..9)
-    CGLOB_FRAME_UNIFORMS         = 0,
-    CGLOB_OBJECT_UNIFORMS        = 1,
-    CGLOB_BONES_UNIFORMS         = 2,
-    CGLOB_MORPHING_UNIFORMS      = 3,
-    CGLOB_LIGHTS_UNIFORMS        = 4,
-    CGLOB_SHADOW_UNIFORMS        = 5,
-    CGLOB_FROXELS_UNIFORMS       = 6,
-    CGLOB_FROXEL_REC_UNIFORMS    = 7,
-    CGLOB_MATERIAL_PARAMS        = 8,
-    CGLOB_PUSH_CONSTANTS         = 9,
-    // Engine Samplers (10..17)
-    CGLOB_SAMPLER_IBL_DFG        = 10, // sampler0_iblDFG
-    CGLOB_SAMPLER_IBL_SPECULAR   = 11, // sampler0_iblSpecular
-    CGLOB_SAMPLER_SHADOW_PCF     = 12, // sampler0_shadowMap (depth/PCF)
-    CGLOB_SAMPLER_SSAO           = 13, // sampler0_ssao
-    CGLOB_SAMPLER_SSR            = 14, // sampler0_ssr
-    CGLOB_SAMPLER_STRUCTURE      = 15, // sampler0_structure
-    CGLOB_SAMPLER_FOG            = 16, // sampler0_fog
-    CGLOB_SAMPLER_SHADOW_VSM     = 17, // sampler0_shadowMap (float/VSM)
-    // Graphics Built-ins (18..26)
-    CGLOB_GL_POSITION            = 18, // gl_PerVertex or BuiltIn::Position
-    CGLOB_GL_VERTEX_INDEX        = 19,
-    CGLOB_GL_INSTANCE_INDEX      = 20,
-    CGLOB_GL_FRAG_COORD          = 21,
-    CGLOB_GL_FRONT_FACING        = 22,
-    CGLOB_GL_VIEW_INDEX          = 23,
-    CGLOB_GL_CLIP_DISTANCE       = 24,
-    CGLOB_GL_FRAG_DEPTH          = 25,
-    CGLOB_GL_POINT_SIZE          = 26,
-    // Compute Built-ins (27..31) — Workstream 3 Hook #6
-    CGLOB_GL_WORKGROUP_ID        = 27, // gl_WorkGroupID
-    CGLOB_GL_NUM_WORKGROUPS      = 28, // gl_NumWorkGroups
-    CGLOB_GL_LOCAL_INVOC_ID      = 29, // gl_LocalInvocationID
-    CGLOB_GL_GLOBAL_INVOC_ID     = 30, // gl_GlobalInvocationID
-    CGLOB_GL_LOCAL_INVOC_INDEX   = 31, // gl_LocalInvocationIndex
+// Recommended encoder convention for shared GlobalIds (informative; readers and emitters never
+// interpret slots). Language built-ins use 0..13; engine resources start at
+// SGLOB_FIRST_RESOURCE.
+enum SharedGlobalSlot : uint8_t {
+    SGLOB_POSITION             = 0,  // gl_PerVertex output block or BuiltIn::Position
+    SGLOB_VERTEX_INDEX         = 1,
+    SGLOB_INSTANCE_INDEX       = 2,
+    SGLOB_FRAG_COORD           = 3,
+    SGLOB_FRONT_FACING         = 4,
+    SGLOB_VIEW_INDEX           = 5,
+    SGLOB_CLIP_DISTANCE        = 6,
+    SGLOB_FRAG_DEPTH           = 7,
+    SGLOB_POINT_SIZE           = 8,
+    SGLOB_WORKGROUP_ID         = 9,
+    SGLOB_NUM_WORKGROUPS       = 10,
+    SGLOB_LOCAL_INVOC_ID       = 11,
+    SGLOB_GLOBAL_INVOC_ID      = 12,
+    SGLOB_LOCAL_INVOC_INDEX    = 13,
+    // 14..15 reserved for future language built-ins
+    SGLOB_FIRST_RESOURCE       = 16,
 };
 
 // ============================================================================
@@ -298,9 +275,9 @@ static_assert(sizeof(SectionDesc) == 8, "SectionDesc must be 8 bytes");
 
 enum SectionId : uint32_t {
     SEC_STRINGS   = 0, // ABI String Pool
-    SEC_TYPES     = 1, // [u16 canonStructMask, u16 storedTypeCount] + TypeRecord[] + StructFieldRecord[]
+    SEC_TYPES     = 1, // [u32 sharedTypeMask, u32 storedTypeCount] + TypeRecord[] + FieldRecord[]
     SEC_CONSTS    = 2, // [u32 lit32Count, u32 childCount] + ConstRecord[constCount - 32] + u32[] + u16[]
-    SEC_GLOBALS   = 3, // [u32 canonGlobalMask, u32 storedGlobalCount] + GlobalRecord[] + u16[] ifaceGlobals
+    SEC_GLOBALS   = 3, // [u64 sharedGlobalMask, u32 storedGlobalCount] + GlobalRecord[] + u16[]
     SEC_ENTRIES   = 4, // EntryRecord[entryCount] + optional trailing ComputeEntryMeta[] (0 B on graphics!)
     SEC_FUNCS     = 5, // FuncRecord[uniqueFuncCount] + LocalVarDecl[]
     SEC_BLOCKS    = 6, // RawBlockRecord[] (deduplicated across all variants!)
@@ -319,9 +296,9 @@ struct alignas(8) UirHeader {
     uint16_t shaderModelMask;
     uint32_t entryCount;
     uint32_t uniqueFuncCount;
-    uint32_t typeCount;         // Logical TypeId upper bound (>= 80)
-    uint32_t constCount;        // Logical ConstId upper bound (>= 32)
-    uint32_t globalCount;       // Logical GlobalId upper bound (>= 32)
+    uint32_t typeCount;         // Logical TypeId upper bound (96..65535)
+    uint32_t constCount;        // Logical ConstId upper bound (32..65535)
+    uint32_t globalCount;       // Logical GlobalId upper bound (64..65535)
     SectionDesc sections[SEC_COUNT];
 };
 static_assert(sizeof(UirHeader) == 112, "UirHeader must be 112 bytes");
@@ -501,9 +478,11 @@ struct alignas(8) EntryRecord {
     uint16_t ifaceCount;
     uint32_t ifaceStart;        // Slice into trailing u16[] interface global IDs in SEC_GLOBALS
     uint32_t featureFlags;      // FeatureFlags
-    uint64_t usedSpecConstMask; // Bitmask of specIds 0..63 referenced by this entry
+    uint32_t specConstStart;    // Slice into the SEC_CONSTS u16[] children pool listing the
+    uint16_t specConstCount;    //   SpecBool/SpecScalar ConstIds this entry references
+    uint16_t reserved0;         // 0
     uint16_t auxMetaIdx;        // 0xFFFF for VS/FS; index into trailing ComputeEntryMeta[] in SEC_ENTRIES (Hook #1)
-    uint16_t reserved;          // 0 (reserved for future extended flags)
+    uint16_t reserved1;         // 0 (reserved for future extended flags)
     uint32_t contentHash32;     // Fast 32-bit entry digest (paired with FuncRecord::contentHash32 for BlobCacheKey)
 };
 static_assert(sizeof(EntryRecord) == 32, "EntryRecord must be 32 bytes");
@@ -556,7 +535,7 @@ static_assert(sizeof(MslProfileSlice) == 4, "MslProfileSlice must be 4 bytes");
 static_assert(alignof(MslProfileSlice) <= 2, "MslProfileSlice alignment must not exceed 2 bytes");
 
 struct MslSidebandDesc {
-    uint8_t  set;               // 0, 1, 2
+    uint8_t  set;               // 0..3 (MSL argument buffer [[buffer(21 + set)]])
     uint8_t  binding;           // binding index (MSL id = 2 * binding [+ 1 for sampler])
     uint8_t  stageMask;         // bits 0..1: VS|FS (bit 4: CS); bits 2..3: (dynOffsetSlot + 1) if dynamic, else 0
     uint8_t  kindAndFlags;      // bits 0..4: descKind (0=UBO,1=SSBO,2=2D,3=2DArr,4=Cube,5=3D,6=Ext,7=CubeArr,8=2DMS,9=2DMSArr); bits 5..6: fmt(0=float,1=int,2=uint); bit 7: DYNAMIC_OFFSET
@@ -805,8 +784,10 @@ enum class IrOp : uint8_t {
     ExprTexOp             = 31, // tagged; opnd: spvImgOp, imgOperandsMask, samplerGlobalIdx, imgTypeId, extraCount; children: coordExpr, [drefExpr], extra0...
     ExprImageQuery        = 32, // tagged; opnd: spvQueryOp, samplerGlobalIdx, imgTypeId, hasLod; children: [lodExpr]
 
-    // Per-API Clip-Space Lowering (tag-free: always vec4 High32!)
-    ExprAdjustClipSpace   = 33, // opnd: frameUniformsGlobIdxPlus1, clipControlFieldIdx; child: preFlipPosExpr
+    // Per-API clip-space fixup (tag-free: always vec4 High32!):
+    //   p' = vec4(p.xy, p.z * c.x + p.w * c.y, p.w), c = vec2..vec4 field of a uniform block
+    //   (identity if uboGlobIdxPlus1 == 0)
+    ExprClipSpaceFixup    = 33, // opnd: uboGlobIdxPlus1, vecFieldIdx; child: posExpr
 
     // Reserved Compute Shader Opcodes (Workstream 3 Hooks #2, #3, #5, #6 — 0 B on graphics!)
     StmtImageStore        = 34, // OpImageWrite: opnd: imgGlobIdx, imgOperandsMask, extraCount; children: coordExpr, texelExpr, [extra...]

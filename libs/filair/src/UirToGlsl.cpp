@@ -2502,7 +2502,7 @@ void emitExpr(GlslEmitCtx& ctx, GlslCursors& cur, uint8_t parentPrec, std::strin
             }
             return;
         }
-        case IrOp::ExprAdjustClipSpace: {
+        case IrOp::ExprClipSpaceFixup: {
             const uint32_t fuGlobPlus1 = cur.readOpnd();
             const uint32_t ccFieldIdx = cur.readOpnd();
             if (fuGlobPlus1 != 0u) {
@@ -2517,6 +2517,12 @@ void emitExpr(GlslEmitCtx& ctx, GlslCursors& cur, uint8_t parentPrec, std::strin
                 const TypeRecord& fuTr = ctx.pkg.type(fuStructTyId);
                 if (FILAIR_UNLIKELY(TypeKind(fuTr.kind) != TypeKind::Struct ||
                         ccFieldIdx >= fuTr.rowsOrFmt)) {
+                    ctx.failed = true;
+                    return;
+                }
+                // The field must be vec2..vec4: only its .x and .y are read.
+                const uint16_t ccTyId = ctx.pkg.field(fuTr.subTypeId + ccFieldIdx).fieldTypeId;
+                if (FILAIR_UNLIKELY(uint16_t(ccTyId - TYPE_VEC2) > TYPE_VEC4 - TYPE_VEC2)) {
                     ctx.failed = true;
                     return;
                 }
@@ -3070,7 +3076,7 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
         const GlobalRecord& gr = pkg.global(pkg.ifaceGlobalId(entry.ifaceStart + i));
         markTransitiveStructs(gr.valueTypeId, 0u, markTransitiveStructs);
     }
-    for (uint32_t i = kCanonicalStructBase; i < pkg.typeCount() && !ctx.failed; ++i) {
+    for (uint32_t i = kSharedTypeBase; i < pkg.typeCount() && !ctx.failed; ++i) {
         if ((ctx.scratch.usedStructTypes[i] & kStructUsed) != 0u) {
             markTransitiveStructs(uint16_t(i), 0u, markTransitiveStructs);
         }
@@ -3145,7 +3151,8 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
     if ((ctx.extMask & 8u) != 0u || (entry.featureFlags & FEAT_USES_MULTIVIEW) != 0u) {
         outGlsl += "#extension GL_OVR_multiview2 : require\n";
         if (entry.stage == 0u) {
-            outGlsl += "layout(num_views = 2) in;\n";
+            appendPrefixedU32(outGlsl, "layout(num_views = ", ctx.opts.multiviewViewCount);
+            outGlsl += ") in;\n";
         }
     }
     if (ctx.isEs && entry.stage == 1u) {
@@ -3202,7 +3209,7 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
         outGlsl += "};\n";
         es = kEmitDone;
     };
-    for (uint32_t i = kCanonicalStructBase; i < pkg.typeCount() && !ctx.failed; ++i) {
+    for (uint32_t i = kSharedTypeBase; i < pkg.typeCount() && !ctx.failed; ++i) {
         if ((ctx.scratch.usedStructTypes[i] & kStructUsed) != 0u) {
             emitStructDefRec(uint16_t(i), 0u, emitStructDefRec);
         }

@@ -20,9 +20,10 @@ apply to `libs/filair`.
 A `MAT_UIR ` payload is a 112-byte header followed by 10 sections. The IR model is:
 
 - **Pools.** Types, constants, and globals are stored once per material and referenced by 16-bit
-  IDs. The low ID ranges are *canonical*: built-in types and constants are implicit and never
-  stored, and canonical engine structs and globals have fixed IDs in every material and cost a
-  record only when used.
+  IDs. Built-in types and constants are implicit and never stored. A range of *shared* type and
+  global IDs is assigned by the encoder (typically so that the same engine block gets the same ID
+  in every material); the format attaches no meaning to them, and they cost a record only when
+  used.
 - **Entries.** One entry per `(shaderModel, variant, stage)`. An entry names a root function and
   the interface globals it uses.
 - **Functions and blocks.** A function body is a tree of *blocks*. Control flow is already
@@ -79,9 +80,9 @@ struct alignas(8) UirHeader {           // 112 bytes
     uint16_t shaderModelMask;
     uint32_t entryCount;
     uint32_t uniqueFuncCount;
-    uint32_t typeCount;                 // TypeId upper bound, 80..65535
+    uint32_t typeCount;                 // TypeId upper bound, 96..65535
     uint32_t constCount;                // ConstId upper bound, 32..65535
-    uint32_t globalCount;               // GlobalId upper bound, 32..65535
+    uint32_t globalCount;               // GlobalId upper bound, 64..65535
     SectionDesc sections[SEC_COUNT];    // { uint32_t byteOffset; uint32_t countOrByteLen; }
 };
 ```
@@ -96,7 +97,7 @@ following alignment, and `byteOffset + countOrByteLen` MUST NOT exceed the paylo
 | Id | Section        | Alignment | Content |
 |----|----------------|-----------|---------|
 | 0  | `SEC_STRINGS`  | 1 | String pool |
-| 1  | `SEC_TYPES`    | 2 | Type pool |
+| 1  | `SEC_TYPES`    | 4 | Type pool |
 | 2  | `SEC_CONSTS`   | 4 | Constant pool |
 | 3  | `SEC_GLOBALS`  | 4 | Global pool and interface lists |
 | 4  | `SEC_ENTRIES`  | 8 | Entries and compute metadata |
@@ -106,12 +107,19 @@ following alignment, and `byteOffset + countOrByteLen` MUST NOT exceed the paylo
 | 8  | `SEC_TYPETAGS` | 1 | Type-tag stream |
 | 9  | `SEC_OPERANDS` | 1 | Operand stream |
 
-## 4. Canonical reserved IDs
+## 4. ID ranges
 
-The canonical ID ranges are part of the format and their meaning is fixed by `irVersion = 1`.
-Built-in types and constants are implicit and are never stored. Canonical engine structs (4.2) and
-canonical engine globals (4.4) have fixed IDs and are stored, with a regular record, only when
-present.
+| Pool | Built-in (implicit) | Shared (encoder-assigned) | Material |
+|------|---------------------|---------------------------|----------|
+| `TypeId` | 0..63 | 64..95 (`kSharedTypeBase`, `kSharedTypeCount` = 32) | 96.. (`kMaterialTypeBase`) |
+| `ConstId` | 0..31 | — | 32.. |
+| `GlobalId` | — | 0..63 (`kSharedGlobalCount` = 64) | 64.. (`kMaterialGlobalBase`) |
+
+The built-in tables (4.1, 4.3) are part of the format and fixed by `irVersion = 1`; their records
+are never stored. Shared IDs (4.2, 4.4) are stored with a regular record, only when present, and
+readers and emitters never interpret a shared slot number: a shared record is processed like a
+material record. The format therefore has no knowledge of any engine's uniform blocks,
+samplers, or structs.
 
 ### 4.1 Built-in types: `TypeId` 0..63
 
@@ -132,26 +140,23 @@ present.
 
 TypeIds 39..49, 51, and 53 are the sampled-image (combined image + sampler) counterparts of the
 image types above, as enumerated by `BuiltinTypeId` in `Format.h`. TypeIds 54..63 are reserved for
-16-bit scalar types and canonical storage images.
+16-bit scalar types and storage images.
 
-### 4.2 Canonical engine structs: `TypeId` 64..79
+### 4.2 Shared types: `TypeId` 64..95
 
-Engine structs have fixed IDs so that the same engine block resolves to the same `TypeId` in every
-material. Encoders identify them by ABI struct name:
+Shared types let an encoder give a struct the same `TypeId` in every material, which keeps
+identical engine blocks byte-identical across materials (better deduplication and compression).
+The encoder decides which structs are shared, typically from a dictionary generated from the
+engine's interface descriptions, and encodes everything else as material types. Shared and
+material types may reference each other in any order (5.2).
 
-| TypeId | ABI name (C++ name) | TypeId | ABI name |
-|--------|---------------------|--------|----------|
-| 64 | `ObjectUniforms_S0` (`PerRenderableData`) | 72 | `LightsUniforms` |
-| 65 | `BonesUniforms_S0` (`BoneData`) | 73 | `MorphingUniforms` |
-| 66 | `ShadowUniforms_S0` (`ShadowData`) | 74 | `FroxelsUniforms` |
-| 67 | `LightsUniforms_S0` (`LightData`) | 75 | `FroxelRecordUniforms` |
-| 68 | `FrameUniforms` | 76 | `MaterialParams` |
-| 69 | `ObjectUniforms` | 77 | `PushConstants` |
-| 70 | `BonesUniforms` | 78 | per-vertex block (`gl_PerVertex`, identified by its built-in members) |
-| 71 | `ShadowUniforms` | 79 | reserved |
+Recommended encoder convention (informative): the per-vertex output block (`gl_PerVertex`,
+identified by its built-in members) uses shared slot `kSharedTypeSlotPerVertex` = 0
+(`TypeId` 64).
 
-Nested element structs precede their parent blocks, so ascending `TypeId` order is topological.
-Material-specific types start at `TypeId` 80 (`kMaterialTypeBase`).
+For example, Filament's encoder could assign `FrameUniforms`, `ObjectUniforms`, `BonesUniforms`,
+and the element structs they contain to shared slots; adding, renaming, or removing such a block
+only changes the encoder's dictionary, never this format.
 
 ### 4.3 Built-in constants: `ConstId` 0..31
 
@@ -168,28 +173,26 @@ Material-specific types start at `TypeId` 80 (`kMaterialTypeBase`).
 
 ConstIds 28..31 are reserved and MUST NOT be referenced. Material constants start at `ConstId` 32.
 
-### 4.4 Canonical engine globals: `GlobalId` 0..31
+### 4.4 Shared globals: `GlobalId` 0..63
+
+Shared globals play the same role as shared types for globals. Recommended encoder convention
+(informative, enumerated by `SharedGlobalSlot` in `Format.h`):
 
 | GlobalId | Global | GlobalId | Global |
 |----------|--------|----------|--------|
-| 0 | `FrameUniforms` | 16 | `sampler0_fog` |
-| 1 | `ObjectUniforms` | 17 | `sampler0_shadowMap` (VSM) |
-| 2 | `BonesUniforms` | 18 | position (`gl_Position` / `gl_PerVertex`) |
-| 3 | `MorphingUniforms` | 19 | `gl_VertexIndex` |
-| 4 | `LightsUniforms` | 20 | `gl_InstanceIndex` |
-| 5 | `ShadowUniforms` | 21 | `gl_FragCoord` |
-| 6 | `FroxelsUniforms` | 22 | `gl_FrontFacing` |
-| 7 | `FroxelRecordUniforms` | 23 | `gl_ViewIndex` |
-| 8 | `MaterialParams` | 24 | `gl_ClipDistance` |
-| 9 | `PushConstants` | 25 | `gl_FragDepth` |
-| 10 | `sampler0_iblDFG` | 26 | `gl_PointSize` |
-| 11 | `sampler0_iblSpecular` | 27 | `gl_WorkGroupID` |
-| 12 | `sampler0_shadowMap` (depth / PCF) | 28 | `gl_NumWorkGroups` |
-| 13 | `sampler0_ssao` | 29 | `gl_LocalInvocationID` |
-| 14 | `sampler0_ssr` | 30 | `gl_GlobalInvocationID` |
-| 15 | `sampler0_structure` | 31 | `gl_LocalInvocationIndex` |
+| 0 | position (`gl_Position` / `gl_PerVertex`) | 8 | `gl_PointSize` |
+| 1 | `gl_VertexIndex` | 9 | `gl_WorkGroupID` |
+| 2 | `gl_InstanceIndex` | 10 | `gl_NumWorkGroups` |
+| 3 | `gl_FragCoord` | 11 | `gl_LocalInvocationID` |
+| 4 | `gl_FrontFacing` | 12 | `gl_GlobalInvocationID` |
+| 5 | `gl_ViewIndex` | 13 | `gl_LocalInvocationIndex` |
+| 6 | `gl_ClipDistance` | 14, 15 | reserved for language built-ins |
+| 7 | `gl_FragDepth` | 16..63 | engine resources (`SGLOB_FIRST_RESOURCE`) |
 
-Material globals start at `GlobalId` 32.
+Engine resources (uniform blocks, push constants, samplers) should be matched by storage class,
+descriptor set, binding, and (for samplers) depth-ness, not by name, so that renaming a resource
+does not change its ID. Built-in globals are still identified by their `GF_HAS_BUILTIN` record,
+never by their ID.
 
 ## 5. Sections
 
@@ -202,13 +205,11 @@ names) that backends bind by name.
 ### 5.2 `SEC_TYPES`
 
 ```
-uint16_t   canonStructMask;            // bit i set => canonical struct TypeId 64 + i is present
-uint16_t   storedTypeCount;            // == popcount(canonStructMask) + (typeCount - 80)
-TypeRecord types[storedTypeCount];     // present canonical structs (ascending), then TypeId 80..
+uint32_t   sharedTypeMask;             // bit i set => shared TypeId 64 + i is present
+uint32_t   storedTypeCount;            // == popcount(sharedTypeMask) + (typeCount - 96)
+TypeRecord types[storedTypeCount];     // present shared types (ascending), then TypeId 96..
 StructFieldRecord fields[];            // remainder of the section
 ```
-
-Bit 15 (`TypeId` 79) MUST NOT be set.
 
 `TypeRecord` (8 bytes):
 
@@ -288,11 +289,14 @@ the constant pool is topologically ordered and acyclic.
 ### 5.4 `SEC_GLOBALS`
 
 ```
-uint32_t     canonGlobalMask;          // bit i set => canonical GlobalId i is present
-uint32_t     storedGlobalCount;        // == popcount(canonGlobalMask) + (globalCount - 32)
-GlobalRecord globals[storedGlobalCount]; // present canonical globals (ascending), then GlobalId 32..
+uint64_t     sharedGlobalMask;         // bit i set => shared GlobalId i is present
+uint32_t     storedGlobalCount;        // == popcount(sharedGlobalMask) + (globalCount - 64)
+GlobalRecord globals[storedGlobalCount]; // present shared globals (ascending), then GlobalId 64..
 uint16_t     ifaceGlobals[];           // remainder of the section: interface lists of all entries
 ```
+
+The header is 12 bytes with no padding (the section is only 4-byte aligned, so the mask may be at
+an offset that is not a multiple of 8); `globals[]` starts at byte 12.
 
 `GlobalRecord` (12 bytes):
 
@@ -323,15 +327,17 @@ ComputeEntryMeta computeMeta[];        // remainder of the section; empty for gr
 |-------|-------|---------|
 | `shaderModel` | u8 | 1 = mobile, 2 = desktop |
 | `stage` | u8 | 0 = vertex, 1 = fragment, 2 = compute |
-| `variant` | u8 | Filament `Variant` (0x00..0x3F) |
+| `variant` | u8 | Filament `Variant` (opaque to readers) |
 | `supportedApiMask` | u8 | Bits 0..3: `ApiMask`; bits 4..7: Metal sideband profile index (section 9) |
 | `rootFuncId` | u16 | Entry function (`< uniqueFuncCount`) |
 | `ifaceCount` | u16 | Number of interface globals |
 | `ifaceStart` | u32 | First index in `ifaceGlobals[]` of the globals used by the entry |
 | `featureFlags` | u32 | `FeatureFlags` used by the entry |
-| `usedSpecConstMask` | u64 | Bit *i* set if the entry references spec ID *i* (0..63) |
+| `specConstStart` | u32 | First index in the `SEC_CONSTS` `children[]` pool of the entry's spec-constant list |
+| `specConstCount` | u16 | Number of entries in that list |
+| `reserved0` | u16 | MUST be 0 |
 | `auxMetaIdx` | u16 | `0xFFFF` for vertex and fragment entries; index into `computeMeta[]` for compute entries |
-| `reserved` | u16 | MUST be 0 |
+| `reserved1` | u16 | MUST be 0 |
 | `contentHash32` | u32 | Entry digest, opaque to readers (intended for cache keys) |
 
 Entries MUST be sorted by strictly increasing key `(shaderModel << 16) | (variant << 8) | stage`.
@@ -340,8 +346,18 @@ Entries MUST be sorted by strictly increasing key `(shaderModel << 16) | (varian
 `featureFlags` are not merely informative: emitters use them to enable extensions, capabilities,
 and helpers (for example `FEAT_USES_CLIP_DISTANCE`, `FEAT_USES_IMAGE_QUERY`,
 `FEAT_USES_MULTIVIEW`, `FEAT_USES_SUBPASS`, `FEAT_USES_FRAG_DEPTH`, `FEAT_USES_UNSAFE_ARRAY`, and
-`FEAT_USES_DEPTH_CAST`). Encoders MUST set them accurately. `usedSpecConstMask` and
-`contentHash32` are not interpreted by `irVersion = 1` emitters.
+`FEAT_USES_DEPTH_CAST`). Encoders MUST set them accurately. `contentHash32` is not interpreted by
+`irVersion = 1` emitters.
+
+The spec-constant list names every `SpecBool` / `SpecScalar` constant the entry depends on
+(directly or through `SpecOp` constants), so a runtime can, for example, key a program cache on
+only the specialization values that matter to the entry. It places no restriction on spec IDs.
+Each element MUST be the `ConstId` of a stored `SpecBool` or `SpecScalar` constant. Lists MAY
+share storage with each other and with composite children. Encoders SHOULD list each constant
+once, in ascending `ConstId` order. `irVersion = 1` emitters do not use the list, and `parse()`
+does not inspect it: `UirPackageView::entrySpecConstId()` validates on read and returns
+`kInvalidConstId` (`0xFFFF`) for an element outside the `children[]` pool or one that is not a
+stored `SpecBool` / `SpecScalar` constant, so consumers never read out of bounds.
 
 `ComputeEntryMeta` (16 bytes): `localSizeOrConstId[3]` (u32 each) and `isSpecConstMask` (u8). For
 each dimension *d*, the workgroup size is the literal `localSizeOrConstId[d]`, or, when bit *d* of
@@ -463,7 +479,7 @@ plus one, where 0 means "no block".
 | 30 | `ExprExtInst` | 6.4 | `(UirExtOp << 2) \| prec` | arity from the `UirExtOp` table |
 | 31 | `ExprTexOp` | yes | `spv::Op`, image-operands mask, sampler global ID, image type ID, extra count *E* | coordinate, [Dref or gather component], *E* extra operands |
 | 32 | `ExprImageQuery` | yes | query `spv::Op`, sampler global ID, image type ID, has-argument (0 or 1) | [argument] |
-| 33 | `ExprAdjustClipSpace` | — | `FrameUniforms` global ID `PlusOne`, `clipControl` field index | position (float `vec4`) |
+| 33 | `ExprClipSpaceFixup` | — | uniform-block global ID `PlusOne`, field index | position (float `vec4`) |
 
 Details:
 
@@ -495,11 +511,13 @@ Details:
 - **`ExprImageQuery`**: the query op MUST be in `OpImageQuerySizeLod`..`OpImageQuerySamples`. The
   has-argument operand MUST be 1 exactly for `OpImageQuerySizeLod`
   (argument: LOD) and `OpImageQueryLod` (argument: sampling coordinate), and 0 otherwise.
-- **`ExprAdjustClipSpace`** always produces a `highp` `vec4`. It marks the end of the vertex
+- **`ExprClipSpaceFixup`** always produces a `highp` `vec4`. It marks the end of the vertex
   position computation, where each backend applies its clip-space convention:
-  - GLSL remaps depth as `vec4(p.xy, p.z * cc.x + p.w * cc.y, p.w)`, where `cc` is the field
-    `clipControl` of the `FrameUniforms` global. If the global operand is 0, the position passes
-    through unchanged.
+  - GLSL remaps depth as `vec4(p.xy, p.z * c.x + p.w * c.y, p.w)`, where `c` is the given field
+    of the given uniform-block global (for Filament, the `vec2` `frameUniforms.clipControl`). The
+    field's type MUST be the built-in `vec2`, `vec3`, or `vec4` (`TypeId` 14..16); only `.x` and
+    `.y` are read. If the global operand is 0, the
+    position passes through unchanged.
   - SPIR-V negates `p.y` (Vulkan's Y axis points down) and ignores the operands.
   - MSL passes the position through unchanged.
 
@@ -600,10 +618,13 @@ Overrides are passed in `RehydrateOptions::specOverrides`. An override is applie
 value kind matches the constant's type (`bool`; `int32_t` or `uint32_t` for integers and bools;
 `float` for floats).
 
-### 7.2 Reserved spec IDs
+### 7.2 Intrinsic spec IDs
 
-Two spec IDs are reserved and are always resolved by the rehydrator, in both modes. They stay below
-2047 because glslang stores `constant_id` in 11 bits.
+Spec IDs 2032..2046 (`kIntrinsicSpecIdFirst`..`kIntrinsicSpecIdLast`) are reserved for values the
+rehydrator resolves itself, in both modes. Encoders MUST NOT assign any other spec ID in this
+range, so new intrinsics can be added without colliding with engine or user spec constants. The
+range stays below 2047 because glslang stores `constant_id` in 11 bits. All other spec IDs are
+opaque to the format. The assigned intrinsics are:
 
 | Spec ID | Name | Value |
 |---------|------|-------|
@@ -638,6 +659,7 @@ identical.
 | `stripTextureBiasOffset` | Adreno: drop the LOD bias and the offset (constant or not) from implicit-LOD sampling ops only (`isImplicitLodTexOp()`). Explicit-LOD, fetch, gradient, and gather ops are untouched. Implemented by the GLSL and SPIR-V emitters. |
 | `scalarizeHighpStructs` | Adreno: scalarize structs flagged `TF_HAS_HIGHP_MEMBER`. Reserved; not implemented yet. |
 | `symbolResolver` | Optional callback that supplies struct and UBO field names (for example for debugging tools). Without it, GLSL and MSL name fields `_f<index>`, and SPIR-V emits no member names. Push-constant fields are named from `StructFieldRecord::stride`; GLSL and MSL fall back to `_pc<index>`, and in SPIR-V a resolver name takes precedence. |
+| `multiviewViewCount` | View count for GLSL `layout(num_views = N) in;` in vertex entries with `FEAT_USES_MULTIVIEW` (default 2). MUST be at least 1; it is not validated. |
 
 ## 9. `MAT_UIRS` Metal sideband
 
@@ -654,7 +676,7 @@ MslSidebandDesc descs[descCount];
 
 | Field | Width | Meaning |
 |-------|-------|---------|
-| `set` | u8 | Descriptor set (0..2) |
+| `set` | u8 | Descriptor set (0..3; MSL argument buffer `[[buffer(21 + set)]]`). Descriptors in sets 4 and above are ignored. |
 | `binding` | u8 | Binding. The MSL resource ID is `2 * binding`, plus 1 for the sampler. |
 | `stageMask` | u8 | Bits 0..1: vertex, fragment; bit 4: compute; bits 2..3: dynamic-offset slot + 1, or 0 |
 | `kindAndFlags` | u8 | Bits 0..4: kind (0 = UBO, 1 = SSBO, 2 = 2D, 3 = 2D array, 4 = cube, 5 = 3D, 6 = external, 7 = cube array, 8 = 2D MS, 9 = 2D MS array); bits 5..6: format (0 = float, 1 = int, 2 = uint); bit 7: dynamic offset |
@@ -679,17 +701,19 @@ descriptors, so MSL entries that use UBOs or textures currently require `MAT_UIR
 allocating, if any of the following holds:
 
 - The magic or `irVersion` does not match, or `typeCount`, `constCount`, or `globalCount` is below
-  its canonical base or above 65,535.
+  its material base (96, 32, 64) or above 65,535.
 - A section is misaligned or extends past the payload, or the string pool is not NUL-terminated.
 - A pool's stored count does not match its header and presence mask, or its records overflow the
   section.
 - A type has an invalid kind; a wrapper type (vector, matrix, array, runtime array, sampled image,
-  pointer) references a missing type or itself; an array, struct field, or local variable is
+  pointer) references a missing type; an array, struct field, or local variable is
   `void`; or a type has an invalid vector, matrix, image, or scalar shape, or an invalid escaped
   array stride.
 - With at most 2,048 stored types: the type graph contains a cycle, or a chain of nested types
-  deeper than 32. With more stored types, the reader only rejects wrapper chains longer than 64
-  hops; emitters still bound type recursion to depth 32.
+  deeper than 32 (this includes a type that references itself). With more stored types, the
+  reader only rejects wrapper chains longer than 64 hops (including wrapper self-references);
+  struct cycles, including a struct containing itself, are left to the emitters, which bound type
+  recursion to depth 32 and fail cleanly.
 - A struct references more fields than available; the total number of struct field references
   exceeds 131,072.
 - A constant has a type that does not match its kind, references a literal or child outside its
@@ -699,7 +723,7 @@ allocating, if any of the following holds:
   outside the pool.
 - An interface list references a missing global.
 - An entry references a missing function, an interface slice outside the list, or invalid compute
-  metadata.
+  metadata. (The entry's spec-constant list is validated on read instead; see 5.5.)
 - A function references a missing return type, block, or local-variable slice.
 - A block extends past `SEC_OPCODES`, or block tag or operand offsets are out of range or
   decreasing.
@@ -707,7 +731,7 @@ allocating, if any of the following holds:
   descriptor references a string outside the pool.
 
 Some encoder requirements in this document are not checked by the reader, notably entry ordering,
-canonical `TypeId` 79, reserved fields, and loop flags. (References to built-in `TypeId` 54..63
+reserved fields, the intrinsic spec-ID range, and loop flags. (References to built-in `TypeId` 54..63
 and `ConstId` 28..31 are rejected wherever the reader checks a reference.)
 
 ### 10.2 Emitters
@@ -735,7 +759,7 @@ When a budget is exceeded or any check fails, the emitter returns `false` and cl
 |--------|----------|--------|
 | GLSL | `rehydrateGlsl()` | `#version 300 es` / `310 es` for mobile entries, `#version 410` / `430` for desktop entries or with `forceDesktopGlsl`. Fragment ESSL shaders declare `precision mediump float` and `int`. |
 | SPIR-V | `rehydrateSpirv()` | SPIR-V 1.3 module (generator magic `0x46554952`). Fragment entries use `OriginUpperLeft`; compute entries emit `LocalSize` from `getComputeGroupSize()`. |
-| MSL | `rehydrateMsl()` | Vertex and fragment entries named `main0`. Push constants at `[[buffer(20)]]`, descriptor sets 0..2 as argument buffers at `[[buffer(21..23)]]`, dynamic offsets at `[[buffer(25)]]`. |
+| MSL | `rehydrateMsl()` | Vertex and fragment entries named `main0`. Push constants at `[[buffer(20)]]`, descriptor sets 0..3 as argument buffers at `[[buffer(21..24)]]`, dynamic offsets at `[[buffer(25)]]` (matching Filament's Metal backend). Rehydration fails if a resource used by the entry is in descriptor set 4 or higher; sideband descriptors in those sets are ignored. |
 
 Compute entries can only be rehydrated to SPIR-V in `irVersion = 1`, and only if they use opcodes
 1..33. The MSL emitter rejects compute entries, and the GLSL emitter does not emit workgroup
@@ -747,12 +771,19 @@ are formatted independently of the C locale.
 ## 12. Compatibility
 
 - Readers MUST reject payloads with `irVersion != 1`.
-- The canonical ID tables (section 4), the record layouts (sections 3 and 5), and the opcode and
-  sub-op numbering (section 6) are frozen for `irVersion = 1`. Changing them requires a new
-  `irVersion`.
+- `irVersion = 1` is frozen from the first release of an encoder that writes `MAT_UIR `. Until
+  then (no persisted payloads exist), the format may still change without a version bump.
+- The built-in ID tables and ID ranges (section 4), the record layouts (sections 3 and 5), and
+  the opcode and sub-op numbering (section 6) are frozen for `irVersion = 1`. Changing them
+  requires a new `irVersion`.
+- Shared-ID assignments, spec IDs outside the intrinsic range, and all names are encoder
+  conventions, not part of the format. Changes to the engine's shaders (new, renamed, or removed
+  uniform blocks, samplers, structs, or spec constants) therefore never require a new `irVersion`;
+  they only change the encoded materials, which Filament already versions with
+  `MATERIAL_VERSION`.
 - The compute hooks (stage 2, `ComputeEntryMeta`, `RuntimeArray`, storage images, `TF_STD430`,
-  compute feature flags, canonical compute globals, and the encoding of opcodes 34..40) are part
+  compute feature flags, the compute built-in globals, and the encoding of opcodes 34..40) are part
   of `irVersion = 1` and cost nothing in graphics-only materials. Implementing them in the
   emitters does not change the format.
-- Encoders MUST NOT reference reserved IDs (built-in `TypeId` 54..63, canonical `TypeId` 79,
-  built-in `ConstId` 28..31) and MUST set reserved fields to 0.
+- Encoders MUST NOT reference reserved IDs (built-in `TypeId` 54..63, built-in `ConstId` 28..31)
+  and MUST set reserved fields to 0.
