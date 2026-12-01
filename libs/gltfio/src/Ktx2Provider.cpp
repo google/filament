@@ -243,6 +243,11 @@ Ktx2Provider::Ktx2Provider(Engine* engine) : mEngine(engine) {
     mKtxReader->requestFormat(Texture::InternalFormat::DXT5_SRGBA);
     mKtxReader->requestFormat(Texture::InternalFormat::DXT5_RGBA);
 
+    // Linear textures (normal, metallic-roughness and occlusion maps) need compressed formats that
+    // are available on mobile GPUs too, where S3TC is usually missing.
+    mKtxReader->requestFormat(Texture::InternalFormat::RGBA_ASTC_4x4);
+    mKtxReader->requestFormat(Texture::InternalFormat::ETC2_EAC_RGBA8);
+
     // Uncompressed formats are lower priority, so they get added last.
     mKtxReader->requestFormat(Texture::InternalFormat::SRGB8_A8);
     mKtxReader->requestFormat(Texture::InternalFormat::RGBA8);
