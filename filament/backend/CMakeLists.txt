@@ -648,6 +648,7 @@ if (FILAMENT_BUILD_TESTING)
         if (FILAMENT_SUPPORTS_VULKAN)
             list(APPEND BACKEND_TEST_SRC
                     test/test_VulkanCommandBufferAgeCounter.cpp
+                    test/test_VulkanReadbackStagePool.cpp
                     test/test_VulkanSpirvUtils.cpp
                     test/test_VulkanStagingBufferBypass.cpp
             )

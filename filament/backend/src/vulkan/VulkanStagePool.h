@@ -25,9 +25,14 @@
 
 #include <backend/DriverEnums.h>
 
+#include <chrono>
+#include <cstdint>
+#include <functional>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <stddef.h>
@@ -44,11 +49,13 @@ class VulkanCommands;
 // into smaller buffers as needed.
 class VulkanStage {
 public:
-    VulkanStage(VmaAllocation memory, VkBuffer buffer, uint32_t capacity, void* mapping)
+    VulkanStage(VmaAllocation memory, VkBuffer buffer, uint32_t capacity, void* mapping,
+            bool hostCached = false)
         : mMemory(memory),
           mBuffer(buffer),
           mCapacity(capacity),
-          mMapping(mapping) {}
+          mMapping(mapping),
+          mHostCached(hostCached) {}
 
     ~VulkanStage() = default;
     VulkanStage(const VulkanStage& other) = delete;
@@ -65,12 +72,10 @@ public:
             : mParentStage(parentStage),
               mCapacity(capacity),
               mOffset(offset),
-              mOnRecycleFn(onRecycleFn) {}
+              mOnRecycleFn(std::move(onRecycleFn)) {}
 
         ~Segment() {
-            if (mOnRecycleFn) {
-                mOnRecycleFn(offset());
-            }
+            recycle();
         }
 
         // Should not be copying this around.
@@ -79,9 +84,19 @@ public:
         Segment& operator=(const Segment& other) = delete;
         Segment& operator=(Segment&& other) = delete;
 
+        // Invokes and clears the recycle callback immediately, returning the backing range or
+        // stage to the pool without waiting for ResourceManager::gc() to destroy this Segment.
+        // Idempotent; callers must ensure no GPU or host access to the segment remains.
+        void recycle() {
+            if (OnRecycle fn = std::exchange(mOnRecycleFn, nullptr)) {
+                fn(offset());
+            }
+        }
+
         inline VulkanStage* parentStage() const { return mParentStage; }
         inline VkBuffer buffer() const { return parentStage()->buffer(); }
         inline VmaAllocation memory() const { return parentStage()->memory(); }
+        inline bool isHostCached() const { return parentStage()->isHostCached(); }
         inline uint32_t capacity() const { return mCapacity; }
         inline uint32_t offset() const { return mOffset; }
 
@@ -102,8 +117,13 @@ public:
 
     inline VmaAllocation memory() const { return mMemory; }
     inline VkBuffer buffer() const { return mBuffer; }
+    inline bool isHostCached() const { return mHostCached; }
     inline uint32_t capacity() const { return mCapacity; }
     inline void* mapping() const { return mMapping; }
+
+    // The VulkanStageBufferPool frame and the time at which this stage was last seen in use.
+    inline uint64_t lastUsedFrame() const { return mLastUsedFrame; }
+    inline std::chrono::steady_clock::time_point lastUsedTime() const { return mLastUsedTime; }
 
     inline uint32_t currentOffset() { return mCurrentOffset; }
 
@@ -121,13 +141,19 @@ public:
             uint32_t segmentOffset, uint32_t numBytes);
 
 private:
+    friend class VulkanStageBufferPool;
+    friend struct VulkanStagePoolTestPeer;
+
     const VmaAllocation mMemory;
     const VkBuffer mBuffer;
     const uint32_t mCapacity;
 
     void* mMapping;
+    bool const mHostCached;
 
     uint32_t mCurrentOffset = 0;
+    uint64_t mLastUsedFrame = 0;
+    std::chrono::steady_clock::time_point mLastUsedTime{};
 
     // Maps the start offset of a vulkan stage block to the stage block,
     // for easy deletions later. This is managed by the blocks themselves, in an
@@ -210,23 +236,125 @@ private:
     friend class VulkanStagePool;
 };
 
-// Manages a pool of stages, periodically releasing stages that have been unused for a while.
-// This class manages two types of host-mappable staging areas: buffer stages and image stages.
+// Decides which idle stages a VulkanStageBufferPool destroys in gc(). VulkanStagePool.cpp defines
+// one policy for uploads and one for readbacks.
+class VulkanStageEvictionPolicy {
+public:
+    struct IdleStage {
+        VulkanStage* stage;
+        // True for a large stage (> STAGE_SIZE), which backs a single segment at a time.
+        bool large;
+        // Set by selectEvictions() for each stage that gc() should destroy.
+        bool evict = false;
+    };
+
+    virtual ~VulkanStageEvictionPolicy();
+
+    // Marks the stages to destroy. idleStages lists every stage that has no live segment: the shared
+    // stages in pool order, followed by the free large stages.
+    virtual void selectEvictions(std::vector<IdleStage>& idleStages, uint64_t currentFrame,
+            std::chrono::steady_clock::time_point now) const = 0;
+};
+
+// A pool of host-mapped VkBuffer stages, in two tiers:
+//  - Requests up to STAGE_SIZE are sub-allocated from shared STAGE_SIZE stages, so that many small
+//    requests (e.g. 1x1 picking readbacks) do not each create a VkBuffer.
+//  - Larger requests each take a whole large stage, which goes back to a free list as soon as its
+//    segment is released. A small request never lands on (and pins) a large stage.
+// The buffer and memory flags come from a Config, and which idle stages are destroyed is decided by
+// a VulkanStageEvictionPolicy. This class is NOT thread-safe.
+class VulkanStageBufferPool {
+public:
+    struct Config {
+        VkBufferUsageFlags usage;
+        VmaMemoryUsage memoryUsage;
+        VmaAllocationCreateFlags allocationFlags;
+        VkMemoryPropertyFlags requiredMemoryFlags;
+        // Rounds request sizes up to nonCoherentAtomSize, so that flushing host writes to
+        // non-coherent memory never touches an adjacent segment.
+        bool alignToNonCoherentAtomSize;
+    };
+
+    VulkanStageBufferPool(VmaAllocator allocator, fvkmemory::ResourceManager* resManager,
+            VkPhysicalDeviceLimits const* deviceLimits, Config const& config,
+            std::unique_ptr<VulkanStageEvictionPolicy> evictionPolicy);
+
+    VulkanStageBufferPool(VulkanStageBufferPool const&) = delete;
+    VulkanStageBufferPool& operator=(VulkanStageBufferPool const&) = delete;
+
+    // Finds or creates a segment of at least requestedBytes, whose offset is a multiple of
+    // alignment. requestedBytes must fit in 32 bits after alignment. Returns an empty pointer if
+    // the allocation fails.
+    fvkmemory::resource_ptr<VulkanStage::Segment> acquire(size_t requestedBytes,
+            uint32_t alignment);
+
+    // Resets the shared stages that have no live segment, without destroying any stage.
+    void reclaimCompleted() noexcept;
+
+    // Destroys every stage that has no live segment.
+    void evictAll() noexcept;
+
+    // Resets the idle shared stages, destroys the idle stages selected by the eviction policy, and
+    // bumps the frame number.
+    void gc() noexcept;
+
+    // Destroys all stages. All segments must have been released.
+    void terminate() noexcept;
+
+private:
+    friend struct ::test::SkipFrameTestPeer;
+    friend struct VulkanStagePoolTestPeer;
+
+    fvkmemory::resource_ptr<VulkanStage::Segment> acquireLargeStage(uint32_t numBytes);
+
+    // Allocates and maps a new stage. Large stages (> STAGE_SIZE) request a dedicated
+    // VkDeviceMemory, falling back to a shared VMA allocation. Returns nullptr on failure.
+    VulkanStage* allocateNewStage(uint32_t capacity);
+
+    void destroyStage(VulkanStage const* stage);
+
+    VmaAllocator const mAllocator;
+    fvkmemory::ResourceManager* const mResManager;
+    VkPhysicalDeviceLimits const* const mDeviceLimits;
+    Config const mConfig;
+    std::unique_ptr<VulkanStageEvictionPolicy> const mEvictionPolicy;
+
+    // Shared stages keyed by remaining capacity, for quick lookups using lower_bound().
+    std::multimap<uint32_t, VulkanStage*> mStages;
+
+    // Free large stages keyed by capacity. Large stages in use are owned by their segment.
+    std::multimap<uint32_t, VulkanStage*> mFreeLargeStages;
+
+    // Scratch list passed to the eviction policy, kept to reuse its allocation.
+    std::vector<VulkanStageEvictionPolicy::IdleStage> mIdleStages;
+
+    uint64_t mCurrentFrame = 0;
+};
+
+// Manages the staging areas used to move data between the host and the GPU: buffer stages for
+// uploads, buffer stages for readbacks, and image stages for uploads that need a format conversion.
 class VulkanStagePool {
 public:
     VulkanStagePool(VmaAllocator allocator, fvkmemory::ResourceManager* resManager,
             VulkanCommands* commands, VkPhysicalDevice physicalDevice,
-            const VkPhysicalDeviceLimits* deviceLimits);
+            VkPhysicalDeviceLimits const* deviceLimits,
+            std::chrono::steady_clock::duration readbackEvictionDuration,
+            uint64_t readbackMaxIdleBytes);
 
-    // Finds or creates a stage block whose capacity is at least the given
-    // number of bytes. Internally, creates and manages and subdivides large
-    // buffers so that we have less objects around that we have to keep track
-    // of.
+    // Finds or creates a host-writable TRANSFER_SRC segment whose capacity is at least the given
+    // number of bytes.
     // This function is NOT thread-safe.
     // requestedBytes - the number of bytes required by this segment. Must fit in 32 bits after
     //                  alignment.
     // alignment - the multiple to align the buffer offset to
     fvkmemory::resource_ptr<VulkanStage::Segment> acquireStage(size_t requestedBytes,
+            uint32_t alignment = 0);
+
+    // Like acquireStage(), but returns a TRANSFER_DST segment for GPU-to-CPU readbacks, in memory
+    // that is HOST_COHERENT and preferably HOST_CACHED. Returns an empty pointer if the allocation
+    // fails.
+    // This function is NOT thread-safe.
+    fvkmemory::resource_ptr<VulkanStage::Segment> acquireReadbackStage(size_t requestedBytes,
             uint32_t alignment = 0);
 
     // Returns an image that can be used as the source of vkCmdBlitImage. The image is in the
@@ -259,44 +387,23 @@ private:
     fvkmemory::ResourceManager* mResManager;
     VulkanCommands* mCommands;
     VkPhysicalDevice mPhysicalDevice;
-    const VkPhysicalDeviceLimits* mDeviceLimits;
 
     // Returns the tiling to use for a staging image of the given format, such that the image
     // can be used as a blit source. The result is cached per format.
     VkImageTiling getStageImageTiling(VkFormat format);
 
-    // Takes a number of bytes, and aligns it to the non-coherent atom size.
-    // This allows us to ensure that when we flush buffers from the host, we
-    // never flush more atoms than we need to.
-    VkDeviceSize alignToNonCoherentAtomSize(VkDeviceSize numBytes);
-
-    // Allocates a new staging buffer of the given capacity. Standard stages (<= STAGE_SIZE) are
-    // suballocated from shared VMA blocks, while large stages (> STAGE_SIZE) request a
-    // dedicated VkDeviceMemory (falling back to a shared VMA allocation if dedicated fails).
-    VulkanStage* allocateNewStage(uint32_t capacity);
-
-    // Handles requests larger than STAGE_SIZE. A large stage backs exactly one segment at
-    // offset 0, so it is either in use (owned by its live segment and absent from any map) or
-    // free (in mFreeLargeStages). Releasing the segment returns the stage to the free map.
-    fvkmemory::resource_ptr<VulkanStage::Segment> acquireLargeStage(uint32_t numBytes);
-
-    // Performs any bookkeeping required to delete a VulkanStage object; namely,
-    // unmapping memory, freeing the allocation, and deleting the VulkanStage
-    // object. Note: takes an r-value because after this call, `stage` won't
-    // exist.
-    void destroyStage(VulkanStage const* stage);
-
-    // Use an ordered multimap for quick (capacity => stage) lookups using lower_bound().
-    std::multimap<uint32_t, VulkanStage*> mStages;
-
-    struct FreeLargeStage {
-        VulkanStage* stage;
-        uint64_t lastUsed;
-    };
-
-    // Free large stages keyed by capacity. Kept separate from mStages so that small requests
-    // never land on (and pin) a large allocation.
-    std::multimap<uint32_t, FreeLargeStage> mFreeLargeStages;
+    // Uploads and readbacks use separate buffer pools because they need different buffers and
+    // different retention:
+    //  - Buffer: uploads use TRANSFER_SRC buffers in VMA_MEMORY_USAGE_CPU_ONLY memory, which is
+    //    typically uncached/write-combined and very slow for the host to read. Readbacks use
+    //    TRANSFER_DST buffers in HOST_COHERENT memory, preferably HOST_CACHED.
+    //  - Retention: uploads are bursty, so the upload pool keeps one empty shared stage and frees
+    //    large stages after a few idle frames. readPixels workloads (e.g. one readback per view
+    //    every frame, or picking) repeat the same requests, so the readback pool keeps idle stages
+    //    for a wall-clock duration, within an idle-byte budget (both from
+    //    VulkanPlatform::Customization).
+    VulkanStageBufferPool mUploadStages;
+    VulkanStageBufferPool mReadbackStages;
 
     std::unordered_set<VulkanStageImage*> mFreeImages;
 
@@ -305,6 +412,8 @@ private:
 
     // Store the current "time" (really just a frame count) and LRU eviction parameters.
     uint64_t mCurrentFrame = 0;
+
+    friend struct VulkanStagePoolTestPeer;
 };
 
 } // namespace filament::backend

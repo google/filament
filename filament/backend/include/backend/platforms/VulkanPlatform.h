@@ -172,6 +172,21 @@ public:
          * Default is 3.
          */
         uint32_t timeBeforeEvictionFbo = 3;
+
+        /**
+         * The time, in milliseconds, that an idle readPixels staging buffer is retained before
+         * it is evicted. Clients that call readPixels infrequently but repeatedly may want a
+         * larger value so that staging buffers are reused rather than reallocated.
+         * Default is 1000.
+         */
+        uint32_t timeBeforeEvictionReadPixelsStageMs = 1000;
+
+        /**
+         * The maximum total size, in bytes, of idle readPixels staging buffers retained by the
+         * backend. When exceeded, the largest idle staging buffers are freed first.
+         * Default is 64 MiB.
+         */
+        uint64_t maxIdleReadPixelsStageBytes = 64 * 1024 * 1024;
     };
 
     /**

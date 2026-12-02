@@ -23,17 +23,24 @@
 #include "SharedShadersConstants.h"
 #include "Skip.h"
 #include "TrianglePrimitive.h"
+#include "Workarounds.h"
 
 #include <private/filament/SamplerInterfaceBlock.h>
 
 #include <utils/debug.h>
 #include <utils/Hash.h>
 
-#include <cstdint>
-#include <fstream>
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
 #include <limits>
+#include <memory>
 #include <string>
+#include <vector>
 
 using namespace filament;
 using namespace filament::backend;
@@ -82,6 +89,32 @@ layout(binding = 0, set = 0) uniform sampler3D test_tex;
 
 void main() {
     fragColor = texelFetch(test_tex, ivec3(0, 0, int(gl_FragCoord.x) / 4), 0);
+}
+
+)");
+
+// Draws a deterministic 4x4 tile pattern varying with x, y, frame, and target index.
+std::string fragmentReadbackPatternRgba(R"(#version 450 core
+precision mediump int;
+precision highp float;
+
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 fragColor;
+
+layout(binding = 0, set = 0) uniform Params {
+    highp vec4 seed;
+} params;
+
+void main() {
+    int tx = int(clamp(floor(uv.x * 4.0), 0.0, 3.0));
+    // Symmetric in y so the pattern matches regardless of backend readPixels row orientation.
+    int ty = int(clamp(floor(abs(uv.y - 0.5) * 8.0), 0.0, 3.0));
+    int f = int(params.seed.x + 0.5);
+    int t = int(params.seed.y + 0.5);
+    int r = ((f * 3 + tx * 2 + 1) & 15) * 17;
+    int g = ((t * 5 + ty * 3 + 2) & 15) * 17;
+    int b = ((f + t * 2 + tx + ty) & 15) * 17;
+    fragColor = vec4(float(r) / 255.0, float(g) / 255.0, float(b) / 255.0, 1.0);
 }
 
 )");
@@ -732,6 +765,319 @@ TEST_F(ReadPixelsTest, ReadPixelsPerformance) {
 
     api.finish();
     executeCommands();
+}
+
+struct ReadbackBatchState {
+    std::atomic<size_t> completedCount{ 0 };
+};
+
+struct ReadbackVerifyContext {
+    std::shared_ptr<ReadbackBatchState> state;
+    size_t frame = 0;
+    size_t targetIndex = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool usePattern = false;
+    std::array<uint8_t, 4> expectedPixel{};
+};
+
+std::array<uint8_t, 4> expectedPatternPixel(size_t frame, size_t targetIndex,
+        uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+    uint32_t const tx = (x * 4u) / width;
+    uint32_t const halfH = height / 2u;
+    uint32_t const dy = (y < halfH) ? (halfH - 1u - y) : (y - halfH);
+    uint32_t const ty = (dy * 4u) / halfH;
+    uint32_t const f = uint32_t(frame);
+    uint32_t const t = uint32_t(targetIndex);
+    return {
+        uint8_t(((f * 3u + tx * 2u + 1u) & 15u) * 17u),
+        uint8_t(((t * 5u + ty * 3u + 2u) & 15u) * 17u),
+        uint8_t(((f + t * 2u + tx + ty) & 15u) * 17u),
+        255u,
+    };
+}
+
+void verifyReadbackPixels(void* b, size_t size, void* user) {
+    std::unique_ptr<ReadbackVerifyContext> const ctx(static_cast<ReadbackVerifyContext*>(user));
+    auto const* px = static_cast<uint8_t const*>(b);
+    size_t const expectedBytes = size_t(ctx->width) * ctx->height * 4;
+    EXPECT_EQ(size, expectedBytes)
+            << "frame=" << ctx->frame << " target=" << ctx->targetIndex;
+    size_t const pixelCount = std::min(size, expectedBytes) / 4;
+    size_t mismatches = 0;
+    for (size_t p = 0; p < pixelCount; ++p) {
+        uint8_t const* got = px + p * 4;
+        std::array<uint8_t, 4> const expected = ctx->usePattern
+                ? expectedPatternPixel(ctx->frame, ctx->targetIndex,
+                        uint32_t(p % ctx->width), uint32_t(p / ctx->width),
+                        ctx->width, ctx->height)
+                : ctx->expectedPixel;
+        bool match = false;
+        if (ctx->usePattern) {
+            // Allow +-1 per channel for cross-backend UNORM rounding; pattern steps are >= 17.
+            match = std::abs(int(got[0]) - int(expected[0])) <= 1 &&
+                    std::abs(int(got[1]) - int(expected[1])) <= 1 &&
+                    std::abs(int(got[2]) - int(expected[2])) <= 1 &&
+                    std::abs(int(got[3]) - int(expected[3])) <= 1;
+        } else {
+            match = std::memcmp(got, expected.data(), 4) == 0;
+        }
+        if (!match) {
+            if (mismatches == 0) {
+                ADD_FAILURE() << "frame=" << ctx->frame
+                              << " target=" << ctx->targetIndex
+                              << " pixel=" << p
+                              << " (" << (p % ctx->width) << "," << (p / ctx->width) << ")"
+                              << " got=(" << int(got[0]) << "," << int(got[1]) << ","
+                              << int(got[2]) << "," << int(got[3]) << ")"
+                              << " expected=(" << int(expected[0]) << "," << int(expected[1])
+                              << "," << int(expected[2]) << "," << int(expected[3]) << ")";
+            }
+            ++mismatches;
+        }
+    }
+    EXPECT_EQ(mismatches, 0u) << "frame=" << ctx->frame << " target=" << ctx->targetIndex;
+    ctx->state->completedCount.fetch_add(1, std::memory_order_relaxed);
+    free(b);
+}
+
+struct ReadbackPatternRenderer {
+    TrianglePrimitive triangle;
+    Shader shader;
+    Handle<HwBufferObject> ubuffer;
+    DescriptorSetHandle descriptorSet;
+    PipelineState pipelineState;
+
+    ReadbackPatternRenderer(DriverApi& api, Cleanup& cleanup, PipelineState baseState)
+            : triangle(api),
+              shader(api, cleanup, ShaderConfig{
+                      .vertexShader = SharedShaders::getVertexShaderText(
+                              VertexShaderType::Textured, ShaderUniformType::None),
+                      .fragmentShader = fragmentReadbackPatternRgba,
+                      .uniforms = {{ "Params" }},
+              }),
+              ubuffer(cleanup.add(api.createBufferObject(sizeof(math::float4),
+                      BufferObjectBinding::UNIFORM, BufferUsage::DYNAMIC))),
+              descriptorSet(shader.createDescriptorSet(api)),
+              pipelineState(baseState) {
+        static constexpr math::float2 fullScreenVertices[3] = {
+                { -1.0f, -1.0f }, { 3.0f, -1.0f }, { -1.0f, 3.0f } };
+        triangle.updateVertices(fullScreenVertices);
+        shader.addProgramToPipelineState(pipelineState);
+        pipelineState.primitiveType = PrimitiveType::TRIANGLES;
+        pipelineState.vertexBufferInfo = triangle.getVertexBufferInfo();
+        api.updateDescriptorSetBuffer(descriptorSet, 0, ubuffer, 0, sizeof(math::float4));
+    }
+
+    void draw(DriverApi& api, Handle<HwRenderTarget> rt, uint32_t width, uint32_t height,
+            size_t frame, size_t targetIndex) const {
+        shader.uploadUniform(api, ubuffer,
+                math::float4{ float(frame), float(targetIndex), 0.0f, 0.0f });
+        api.bindDescriptorSet(descriptorSet, 0, {});
+        RenderPassParams params{};
+        params.flags.clear = TargetBufferFlags::COLOR;
+        params.flags.discardStart = TargetBufferFlags::ALL;
+        params.flags.discardEnd = TargetBufferFlags::NONE;
+        params.viewport.width = width;
+        params.viewport.height = height;
+        params.clearColor = math::double4{ 0.0, 0.0, 0.0, 1.0 };
+        api.beginRenderPass(rt, params);
+        api.bindPipeline(pipelineState);
+        api.bindRenderPrimitive(triangle.getRenderPrimitive());
+        api.draw2(0, 3, 1);
+        api.endRenderPass();
+    }
+};
+
+TEST_F(ReadPixelsTest, ReadPixelsMultipleTargetsReuse) {
+    // Regression test for pooled readback staging buffers: renders distinct x/y-varying patterns
+    // and integer clears into multiple targets of different sizes (both below and above
+    // VulkanStagePool's STAGE_SIZE of 1 MiB) and formats, reads all of them back in the same
+    // frame, and repeats across frames so staging buffers are reused.
+    struct TargetSpec {
+        uint32_t width;
+        uint32_t height;
+        TextureFormat textureFormat;
+        PixelDataFormat readFormat;
+        PixelDataType readType;
+    };
+
+    constexpr std::array<TargetSpec, 5> specs = {{
+            { 64, 32, TextureFormat::RGBA8, PixelDataFormat::RGBA, PixelDataType::UBYTE },
+            { 32, 48, TextureFormat::R32UI, PixelDataFormat::R_INTEGER, PixelDataType::UINT },
+            { 48, 24, TextureFormat::R32I, PixelDataFormat::R_INTEGER, PixelDataType::INT },
+            { 640, 480, TextureFormat::RGBA8, PixelDataFormat::RGBA, PixelDataType::UBYTE },
+            { 640, 480, TextureFormat::R32UI, PixelDataFormat::R_INTEGER, PixelDataType::UINT },
+    }};
+
+    constexpr size_t frameCount = 8;
+
+    DriverApi& api = getDriverApi();
+
+    Handle<HwSwapChain> const swapChain = addCleanup(api.createSwapChainHeadless(64, 64, 0));
+    api.makeCurrent(swapChain, swapChain);
+
+    auto const usage = TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLEABLE
+            TEXTURE_USAGE_READ_PIXELS;
+
+    struct Target {
+        TargetSpec spec;
+        Handle<HwTexture> texture;
+        Handle<HwRenderTarget> renderTarget;
+    };
+
+    std::vector<Target> targets;
+    targets.reserve(specs.size());
+    for (TargetSpec const& spec : specs) {
+        Handle<HwTexture> const texture = addCleanup(api.createTexture(SamplerType::SAMPLER_2D, 1,
+                spec.textureFormat, 1, spec.width, spec.height, 1, usage));
+        Handle<HwRenderTarget> const renderTarget = addCleanup(api.createRenderTarget(
+                TargetBufferFlags::COLOR, spec.width, spec.height, 1, 0, {{ texture }}, {}, {}));
+        targets.push_back({ spec, texture, renderTarget });
+    }
+
+    ReadbackPatternRenderer const renderer(api, *mCleanup, getColorWritePipelineState());
+    auto const state = std::make_shared<ReadbackBatchState>();
+
+    for (size_t frame = 0; frame < frameCount; ++frame) {
+        api.makeCurrent(swapChain, swapChain);
+        api.beginFrame(0, 0, 0);
+
+        std::vector<std::array<uint8_t, 4>> expectedIntegers(targets.size());
+        for (size_t i = 0; i < targets.size(); ++i) {
+            Target const& target = targets[i];
+            TargetSpec const& spec = target.spec;
+            if (spec.textureFormat == TextureFormat::RGBA8) {
+                renderer.draw(api, target.renderTarget, spec.width, spec.height, frame, i);
+            } else {
+                RenderPassParams params{};
+                params.flags.clear = TargetBufferFlags::COLOR;
+                params.flags.discardStart = TargetBufferFlags::ALL;
+                params.flags.discardEnd = TargetBufferFlags::NONE;
+                params.viewport.width = spec.width;
+                params.viewport.height = spec.height;
+                if (spec.textureFormat == TextureFormat::R32UI) {
+                    uint32_t const v = 0xA5000001u ^ (uint32_t(frame + 1) << 16) ^
+                            (uint32_t(i + 1) * 0x01010101u);
+                    params.clearColor = math::uint4{ v, 0u, 0u, 0u };
+                    std::memcpy(expectedIntegers[i].data(), &v, sizeof(v));
+                } else {
+                    int32_t const v = -int32_t(0x12340000 + int32_t(frame + 1) * 0x101 +
+                            int32_t(i + 1) * 0x10000);
+                    params.clearColor = math::int4{ v, 0, 0, 0 };
+                    std::memcpy(expectedIntegers[i].data(), &v, sizeof(v));
+                }
+                api.beginRenderPass(target.renderTarget, params);
+                api.endRenderPass();
+            }
+        }
+
+        for (size_t i = 0; i < targets.size(); ++i) {
+            Target const& target = targets[i];
+            TargetSpec const& spec = target.spec;
+            size_t const bufferSizeBytes = size_t(spec.width) * spec.height * 4;
+            void* const buffer = calloc(1, bufferSizeBytes);
+            auto* const ctx = new ReadbackVerifyContext{
+                .state = state,
+                .frame = frame,
+                .targetIndex = i,
+                .width = spec.width,
+                .height = spec.height,
+                .usePattern = spec.textureFormat == TextureFormat::RGBA8,
+                .expectedPixel = expectedIntegers[i],
+            };
+            PixelBufferDescriptor descriptor(buffer, bufferSizeBytes, spec.readFormat,
+                    spec.readType, 1, 0, 0, spec.width, verifyReadbackPixels, ctx);
+            api.readPixels(target.renderTarget, 0, 0, spec.width, spec.height,
+                    std::move(descriptor));
+        }
+
+        api.commit(swapChain);
+        api.endFrame(0);
+        flushAndWait();
+
+        EXPECT_EQ(state->completedCount.load(std::memory_order_relaxed),
+                (frame + 1) * targets.size())
+                << "frame=" << frame;
+    }
+
+    EXPECT_EQ(state->completedCount.load(std::memory_order_relaxed), frameCount * targets.size());
+}
+
+TEST_F(ReadPixelsTest, ReadPixelsAcrossFramesNoWait) {
+    // Issues readbacks across multiple frames without finish() between frames, mixing targets
+    // larger than VulkanStagePool's STAGE_SIZE (1 MiB) with small targets that share a stage at
+    // non-zero offsets. This keeps segments in flight across endFrame() garbage collection so
+    // premature segment release, sub-allocation aliasing, or wrong bufferOffset corrupts pixels.
+    constexpr size_t targetCount = 12;
+    constexpr size_t frameCount = 8;
+
+    DriverApi& api = getDriverApi();
+
+    Handle<HwSwapChain> const swapChain = addCleanup(api.createSwapChainHeadless(64, 64, 0));
+    api.makeCurrent(swapChain, swapChain);
+
+    auto const usage = TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLEABLE
+            TEXTURE_USAGE_READ_PIXELS;
+
+    struct Target {
+        uint32_t width;
+        uint32_t height;
+        Handle<HwTexture> texture;
+        Handle<HwRenderTarget> renderTarget;
+    };
+
+    std::vector<Target> targets;
+    targets.reserve(targetCount);
+    for (size_t i = 0; i < targetCount; ++i) {
+        // Alternate large targets (> 1 MiB) and small targets (64x64 = 16 KiB) that share a stage.
+        uint32_t const w = (i % 2 == 0) ? 640u : 64u;
+        uint32_t const h = (i % 2 == 0) ? 480u : 64u;
+        Handle<HwTexture> const texture = addCleanup(api.createTexture(SamplerType::SAMPLER_2D, 1,
+                TextureFormat::RGBA8, 1, w, h, 1, usage));
+        Handle<HwRenderTarget> const renderTarget = addCleanup(api.createRenderTarget(
+                TargetBufferFlags::COLOR, w, h, 1, 0, {{ texture }}, {}, {}));
+        targets.push_back({ w, h, texture, renderTarget });
+    }
+
+    ReadbackPatternRenderer const renderer(api, *mCleanup, getColorWritePipelineState());
+    auto const state = std::make_shared<ReadbackBatchState>();
+
+    for (size_t frame = 0; frame < frameCount; ++frame) {
+        api.makeCurrent(swapChain, swapChain);
+        api.beginFrame(0, 0, 0);
+
+        for (size_t i = 0; i < targets.size(); ++i) {
+            renderer.draw(api, targets[i].renderTarget, targets[i].width, targets[i].height,
+                    frame, i);
+        }
+        for (size_t i = 0; i < targets.size(); ++i) {
+            uint32_t const w = targets[i].width;
+            uint32_t const h = targets[i].height;
+            size_t const bufferSizeBytes = size_t(w) * h * 4;
+            void* const buffer = calloc(1, bufferSizeBytes);
+            auto* const ctx = new ReadbackVerifyContext{
+                .state = state,
+                .frame = frame,
+                .targetIndex = i,
+                .width = w,
+                .height = h,
+                .usePattern = true,
+            };
+            PixelBufferDescriptor descriptor(buffer, bufferSizeBytes, PixelDataFormat::RGBA,
+                    PixelDataType::UBYTE, 1, 0, 0, w, verifyReadbackPixels, ctx);
+            api.readPixels(targets[i].renderTarget, 0, 0, w, h, std::move(descriptor));
+        }
+
+        api.commit(swapChain);
+        api.endFrame(0);
+        // Submit the frame's commands without waiting for readbacks to finish.
+        api.flush();
+        executeCommands();
+    }
+
+    flushAndWait();
+    EXPECT_EQ(state->completedCount.load(std::memory_order_relaxed), frameCount * targets.size());
 }
 
 } // namespace test
