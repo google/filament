@@ -507,7 +507,10 @@ Details:
   - Explicit-LOD sample ops MUST have Lod or Grad.
   - The sampler global MUST be of a sampled-image type (or an image type for `OpImageFetch` and
     `OpImageRead`), and the image type ID MUST be that sampled image's image type.
-  - For subpass inputs (`OpImageRead`), the coordinate is an offset added to `gl_FragCoord.xy`.
+  - For subpass inputs (`OpImageRead` on `TF_IMAGE_SUBPASS`), GLSL treats the coordinate as an
+    offset added to `gl_FragCoord.xy`, SPIR-V preserves `OpImageRead`, and MSL uses framebuffer
+    fetch (`[[color(N)]]` fragment parameters indexed by `GF_HAS_INPUT_ATT`) and ignores the
+    coordinate.
 - **`ExprImageQuery`**: the query op MUST be in `OpImageQuerySizeLod`..`OpImageQuerySamples`. The
   has-argument operand MUST be 1 exactly for `OpImageQuerySizeLod`
   (argument: LOD) and `OpImageQueryLod` (argument: sampling coordinate), and 0 otherwise.
@@ -759,7 +762,7 @@ When a budget is exceeded or any check fails, the emitter returns `false` and cl
 |--------|----------|--------|
 | GLSL | `rehydrateGlsl()` | `#version 300 es` / `310 es` for mobile entries, `#version 410` / `430` for desktop entries or with `forceDesktopGlsl`. Fragment ESSL shaders declare `precision mediump float` and `int`. |
 | SPIR-V | `rehydrateSpirv()` | SPIR-V 1.3 module (generator magic `0x46554952`). Fragment entries use `OriginUpperLeft`; compute entries emit `LocalSize` from `getComputeGroupSize()`. |
-| MSL | `rehydrateMsl()` | Vertex and fragment entries named `main0`. Push constants at `[[buffer(20)]]`, descriptor sets 0..3 as argument buffers at `[[buffer(21..24)]]`, dynamic offsets at `[[buffer(25)]]` (matching Filament's Metal backend). Rehydration fails if a resource used by the entry is in descriptor set 4 or higher; sideband descriptors in those sets are ignored. |
+| MSL | `rehydrateMsl()` | Vertex and fragment entries named `main0`. Push constants at `[[buffer(20)]]`, descriptor sets 0..3 as argument buffers at `[[buffer(21..24)]]`, dynamic offsets at `[[buffer(25)]]` (matching Filament's Metal backend). Subpass inputs bind as fragment `[[color(N)]]` framebuffer-fetch parameters. Rehydration fails if a resource used by the entry is in descriptor set 4 or higher; sideband descriptors in those sets are ignored. |
 
 Compute entries can only be rehydrated to SPIR-V in `irVersion = 1`, and only if they use opcodes
 1..33. The MSL emitter rejects compute entries, and the GLSL emitter does not emit workgroup
