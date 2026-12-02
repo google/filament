@@ -16,8 +16,11 @@
 #include "VulkanAsyncWorker.h"
 namespace filament::backend {
 VulkanAsyncWorker::VulkanAsyncWorker(const VulkanPlatform* platform, const VulkanContext& context,
-    ResourceManager* resourceManager, bool asyncAvailable) {
-    if (asyncAvailable) {
+    ResourceManager* resourceManager, backend::AsynchronousMode asynchronousMode) {
+    bool const asyncWorkerAvailable = ASYNC_VER_2 && UTILS_HAS_THREADING &&
+        asynchronousMode == AsynchronousMode::THREAD_PREFERRED &&
+        platform->getAsyncQueue() != VK_NULL_HANDLE;
+    if (asyncWorkerAvailable) {
         // keep track of our own Semaphore manager for the later Sync work
         mSemaphoreManager = std::make_unique<VulkanSemaphoreManager>(platform->getDevice(), resourceManager);
         mAsyncCommands = std::make_unique<VulkanCommands>(
@@ -50,7 +53,10 @@ void VulkanAsyncWorker::terminateSemaphores() noexcept {
 }
 void VulkanAsyncWorker::gc() {
     if (mTaskHandler) {
-        mTaskHandler->post([this] (bool const success){
+        mTaskHandler->post([this] (bool const executed){
+            if (!executed) {
+                return;
+            }
             mAsyncCommands->gc();
         });
     }

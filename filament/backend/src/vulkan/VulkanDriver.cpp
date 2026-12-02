@@ -302,7 +302,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mStereoscopicType(driverConfig.stereoscopicType),
           mStereoscopicEyeCount(driverConfig.stereoscopicEyeCount),
           mAsynchronousMode(driverConfig.asynchronousMode),
-          mAsyncWorker(platform, context, &mResourceManager, ASYNC_VER_2) {
+          mAsyncWorker(platform, context, &mResourceManager, driverConfig.asynchronousMode) {
 
     if (mAsynchronousMode != AsynchronousMode::NONE) {
         mJobQueue = JobQueue::create();
@@ -2142,7 +2142,7 @@ void VulkanDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuff
     // resource is still pending in the queue, the `cast` call inside the lambda will crash. So we
     // pass a resource_ptr instead, which is ref-counted.
     auto ib = promoteToAsync(resource_ptr<VulkanIndexBuffer>::cast(&mResourceManager, ibh));
-    if constexpr (ASYNC_VER_2) {
+    if (mAsyncWorker.isAvailable()) {
         mAsyncWorker.postUpdateJob(
                 [this, ib, byteOffset,
                         bufferRelease = AsyncBufferRelease(this, std::move(p))](
@@ -2194,7 +2194,7 @@ void VulkanDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferOb
     // resource is still pending in the queue, the `cast` call inside the lambda will crash. So we
     // pass a resource_ptr instead, which is ref-counted.
     auto bo = promoteToAsync(resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh));
-    if constexpr (ASYNC_VER_2) {
+    if (mAsyncWorker.isAvailable()) {
         mAsyncWorker.postUpdateJob(
                 [this, bo, byteOffset,
                         bufferRelease = AsyncBufferRelease(this, std::move(bd))](
