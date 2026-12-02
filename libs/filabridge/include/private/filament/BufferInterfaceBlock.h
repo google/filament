@@ -143,12 +143,25 @@ public:
         // add a variable-sized array. must be the last entry.
         Builder& addVariableSizedArray(InterfaceBlockEntry const& item);
 
+        // Builds the block and panics if the builder is invalid or the layout exceeds 65535
+        // words. Use it when the fields are defined in code and a failure means a bug.
         BufferInterfaceBlock build();
+
+        // Like build(), but returns false instead of panicking when the builder is invalid or the
+        // layout exceeds 65535 words. Use it when the fields come from external data, such as a
+        // parsed material file. If it returns true, `out` holds the new block. If it returns
+        // false, `out` is left unchanged and the caller should reject the input. `out` must not
+        // be null.
+        bool tryBuild(BufferInterfaceBlock* out) const;
 
         bool hasVariableSizeArray() const;
 
     private:
         friend class BufferInterfaceBlock;
+
+        // Returns the failed precondition, or null if the builder is valid.
+        char const* validate() const;
+
         utils::CString mName;
         std::vector<FieldInfo> mEntries;
         Alignment mAlignment = Alignment::std140;
@@ -190,7 +203,7 @@ public:
 private:
     friend class Builder;
 
-    explicit BufferInterfaceBlock(Builder const& builder);
+    bool init(Builder const& builder);
 
     static uint8_t baseAlignmentForType(Type type) noexcept;
     static uint8_t strideForType(Type type, uint32_t stride) noexcept;
