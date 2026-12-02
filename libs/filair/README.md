@@ -89,8 +89,8 @@ Without `FILAIR_BUILD_ALL_EMITTERS`, emitters follow the enabled backends:
 and `FILAMENT_SUPPORTS_METAL` the MSL emitter. The corresponding `FILAIR_ENABLE_GLSL`,
 `FILAIR_ENABLE_SPIRV`, and `FILAIR_ENABLE_MSL` definitions are exported to dependents.
 
-Configuring `FILAIR_RUNTIME_ONLY=ON` together with `FILAMENT_BUILD_FILAMAT=ON` fails at CMake
-configure time because `filamat`'s offline encoder requires `filair`'s encoder-only helpers. On
+Configuring `FILAIR_RUNTIME_ONLY=ON` together with `FILAMENT_BUILD_FILAMAT=ON` triggers a CMake
+`FATAL_ERROR` because `filamat`'s offline encoder requires `filair`'s encoder-only helpers. On
 host platforms, configuring `-DFILAIR_RUNTIME_ONLY=ON -DFILAMENT_BUILD_FILAMAT=OFF` is allowed
 so runtime-only `filair` / `test_filair` builds can be tested, though root `CMakeLists.txt`
 still defines `filamat` via `IS_HOST_PLATFORM` — build only `filair` / `test_filair` rather than
