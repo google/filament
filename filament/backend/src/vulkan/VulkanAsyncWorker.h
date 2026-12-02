@@ -13,8 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#ifndef TNT_VULKANASYNCBACKEND_H
-#define TNT_VULKANASYNCBACKEND_H
+#ifndef TNT_VULKANASYNCWORKER_H
+#define TNT_VULKANASYNCWORKER_H
 #include "VulkanCommands.h"
 
 #include "vulkan/utils/TaskHandler.h"
@@ -27,10 +27,8 @@ namespace filament::backend {
 class VulkanAsyncWorker {
     public:
         explicit VulkanAsyncWorker(const VulkanPlatform* platform, const VulkanContext& context,
-                fvkmemory::ResourceManager* resourceManager, bool asyncAvailable);
+                fvkmemory::ResourceManager* resourceManager, backend::AsynchronousMode asynchronousMode);
 
-        /*void postUpdateJob(std::function<void(VulkanCommandBuffer&)> job, AsyncCallId jobId,
-            DriverBase::AsyncCompletion* completion, JobQueue* queue);*/
         void postUpdateJob(utils::Invocable<void(VulkanCommandBuffer&)>&& job, AsyncCallId jobId,
             DriverBase::AsyncCompletion&& completion, JobQueue* queue);
 
@@ -41,12 +39,14 @@ class VulkanAsyncWorker {
 
         void gc();
 
+        bool isAvailable() const noexcept { return mAsyncCommands != nullptr; }
+
     private:
-        std::unique_ptr<VulkanCommands> mAsyncCommands = nullptr;
         std::unique_ptr<VulkanSemaphoreManager> mSemaphoreManager = nullptr;
+        std::unique_ptr<VulkanCommands> mAsyncCommands = nullptr;
         std::unique_ptr<fvkutils::TaskHandler> mTaskHandler = nullptr;
         void startTaskHandler();
 };
 }// namespace filament::backend
 
-#endif // TNT_VULKANASYNCBACKEND_H
+#endif // TNT_VULKANASYNCWORKER_H
