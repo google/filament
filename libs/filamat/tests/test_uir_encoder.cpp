@@ -5678,8 +5678,9 @@ TEST_F(UirEncoderTest, FoldCompositeExtractAcrossRelaxedPrecisionAndBlockOtherDe
     )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::PERFORMANCE,
             "unsupported OpDecorate decoration (42)");
 
-    // 3. Standalone OpCopyObject retains subset safety: RelaxedPrecision copy of a highp value
-    //    round-trips cleanly, and NoContraction on OpCopyObject is still blocked from folding.
+    // 3. Standalone OpCopyObject retains subset safety: RelaxedPrecision copy of a highp value is
+    //    preserved (not folded away into a highp consumer), an undecorated copy of a
+    //    RelaxedPrecision value folds cleanly, and NoContraction on OpCopyObject is still blocked.
     {
         std::string const copySpv = R"(
             OpCapability Shader
@@ -5689,7 +5690,6 @@ TEST_F(UirEncoderTest, FoldCompositeExtractAcrossRelaxedPrecisionAndBlockOtherDe
             OpDecorate %out Location 0
             OpDecorate %in_f Location 1
             OpDecorate %cp RelaxedPrecision
-            OpDecorate %sum RelaxedPrecision
             %void = OpTypeVoid
             %fn = OpTypeFunction %void
             %f32 = OpTypeFloat 32
@@ -5709,15 +5709,135 @@ TEST_F(UirEncoderTest, FoldCompositeExtractAcrossRelaxedPrecisionAndBlockOtherDe
             OpReturn
             OpFunctionEnd
         )";
-        EncodedUirPackage enc{};
+        std::string const directHighpSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            %void = OpTypeVoid
+            %fn = OpTypeFunction %void
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %f1 = OpConstant %f32 1.0
+            %main = OpFunction %void None %fn
+            %bb = OpLabel
+            %a = OpLoad %f32 %in_f
+            %sum = OpFAdd %f32 %a %f1
+            %v = OpCompositeConstruct %v4 %sum %sum %sum %sum
+            OpStore %out %v
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{}, encDirect{};
         std::string err, log;
         ASSERT_TRUE(encodeSingleSpirv(copySpv, ShaderStage::FRAGMENT,
                 MaterialBuilder::Optimization::PERFORMANCE, enc, err,
                 /*emitMetalSideband=*/true,
                 filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        ASSERT_TRUE(encodeSingleSpirv(directHighpSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, encDirect, err,
+                /*emitMetalSideband=*/true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        // RelaxedPrecision OpCopyObject survives folding: narrows highp load and widens back for
+        // the highp OpFAdd (2 width casts vs 0 when the copy is absent).
+        EXPECT_EQ(enc.stats.totalWidthCasts, 2u);
+        EXPECT_EQ(encDirect.stats.totalWidthCasts, 0u);
+        EXPECT_NE(enc.uirBytes, encDirect.uirBytes);
+
         filair::UirPackageView view;
         ASSERT_TRUE(view.parse(enc.uirBytes.data(), enc.uirBytes.size(),
                 enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        std::vector<uint32_t> reSpv;
+        ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(view, 0u, filair::RehydrateOptions{}, msl));
+    }
+    {
+        std::string const copyHighpOfRelaxedSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            OpDecorate %in_f RelaxedPrecision
+            OpDecorate %a RelaxedPrecision
+            OpDecorate %b RelaxedPrecision
+            %void = OpTypeVoid
+            %fn = OpTypeFunction %void
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %f2 = OpConstant %f32 2.0
+            %main = OpFunction %void None %fn
+            %bb = OpLabel
+            %a = OpLoad %f32 %in_f
+            %b = OpFAdd %f32 %a %f2
+            %cp = OpCopyObject %f32 %b
+            %prod = OpFMul %f32 %cp %cp
+            %v = OpCompositeConstruct %v4 %prod %prod %prod %prod
+            OpStore %out %v
+            OpReturn
+            OpFunctionEnd
+        )";
+        std::string const directHighpOfRelaxedSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            OpDecorate %in_f RelaxedPrecision
+            OpDecorate %a RelaxedPrecision
+            OpDecorate %b RelaxedPrecision
+            %void = OpTypeVoid
+            %fn = OpTypeFunction %void
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %f2 = OpConstant %f32 2.0
+            %main = OpFunction %void None %fn
+            %bb = OpLabel
+            %a = OpLoad %f32 %in_f
+            %b = OpFAdd %f32 %a %f2
+            %prod = OpFMul %f32 %b %b
+            %v = OpCompositeConstruct %v4 %prod %prod %prod %prod
+            OpStore %out %v
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage encFold{}, encDirect{};
+        std::string err, log;
+        ASSERT_TRUE(encodeSingleSpirv(copyHighpOfRelaxedSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, encFold, err,
+                /*emitMetalSideband=*/true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        ASSERT_TRUE(encodeSingleSpirv(directHighpOfRelaxedSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, encDirect, err,
+                /*emitMetalSideband=*/true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        // Undecorated OpCopyObject of a RelaxedPrecision value folds identically to direct use
+        // while preserving highp widening at the undecorated OpFMul consumer.
+        EXPECT_EQ(encFold.stats.totalWidthCasts, encDirect.stats.totalWidthCasts);
+        EXPECT_GT(encFold.stats.totalWidthCasts, 0u);
+        EXPECT_EQ(encFold.uirBytes, encDirect.uirBytes);
+
+        filair::UirPackageView view;
+        ASSERT_TRUE(view.parse(encFold.uirBytes.data(), encFold.uirBytes.size(),
+                encFold.sidebandBytes.data(), encFold.sidebandBytes.size()));
         std::vector<uint32_t> reSpv;
         ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, filair::RehydrateOptions{}, reSpv));
         EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
@@ -5939,7 +6059,7 @@ TEST_F(UirEncoderTest, ReachabilityPrunesDeadPointersAndStructsWhileValidatingAl
     }
 
     // 2. Unreferenced malformed types (e.g., 256-member dead OpTypeStruct) must STILL fail loudly
-    //    during upfront module validation in both PERFORMANCE and NONE modes.
+    //    during upfront module validation under Optimization::NONE.
     {
         std::string members;
         for (uint32_t i = 0u; i < 256u; ++i) {
@@ -5979,8 +6099,7 @@ TEST_F(UirEncoderTest, OptimizedCanonicalFirstUseLocalRenumbering) {
     // Construct a fragment shader with 3 distinct-typed locals allocated in reverse phase order:
     //   - Phase 1 (OpVariable): dynamically indexed vec4 local, touched LAST (after merge2).
     //   - Phase 2 (OpPhi):      vec3 phi across bb_t1/bb_f1, touched SECOND.
-    //   - Phase 3 (promoted):   vec2 SSA value defined in bb_t0 (escaping StmtLet across merge0),
-    //                           touched FIRST!
+    //   - Phase 2 (OpPhi):      vec2 phi across t0/f0_bb, touched FIRST!
     // Under PERFORMANCE, bijective canonical first-use renumbering reorders them to
     // [vec2, vec3, vec4]; under NONE (-g), debug allocation order keeps vec4 at index 0.
     std::string const spv = R"(
@@ -6086,6 +6205,7 @@ TEST_F(UirEncoderTest, OptimizedCanonicalFirstUseLocalRenumbering) {
     filair::FuncRecord const& fnNone = viewNone.func(viewNone.entry(0u).rootFuncId);
     ASSERT_GE(fnPerf.localVarCount, 3u);
     ASSERT_GE(fnNone.localVarCount, 3u);
+    EXPECT_EQ(fnPerf.localVarCount, fnNone.localVarCount);
 
     // Under -g (NONE), OpVariable (vec4) remains at local index 0 (allocation order).
     EXPECT_EQ(viewNone.localVar(fnNone.localVarStart).valueTypeId, filair::TYPE_VEC4);
@@ -6119,6 +6239,210 @@ TEST_F(UirEncoderTest, OptimizedCanonicalFirstUseLocalRenumbering) {
     ASSERT_TRUE(filair::rehydrateGlsl(viewPerf, 0u, glsl300, glslBuf300));
     ASSERT_TRUE(filair::rehydrateGlsl(viewPerf, 0u, glsl410, glslBuf410));
     ASSERT_TRUE(filair::rehydrateMsl(viewPerf, 0u, filair::RehydrateOptions{}, mslBuf));
+}
+
+TEST_F(UirEncoderTest, UnusedAndDeadBranchedFunctionScopeOpUndef) {
+    auto verifyPrunedAndValid = [&](std::string const& spv,
+            MaterialBuilder::Optimization opt, bool expectNoStructs) {
+        std::vector<uint32_t> inBin;
+        std::string err, log;
+        ASSERT_TRUE(assembleSpirv(spv, inBin, log)) << log;
+        ASSERT_TRUE(validateSpirv(inBin, log)) << log;
+
+        EncodedUirPackage enc{};
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT, opt, enc, err)) << err;
+
+        filair::UirPackageView view;
+        ASSERT_TRUE(view.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+
+        for (uint32_t cid = filair::kBuiltinConstCount; cid < view.constCount(); ++cid) {
+            filair::ConstRecord const& cr = view.constant(static_cast<uint16_t>(cid));
+            EXPECT_NE(filair::ConstKind(cr.kind), filair::ConstKind::Null)
+                    << "unexpected OpUndef/Null constant leaked into SEC_CONSTS at cid=" << cid;
+        }
+        if (expectNoStructs) {
+            for (uint32_t tid = filair::kSharedTypeBase; tid < view.typeCount(); ++tid) {
+                uint16_t const id = static_cast<uint16_t>(tid);
+                if (!view.isTypePresent(id)) {
+                    continue;
+                }
+                EXPECT_NE(filair::TypeKind(view.type(id).kind), filair::TypeKind::Struct)
+                        << "dead OpUndef struct leaked into SEC_TYPES at tid=" << tid;
+            }
+        }
+
+        std::vector<uint32_t> reSpv;
+        ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, filair::RehydrateOptions{}, glsl));
+    };
+
+    // (a) Unused function-scope OpUndef (scalar float, vec4, and struct) succeeds under both
+    //     NONE and PREPROCESSOR while keeping composite OpUndef and dead struct pruned.
+    {
+        std::string const unusedSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            %void = OpTypeVoid
+            %fn = OpTypeFunction %void
+            %i32 = OpTypeInt 32 1
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %dead_st = OpTypeStruct %f32 %i32
+            %ptr_o = OpTypePointer Output %v4
+            %out = OpVariable %ptr_o Output
+            %f1 = OpConstant %f32 1.0
+            %c4 = OpConstantComposite %v4 %f1 %f1 %f1 %f1
+            %main = OpFunction %void None %fn
+            %bb = OpLabel
+            %dead_f = OpUndef %f32
+            %dead_v4 = OpUndef %v4
+            %dead_s = OpUndef %dead_st
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        verifyPrunedAndValid(unusedSpv, MaterialBuilder::Optimization::NONE, true);
+        verifyPrunedAndValid(unusedSpv, MaterialBuilder::Optimization::PREPROCESSOR, true);
+    }
+
+    // (b) Originally live function-scope OpUndef whose sole user lies in a statically-false
+    //     branch removed by DeadBranchElimPass succeeds and stays pruned under NONE.
+    {
+        std::string const deadBranchSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            %void = OpTypeVoid
+            %fn = OpTypeFunction %void
+            %bool = OpTypeBool
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %out = OpVariable %ptr_o Output
+            %false = OpConstantFalse %bool
+            %f1 = OpConstant %f32 1.0
+            %c4 = OpConstantComposite %v4 %f1 %f1 %f1 %f1
+            %main = OpFunction %void None %fn
+            %entry = OpLabel
+            %u_f = OpUndef %f32
+            %u_v4 = OpUndef %v4
+            OpSelectionMerge %merge None
+            OpBranchConditional %false %dead_bb %merge
+            %dead_bb = OpLabel
+            %dead_splat = OpCompositeConstruct %v4 %u_f %u_f %u_f %u_f
+            %dead_sum = OpFAdd %v4 %u_v4 %dead_splat
+            OpStore %out %dead_sum
+            OpBranch %merge
+            %merge = OpLabel
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        verifyPrunedAndValid(deadBranchSpv, MaterialBuilder::Optimization::NONE, false);
+    }
+
+    // (c) Dead function-scope OpUndef inside an inlined helper callee succeeds under NONE.
+    {
+        std::string const inlinedCalleeSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            %void = OpTypeVoid
+            %fn_main = OpTypeFunction %void
+            %f32 = OpTypeFloat 32
+            %fn_helper = OpTypeFunction %f32 %f32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %f1 = OpConstant %f32 1.0
+            %helper = OpFunction %f32 None %fn_helper
+            %px = OpFunctionParameter %f32
+            %h_bb = OpLabel
+            %callee_dead = OpUndef %f32
+            %h_res = OpFAdd %f32 %px %f1
+            OpReturnValue %h_res
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %bb = OpLabel
+            %x = OpLoad %f32 %in_f
+            %r = OpFunctionCall %f32 %helper %x
+            %v = OpCompositeConstruct %v4 %r %r %r %r
+            OpStore %out %v
+            OpReturn
+            OpFunctionEnd
+        )";
+        verifyPrunedAndValid(inlinedCalleeSpv, MaterialBuilder::Optimization::NONE, false);
+    }
+
+    // (d) Malformed dead function-scope OpUndef (pointer type) still fails loudly via upfront
+    //     validation under NONE.
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_ff = OpTypePointer Function %f32
+        %ptr_o = OpTypePointer Output %v4
+        %out = OpVariable %ptr_o Output
+        %f1 = OpConstant %f32 1.0
+        %c4 = OpConstantComposite %v4 %f1 %f1 %f1 %f1
+        %main = OpFunction %void None %fn
+        %bb = OpLabel
+        %bad_undef = OpUndef %ptr_ff
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "OpConstantNull/OpUndef is not supported for opaque/pointer/runtime-array/void types");
+
+    // (e) Unused function-scope OpUndef referenced only by non-block module metadata (OpName and
+    //     OpDecorate RelaxedPrecision) succeeds under NONE and stays pruned from SEC_CONSTS.
+    {
+        std::string const metaUserSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpName %dead_f "unused_scalar_undef"
+            OpName %dead_v4 "unused_vec4_undef"
+            OpDecorate %out Location 0
+            OpDecorate %dead_f RelaxedPrecision
+            OpDecorate %dead_v4 RelaxedPrecision
+            %void = OpTypeVoid
+            %fn = OpTypeFunction %void
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %out = OpVariable %ptr_o Output
+            %f1 = OpConstant %f32 1.0
+            %c4 = OpConstantComposite %v4 %f1 %f1 %f1 %f1
+            %main = OpFunction %void None %fn
+            %bb = OpLabel
+            %dead_f = OpUndef %f32
+            %dead_v4 = OpUndef %v4
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        verifyPrunedAndValid(metaUserSpv, MaterialBuilder::Optimization::NONE, false);
+    }
 }
 
 } // namespace

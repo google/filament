@@ -6211,12 +6211,37 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         return false;
                     }
                     break;
-                case spv::Op::OpUndef:
+                case spv::Op::OpUndef: {
                     if (spvToConstId.find(rid) == spvToConstId.end()) {
-                        outError = formatEntryOpId(prefix, op, rid, "unmapped OpUndef instruction");
-                        return false;
+                        // buildEntryPools validates all entry OpUndefs upfront into valMb, then
+                        // interns only those referenced by a non-skipped instruction in entryFn.
+                        bool hasActiveUser = false;
+                        defUse->WhileEachUser(&ins, [&](Instruction* u) {
+                            if (isMetaInstruction(u)) {
+                                return true;
+                            }
+                            const BasicBlock* ubb = ctx->get_instr_block(u);
+                            if (!ubb || ubb->GetParent() != &fn) {
+                                return true;
+                            }
+                            const spv::Op uOp = u->opcode();
+                            if (uOp == spv::Op::OpNop || uOp == spv::Op::OpLifetimeStart ||
+                                    uOp == spv::Op::OpLifetimeStop || uOp == spv::Op::OpLine ||
+                                    uOp == spv::Op::OpNoLine || uOp == spv::Op::OpUndef ||
+                                    uOp == spv::Op::OpVariable) {
+                                return true;
+                            }
+                            hasActiveUser = true;
+                            return false;
+                        });
+                        if (hasActiveUser) {
+                            outError = formatEntryOpId(prefix, op, rid,
+                                    "unmapped OpUndef instruction");
+                            return false;
+                        }
                     }
                     break;
+                }
                 case spv::Op::OpSelectionMerge:
                     if (ins.NumInOperands() != 2u || !hasSingleWordOperand(ins, 0u) ||
                             !hasSingleWordOperand(ins, 1u)) {
