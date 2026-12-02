@@ -65,11 +65,18 @@ private:
     friend class SkinningBuffer;
     friend class FRenderableManager;
 
+    // Uploads bone transforms to `handle`.
+    // When `unsynchronizedUpdate` is true, the buffer object is orphaned via resetBufferObject()
+    // and updated with updateBufferObjectUnsynchronized() to avoid GPU synchronization.
+    // Callers may only pass true when `offset == 0` and all active bone entries that shaders can
+    // read are being overwritten (previous buffer contents are discarded).
     static void setBones(FEngine& engine, backend::Handle<backend::HwBufferObject> handle,
-            RenderableManager::Bone const* transforms, size_t boneCount, size_t offset) noexcept;
+            RenderableManager::Bone const* transforms, size_t boneCount, size_t offset,
+            bool unsynchronizedUpdate) noexcept;
 
     static void setBones(FEngine& engine, backend::Handle<backend::HwBufferObject> handle,
-            math::mat4f const* transforms, size_t boneCount, size_t offset) noexcept;
+            math::mat4f const* transforms, size_t boneCount, size_t offset,
+            bool unsynchronizedUpdate) noexcept;
 
     static PerRenderableBoneUib::BoneData makeBone(math::mat4f transform) noexcept;
 
