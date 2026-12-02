@@ -65,7 +65,8 @@ set(PRIVATE_HDRS
         src/sca/builtinResource.h
         src/uir/CalleeMergeReturnPass.h
         src/uir/DualPrecisionPass.h
-        src/uir/SharedIdDictionary.h)
+        src/uir/SharedIdDictionary.h
+        src/uir/UirEncoder.h)
 
 set(SRCS
         ${COMMON_SRCS}
@@ -82,7 +83,8 @@ set(SRCS
         src/SpirvFixup.cpp
         src/uir/CalleeMergeReturnPass.cpp
         src/uir/DualPrecisionPass.cpp
-        src/uir/SharedIdDictionary.cpp)
+        src/uir/SharedIdDictionary.cpp
+        src/uir/UirEncoder.cpp)
 
 if (FILAMENT_SUPPORTS_WEBGPU)
     list(APPEND PRIVATE_HDRS src/WgslExternalTextures.h)
@@ -136,6 +138,7 @@ else()
             src/uir/CalleeMergeReturnPass.cpp
             src/uir/DualPrecisionPass.cpp
             src/uir/SharedIdDictionary.cpp
+            src/uir/UirEncoder.cpp
             APPEND PROPERTY COMPILE_OPTIONS -Wall -Wextra -Werror)
 endif()
 
