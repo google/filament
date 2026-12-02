@@ -16,13 +16,13 @@
 
 #include "UirEmitCommon.h"
 
-#include <filair/Format.h>
-#include <filair/Reader.h>
-#include <filair/Rehydrate.h>
-
 #if defined(FILAIR_HAS_FILABRIDGE)
 #include <filament/MaterialChunkType.h>
 #endif
+
+#include <filair/Format.h>
+#include <filair/Reader.h>
+#include <filair/Rehydrate.h>
 
 #include <gtest/gtest.h>
 #if defined(_WIN32)
@@ -6151,7 +6151,11 @@ TEST(FilairTest, adv_BuiltInsPointSizeClipSubpassInvariant) {
         {
             std::string msl;
             ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
-            EXPECT_NE(msl.find("float4 gl_FragCoord [[position]]"), std::string::npos);
+            EXPECT_NE(msl.find("float4 subpass0 [[color(0)]]"), std::string::npos) << msl;
+            EXPECT_NE(msl.find("out.outC = subpass0 + in.inV;"), std::string::npos) << msl;
+            EXPECT_EQ(msl.find("gl_FragCoord"), std::string::npos) << msl;
+            EXPECT_EQ(msl.find("spvDescriptorSet2"), std::string::npos) << msl;
+            EXPECT_EQ(msl.find(".read("), std::string::npos) << msl;
         }
 #endif
 #if defined(FILAIR_ENABLE_GLSL)
@@ -9116,6 +9120,668 @@ TEST(FilairTest, TextBufferEdgeCases) {
     dst.swap(moved);
     EXPECT_STREQ(dst.c_str(), "swap");
     EXPECT_STREQ(moved.c_str(), "hello");
+}
+
+TEST(FilairTest, adv_PrivateGlobalsGlslMslSpirv) {
+    auto countSubstr = [](const std::string& s, const char* needle) -> size_t {
+        size_t count = 0u;
+        size_t pos = 0u;
+        const size_t nlen = std::strlen(needle);
+        while ((pos = s.find(needle, pos)) != std::string::npos) {
+            ++count;
+            pos += nlen;
+        }
+        return count;
+    };
+
+    // Positive: scalar, vector, non-block struct, array, and duplicate ifaceGlobals entry.
+    {
+        UirTestBuilder b;
+        const uint16_t stF0 = b.addField(TYPE_FLOAT);
+        const uint16_t stTy = b.addStructType(TF_NONE, stF0, 1u, b.addString("PrivStruct"));
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+
+        auto addPriv = [&](uint16_t valTy) {
+            GlobalRecord gr{};
+            gr.storageClass = uint8_t(spv::StorageClass::Private);
+            gr.valueTypeId = valTy;
+            gr.ptrTypeId = b.addPtrType(spv::StorageClass::Private, valTy);
+            return b.addGlobal(gr);
+        };
+        const uint16_t gScalar = addPriv(TYPE_FLOAT);
+        const uint16_t gVec = addPriv(TYPE_VEC4);
+        const uint16_t gStruct = addPriv(stTy);
+        const uint16_t gArr = addPriv(arrTy);
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+
+        const uint32_t rootB = b.beginBlock();
+        b.stmtStoreGlobal(gScalar);
+        b.exprConst(CONST_F1);
+        b.stmtStoreChainGlobal(gStruct, 1u);
+        b.exprConst(CONST_I0);
+        b.exprLoadGlobal(gScalar);
+        b.stmtStoreChainGlobal(gArr, 1u);
+        b.exprConst(CONST_I0);
+        b.exprLoadChainGlobal(gStruct, 1u);
+        b.exprConst(CONST_I0);
+        b.stmtStoreGlobal(gVec);
+        b.exprConstruct(TYPE_VEC4, 4u);
+        b.exprLoadChainGlobal(gArr, 1u);
+        b.exprConst(CONST_I0);
+        b.exprConst(CONST_F0);
+        b.exprConst(CONST_F0);
+        b.exprConst(CONST_F1);
+        b.stmtStoreGlobal(outC);
+        b.exprLoadGlobal(gVec);
+        b.endBlock();
+
+        // Intentionally duplicate gScalar in ifaceGlobals to verify deduplication.
+        const uint32_t iface = b.addIfaceSlice({ gScalar, gScalar, gVec, gStruct, gArr, outC });
+        b.addEntry(2u, 1u, 0u, b.addFunc(rootB), iface, 6u, FEAT_USES_UNSAFE_ARRAY);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        (void)pkg;
+
+        const std::string gScalarNm = "_g" + std::to_string(gScalar);
+        const std::string gVecNm = "_g" + std::to_string(gVec);
+        const std::string gStructNm = "_g" + std::to_string(gStruct);
+        const std::string gArrNm = "_g" + std::to_string(gArr);
+
+#if defined(FILAIR_ENABLE_SPIRV)
+        {
+            std::vector<uint32_t> spv;
+            ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, spv));
+            std::string diag;
+            EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+        }
+#endif
+#if defined(FILAIR_ENABLE_GLSL)
+        {
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glsl));
+            const size_t mainPos = glsl.find("void main()");
+            ASSERT_NE(mainPos, std::string::npos) << glsl;
+            const std::string header = glsl.substr(0u, mainPos);
+            EXPECT_EQ(countSubstr(header, (gScalarNm + ";").c_str()), 1u) << glsl;
+            EXPECT_EQ(countSubstr(header, (gVecNm + ";").c_str()), 1u) << glsl;
+            EXPECT_EQ(countSubstr(header, (gStructNm + ";").c_str()), 1u) << glsl;
+            EXPECT_EQ(countSubstr(header, (gArrNm + "[2];").c_str()), 1u) << glsl;
+            EXPECT_NE(header.find("struct PrivStruct"), std::string::npos) << glsl;
+        }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+        {
+            std::string msl;
+            ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+            const size_t mainPos = msl.find("main0(");
+            ASSERT_NE(mainPos, std::string::npos) << msl;
+            const size_t bodyOpen = msl.find('{', mainPos);
+            ASSERT_NE(bodyOpen, std::string::npos) << msl;
+            const std::string preMain = msl.substr(0u, mainPos);
+            const std::string mainBody = msl.substr(bodyOpen);
+            EXPECT_NE(preMain.find("struct PrivStruct"), std::string::npos) << msl;
+            EXPECT_NE(preMain.find("struct spvUnsafeArray"), std::string::npos) << msl;
+            EXPECT_EQ(preMain.find(gScalarNm), std::string::npos) << msl;
+            EXPECT_EQ(countSubstr(mainBody, ("float " + gScalarNm + " = {};").c_str()), 1u) << msl;
+            EXPECT_EQ(countSubstr(mainBody, ("float4 " + gVecNm + " = {};").c_str()), 1u) << msl;
+            EXPECT_EQ(countSubstr(mainBody,
+                    ("PrivStruct " + gStructNm + " = {};").c_str()), 1u) << msl;
+            EXPECT_EQ(countSubstr(mainBody,
+                    ("spvUnsafeArray<float, 2> " + gArrNm + " = {};").c_str()), 1u) << msl;
+        }
+#endif
+    }
+
+    // Negative: Private global with TypeKind::Void must fail cleanly in GLSL and MSL.
+    {
+        UirTestBuilder b;
+        GlobalRecord badGr{};
+        badGr.storageClass = uint8_t(spv::StorageClass::Private);
+        badGr.valueTypeId = TYPE_VOID;
+        badGr.ptrTypeId = b.addPtrType(spv::StorageClass::Private, TYPE_VOID);
+        const uint16_t badG = b.addGlobal(badGr);
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t rootB = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(rootB), b.addIfaceSlice({ badG, outC }), 2u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        (void)pkg;
+#if defined(FILAIR_ENABLE_GLSL)
+        {
+            std::string glsl;
+            EXPECT_FALSE(rehydrateGlsl(pkg, 0u, {}, glsl));
+        }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+        {
+            std::string msl;
+            EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl));
+        }
+#endif
+    }
+}
+
+TEST(FilairTest, MslDuplicateNamedBlockVariantsAcrossEntries) {
+#if defined(FILAIR_ENABLE_MSL)
+    auto countSubstr = [](const std::string& s, const char* needle) -> size_t {
+        size_t count = 0u;
+        size_t pos = 0u;
+        const size_t nlen = std::strlen(needle);
+        while ((pos = s.find(needle, pos)) != std::string::npos) {
+            ++count;
+            pos += nlen;
+        }
+        return count;
+    };
+
+    UirTestBuilder b;
+    const uint16_t fuNm = b.addString("FrameUniforms");
+    const uint16_t fuVarNm = b.addString("frameUniforms");
+    const uint16_t nestedNm = b.addString("NestedUbo");
+    const uint16_t nestedVarNm = b.addString("nestedUbo");
+    const uint16_t nestedSubNm = b.addString("NestedUbo_S0");
+    const uint16_t ssboNm = b.addString("MySsbo");
+    const uint16_t ssboVarNm = b.addString("mySsbo");
+    const uint16_t texVarNm = b.addString("tex0");
+
+    // Mobile variants (FF_RELAXED_PREC, 1 field on FrameUniforms).
+    const uint16_t fuMobF0 = b.addField(TYPE_FLOAT, 0u, 0u, FF_RELAXED_PREC);
+    const uint16_t fuMobTy = b.addSharedStruct(TSTRUCT_FRAME_UNIFORMS, TF_IS_BLOCK,
+            fuMobF0, 1u, fuNm);
+    const uint16_t subMobF0 = b.addField(TYPE_VEC4, 0u, 0u, FF_RELAXED_PREC);
+    const uint16_t subMobTy = b.addStructType(TF_NONE, subMobF0, 1u, nestedSubNm);
+    const uint16_t nestedMobF0 = b.addField(subMobTy, 0u, 0u, FF_NONE);
+    const uint16_t nestedMobTy = b.addStructType(TF_IS_BLOCK, nestedMobF0, 1u, nestedNm);
+    const uint16_t ssboMobF0 = b.addField(TYPE_VEC4, 0u, 0u, FF_RELAXED_PREC);
+    const uint16_t ssboMobTy = b.addStructType(TF_IS_BLOCK | TF_STD430, ssboMobF0, 1u, ssboNm);
+
+    // Desktop variants (highp, distinct 2nd field _f1 at offset 16 on FrameUniforms).
+    const uint16_t fuDeskF0 = b.addField(TYPE_FLOAT, 0u, 0u, FF_NONE);
+    b.addField(TYPE_VEC4, 16u, 0u, FF_NONE);
+    const uint16_t fuDeskTy = b.addStructType(TF_IS_BLOCK, fuDeskF0, 2u, fuNm);
+    const uint16_t subDeskF0 = b.addField(TYPE_VEC4, 0u, 0u, FF_NONE);
+    const uint16_t subDeskTy = b.addStructType(TF_NONE, subDeskF0, 1u, nestedSubNm);
+    const uint16_t nestedDeskF0 = b.addField(subDeskTy, 0u, 0u, FF_NONE);
+    const uint16_t nestedDeskTy = b.addStructType(TF_IS_BLOCK, nestedDeskF0, 1u, nestedNm);
+    const uint16_t ssboDeskF0 = b.addField(TYPE_VEC4, 0u, 0u, FF_NONE);
+    const uint16_t ssboDeskTy = b.addStructType(TF_IS_BLOCK | TF_STD430, ssboDeskF0, 1u, ssboNm);
+
+    const uint16_t gFuMob = b.addSetBndGlobal(spv::StorageClass::Uniform, fuMobTy,
+            0u, 0u, "frameUniforms");
+    const uint16_t gNestedMob = b.addSetBndGlobal(spv::StorageClass::Uniform, nestedMobTy,
+            0u, 1u, "nestedUbo");
+    const uint16_t gSsboMob = b.addSetBndGlobal(spv::StorageClass::StorageBuffer, ssboMobTy,
+            0u, 2u, "mySsbo");
+
+    const uint16_t gFuDesk = b.addSetBndGlobal(spv::StorageClass::Uniform, fuDeskTy,
+            0u, 0u, "frameUniforms");
+    const uint16_t gNestedDesk = b.addSetBndGlobal(spv::StorageClass::Uniform, nestedDeskTy,
+            0u, 1u, "nestedUbo");
+    const uint16_t gSsboDesk = b.addSetBndGlobal(spv::StorageClass::StorageBuffer, ssboDeskTy,
+            0u, 2u, "mySsbo");
+
+    const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+            0u, 3u, "tex0");
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "outC");
+
+    // Entry 0 (mobile): loads fuMob._f0, nestedMob._f0._f0, ssboMob._f0.
+    const uint32_t b0 = b.beginBlock();
+    b.stmtStoreGlobal(outC);
+    b.exprBinary(BOP_FADD);
+    b.exprLoadChainGlobal(gNestedMob, 2u);
+    b.exprConst(CONST_I0);
+    b.exprConst(CONST_I0);
+    b.exprBinary(BOP_FADD);
+    b.exprLoadChainGlobal(gSsboMob, 1u);
+    b.exprConst(CONST_I0);
+    b.exprConstruct(TYPE_VEC4, 4u);
+    b.exprLoadChainGlobal(gFuMob, 1u);
+    b.exprConst(CONST_I0);
+    b.exprConst(CONST_F0);
+    b.exprConst(CONST_F0);
+    b.exprConst(CONST_F1);
+    b.endBlock();
+
+    // Entry 1 (desktop): loads fuDesk._f1, nestedDesk._f0._f0, ssboDesk._f0.
+    const uint32_t b1 = b.beginBlock();
+    b.stmtStoreGlobal(outC);
+    b.exprBinary(BOP_FADD);
+    b.exprLoadChainGlobal(gNestedDesk, 2u);
+    b.exprConst(CONST_I0);
+    b.exprConst(CONST_I0);
+    b.exprBinary(BOP_FADD);
+    b.exprLoadChainGlobal(gSsboDesk, 1u);
+    b.exprConst(CONST_I0);
+    b.exprLoadChainGlobal(gFuDesk, 1u);
+    b.exprConst(CONST_I1);
+    b.endBlock();
+
+    // Entry 2 (sideband-only): references only set-0 texture, pulling blocks from sideband.
+    const uint32_t b2 = b.beginBlock();
+    b.stmtStoreGlobal(outC);
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, gTex, TYPE_IMG_2D, 0u);
+    b.exprConst(CONST_VEC2_0);
+    b.endBlock();
+
+    const uint8_t prof = b.addMslProfile({
+        { 0u, 0u, 0x03u, 0u, fuVarNm, fuNm },
+        { 0u, 1u, 0x03u, 0u, nestedVarNm, nestedNm },
+        { 0u, 2u, 0x03u, 1u, ssboVarNm, ssboNm },
+        { 0u, 3u, 0x03u, 2u, texVarNm, 0u },
+    });
+    b.addEntry(1u, 1u, 0u, b.addFunc(b0),
+            b.addIfaceSlice({ gFuMob, gNestedMob, gSsboMob, outC }), 4u, FEAT_NONE, 0xFFFFu, prof);
+    b.addEntry(2u, 1u, 0u, b.addFunc(b1),
+            b.addIfaceSlice({ gFuDesk, gNestedDesk, gSsboDesk, outC }), 4u, FEAT_NONE, 0xFFFFu,
+            prof);
+    b.addEntry(2u, 1u, 1u, b.addFunc(b2),
+            b.addIfaceSlice({ gTex, outC }), 2u, FEAT_NONE, 0xFFFFu, prof);
+
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+
+    for (uint32_t e = 0u; e < 3u; ++e) {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, e, {}, msl)) << "entry=" << e;
+        EXPECT_EQ(countSubstr(msl, "struct alignas(16) FrameUniforms {"), 1u) << msl;
+        EXPECT_EQ(countSubstr(msl, "struct alignas(16) NestedUbo {"), 1u) << msl;
+        EXPECT_EQ(countSubstr(msl, "struct alignas(16) NestedUbo_S0 {"), 1u) << msl;
+        EXPECT_EQ(countSubstr(msl, "struct MySsbo {"), 1u) << msl;
+        EXPECT_EQ(countSubstr(msl, "struct alignas(16) MySsbo {"), 0u) << msl;
+        const size_t fuPos = msl.find("struct alignas(16) FrameUniforms {");
+        ASSERT_NE(fuPos, std::string::npos);
+        const size_t fuEnd = msl.find("};", fuPos);
+        ASSERT_NE(fuEnd, std::string::npos);
+        const std::string fuDef = msl.substr(fuPos, fuEnd - fuPos);
+        if (e == 1u) {
+            EXPECT_NE(fuDef.find("_f1;"), std::string::npos) << fuDef;
+        } else {
+            EXPECT_EQ(fuDef.find("_f1;"), std::string::npos) << fuDef;
+        }
+    }
+#endif
+}
+
+TEST(FilairTest, adv_MslSubpassFramebufferFetch) {
+#if defined(FILAIR_ENABLE_MSL)
+    // 1. Non-zero inputAttachmentIndex, int4/uint4 formats, RelaxedHalf16, and ascending order.
+    {
+        UirTestBuilder b;
+        const uint16_t imgF = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t imgI = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 1u);
+        const uint16_t imgU = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 2u);
+        auto addSub = [&](uint16_t imgTy, uint8_t attIdx, const char* name) {
+            GlobalRecord gr{};
+            gr.storageClass = uint8_t(spv::StorageClass::UniformConstant);
+            gr.setOrBuiltIn = uint8_t(2u | (attIdx << 4u));
+            gr.bindingOrLoc = 0u;
+            gr.valueTypeId = imgTy;
+            gr.ptrTypeId = b.addPtrType(spv::StorageClass::UniformConstant, imgTy);
+            gr.abiNameStrId = b.addString(name);
+            gr.flags = GF_HAS_SET_BND | GF_HAS_INPUT_ATT;
+            return b.addGlobal(gr);
+        };
+        const uint16_t subU2 = addSub(imgU, 2u, "subU2");
+        const uint16_t subI1 = addSub(imgI, 1u, "subI1");
+        const uint16_t subF0 = addSub(imgF, 0u, "subF0");
+        const uint16_t outF = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outF");
+        const uint16_t outI = b.addIoGlobal(spv::StorageClass::Output, TYPE_IVEC4, 1u,
+                GF_NONE, "outI");
+        const uint16_t outU = b.addIoGlobal(spv::StorageClass::Output, TYPE_UVEC4, 2u,
+                GF_NONE, "outU");
+
+        const uint32_t rootB = b.beginBlock();
+        // Reference attachment 2, then 1, then 0 to verify ascending [[color(N)]] order.
+        b.stmtStoreGlobal(outU);
+        b.exprTexOp(TYPE_UVEC4, spv::Op::OpImageRead, 0u, subU2, imgU, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.stmtStoreGlobal(outI);
+        b.exprTexOp(TYPE_IVEC4, spv::Op::OpImageRead, 0u, subI1, imgI, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.stmtStoreGlobal(outF);
+        b.exprWidthCast(TYPE_VEC4, PrecisionClass::High32);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subF0, imgF, 0u,
+                PrecisionClass::RelaxedHalf16);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+
+        b.addEntry(1u, 1u, 0u, b.addFunc(rootB),
+                b.addIfaceSlice({ subU2, subI1, subF0, outF, outI, outU }), 6u, FEAT_USES_SUBPASS);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+        const size_t p0 = msl.find("float4 subF0 [[color(0)]]");
+        const size_t p1 = msl.find("int4 subI1 [[color(1)]]");
+        const size_t p2 = msl.find("uint4 subU2 [[color(2)]]");
+        ASSERT_NE(p0, std::string::npos) << msl;
+        ASSERT_NE(p1, std::string::npos) << msl;
+        ASSERT_NE(p2, std::string::npos) << msl;
+        EXPECT_LT(p0, p1);
+        EXPECT_LT(p1, p2);
+        EXPECT_NE(msl.find("half4(subF0)"), std::string::npos) << msl;
+        EXPECT_EQ(msl.find("gl_FragCoord"), std::string::npos) << msl;
+        EXPECT_EQ(msl.find("spvDescriptorSet2"), std::string::npos) << msl;
+    }
+
+    // 2. Coexistence of MaterialParams UBO at (set=2, binding=0) + subpassInput at (set=2, bnd=0).
+    {
+        UirTestBuilder b;
+        const uint16_t uboNm = b.addString("MaterialParams");
+        const uint16_t uboVarNm = b.addString("materialParams");
+        const uint16_t uF0 = b.addField(TYPE_FLOAT, 0u, 0u, FF_NONE);
+        const uint16_t uTy = b.addStructType(TF_IS_BLOCK, uF0, 1u, uboNm);
+        const uint16_t uG = b.addSetBndGlobal(spv::StorageClass::Uniform, uTy,
+                2u, 0u, "materialParams");
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        GlobalRecord subGr{};
+        subGr.storageClass = uint8_t(spv::StorageClass::UniformConstant);
+        subGr.setOrBuiltIn = 2u;
+        subGr.bindingOrLoc = 0u;
+        subGr.valueTypeId = imgSub;
+        subGr.ptrTypeId = b.addPtrType(spv::StorageClass::UniformConstant, imgSub);
+        subGr.abiNameStrId = b.addString("materialParams_colorBuffer");
+        subGr.flags = GF_HAS_SET_BND | GF_HAS_INPUT_ATT;
+        const uint16_t subG = b.addGlobal(subGr);
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+
+        const uint32_t rootB = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprBinary(BOP_VEC_TIMES_S);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.exprLoadChainGlobal(uG, 1u);
+        b.exprConst(CONST_I0);
+        b.endBlock();
+
+        const uint8_t prof = b.addMslProfile({
+            { 2u, 0u, 0x03u, 0u, uboVarNm, uboNm },
+        });
+        b.addEntry(1u, 1u, 0u, b.addFunc(rootB),
+                b.addIfaceSlice({ uG, subG, outC }), 3u, FEAT_USES_SUBPASS, 0xFFFFu, prof);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_NE(msl.find("constant MaterialParams* materialParams [[id(0)]];"),
+                std::string::npos) << msl;
+        EXPECT_NE(msl.find("float4 materialParams_colorBuffer [[color(0)]]"),
+                std::string::npos) << msl;
+        EXPECT_EQ(msl.find("spvDescriptorSet2.materialParams_colorBuffer"),
+                std::string::npos) << msl;
+    }
+
+    // 3. Dead-pruned subpassLoad under FOLD_AND_PRUNE omits [[color(0)]].
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        GlobalRecord subGr{};
+        subGr.storageClass = uint8_t(spv::StorageClass::UniformConstant);
+        subGr.setOrBuiltIn = 2u;
+        subGr.valueTypeId = imgSub;
+        subGr.ptrTypeId = b.addPtrType(spv::StorageClass::UniformConstant, imgSub);
+        subGr.abiNameStrId = b.addString("deadSub");
+        subGr.flags = GF_HAS_SET_BND | GF_HAS_INPUT_ATT;
+        const uint16_t subG = b.addGlobal(subGr);
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint16_t scFalse = b.addSpecBool(10u, false);
+
+        const uint32_t thenB = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+
+        const uint32_t rootB = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprConst(CONST_VEC4_1);
+        b.stmtIfElse(thenB + 1u, 0u);
+        b.exprConst(scFalse);
+        b.endBlock();
+
+        const uint32_t eIdx = b.addEntry(1u, 1u, 0u, b.addFunc(rootB),
+                b.addIfaceSlice({ subG, outC }), 2u, FEAT_USES_SUBPASS);
+        b.setEntrySpecConsts(eIdx, { scFalse });
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl;
+        RehydrateOptions opts{};
+        opts.specMode = SpecConstMode::FOLD_AND_PRUNE;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, opts, msl));
+        EXPECT_EQ(msl.find("deadSub"), std::string::npos) << msl;
+    }
+
+    // 4. Fail-loud: duplicate color(0) slot across two distinct subpass globals.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        auto addSub0 = [&](const char* nm) {
+            GlobalRecord gr{};
+            gr.storageClass = uint8_t(spv::StorageClass::UniformConstant);
+            gr.setOrBuiltIn = 2u;
+            gr.valueTypeId = imgSub;
+            gr.ptrTypeId = b.addPtrType(spv::StorageClass::UniformConstant, imgSub);
+            gr.abiNameStrId = b.addString(nm);
+            gr.flags = GF_HAS_SET_BND | GF_HAS_INPUT_ATT;
+            return b.addGlobal(gr);
+        };
+        const uint16_t sA = addSub0("subA");
+        const uint16_t sB = addSub0("subB");
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t rootB = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprBinary(BOP_FADD);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sA, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sB, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(rootB), b.addIfaceSlice({ sA, sB, outC }), 3u,
+                FEAT_USES_SUBPASS);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl;
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl));
+    }
+
+    // 5. Fail-loud: SubpassData in vertex stage (stage == 0) and storage-image OpImageRead.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        GlobalRecord subGr{};
+        subGr.storageClass = uint8_t(spv::StorageClass::UniformConstant);
+        subGr.setOrBuiltIn = 2u;
+        subGr.valueTypeId = imgSub;
+        subGr.ptrTypeId = b.addPtrType(spv::StorageClass::UniformConstant, imgSub);
+        subGr.abiNameStrId = b.addString("vsSub");
+        subGr.flags = GF_HAS_SET_BND | GF_HAS_INPUT_ATT;
+        const uint16_t subG = b.addGlobal(subGr);
+        const uint16_t posG = b.addBuiltInGlobal(SGLOB_POSITION, spv::StorageClass::Output,
+                TYPE_VEC4, spv::BuiltIn::Position);
+        const uint32_t rootB = b.beginBlock();
+        b.stmtStoreGlobal(posG);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 0u, 0u, b.addFunc(rootB), b.addIfaceSlice({ subG, posG }), 2u,
+                FEAT_USES_SUBPASS);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl;
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl));
+    }
+    {
+        UirTestBuilder b;
+        const uint16_t imgStor = b.addImageType(spv::Dim::Dim2D, TF_IMAGE_STORAGE, 0u,
+                uint16_t(spv::ImageFormat::Rgba32f));
+        const uint16_t storG = b.addSetBndGlobal(spv::StorageClass::UniformConstant, imgStor,
+                2u, 0u, "storImg");
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t rootB = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, storG, imgStor, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(rootB), b.addIfaceSlice({ storG, outC }), 2u,
+                FEAT_USES_STORAGE_IMAGE);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl;
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl));
+    }
+#endif
+}
+
+TEST(FilairTest, MslOperatorParenthesizationWarnings) {
+    UirTestBuilder b;
+    const uint16_t inU = b.addIoGlobal(spv::StorageClass::Input, TYPE_UINT, 0u, GF_FLAT, "inU");
+    const uint16_t inF0 = b.addIoGlobal(spv::StorageClass::Input, TYPE_FLOAT, 1u, GF_NONE, "inF0");
+    const uint16_t inF1 = b.addIoGlobal(spv::StorageClass::Input, TYPE_FLOAT, 2u, GF_NONE, "inF1");
+    const uint16_t outU0 = b.addIoGlobal(spv::StorageClass::Output, TYPE_UINT, 0u,
+            GF_NONE, "outU0");
+    const uint16_t outU1 = b.addIoGlobal(spv::StorageClass::Output, TYPE_UINT, 1u,
+            GF_NONE, "outU1");
+    const uint16_t outU2 = b.addIoGlobal(spv::StorageClass::Output, TYPE_UINT, 2u,
+            GF_NONE, "outU2");
+    const uint16_t outU3 = b.addIoGlobal(spv::StorageClass::Output, TYPE_UINT, 3u,
+            GF_NONE, "outU3");
+    const uint16_t cAllOnes = b.addConstScalar32(TYPE_UINT, 4294967295u);
+    const uint16_t c32 = b.addConstScalar32(TYPE_UINT, 32u);
+    const uint16_t lvB0 = b.addLocalVar(TYPE_BOOL);
+    const uint16_t lvB1 = b.addLocalVar(TYPE_BOOL);
+    const uint16_t lvB2 = b.addLocalVar(TYPE_BOOL);
+    const uint16_t lvR0 = b.addLocalVar(TYPE_BOOL);
+    const uint16_t lvR1 = b.addLocalVar(TYPE_BOOL);
+
+    const uint32_t rootB = b.beginBlock();
+    // 1. Shift + additive (exact gtao.mat pattern & LHS+RHS) plus non-warning mul+shift.
+    b.stmtStoreGlobal(outU0);
+    b.exprBinary(BOP_SHR_LOGICAL, PrecisionClass::High32, TYPE_UINT);
+    b.exprConst(cAllOnes);
+    b.exprBinary(BOP_ISUB, PrecisionClass::High32, TYPE_UINT);
+    b.exprConst(c32);
+    b.exprLoadGlobal(inU);
+
+    b.stmtStoreGlobal(outU1);
+    b.exprBinary(BOP_SHL, PrecisionClass::High32, TYPE_UINT);
+    b.exprBinary(BOP_IADD, PrecisionClass::High32, TYPE_UINT);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U1);
+    b.exprBinary(BOP_ISUB, PrecisionClass::High32, TYPE_UINT);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U1);
+
+    b.stmtStoreGlobal(outU2);
+    b.exprBinary(BOP_SHR_LOGICAL, PrecisionClass::High32, TYPE_UINT);
+    b.exprBinary(BOP_IMUL, PrecisionClass::High32, TYPE_UINT);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U2);
+    b.exprConst(CONST_U1);
+
+    // 2. Bitwise combinations: ((inU & 1u) | (inU ^ 2u)) + (inU | (inU & 3u)) + ((inU&1)^(inU&2))
+    b.stmtStoreGlobal(outU3);
+    b.exprBinary(BOP_IADD, PrecisionClass::High32, TYPE_UINT);
+    b.exprBinary(BOP_IADD, PrecisionClass::High32, TYPE_UINT);
+    b.exprBinary(BOP_BIT_OR, PrecisionClass::High32, TYPE_UINT);
+    b.exprBinary(BOP_BIT_AND, PrecisionClass::High32, TYPE_UINT);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U1);
+    b.exprBinary(BOP_BIT_XOR, PrecisionClass::High32, TYPE_UINT);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U2);
+    b.exprBinary(BOP_BIT_OR, PrecisionClass::High32, TYPE_UINT);
+    b.exprLoadGlobal(inU);
+    b.exprBinary(BOP_BIT_AND, PrecisionClass::High32, TYPE_UINT);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U3);
+    b.exprBinary(BOP_BIT_XOR, PrecisionClass::High32, TYPE_UINT);
+    b.exprBinary(BOP_BIT_AND, PrecisionClass::High32, TYPE_UINT);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U1);
+    b.exprBinary(BOP_BIT_AND, PrecisionClass::High32, TYPE_UINT);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U2);
+
+    // 3. Logical combinations: (_l0 && _l1) || (_l1 && _l2) and BOP_FUNORD_EQ(inF0, inF1) || _l0
+    b.stmtStoreLocal(lvB0);
+    b.exprBinary(BOP_IEQ);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U0);
+    b.stmtStoreLocal(lvB1);
+    b.exprBinary(BOP_IEQ);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U1);
+    b.stmtStoreLocal(lvB2);
+    b.exprBinary(BOP_IEQ);
+    b.exprLoadGlobal(inU);
+    b.exprConst(CONST_U2);
+
+    b.stmtStoreLocal(lvR0);
+    b.exprBinary(BOP_LOGICAL_OR);
+    b.exprBinary(BOP_LOGICAL_AND);
+    b.exprLoadLocal(lvB0);
+    b.exprLoadLocal(lvB1);
+    b.exprBinary(BOP_LOGICAL_AND);
+    b.exprLoadLocal(lvB1);
+    b.exprLoadLocal(lvB2);
+
+    b.stmtStoreLocal(lvR1);
+    b.exprBinary(BOP_LOGICAL_OR);
+    b.exprBinary(BOP_FUNORD_EQ);
+    b.exprLoadGlobal(inF0);
+    b.exprLoadGlobal(inF1);
+    b.exprLoadLocal(lvB0);
+    b.endBlock();
+
+    b.addEntry(2u, 1u, 0u, b.addFunc(rootB, 0u, 5u),
+            b.addIfaceSlice({ inU, inF0, inF1, outU0, outU1, outU2, outU3 }), 7u);
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    (void)pkg;
+
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+    }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_NE(msl.find("4294967295u >> (32u - in.inU)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("(in.inU + 1u) << (in.inU - 1u)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("in.inU * 2u >> 1u"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("(in.inU & 1u) | (in.inU ^ 2u)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("in.inU | (in.inU & 3u)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("(in.inU & 1u) ^ (in.inU & 2u)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("(_l0 && _l1) || (_l1 && _l2)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("(!(in.inF0 < in.inF1) && !(in.inF0 > in.inF1)) || _l0"),
+                std::string::npos) << msl;
+    }
+#endif
 }
 
 } // namespace

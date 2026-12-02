@@ -19,24 +19,29 @@ The binary format is specified in [SPEC.md](SPEC.md).
 may still evolve before the universal IR becomes the default material format. Today:
 
 - The reader and the GLSL, SPIR-V, and MSL emitters are implemented and tested for vertex and
-  fragment entries. Compute entries can be read and rehydrated to SPIR-V only, without the compute
-  opcodes, which are encoded but not emitted yet.
-- `matc` does not emit `MAT_UIR ` yet, and the Filament runtime does not consume it yet. Legacy
-  `.filamat` generation and loading are unchanged.
+  fragment entries. Compute entries can be read and rehydrated to SPIR-V only for opcodes 1..33
+  (the reserved compute opcodes 34..40 are not emitted yet and are rejected by the encoder).
+- An experimental, opt-in offline encoder lives in `libs/filamat/src/uir/`, exposed via the
+  internal `matc --universal-ir` (and `--no-legacy`) flags, the root CMake option
+  `FILAMENT_USE_UNIVERSAL_IR` (`OFF` by default), and the private
+  `MaterialBuilder::useUniversalIr()` API. `irVersion = 1` is not yet frozen, and the Filament
+  runtime does not consume `MAT_UIR ` yet. Default legacy `.filamat` generation and loading are
+  unchanged.
 
 ## Layout
 
 ```
-include/filair/Format.h      Wire-format structures, enums, and LEB128 helpers (irVersion = 1)
-include/filair/Reader.h      UirPackageView (zero-copy validating reader) and RehydrateOptions
-include/filair/Rehydrate.h   TextBuffer, rehydrateGlsl(), rehydrateSpirv(), rehydrateMsl()
-src/UirReader.cpp            Parsing, validation, and specialization-constant evaluation
-src/UirEmitCommon.{h,cpp}    Built-in tables, type inference, and locale-safe formatters
-src/UirToGlsl.cpp            GLSL / ESSL emitter
-src/UirToSpirv.cpp           SPIR-V emitter
-src/UirToMsl.cpp             MSL emitter
-tests/test_filair.cpp        Unit, adversarial, and zero-allocation tests
-tests/test_filair_fuzz.cpp   Malformed-input fuzz tests
+include/filair/EncoderHelpers.h  Private tables, type inference, and offline encoder helpers
+include/filair/Format.h          Wire-format structures, enums, and LEB128 helpers (irVersion = 1)
+include/filair/Reader.h          UirPackageView (zero-copy validating reader) and RehydrateOptions
+include/filair/Rehydrate.h       TextBuffer, rehydrateGlsl(), rehydrateSpirv(), rehydrateMsl()
+src/UirReader.cpp                Parsing, validation, and specialization-constant evaluation
+src/UirEmitCommon.{h,cpp}        Built-in tables, type inference, and locale-safe formatters
+src/UirToGlsl.cpp                GLSL / ESSL emitter
+src/UirToSpirv.cpp               SPIR-V emitter
+src/UirToMsl.cpp                 MSL emitter
+tests/test_filair.cpp            Unit, adversarial, and zero-allocation tests
+tests/test_filair_fuzz.cpp       Malformed-input fuzz tests
 ```
 
 ## Usage
@@ -83,6 +88,13 @@ Without `FILAIR_BUILD_ALL_EMITTERS`, emitters follow the enabled backends:
 `FILAMENT_SUPPORTS_OPENGL` builds the GLSL emitter, `FILAMENT_SUPPORTS_VULKAN` the SPIR-V emitter,
 and `FILAMENT_SUPPORTS_METAL` the MSL emitter. The corresponding `FILAIR_ENABLE_GLSL`,
 `FILAIR_ENABLE_SPIRV`, and `FILAIR_ENABLE_MSL` definitions are exported to dependents.
+
+Configuring `FILAIR_RUNTIME_ONLY=ON` together with `FILAMENT_BUILD_FILAMAT=ON` triggers a CMake
+`FATAL_ERROR` because `filamat`'s offline encoder requires `filair`'s encoder-only helpers. On
+host platforms, configuring `-DFILAIR_RUNTIME_ONLY=ON -DFILAMENT_BUILD_FILAMAT=OFF` is allowed
+so runtime-only `filair` / `test_filair` builds can be tested, though root `CMakeLists.txt`
+still defines `filamat` via `IS_HOST_PLATFORM` — build only `filair` / `test_filair` rather than
+`filamat` or the default `all` target in that configuration.
 
 `filair` compiles with `-Wall -Wextra -Werror -fno-exceptions -fno-rtti` (`/W4` with MSVC).
 

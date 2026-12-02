@@ -16,6 +16,7 @@
 
 #include "UirEmitCommon.h"
 
+#include <filair/EncoderHelpers.h>
 #include <filair/Format.h>
 #include <filair/Reader.h>
 
@@ -28,7 +29,10 @@
 
 namespace filair {
 
-static bool isSupportedSpecOp(uint16_t spvOp, uint8_t arity) noexcept {
+#if defined(FILAIR_RUNTIME_ONLY)
+static
+#endif
+bool isSupportedSpecOp(uint16_t spvOp, uint8_t arity) noexcept {
     static constexpr uint32_t kBase = uint32_t(spv::Op::OpUConvert);
     static constexpr uint32_t kSpan = uint32_t(spv::Op::OpNot) - kBase + 1u;
     struct SpecArityTable { uint8_t a[kSpan]; };

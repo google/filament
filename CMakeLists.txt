@@ -765,6 +765,11 @@ else()
     set(MATC_BASE_FLAGS ${MATC_BASE_FLAGS} -V motionVectors)
 endif()
 
+option(FILAMENT_USE_UNIVERSAL_IR "Compile built-in materials with MAT_UIR" OFF)
+if (FILAMENT_USE_UNIVERSAL_IR)
+    set(MATC_BASE_FLAGS ${MATC_BASE_FLAGS} --universal-ir)
+endif()
+
 # ==================================================================================================
 # Distribution
 # ==================================================================================================

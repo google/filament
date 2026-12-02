@@ -27,6 +27,7 @@
 #include "eiff/MaterialBinaryChunk.h"
 #include "eiff/MaterialInterfaceBlockChunk.h"
 #include "eiff/MaterialTextChunk.h"
+#include "eiff/MaterialUirChunk.h"
 #include "eiff/ShaderEntry.h"
 
 #include "sca/GLSLTools.h"
@@ -34,6 +35,8 @@
 #include "shaders/MaterialInfo.h"
 #include "shaders/ShaderGenerator.h"
 #include "shaders/UibGenerator.h"
+
+#include "uir/UirEncoder.h"
 
 #include <private/filament/BufferInterfaceBlock.h>
 #include <private/filament/ConstantInfo.h>
@@ -47,6 +50,8 @@
 #include <filamat/Enums.h>
 #include <filamat/MaterialBuilder.h>
 #include <filamat/Package.h>
+
+#include <filair/Format.h>
 
 #include <backend/DriverEnums.h>
 #include <backend/Program.h>
@@ -71,6 +76,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -112,6 +118,53 @@ static void assertSingleTargetApi(MaterialBuilderBase::TargetApi api) {
     assert_invariant(bits && !(bits & bits - 1u));
 }
 
+static bool isGlslIdentChar(char const c) noexcept {
+    auto const uc = static_cast<unsigned char>(c);
+    return (uc >= 'A' && uc <= 'Z') ||
+           (uc >= 'a' && uc <= 'z') ||
+           (uc >= '0' && uc <= '9') ||
+           uc == '_';
+}
+
+static bool containsIdentifier(std::string_view const haystack,
+        std::string_view const needle) noexcept {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+    size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string_view::npos) {
+        bool const leftOk = (pos == 0) || !isGlslIdentChar(haystack[pos - 1]);
+        size_t const end = pos + needle.size();
+        bool const rightOk = (end == haystack.size()) || !isGlslIdentChar(haystack[end]);
+        if (leftOk && rightOk) {
+            return true;
+        }
+        pos += 1;
+    }
+    return false;
+}
+
+static void warnDeprecatedTargetEnvironmentMacros(const char* materialName,
+        const CString& vertexCode, const CString& fragmentCode) noexcept {
+    static constexpr std::string_view kDeprecatedMacros[] = {
+        "TARGET_OPENGL_ENVIRONMENT",
+        "TARGET_GLES_ENVIRONMENT",
+        "TARGET_GL_ENVIRONMENT",
+        "TARGET_VULKAN_ENVIRONMENT",
+        "TARGET_METAL_ENVIRONMENT",
+        "TARGET_WEBGPU_ENVIRONMENT",
+    };
+    std::string_view const vert(vertexCode.c_str_safe(), vertexCode.size());
+    std::string_view const frag(fragmentCode.c_str_safe(), fragmentCode.size());
+    for (std::string_view const macro : kDeprecatedMacros) {
+        if (containsIdentifier(vert, macro) || containsIdentifier(frag, macro)) {
+            LOG(WARNING) << "Warning: material \"" << materialName
+                         << "\" references deprecated macro " << macro
+                         << ", which is undefined when compiling MAT_UIR.";
+        }
+    }
+}
+
 void MaterialBuilderBase::prepare(bool const vulkanSemantics,
         backend::FeatureLevel const featureLevel) {
     mCodeGenPermutations.clear();
@@ -146,6 +199,10 @@ void MaterialBuilderBase::prepare(bool const vulkanSemantics,
     MaterialBuilder::FeatureLevel const effectiveFeatureLevel =
             std::max(featureLevel, backend::FeatureLevel::FEATURE_LEVEL_1);
 
+    // When MAT_UIR is enabled with emitLegacy == false, omit legacy FL1+ OpenGL, Vulkan, and Metal
+    // permutations while still retaining FL0 ESSL1 and WebGPU (MAT_WGSL) when requested.
+    bool const emitLegacy = !mUseUniversalIr || mEmitLegacyShaders;
+
     // Build a list of codegen permutations, which is useful across all types of material builders.
     static_assert(backend::SHADER_MODEL_COUNT == 2);
     for (const auto shaderModel: { ShaderModel::MOBILE, ShaderModel::DESKTOP }) {
@@ -155,12 +212,14 @@ void MaterialBuilderBase::prepare(bool const vulkanSemantics,
         }
 
         if (any(mTargetApi & TargetApi::OPENGL)) {
-            mCodeGenPermutations.push_back({
-                shaderModel,
-                TargetApi::OPENGL,
-                glTargetLanguage,
-                effectiveFeatureLevel,
-            });
+            if (emitLegacy) {
+                mCodeGenPermutations.push_back({
+                    shaderModel,
+                    TargetApi::OPENGL,
+                    glTargetLanguage,
+                    effectiveFeatureLevel,
+                });
+            }
             if (mIncludeEssl1
                     && featureLevel == backend::FeatureLevel::FEATURE_LEVEL_0
                     && shaderModel == ShaderModel::MOBILE) {
@@ -172,7 +231,7 @@ void MaterialBuilderBase::prepare(bool const vulkanSemantics,
                 });
             }
         }
-        if (any(mTargetApi & TargetApi::VULKAN)) {
+        if (emitLegacy && any(mTargetApi & TargetApi::VULKAN)) {
             mCodeGenPermutations.push_back({
                 shaderModel,
                 TargetApi::VULKAN,
@@ -180,7 +239,7 @@ void MaterialBuilderBase::prepare(bool const vulkanSemantics,
                 effectiveFeatureLevel,
             });
         }
-        if (any(mTargetApi & TargetApi::METAL)) {
+        if (emitLegacy && any(mTargetApi & TargetApi::METAL)) {
             mCodeGenPermutations.push_back({
                 shaderModel,
                 TargetApi::METAL,
@@ -603,6 +662,7 @@ MaterialBuilder& MaterialBuilder::targetApi(TargetApi const targetApi) noexcept 
 
 MaterialBuilder& MaterialBuilder::optimization(Optimization const optimization) noexcept {
     mOptimization = optimization;
+    mRequestedOptimization = optimization;
     return *this;
 }
 
@@ -931,6 +991,11 @@ bool MaterialBuilder::generateShaders(JobSystem& jobSystem, const std::vector<Va
     bool const hasCustomDepthFragmentShader = needsCustomDepthFragmentProgram(info);
     container.emplace<bool>(MaterialHasCustomDepthShader, hasCustomDepthShader);
 
+    if (mUseUniversalIr) {
+        warnDeprecatedTargetEnvironmentMacros(mMaterialName.c_str_safe(),
+                mMaterialVertexCode.getCode(), mMaterialFragmentCode.getCode());
+    }
+
     std::atomic_bool cancelJobs(false);
     bool firstJob = true;
 
@@ -1178,6 +1243,140 @@ bool MaterialBuilder::generateShaders(JobSystem& jobSystem, const std::vector<Va
         return false;
     }
 
+    std::vector<uir::InputEntry> uirEntries;
+    bool const emitMetalSideband = any(mTargetApi & TargetApi::METAL);
+    if (mUseUniversalIr) {
+        FeatureLevel const effectiveFeatureLevel =
+                std::max(mFeatureLevel, FeatureLevel::FEATURE_LEVEL_1);
+        bool const isSurfaceDomain = mMaterialDomain == MaterialDomain::SURFACE;
+
+        static_assert(backend::SHADER_MODEL_COUNT == 2);
+        for (const auto shaderModel : { ShaderModel::MOBILE, ShaderModel::DESKTOP }) {
+            if (cancelJobs.load()) {
+                return false;
+            }
+            if (!mShaderModels.test(static_cast<uint8_t>(shaderModel))) {
+                continue;
+            }
+
+            JobSystem::Job* parent = jobSystem.createJob();
+
+            for (const auto& v : variants) {
+                if (isSurfaceDomain && !mIsDefaultMaterial &&
+                        filament::Variant::isMotionVectorsVariant(v.variant)) {
+                    if (v.stage == ShaderStage::VERTEX && !hasCustomDepthShader) {
+                        continue;
+                    }
+                    if (v.stage == ShaderStage::FRAGMENT && !hasCustomDepthFragmentShader) {
+                        continue;
+                    }
+                }
+
+                JobSystem::Job* job = jobs::createJob(jobSystem, parent,
+                        [&, shaderModel, v]() {
+                    if (cancelJobs.load()) {
+                        return;
+                    }
+
+                    std::string shader;
+                    if (v.stage == ShaderStage::VERTEX) {
+                        shader = sg.createSurfaceVertexProgram(
+                                shaderModel, TargetApi::VULKAN, TargetLanguage::SPIRV,
+                                effectiveFeatureLevel, info, v.variant, mInterpolation,
+                                mVertexDomain, mVariantFilter, mApiLevel, true);
+                    } else if (v.stage == ShaderStage::FRAGMENT) {
+                        shader = sg.createSurfaceFragmentProgram(
+                                shaderModel, TargetApi::VULKAN, TargetLanguage::SPIRV,
+                                effectiveFeatureLevel, info, v.variant, mInterpolation,
+                                mVariantFilter, mApiLevel, true);
+                    } else if (v.stage == ShaderStage::COMPUTE) {
+                        shader = sg.createSurfaceComputeProgram(
+                                shaderModel, TargetApi::VULKAN, TargetLanguage::SPIRV,
+                                effectiveFeatureLevel, info, mApiLevel, true);
+                    }
+
+                    bool const usesClipDistance = isSurfaceDomain && v.variant.hasStereo() &&
+                            info.stereoscopicType == StereoscopicType::INSTANCED;
+
+                    GLSLPostProcessor::Config uirConfig{
+                            .variant = v.variant,
+                            .variantFilter = mVariantFilter,
+                            .targetApi = TargetApi::VULKAN,
+                            .targetLanguage = TargetLanguage::SPIRV,
+                            .workarounds = mWorkarounds,
+                            .shaderType = v.stage,
+                            .shaderModel = shaderModel,
+                            .featureLevel = effectiveFeatureLevel,
+                            .domain = mMaterialDomain,
+                            .materialInfo = &info,
+                            .hasFramebufferFetch = mEnableFramebufferFetch,
+                            .usesClipDistance = usesClipDistance,
+                            .glsl = {},
+                    };
+
+                    uir::InputEntry entry{};
+                    entry.model = shaderModel;
+                    entry.variant = v.variant;
+                    entry.stage = v.stage;
+                    entry.usesClipDistance = usesClipDistance;
+
+                    if (!postProcessor.compileToRawSpirv(shader, uirConfig, entry.spirv)) {
+                        const char* stageStr = "unknown";
+                        switch (v.stage) {
+                            case ShaderStage::VERTEX:   stageStr = "Vertex Shader"; break;
+                            case ShaderStage::FRAGMENT: stageStr = "Fragment Shader"; break;
+                            case ShaderStage::COMPUTE:  stageStr = "Compute Shader"; break;
+                        }
+                        const char* modelStr =
+                                (shaderModel == ShaderModel::MOBILE) ? "mobile" : "desktop";
+                        LOG(ERROR)
+                                << "Error in \"" << mMaterialName.c_str_safe() << "\""
+                                << ", " << stageStr
+                                << ", Variant " << io::hex << +v.variant.key << io::dec
+                                << ", Model " << modelStr
+                                << ", API Universal IR";
+                        cancelJobs = true;
+                        if (mPrintShaders) {
+                            LOG(ERROR) << shader;
+                        }
+                        return;
+                    }
+
+                    if (emitMetalSideband) {
+                        msl::collectDescriptorSets(uirConfig, entry.metalDescriptors);
+                    }
+
+                    std::unique_lock const lock(entriesLock);
+                    uirEntries.push_back(std::move(entry));
+                });
+
+                if (firstJob) {
+                    jobSystem.runAndWait(job);
+                    firstJob = false;
+                } else {
+                    jobSystem.run(job);
+                }
+            }
+
+            jobSystem.runAndWait(parent);
+        }
+
+        if (cancelJobs.load()) {
+            return false;
+        }
+
+        std::sort(uirEntries.begin(), uirEntries.end(),
+                [](const uir::InputEntry& a, const uir::InputEntry& b) {
+                    static_assert(sizeof(decltype(a.variant.key)) == 1);
+                    static_assert(sizeof(decltype(b.variant.key)) == 1);
+                    const uint32_t akey = (uint32_t(a.model) << 16u) |
+                            (uint32_t(a.variant.key) << 8u) | uint32_t(a.stage);
+                    const uint32_t bkey = (uint32_t(b.model) << 16u) |
+                            (uint32_t(b.variant.key) << 8u) | uint32_t(b.stage);
+                    return akey < bkey;
+                });
+    }
+
     // Sort the variants.
     auto compare = [](const auto& a, const auto& b) {
         static_assert(sizeof(decltype(a.variant.key)) == 1);
@@ -1212,22 +1411,29 @@ bool MaterialBuilder::generateShaders(JobSystem& jobSystem, const std::vector<Va
         textDictionary.addText(s.stage, s.shader);
     }
 
-    textDictionary.resolve();
+    bool const hasTextEntries = !glslEntries.empty() || !essl1Entries.empty() ||
+            !metalEntries.empty() || !wgslEntries.empty();
+    bool const emitTextDictionary = hasTextEntries || !mUseUniversalIr || mEmitLegacyShaders;
+    const LineDictionary* resolvedTextDictionary = nullptr;
+    if (emitTextDictionary) {
+        textDictionary.resolve();
 
-    // Emit dictionary chunk (TextDictionaryReader and DictionaryTextChunk)
-    const auto& dictionaryChunk = container.push<DictionaryTextChunk>(
-            std::move(textDictionary), DictionaryText);
+        // Emit dictionary chunk (TextDictionaryReader and DictionaryTextChunk)
+        const auto& dictionaryChunk = container.push<DictionaryTextChunk>(
+                std::move(textDictionary), DictionaryText);
+        resolvedTextDictionary = &dictionaryChunk.getDictionary();
+    }
 
     // Emit GLSL chunk (MaterialTextChunk).
     if (!glslEntries.empty()) {
         container.push<MaterialTextChunk>(std::move(glslEntries),
-                dictionaryChunk.getDictionary(), MaterialGlsl);
+                *resolvedTextDictionary, MaterialGlsl);
     }
 
     // Emit ESSL1 chunk (MaterialTextChunk).
     if (!essl1Entries.empty()) {
         container.push<MaterialTextChunk>(std::move(essl1Entries),
-                dictionaryChunk.getDictionary(), MaterialEssl1);
+                *resolvedTextDictionary, MaterialEssl1);
     }
 
     // Emit SPIRV chunks (SpirvDictionaryReader and MaterialBinaryChunk).
@@ -1240,13 +1446,39 @@ bool MaterialBuilder::generateShaders(JobSystem& jobSystem, const std::vector<Va
     // Emit Metal chunk (MaterialTextChunk).
     if (!metalEntries.empty()) {
         container.push<MaterialTextChunk>(std::move(metalEntries),
-                dictionaryChunk.getDictionary(), MaterialMetal);
+                *resolvedTextDictionary, MaterialMetal);
     }
 
     // Emit WGSL chunk (MaterialTextChunk).
     if (!wgslEntries.empty()) {
         container.push<MaterialTextChunk>(std::move(wgslEntries),
-                dictionaryChunk.getDictionary(), MaterialWgsl);
+                *resolvedTextDictionary, MaterialWgsl);
+    }
+
+    if (mUseUniversalIr) {
+        static_assert(uint16_t(TargetApi::OPENGL) == filair::API_OPENGL);
+        static_assert(uint16_t(TargetApi::VULKAN) == filair::API_VULKAN);
+        static_assert(uint16_t(TargetApi::METAL)  == filair::API_METAL);
+        static_assert(uint16_t(TargetApi::WEBGPU) == filair::API_WEBGPU);
+
+        uir::EncodeOptions const uirOpts{
+                .targetApiMask = static_cast<uint16_t>(mTargetApi),
+                .optimization = mRequestedOptimization,
+                .emitMetalSideband = emitMetalSideband,
+                .verifyRoundTrip = true,
+                .scalarReplacementLimit = 100u,
+        };
+        uir::EncodedUirPackage encoded{};
+        std::string uirError;
+        if (!uir::encodeMaterialToUir(info, uirEntries, uirOpts, encoded, uirError)) {
+            LOG(ERROR) << "Error encoding MAT_UIR for \"" << mMaterialName.c_str_safe()
+                       << "\": " << uirError;
+            return false;
+        }
+        container.push<MaterialUirChunk>(std::move(encoded.uirBytes));
+        if (uirOpts.emitMetalSideband && !encoded.sidebandBytes.empty()) {
+            container.push<MaterialUirSidebandChunk>(std::move(encoded.sidebandBytes));
+        }
     }
 
     return true;
@@ -1859,6 +2091,13 @@ MaterialBuilder& MaterialBuilder::noSamplerValidation(bool const enabled) noexce
 
 MaterialBuilder& MaterialBuilder::includeEssl1(bool const enabled) noexcept {
     mIncludeEssl1 = enabled;
+    return *this;
+}
+
+MaterialBuilder& MaterialBuilder::useUniversalIr(
+        bool const enabled, bool const emitLegacy) noexcept {
+    mUseUniversalIr = enabled;
+    mEmitLegacyShaders = emitLegacy;
     return *this;
 }
 

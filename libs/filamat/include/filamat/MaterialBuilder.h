@@ -142,11 +142,15 @@ protected:
     Platform mPlatform = Platform::DESKTOP;
     TargetApi mTargetApi = (TargetApi) 0;
     Optimization mOptimization = Optimization::PERFORMANCE;
+    // Preserves the caller-requested optimization across prepare() mutations and peek() calls.
+    Optimization mRequestedOptimization = Optimization::PERFORMANCE;
     Workarounds mWorkarounds = Workarounds::ALL;
     bool mPrintShaders = false;
     bool mSaveRawVariants = false;
     bool mGenerateDebugInfo = false;
     bool mIncludeEssl1 = true;
+    bool mUseUniversalIr = false;
+    bool mEmitLegacyShaders = true;
     utils::bitset32 mShaderModels;
     struct CodeGenParams {
         ShaderModel shaderModel;
@@ -300,6 +304,10 @@ public:
 
     //! Enable generation of ESSL 1.0 code in FL0 materials.
     MaterialBuilder& includeEssl1(bool enabled) noexcept;
+
+    //! Enable generation of MAT_UIR universal shader IR alongside optional legacy shader chunks.
+    UTILS_NOAPIGEN
+    MaterialBuilder& useUniversalIr(bool enabled, bool emitLegacy = true) noexcept;
 
     //! Set the name of this material.
     MaterialBuilder& name(const char* UTILS_NONNULL name) noexcept;

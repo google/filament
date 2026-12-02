@@ -12,8 +12,8 @@ The normative definitions are the structures and enums in
 document must be fixed.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are used as in RFC 2119. Requirements on *encoders*
-apply to producers of `MAT_UIR ` (a future `matc` / `filamat` stage). Requirements on *readers*
-apply to `libs/filair`.
+apply to producers of `MAT_UIR ` (such as Filament's offline encoder in `libs/filamat/src/uir/`,
+invoked via `matc --universal-ir`). Requirements on *readers* apply to `libs/filair`.
 
 ## 1. Overview
 
@@ -507,7 +507,10 @@ Details:
   - Explicit-LOD sample ops MUST have Lod or Grad.
   - The sampler global MUST be of a sampled-image type (or an image type for `OpImageFetch` and
     `OpImageRead`), and the image type ID MUST be that sampled image's image type.
-  - For subpass inputs (`OpImageRead`), the coordinate is an offset added to `gl_FragCoord.xy`.
+  - For subpass inputs (`OpImageRead` on `TF_IMAGE_SUBPASS`), GLSL treats the coordinate as an
+    offset added to `gl_FragCoord.xy`, SPIR-V preserves `OpImageRead`, and MSL uses framebuffer
+    fetch (`[[color(N)]]` fragment parameters indexed by `GF_HAS_INPUT_ATT`) and ignores the
+    coordinate.
 - **`ExprImageQuery`**: the query op MUST be in `OpImageQuerySizeLod`..`OpImageQuerySamples`. The
   has-argument operand MUST be 1 exactly for `OpImageQuerySizeLod`
   (argument: LOD) and `OpImageQueryLod` (argument: sampling coordinate), and 0 otherwise.
@@ -533,7 +536,7 @@ Reserved compute opcodes:
 | 39 | `ExprArrayLength` | — | global ID, member index | — (always `highp uint`) |
 | 40 | `ExprSubgroupOp` | yes | group `spv::Op`, execution scope, group operation, argument count *N* | *N* arguments |
 
-The encoding of opcodes 34..40 is frozen, and readers can skip and type them, but no
+The encoding of opcodes 34..40 is defined above, and readers can skip and type them, but no
 `irVersion = 1` emitter generates code for them yet: rehydration fails if they are reached.
 
 Opcode values 0 and 41..255 are invalid.
@@ -759,7 +762,7 @@ When a budget is exceeded or any check fails, the emitter returns `false` and cl
 |--------|----------|--------|
 | GLSL | `rehydrateGlsl()` | `#version 300 es` / `310 es` for mobile entries, `#version 410` / `430` for desktop entries or with `forceDesktopGlsl`. Fragment ESSL shaders declare `precision mediump float` and `int`. |
 | SPIR-V | `rehydrateSpirv()` | SPIR-V 1.3 module (generator magic `0x46554952`). Fragment entries use `OriginUpperLeft`; compute entries emit `LocalSize` from `getComputeGroupSize()`. |
-| MSL | `rehydrateMsl()` | Vertex and fragment entries named `main0`. Push constants at `[[buffer(20)]]`, descriptor sets 0..3 as argument buffers at `[[buffer(21..24)]]`, dynamic offsets at `[[buffer(25)]]` (matching Filament's Metal backend). Rehydration fails if a resource used by the entry is in descriptor set 4 or higher; sideband descriptors in those sets are ignored. |
+| MSL | `rehydrateMsl()` | Vertex and fragment entries named `main0`. Push constants at `[[buffer(20)]]`, descriptor sets 0..3 as argument buffers at `[[buffer(21..24)]]`, dynamic offsets at `[[buffer(25)]]` (matching Filament's Metal backend). Subpass inputs bind as fragment `[[color(N)]]` framebuffer-fetch parameters. Rehydration fails if a resource used by the entry is in descriptor set 4 or higher; sideband descriptors in those sets are ignored. |
 
 Compute entries can only be rehydrated to SPIR-V in `irVersion = 1`, and only if they use opcodes
 1..33. The MSL emitter rejects compute entries, and the GLSL emitter does not emit workgroup
@@ -771,11 +774,13 @@ are formatted independently of the C locale.
 ## 12. Compatibility
 
 - Readers MUST reject payloads with `irVersion != 1`.
-- `irVersion = 1` is frozen from the first release of an encoder that writes `MAT_UIR `. Until
-  then (no persisted payloads exist), the format may still change without a version bump.
-- The built-in ID tables and ID ranges (section 4), the record layouts (sections 3 and 5), and
-  the opcode and sub-op numbering (section 6) are frozen for `irVersion = 1`. Changing them
-  requires a new `irVersion`.
+- `irVersion = 1` is **not yet frozen**: the offline encoder (`libs/filamat/src/uir/`, gated
+  behind the opt-in `matc --universal-ir` flag) is pre-release and experimental, and the runtime
+  does not consume `MAT_UIR ` yet. Until `irVersion = 1` is frozen for release, the format may
+  still change without a version bump.
+- Once frozen, the built-in ID tables and ID ranges (section 4), the record layouts (sections 3
+  and 5), and the opcode and sub-op numbering (section 6) are fixed for `irVersion = 1`;
+  changing them requires a new `irVersion`.
 - Shared-ID assignments, spec IDs outside the intrinsic range, and all names are encoder
   conventions, not part of the format. Changes to the engine's shaders (new, renamed, or removed
   uniform blocks, samplers, structs, or spec constants) therefore never require a new `irVersion`;
