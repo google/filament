@@ -105,6 +105,11 @@ enum UTILS_PUBLIC ChunkType : uint64_t {
     MaterialCrc32 = charTo64bitNum("MAT_CRC "),
 
     MaterialSource = charTo64bitNum("MAT_SRC "),
+
+    MaterialUir = charTo64bitNum("MAT_UIR "),
+    MaterialUirSideband = charTo64bitNum("MAT_UIRS"),
+    MaterialUirDebug = charTo64bitNum("MAT_UDBG"),
+    MaterialOverride = charTo64bitNum("MAT_OVRD"),
 };
 
 } // namespace filamat

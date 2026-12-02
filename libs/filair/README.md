@@ -1,0 +1,129 @@
+# filair
+
+`filair` is Filament's Universal Shader IR runtime library. It reads the `MAT_UIR ` material chunk
+(the "universal IR", `irVersion = 1`) and rehydrates a single structured, pre-optimized shader
+representation into the shading language required by the active backend:
+
+| Backend | Output                                          | Entry point       |
+|---------|-------------------------------------------------|-------------------|
+| OpenGL  | ESSL 3.00 / 3.10, or desktop GLSL 4.10 / 4.30   | `rehydrateGlsl()` |
+| Vulkan  | SPIR-V 1.3                                      | `rehydrateSpirv()`|
+| Metal   | MSL                                             | `rehydrateMsl()`  |
+| WebGPU  | WGSL (not implemented yet)                      | —                 |
+
+The binary format is specified in [SPEC.md](SPEC.md).
+
+## Status
+
+`filair` is **private to Filament**. Its headers are not installed in the public SDK, and the format
+may still evolve before the universal IR becomes the default material format. Today:
+
+- The reader and the GLSL, SPIR-V, and MSL emitters are implemented and tested for vertex and
+  fragment entries. Compute entries can be read and rehydrated to SPIR-V only, without the compute
+  opcodes, which are encoded but not emitted yet.
+- `matc` does not emit `MAT_UIR ` yet, and the Filament runtime does not consume it yet. Legacy
+  `.filamat` generation and loading are unchanged.
+
+## Layout
+
+```
+include/filair/Format.h      Wire-format structures, enums, and LEB128 helpers (irVersion = 1)
+include/filair/Reader.h      UirPackageView (zero-copy validating reader) and RehydrateOptions
+include/filair/Rehydrate.h   TextBuffer, rehydrateGlsl(), rehydrateSpirv(), rehydrateMsl()
+src/UirReader.cpp            Parsing, validation, and specialization-constant evaluation
+src/UirEmitCommon.{h,cpp}    Built-in tables, type inference, and locale-safe formatters
+src/UirToGlsl.cpp            GLSL / ESSL emitter
+src/UirToSpirv.cpp           SPIR-V emitter
+src/UirToMsl.cpp             MSL emitter
+tests/test_filair.cpp        Unit, adversarial, and zero-allocation tests
+tests/test_filair_fuzz.cpp   Malformed-input fuzz tests
+```
+
+## Usage
+
+```c++
+#include <filair/Reader.h>
+#include <filair/Rehydrate.h>
+
+// `data` points at the MAT_UIR chunk payload. It must outlive the view, and must be 8-byte
+// aligned (or preceded by 1 to 7 zero padding bytes up to an 8-byte boundary).
+filair::UirPackageView pkg;
+if (!pkg.parse(data, size)) {
+    // Malformed or unsupported payload.
+}
+
+int32_t const entry = pkg.findEntry(shaderModel, variant, stage);
+if (entry >= 0) {
+    filair::RehydrateOptions options;
+    options.specMode = filair::SpecConstMode::FOLD_AND_PRUNE;
+
+    filair::TextBuffer glsl;
+    bool const ok = filair::rehydrateGlsl(pkg, uint32_t(entry), options, glsl);
+}
+```
+
+- `UirPackageView::parse()` performs no heap allocation. It validates every section, cross-section
+  reference, and the type and constant graphs before returning `true`. After a successful parse,
+  the view is read-only and can be shared between threads.
+- The `rehydrate*()` functions reuse `thread_local` scratch storage. After the first call on a
+  thread, they perform no heap allocation beyond growing the caller's output container.
+- On failure, the `rehydrate*()` functions return `false` and clear the output.
+
+## Build options
+
+`filair` is built as the `filair` static library (`libfilair.a`).
+
+| Option                      | Default                                       | Effect |
+|-----------------------------|-----------------------------------------------|--------|
+| `FILAIR_BUILD_ALL_EMITTERS` | `ON` on host platforms or with `FILAMENT_ENABLE_MATDBG` | Build every emitter regardless of the enabled backends |
+| `FILAIR_RUNTIME_ONLY`       | `ON` on device builds without `FILAMENT_BUILD_FILAMAT` | Strip encoder-only tables and helpers |
+| `FILAIR_MIN_SIZE`           | Defined for `Release` and `MinSizeRel`, or with `-DFILAIR_MIN_SIZE=ON` | Failed `FILAIR_ASSERT`s trap without printing a diagnostic. Exported to dependents. |
+
+Without `FILAIR_BUILD_ALL_EMITTERS`, emitters follow the enabled backends:
+`FILAMENT_SUPPORTS_OPENGL` builds the GLSL emitter, `FILAMENT_SUPPORTS_VULKAN` the SPIR-V emitter,
+and `FILAMENT_SUPPORTS_METAL` the MSL emitter. The corresponding `FILAIR_ENABLE_GLSL`,
+`FILAIR_ENABLE_SPIRV`, and `FILAIR_ENABLE_MSL` definitions are exported to dependents.
+
+`filair` compiles with `-Wall -Wextra -Werror -fno-exceptions -fno-rtti` (`/W4` with MSVC).
+
+Float literals are formatted with an exact fast path for common values and a locale-independent
+`snprintf("%.9g")` fallback. `filair` does not use `<charconv>`, whose floating-point tables add a
+large amount of `.rodata` to Android builds linked with `c++_static`.
+
+## Tests
+
+`test_filair` and `test_filair_fuzz` are built with `FILAMENT_BUILD_TESTING` on host platforms and
+are listed in `test/filament-unit-test/test_list.txt`.
+
+```shell
+./build.sh -p desktop debug test_filair test_filair_fuzz
+./out/cmake-debug/libs/filair/test_filair
+./out/cmake-debug/libs/filair/test_filair_fuzz
+```
+
+The tests cover:
+
+- Hand-built IR packages rehydrated through all three emitters, with SPIR-V output validated by
+  the SPIRV-Tools validator (SPIR-V 1.3 / Vulkan 1.1) when SPIRV-Tools is available.
+- Adversarial inputs (malformed sections, cyclic type graphs, oversized counts, overlong LEB128)
+  that must be rejected without crashing.
+- Specialization-constant evaluation, array-stride encoding, compute workgroup sizes, and the
+  driver workarounds.
+- A hooked `::operator new` check that warm rehydration performs no heap allocation.
+- Locale independence of float formatting (for example under `de_DE.UTF-8`).
+- At least 20,000 malformed-input fuzz iterations (`MalformedWire20kIterations`).
+
+## Binary size
+
+`filair` links into `filament.so`, so keep its code and `.rodata` footprint as small as possible.
+There is no fixed byte cap, but the following STL facilities must not be used in `include/` or
+`src/` because they pull large amounts of `libc++` code or tables into static-STL builds (such as
+Android `c++_static`):
+
+- `std::string` (`<string>`) — use `filair::TextBuffer` instead.
+- `std::iostream` / streams (`<iostream>`, `<sstream>`) — banned across `filament.so`.
+- `<charconv>` float formatting (`std::to_chars`) — use the formatters in `src/UirEmitCommon.h`.
+
+When changing the emitters, check the linked Android `arm64-v8a` (`-Oz`, `-static-libstdc++`,
+`-Wl,--gc-sections`) size and verify no `basic_string`, `to_string`, stream, or `to_chars` symbols
+are pulled in.
