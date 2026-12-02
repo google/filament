@@ -1632,6 +1632,10 @@ bool foldCompositeExtractsSafe(IRContext* ctx) {
             } else {
                 decMap[id].hasOther = true;
             }
+        } else if ((ann.opcode() == spv::Op::OpDecorateId ||
+                ann.opcode() == spv::Op::OpDecorateString) &&
+                ann.NumInOperands() >= 1u && hasSingleWordOperand(ann, 0u)) {
+            decMap[ann.GetSingleWordInOperand(0u)].hasOther = true;
         }
     }
 
@@ -4493,6 +4497,44 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
     std::unordered_map<uint32_t, uint32_t> typeHeight;
     std::unordered_map<uint32_t, uint32_t> constHeight;
     std::unordered_map<uint32_t, bool> cullTypeMemo;
+    std::unordered_map<uint16_t, bool> nullValidMemo;
+    auto isTypeNullValid = [&](auto& self, uint16_t tid, uint32_t d,
+            std::unordered_set<uint16_t>& vis) -> bool {
+        if (d > kMaxTypeNesting + 4u || !vis.insert(tid).second) {
+            return false;
+        }
+        if (auto mit = nullValidMemo.find(tid); mit != nullValidMemo.end()) {
+            vis.erase(tid);
+            return mit->second;
+        }
+        const TypeRecord* tr = curMb->tryGetType(tid);
+        bool valid = false;
+        if (tr) {
+            const uint32_t km = uint32_t(1u) << tr->kind;
+            if ((km & kNullValidKindMask) != 0u) {
+                const auto tk = TypeKind(tr->kind);
+                if (tk == TypeKind::Array) {
+                    valid = self(self, tr->subTypeId, d + 1u, vis);
+                } else if (tk == TypeKind::Struct) {
+                    valid = true;
+                    for (uint32_t f = 0u; f < tr->rowsOrFmt; ++f) {
+                        if (size_t(tr->subTypeId) + size_t(f) >= curMb->fields.size() ||
+                                !self(self,
+                                        curMb->fields[uint32_t(tr->subTypeId) + f].fieldTypeId,
+                                        d + 1u, vis)) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                } else {
+                    valid = true;
+                }
+            }
+        }
+        vis.erase(tid);
+        nullValidMemo[tid] = valid;
+        return valid;
+    };
     std::function<bool(uint32_t, uint32_t, uint16_t&)> mapType;
     std::function<bool(uint32_t, uint32_t, uint16_t&)> mapConst;
 
@@ -4687,11 +4729,18 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     break;
                 }
                 const auto lck = ConstKind(lcr->kind);
+                const bool isSignedLen = (TypeKind(lenTy->kind) == TypeKind::Int);
                 if (lck == ConstKind::Scalar32) {
                     const uint32_t rawLen = (lenCid < kBuiltinConstCount)
                             ? kBuiltinConstLit32[lenCid] : curMb->constLit32[lcr->payloadIdx];
-                    const bool isInvalidLen = (TypeKind(lenTy->kind) == TypeKind::Int)
-                            ? (int32_t(rawLen) < 1) : (rawLen < 1u);
+                    bool isInvalidLen = false;
+                    if (lenTy->widthOrDim == 16u) {
+                        isInvalidLen = isSignedLen
+                                ? (int16_t(rawLen & 0xFFFFu) < 1 || int32_t(rawLen) < 1)
+                                : ((rawLen & 0xFFFFu) < 1u || rawLen < 1u);
+                    } else {
+                        isInvalidLen = isSignedLen ? (int32_t(rawLen) < 1) : (rawLen < 1u);
+                    }
                     if (isInvalidLen) {
                         outError = formatEntryOpId(prefix, op, spvTyId,
                                 "array length must be >= 1");
@@ -4699,6 +4748,47 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                         break;
                     }
                 } else if (lck == ConstKind::SpecScalar || lck == ConstKind::SpecOp) {
+                    if (lenTy->widthOrDim == 32u) {
+                        std::unordered_map<uint16_t, uint32_t> evalMemo;
+                        uint32_t defaultWord = 0u;
+                        const char* failReason = nullptr;
+                        if (!evalConstDefaultWord(*curMb, lenCid, 0u, evalMemo, defaultWord,
+                                failReason)) {
+                            outError = formatEntryOpId(prefix, op, spvTyId,
+                                    std::string("invalid array length specialization constant: ") +
+                                    (failReason ? failReason : "cannot evaluate default value"));
+                            ok = false;
+                            break;
+                        }
+                        if (defaultWord == 0u || (isSignedLen && int32_t(defaultWord) <= 0)) {
+                            outError = formatEntryOpId(prefix, op, spvTyId,
+                                    "array length specialization constant default must be >= 1");
+                            ok = false;
+                            break;
+                        }
+                    } else if (lenTy->widthOrDim == 16u && lck == ConstKind::SpecScalar) {
+                        if (lcr->payloadIdx >= curMb->constLit32.size()) {
+                            outError = formatEntryOpId(prefix, op, spvTyId,
+                                    "array length specialization constant literal out of range");
+                            ok = false;
+                            break;
+                        }
+                        const uint32_t rawWord = curMb->constLit32[lcr->payloadIdx];
+                        const bool isInvalidLen = isSignedLen
+                                ? (int16_t(rawWord & 0xFFFFu) < 1 || int32_t(rawWord) < 1)
+                                : ((rawWord & 0xFFFFu) < 1u || rawWord < 1u);
+                        if (isInvalidLen) {
+                            outError = formatEntryOpId(prefix, op, spvTyId,
+                                    "array length specialization constant default must be >= 1");
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        outError = formatEntryOpId(prefix, op, spvTyId,
+                                "unsupported 16-bit OpSpecConstantOp array length");
+                        ok = false;
+                        break;
+                    }
                     tr.flags |= TF_SPEC_CONST_SIZED;
                 } else {
                     outError = formatEntryOpId(prefix, op, spvTyId,
@@ -5135,8 +5225,9 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                 rawWord = def->GetSingleWordInOperand(0u);
                 break;
             case spv::Op::OpConstantNull:
-            case spv::Op::OpUndef:
-                if ((tkm & kNullValidKindMask) == 0u) {
+            case spv::Op::OpUndef: {
+                std::unordered_set<uint16_t> nullVis;
+                if (!isTypeNullValid(isTypeNullValid, resTid, 0u, nullVis)) {
                     outError = formatEntryOpId(prefix, op, spvCId,
                             "OpConstantNull/OpUndef is not supported for opaque/pointer/"
                             "runtime-array/void types");
@@ -5155,6 +5246,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     cr.kind = uint8_t(ConstKind::Null);
                 }
                 break;
+            }
             case spv::Op::OpConstantComposite:
             case spv::Op::OpSpecConstantComposite: {
                 if ((tkm & kCompositeKindMask) == 0u) {
@@ -5384,6 +5476,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
     visitingConsts.clear();
     typeHeight.clear();
     constHeight.clear();
+    nullValidMemo.clear();
 
     // Validate, collect, and deterministically sort module-scope globals before interning.
     struct PendingGlob {
@@ -7079,6 +7172,30 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
         return true;
     };
 
+    auto allocBoolLocal = [&](spv::Op ctxOp, uint32_t ctxId, uint16_t& outIdx) -> bool {
+        TypeRecord ptrRec{};
+        ptrRec.kind = uint8_t(TypeKind::Pointer);
+        ptrRec.widthOrDim = uint8_t(spv::StorageClass::Function);
+        ptrRec.subTypeId = TYPE_BOOL;
+        uint16_t ptrTy = 0u;
+        if (!mb.internType(ptrRec, nullptr, 0u, ptrTy, outError)) {
+            return false;
+        }
+        if (fnLocals.size() > 0xFFFFu) {
+            outError = formatEntryOpId(prefix, ctxOp, ctxId,
+                    "function local variable count exceeds uint16_t limit (65535)");
+            return false;
+        }
+        const uint16_t idx = uint16_t(fnLocals.size());
+        LocalVarDecl lvd{};
+        lvd.valueTypeId = TYPE_BOOL;
+        lvd.ptrTypeId = ptrTy;
+        lvd.precClass = uint8_t(PrecisionClass::High32);
+        fnLocals.push_back(lvd);
+        outIdx = idx;
+        return true;
+    };
+
     std::unordered_map<uint32_t, uint32_t> useCount;
     std::unordered_map<uint32_t, uint32_t> defBlockOf;
     std::unordered_map<uint32_t, Instruction*> instById;
@@ -7242,6 +7359,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
 
     // 4. Fixed-point dry-run + final structured CFG & expression pass (with cast hoisting).
     std::unordered_map<uint32_t, uint16_t> promotedSsaToLocal;
+    std::unordered_map<uint32_t, uint16_t> loopContFlagLocal;
     std::map<std::pair<uint32_t, bool>, uint32_t> castUseCounts;
     std::map<std::pair<uint32_t, bool>, uint16_t> hoistedCastLocal;
     std::unordered_set<uint16_t> entryUsedConstIds;
@@ -8575,6 +8693,75 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
             return false;
         };
 
+        auto continueConstructNeedsHoist = [&](uint32_t lCont, uint32_t lHdr,
+                uint32_t lMerge) -> bool {
+            std::vector<uint32_t> worklist;
+            std::unordered_set<uint32_t> visited;
+            worklist.push_back(lCont);
+            visited.insert(lCont);
+            while (!worklist.empty()) {
+                const uint32_t bid = worklist.back();
+                worklist.pop_back();
+                auto bit = bbMap.find(bid);
+                if (bit == bbMap.end() || !bit->second) {
+                    continue;
+                }
+                const BasicBlock* cbb = bit->second;
+                for (const Instruction& ins : *cbb) {
+                    const spv::Op iop = ins.opcode();
+                    if (iop == spv::Op::OpFunctionCall && ins.NumInOperands() >= 1u &&
+                            hasSingleWordOperand(ins, 0u) &&
+                            pe.killHelperFuncIds.count(ins.GetSingleWordInOperand(0u)) != 0u) {
+                        return true;
+                    }
+                    if (iop == spv::Op::OpKill || iop == spv::Op::OpTerminateInvocation ||
+                            iop == spv::Op::OpReturn) {
+                        return true;
+                    }
+                }
+                const Instruction* cterm = cbb->terminator();
+                if (!cterm) {
+                    continue;
+                }
+                auto checkSucc = [&](uint32_t succ) -> bool {
+                    if (succ == lMerge) {
+                        return true;
+                    }
+                    if (succ != 0u && succ != lHdr && visited.insert(succ).second) {
+                        worklist.push_back(succ);
+                    }
+                    return false;
+                };
+                const spv::Op top = cterm->opcode();
+                if (top == spv::Op::OpBranch) {
+                    if (cterm->NumInOperands() >= 1u && hasSingleWordOperand(*cterm, 0u) &&
+                            checkSucc(cterm->GetSingleWordInOperand(0u))) {
+                        return true;
+                    }
+                } else if (top == spv::Op::OpBranchConditional) {
+                    if (cterm->NumInOperands() >= 3u && hasSingleWordOperand(*cterm, 1u) &&
+                            hasSingleWordOperand(*cterm, 2u)) {
+                        if (checkSucc(cterm->GetSingleWordInOperand(1u)) ||
+                                checkSucc(cterm->GetSingleWordInOperand(2u))) {
+                            return true;
+                        }
+                    }
+                } else if (top == spv::Op::OpSwitch) {
+                    if (cterm->NumInOperands() >= 2u && hasSingleWordOperand(*cterm, 1u) &&
+                            checkSucc(cterm->GetSingleWordInOperand(1u))) {
+                        return true;
+                    }
+                    for (uint32_t oi = 3u; oi < cterm->NumInOperands(); oi += 2u) {
+                        if (hasSingleWordOperand(*cterm, oi) &&
+                                checkSucc(cterm->GetSingleWordInOperand(oi))) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
         std::function<bool(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool,
                 BlockStreamBuf*, uint32_t, uint32_t&)> buildRegion;
         buildRegion = [&](uint32_t curId, uint32_t stopId, uint32_t loopHdrId,
@@ -8650,6 +8837,29 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 if (merge && merge->opcode() == spv::Op::OpLoopMerge) {
                     const uint32_t lMerge = merge->GetSingleWordInOperand(0u);
                     const uint32_t lCont = merge->GetSingleWordInOperand(1u);
+                    const bool hoistCont = (lCont != curId) &&
+                            continueConstructNeedsHoist(lCont, curId, lMerge);
+                    uint16_t hoistFlagIdx = 0u;
+                    if (hoistCont) {
+                        auto flIt = loopContFlagLocal.find(curId);
+                        if (flIt != loopContFlagLocal.end()) {
+                            hoistFlagIdx = flIt->second;
+                        } else {
+                            if (!allocBoolLocal(spv::Op::OpLoopMerge, curId, hoistFlagIdx)) {
+                                return false;
+                            }
+                            loopContFlagLocal[curId] = hoistFlagIdx;
+                        }
+                        if (++passStmtVisits > kMaxStmtVisits) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpLoopMerge, curId,
+                                    "statement count exceeds emitter limit (262144)");
+                            return false;
+                        }
+                        buf.ops.push_back(uint8_t(IrOp::StmtStoreLocal));
+                        writeUleb(buf.opnds, emitLocalIdx(hoistFlagIdx));
+                        buf.ops.push_back(uint8_t(IrOp::ExprConst));
+                        writeUleb(buf.opnds, uint32_t(CONST_FALSE) << 1u);
+                    }
 
                     BlockStreamBuf bodyBuf;
                     const size_t bodyLetSave = activeLetStack.size();
@@ -8729,7 +8939,85 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
 
                     uint32_t contBlkPlus1 = 0u;
                     uint32_t loopFlags = 0u;
-                    if (lCont != curId) {
+                    if (hoistCont) {
+                        if (blockDepth + 2u >= kMaxBlockDepth) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpLoopMerge, lCont,
+                                    "structured block nesting depth exceeds limit (64)");
+                            return false;
+                        }
+                        if (++passBlockVisits > kMaxBlockVisits) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpLoopMerge, lCont,
+                                    "structured block visit count exceeds limit (65536)");
+                            return false;
+                        }
+                        if (++passStmtVisits > kMaxStmtVisits) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpLoopMerge, lCont,
+                                    "statement count exceeds emitter limit (262144)");
+                            return false;
+                        }
+                        // Build hoisted continue after header/body so cross-block SSA defs
+                        // from header/body are already in emittedAsLetInPass and get promoted
+                        // to locals, then prepend `if (flag) { flag = false; <lCont>; }`.
+                        BlockStreamBuf hoistContBuf;
+                        hoistContBuf.ops.push_back(uint8_t(IrOp::StmtStoreLocal));
+                        writeUleb(hoistContBuf.opnds, emitLocalIdx(hoistFlagIdx));
+                        hoistContBuf.ops.push_back(uint8_t(IrOp::ExprConst));
+                        writeUleb(hoistContBuf.opnds, uint32_t(CONST_FALSE) << 1u);
+                        const size_t hoistLetSave = activeLetStack.size();
+                        uint32_t ignoredCont = 0u;
+                        if (!buildRegion(lCont, curId, curId, lMerge, 0u, false, &hoistContBuf,
+                                blockDepth + 2u, ignoredCont)) {
+                            return false;
+                        }
+                        activeLetStack.resize(hoistLetSave);
+                        uint32_t hoistContBlk = 0u;
+                        if (!internIfFinal(hoistContBuf, hoistContBlk)) {
+                            return false;
+                        }
+
+                        if (++passStmtVisits > kMaxStmtVisits) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpLoopMerge, curId,
+                                    "statement count exceeds emitter limit (262144)");
+                            return false;
+                        }
+                        BlockStreamBuf prefixBodyBuf;
+                        prefixBodyBuf.ops.push_back(uint8_t(IrOp::StmtIfElse));
+                        writeUleb(prefixBodyBuf.opnds, hoistContBlk + 1u);
+                        writeUleb(prefixBodyBuf.opnds, 0u);
+                        prefixBodyBuf.ops.push_back(uint8_t(IrOp::ExprLoadLocal));
+                        writeUleb(prefixBodyBuf.opnds,
+                                (uint32_t(emitLocalIdx(hoistFlagIdx)) << 2u) |
+                                uint32_t(PrecisionClass::High32));
+                        prefixBodyBuf.ops.insert(prefixBodyBuf.ops.end(),
+                                bodyBuf.ops.begin(), bodyBuf.ops.end());
+                        prefixBodyBuf.tags.insert(prefixBodyBuf.tags.end(),
+                                bodyBuf.tags.begin(), bodyBuf.tags.end());
+                        prefixBodyBuf.opnds.insert(prefixBodyBuf.opnds.end(),
+                                bodyBuf.opnds.begin(), bodyBuf.opnds.end());
+                        bodyBuf = std::move(prefixBodyBuf);
+
+                        if (++passBlockVisits > kMaxBlockVisits) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpLoopMerge, lCont,
+                                    "structured block visit count exceeds limit (65536)");
+                            return false;
+                        }
+                        if (++passStmtVisits > kMaxStmtVisits) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpLoopMerge, lCont,
+                                    "statement count exceeds emitter limit (262144)");
+                            return false;
+                        }
+                        BlockStreamBuf trampContBuf;
+                        trampContBuf.ops.push_back(uint8_t(IrOp::StmtStoreLocal));
+                        writeUleb(trampContBuf.opnds, emitLocalIdx(hoistFlagIdx));
+                        trampContBuf.ops.push_back(uint8_t(IrOp::ExprConst));
+                        writeUleb(trampContBuf.opnds, uint32_t(CONST_TRUE) << 1u);
+                        uint32_t cBlk = 0u;
+                        if (!internIfFinal(trampContBuf, cBlk)) {
+                            return false;
+                        }
+                        contBlkPlus1 = dryRun ? 1u : (cBlk + 1u);
+                        loopFlags |= kLoopFlagPureStores;
+                    } else if (lCont != curId) {
                         uint32_t cBlk = 0u;
                         if (!buildRegion(lCont, curId, curId, 0u, 0u, true, nullptr,
                                 blockDepth + 1u, cBlk)) {
@@ -9467,6 +9755,93 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
     ropts.specMode = SpecConstMode::NATIVE;
     pkg.evaluateConstants(ropts, true, evalWords.data(), isSpec.data(), false);
 
+    // Defense-in-depth: verify ConstKind::Null records recursively contain only nullable types,
+    // and every fixed TypeKind::Array evaluates to a default length >= 1.
+    {
+        const uint32_t typeCnt = pkg.typeCount();
+        std::vector<int8_t> nullValid(typeCnt, -1);
+        auto isPkgTypeNullValid = [&](auto& self, uint16_t tid, uint32_t d,
+                std::unordered_set<uint16_t>& vis) -> bool {
+            if (d > kMaxTypeNesting + 4u || tid >= typeCnt || !pkg.isTypePresent(tid) ||
+                    !vis.insert(tid).second) {
+                return false;
+            }
+            if (nullValid[tid] >= 0) {
+                vis.erase(tid);
+                return nullValid[tid] != 0;
+            }
+            const TypeRecord& tr = pkg.type(tid);
+            bool valid = false;
+            if (((uint32_t(1u) << tr.kind) & kNullValidKindMask) != 0u) {
+                const auto tk = TypeKind(tr.kind);
+                if (tk == TypeKind::Array) {
+                    valid = self(self, tr.subTypeId, d + 1u, vis);
+                } else if (tk == TypeKind::Struct) {
+                    valid = true;
+                    for (uint32_t f = 0u; f < tr.rowsOrFmt; ++f) {
+                        if (!self(self, pkg.field(uint32_t(tr.subTypeId) + f).fieldTypeId,
+                                d + 1u, vis)) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                } else {
+                    valid = true;
+                }
+            }
+            vis.erase(tid);
+            nullValid[tid] = valid ? 1 : 0;
+            return valid;
+        };
+        for (uint32_t cid = kBuiltinConstCount; cid < pkg.constCount(); ++cid) {
+            const ConstRecord& cr = pkg.constant(uint16_t(cid));
+            if (ConstKind(cr.kind) == ConstKind::Null) {
+                std::unordered_set<uint16_t> vis;
+                if (!isPkgTypeNullValid(isPkgTypeNullValid, cr.typeId, 0u, vis)) {
+                    outError = "UirEncoder: round-trip verify failed: ConstKind::Null has "
+                            "non-nullable type or composite member";
+                    return false;
+                }
+            }
+        }
+        for (uint32_t tid = 0u; tid < typeCnt; ++tid) {
+            const uint16_t id = uint16_t(tid);
+            if (!pkg.isTypePresent(id)) {
+                continue;
+            }
+            const TypeRecord& tr = pkg.type(id);
+            if (TypeKind(tr.kind) != TypeKind::Array) {
+                continue;
+            }
+            if (!pkg.isConstPresent(tr.countOrNameId)) {
+                outError = "UirEncoder: round-trip verify failed: TypeKind::Array length "
+                        "constant missing";
+                return false;
+            }
+            const ConstRecord& lcr = pkg.constant(tr.countOrNameId);
+            if (!pkg.isTypePresent(lcr.typeId)) {
+                outError = "UirEncoder: round-trip verify failed: TypeKind::Array length "
+                        "type missing";
+                return false;
+            }
+            const TypeRecord& lty = pkg.type(lcr.typeId);
+            const auto ltk = TypeKind(lty.kind);
+            const uint32_t lv = evalWords[tr.countOrNameId];
+            bool badLen = (ltk != TypeKind::Int && ltk != TypeKind::UInt);
+            if (!badLen && ltk == TypeKind::Int) {
+                badLen = (int32_t(lv) < 1) ||
+                        (lty.widthOrDim == 16u && int16_t(lv & 0xFFFFu) < 1);
+            } else if (!badLen) {
+                badLen = (lv < 1u) || (lty.widthOrDim == 16u && (lv & 0xFFFFu) < 1u);
+            }
+            if (badLen) {
+                outError = "UirEncoder: round-trip verify failed: TypeKind::Array length "
+                        "default must be >= 1";
+                return false;
+            }
+        }
+    }
+
     // Validate EntryRecord ordering, reserved fields, spec-const slices, sideband index, and
     // compute metadata.
     bool hasPrevKey = false;
@@ -9571,8 +9946,8 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
         uint32_t workUsed = 0u;
         size_t bytesScanned = 0u;
 
-        std::function<bool(uint32_t, uint32_t)> walkBlock = [&](uint32_t blkId,
-                uint32_t depth) -> bool {
+        std::function<bool(uint32_t, uint32_t, bool)> walkBlock = [&](uint32_t blkId,
+                uint32_t depth, bool inLoopCont) -> bool {
             if (blkId >= blockCount) {
                 outError = "UirEncoder: round-trip verify failed on " + prefix +
                         ": block ID " + std::to_string(blkId) + " out of range";
@@ -9708,10 +10083,10 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
                         if (!checkExpr(etp)) {
                             return false;
                         }
-                        if (tb != 0u && !walkBlock(tb - 1u, depth + 1u)) {
+                        if (tb != 0u && !walkBlock(tb - 1u, depth + 1u, inLoopCont)) {
                             return false;
                         }
-                        if (eb != 0u && !walkBlock(eb - 1u, depth + 1u)) {
+                        if (eb != 0u && !walkBlock(eb - 1u, depth + 1u, inLoopCont)) {
                             return false;
                         }
                         break;
@@ -9742,12 +10117,12 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
                         activeSwitchCases += cc;
                         bool ok = true;
                         for (uint32_t cb : cbs) {
-                            if (cb != 0u && !walkBlock(cb - 1u, depth + 1u)) {
+                            if (cb != 0u && !walkBlock(cb - 1u, depth + 1u, inLoopCont)) {
                                 ok = false;
                                 break;
                             }
                         }
-                        if (ok && db != 0u && !walkBlock(db - 1u, depth + 1u)) {
+                        if (ok && db != 0u && !walkBlock(db - 1u, depth + 1u, inLoopCont)) {
                             ok = false;
                         }
                         activeSwitchCases -= cc;
@@ -9765,22 +10140,33 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
                                     ": malformed StmtLoop operands or flags";
                             return false;
                         }
-                        if (!walkBlock(bbId, depth + 1u)) {
+                        if (!walkBlock(bbId, depth + 1u, inLoopCont)) {
                             return false;
                         }
-                        if (cbId != 0u && !walkBlock(cbId - 1u, depth + 1u)) {
+                        if (cbId != 0u && !walkBlock(cbId - 1u, depth + 1u, true)) {
                             return false;
                         }
                         break;
                     }
                     case IrOp::StmtBreak:
                     case IrOp::StmtContinue:
+                        break;
                     case IrOp::StmtReturn:
+                        if (inLoopCont) {
+                            outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                    ": StmtReturn inside loop continue block";
+                            return false;
+                        }
                         break;
                     case IrOp::StmtDiscard:
                         if (er.stage != uint8_t(filament::backend::ShaderStage::FRAGMENT)) {
                             outError = "UirEncoder: round-trip verify failed on " + prefix +
                                     ": StmtDiscard in non-fragment entry";
+                            return false;
+                        }
+                        if (inLoopCont) {
+                            outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                    ": StmtDiscard inside loop continue block";
                             return false;
                         }
                         break;
@@ -9804,7 +10190,7 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
             return true;
         };
 
-        if (!walkBlock(fn.rootBlockId, 0u)) {
+        if (!walkBlock(fn.rootBlockId, 0u, false)) {
             return false;
         }
     }
