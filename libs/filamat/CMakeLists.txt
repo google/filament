@@ -191,6 +191,7 @@ if (FILAMENT_BUILD_TESTING AND IS_HOST_PLATFORM)
             tests/test_argBufferFixup.cpp
             tests/test_clipDistanceFixup.cpp
             tests/test_line_dictionary.cpp
+            tests/test_uir_encoder.cpp
             tests/test_variants.cpp)
 
     if (FILAMENT_SUPPORTS_WEBGPU)
@@ -199,6 +200,10 @@ if (FILAMENT_BUILD_TESTING AND IS_HOST_PLATFORM)
 
     add_executable(${TARGET} ${SRCS})
     target_include_directories(${TARGET} PRIVATE src ${spirv-tools_SOURCE_DIR}/include)
-    target_link_libraries(${TARGET} filamat filaflat SPIRV-Headers gtest)
+    target_link_libraries(${TARGET} filamat filair filaflat SPIRV-Headers gtest)
+    if (NOT MSVC)
+        set_property(SOURCE tests/test_uir_encoder.cpp
+                APPEND PROPERTY COMPILE_OPTIONS -Wall -Wextra -Werror)
+    endif()
     set_target_properties(${TARGET} PROPERTIES FOLDER Tests)
 endif()
