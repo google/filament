@@ -7702,4 +7702,182 @@ TEST_F(UirEncoderTest, PostProcessFloat3OutputWidenedToFloat4) {
     }
 }
 
+TEST_F(UirEncoderTest, RejectUnsupportedSubpassDataImageVariants) {
+    auto makeSubpassSpv = [](char const* sampTy, char const* vecTy, uint32_t depth,
+            uint32_t arrayed, uint32_t ms, char const* readOperands) {
+        std::string s = R"(
+            OpCapability Shader
+            OpCapability InputAttachment
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %sp DescriptorSet 2
+            OpDecorate %sp Binding 0
+            OpDecorate %sp InputAttachmentIndex 0
+            %void = OpTypeVoid
+            %fn = OpTypeFunction %void
+            %i32 = OpTypeInt 32 1
+            %u32 = OpTypeInt 32 0
+            %f32 = OpTypeFloat 32
+            %iv2 = OpTypeVector %i32 2
+            %v4f = OpTypeVector %f32 4
+            %v4i = OpTypeVector %i32 4
+            %v4u = OpTypeVector %u32 4
+        )";
+        s += "%img = OpTypeImage " + std::string(sampTy) + " SubpassData " +
+                std::to_string(depth) + " " + std::to_string(arrayed) + " " +
+                std::to_string(ms) + " 2 Unknown\n";
+        s += "%ptr_s = OpTypePointer UniformConstant %img\n";
+        s += "%ptr_o = OpTypePointer Output " + std::string(vecTy) + "\n";
+        s += R"(
+            %sp = OpVariable %ptr_s UniformConstant
+            %out = OpVariable %ptr_o Output
+            %i0 = OpConstant %i32 0
+            %i2 = OpConstant %i32 2
+            %c2 = OpConstantComposite %iv2 %i0 %i0
+            %main = OpFunction %void None %fn
+            %bb = OpLabel
+            %im = OpLoad %img %sp
+        )";
+        s += "%val = OpImageRead " + std::string(vecTy) + " %im %c2" +
+                std::string(readOperands) + "\n";
+        s += R"(
+            OpStore %out %val
+            OpReturn
+            OpFunctionEnd
+        )";
+        return s;
+    };
+
+    auto assertValidInputSpirv = [](std::string const& spvText, char const* label) {
+        std::vector<uint32_t> bin;
+        std::string log;
+        ASSERT_TRUE(assembleSpirv(spvText, bin, log)) << label << ": " << log;
+        ASSERT_TRUE(validateSpirv(bin, log)) << label << ": " << log;
+    };
+
+    char const* const kSubpassRejectMsg =
+            "SubpassData OpTypeImage does not support multisampled";
+
+    // 1. Valid SPIR-V 1.3 float subpassInputMS rejected under both NONE and PERFORMANCE.
+    {
+        std::string const spv = makeSubpassSpv("%f32", "%v4f", 0u, 0u, 1u, " Sample %i2");
+        assertValidInputSpirv(spv, "subpassInputMS");
+        expectEncodeFailure(spv, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                kSubpassRejectMsg);
+        expectEncodeFailure(spv, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::PERFORMANCE,
+                kSubpassRejectMsg);
+    }
+
+    // 2. Valid SPIR-V 1.3 signed integer isubpassInputMS rejected under NONE.
+    {
+        std::string const spv = makeSubpassSpv("%i32", "%v4i", 0u, 0u, 1u, " Sample %i0");
+        assertValidInputSpirv(spv, "isubpassInputMS");
+        expectEncodeFailure(spv, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                kSubpassRejectMsg);
+    }
+
+    // 3. Valid SPIR-V 1.3 unsigned integer usubpassInputMS rejected under NONE.
+    {
+        std::string const spv = makeSubpassSpv("%u32", "%v4u", 0u, 0u, 1u, " Sample %i0");
+        assertValidInputSpirv(spv, "usubpassInputMS");
+        expectEncodeFailure(spv, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                kSubpassRejectMsg);
+    }
+
+    // 4. Raw SPIR-V SubpassData with depth=1 or depth=2 rejected loudly with cleared outputs.
+    //    (depth=2 is rejected earlier by the generic OpTypeImage qualifier check.)
+    {
+        std::string const spvDepth1 = makeSubpassSpv("%f32", "%v4f", 1u, 0u, 0u, "");
+        expectEncodeFailure(spvDepth1, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                kSubpassRejectMsg);
+
+        std::string const spvDepth2 = makeSubpassSpv("%f32", "%v4f", 2u, 0u, 0u, "");
+        expectEncodeFailure(spvDepth2, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                "unsupported OpTypeImage dim/depth/arrayed/ms/sampled qualifier");
+    }
+
+    // 5. SubpassData with arrayed=1 rejected loudly with cleared outputs (omit OpImageRead so
+    //    SPIR-V 1.3 input validation reaches mapType()'s arrayed check).
+    {
+        std::string const spvArrayedDecl = R"(
+            OpCapability Shader
+            OpCapability InputAttachment
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %sp DescriptorSet 2
+            OpDecorate %sp Binding 0
+            OpDecorate %sp InputAttachmentIndex 0
+            %void = OpTypeVoid
+            %fn = OpTypeFunction %void
+            %f32 = OpTypeFloat 32
+            %v4f = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 SubpassData 0 1 0 2 Unknown
+            %ptr_s = OpTypePointer UniformConstant %img
+            %ptr_o = OpTypePointer Output %v4f
+            %sp = OpVariable %ptr_s UniformConstant
+            %out = OpVariable %ptr_o Output
+            %z = OpConstantNull %v4f
+            %main = OpFunction %void None %fn
+            %bb = OpLabel
+            OpStore %out %z
+            OpReturn
+            OpFunctionEnd
+        )";
+        expectEncodeFailure(spvArrayedDecl, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, kSubpassRejectMsg);
+    }
+
+    // 6. Positive controls: single-sample float/int/uint SubpassData encode and rehydrate cleanly.
+    auto checkSingleSampleSubpass = [&](char const* sampTy, char const* vecTy,
+            MaterialBuilder::Optimization opt, char const* expectedGlslSampler,
+            char const* expectedMslType, char const* label) {
+        std::string const spv = makeSubpassSpv(sampTy, vecTy, 0u, 0u, 0u, "");
+        assertValidInputSpirv(spv, label);
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT, opt, enc, err))
+                << label << ": " << err;
+        filair::UirPackageView view;
+        ASSERT_TRUE(view.parse(enc.uirBytes.data(), enc.uirBytes.size())) << label;
+        for (filair::SpecConstMode mode :
+                { filair::SpecConstMode::FOLD_AND_PRUNE, filair::SpecConstMode::NATIVE }) {
+            filair::RehydrateOptions ropts{};
+            ropts.specMode = mode;
+            std::vector<uint32_t> reSpv;
+            std::string log;
+            ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, ropts, reSpv)) << label;
+            EXPECT_TRUE(validateSpirv(reSpv, log)) << label << ": " << log;
+        }
+        filair::TextBuffer glslEs, glslDk, msl;
+        filair::RehydrateOptions esOpts{};
+        filair::RehydrateOptions dkOpts{};
+        dkOpts.forceDesktopGlsl = true;
+        ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, esOpts, glslEs)) << label;
+        ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, dkOpts, glslDk)) << label;
+        ASSERT_TRUE(filair::rehydrateMsl(view, 0u, filair::RehydrateOptions{}, msl)) << label;
+        EXPECT_NE(std::string_view(glslEs.data(), glslEs.size()).find(expectedGlslSampler),
+                std::string_view::npos) << label << ": " << glslEs.c_str();
+        EXPECT_NE(std::string_view(glslDk.data(), glslDk.size()).find(expectedGlslSampler),
+                std::string_view::npos) << label << ": " << glslDk.c_str();
+        std::string_view const mslView(msl.data(), msl.size());
+        EXPECT_NE(mslView.find(expectedMslType), std::string_view::npos)
+                << label << ": " << mslView;
+        EXPECT_NE(mslView.find("[[color(0)]]"), std::string_view::npos)
+                << label << ": " << mslView;
+    };
+
+    checkSingleSampleSubpass("%f32", "%v4f", MaterialBuilder::Optimization::NONE,
+            "sampler2D", "float4 ", "subpassInput_none");
+    checkSingleSampleSubpass("%f32", "%v4f", MaterialBuilder::Optimization::PERFORMANCE,
+            "sampler2D", "float4 ", "subpassInput_perf");
+    checkSingleSampleSubpass("%i32", "%v4i", MaterialBuilder::Optimization::NONE,
+            "isampler2D", "int4 ", "isubpassInput_none");
+    checkSingleSampleSubpass("%u32", "%v4u", MaterialBuilder::Optimization::NONE,
+            "usampler2D", "uint4 ", "usubpassInput_none");
+}
+
 } // namespace

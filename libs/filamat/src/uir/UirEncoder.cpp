@@ -5039,6 +5039,13 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                         ok = false;
                         break;
                     }
+                    if (ms != 0u || depthFlag != 0u || arrayed != 0u) {
+                        outError = formatEntryOpId(prefix, op, spvTyId,
+                                "SubpassData OpTypeImage does not support multisampled "
+                                "(subpassInputMS), depth, or arrayed attachments in irVersion = 1");
+                        ok = false;
+                        break;
+                    }
                     tr.flags |= TF_IMAGE_SUBPASS;
                     tr.subTypeId = 0u;
                 } else if (sampledFlag == 2u) {
@@ -9756,7 +9763,7 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
     pkg.evaluateConstants(ropts, true, evalWords.data(), isSpec.data(), false);
 
     // Defense-in-depth: verify ConstKind::Null records recursively contain only nullable types,
-    // and every fixed TypeKind::Array evaluates to a default length >= 1.
+    // SubpassData images omit MS/depth/arrayed flags, and fixed arrays default to length >= 1.
     {
         const uint32_t typeCnt = pkg.typeCount();
         std::vector<int8_t> nullValid(typeCnt, -1);
@@ -9810,6 +9817,14 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
                 continue;
             }
             const TypeRecord& tr = pkg.type(id);
+            if (TypeKind(tr.kind) == TypeKind::Image &&
+                    ((tr.flags & TF_IMAGE_SUBPASS) != 0u ||
+                            spv::Dim(tr.widthOrDim) == spv::Dim::SubpassData) &&
+                    (tr.flags & (TF_IMAGE_MS | TF_IMAGE_DEPTH | TF_IMAGE_ARRAYED)) != 0u) {
+                outError = "UirEncoder: round-trip verify failed: SubpassData TypeKind::Image "
+                        "cannot set MS, depth, or arrayed flags";
+                return false;
+            }
             if (TypeKind(tr.kind) != TypeKind::Array) {
                 continue;
             }
