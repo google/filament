@@ -11,12 +11,12 @@ int getEyeIndex() {
     return instance_index % CONFIG_STEREO_EYE_COUNT;
 #elif defined(VARIANT_HAS_STEREO) && defined(FILAMENT_STEREO_MULTIVIEW)
 
-#   if defined(TARGET_VULKAN_ENVIRONMENT)
+#   if defined(TARGET_VULKAN_ENVIRONMENT) || defined(FILAMENT_MAT_UIR)
     return int(gl_ViewIndex);
 #   else
     // gl_ViewID_OVR is of uint type, which needs an explicit conversion.
     return int(gl_ViewID_OVR);
-#   endif // TARGET_VULKAN_ENVIRONMENT
+#   endif // TARGET_VULKAN_ENVIRONMENT || FILAMENT_MAT_UIR
 
 #endif
     return 0;
@@ -131,10 +131,14 @@ highp float getUserTimeMod(float m) {
  * @public-api
  */
 highp vec2 uvToRenderTargetUV(const highp vec2 uv) {
+#if defined(FILAMENT_MAT_UIR)
+    return FILAMENT_UIR_FLIP_RT_Y ? vec2(uv.x, 1.0 - uv.y) : uv;
+#else
 #if defined(TARGET_METAL_ENVIRONMENT) || defined(TARGET_VULKAN_ENVIRONMENT) || defined(TARGET_WEBGPU_ENVIRONMENT)
     return vec2(uv.x, 1.0 - uv.y);
 #else
     return uv;
+#endif
 #endif
 }
 
