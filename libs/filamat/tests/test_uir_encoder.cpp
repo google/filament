@@ -1604,6 +1604,85 @@ TEST_F(UirEncoderTest, RoundTripPostProcessFxaaGatherAndSubpass) {
         EXPECT_NE(parsed.view.entry(static_cast<uint32_t>(fsIdx)).featureFlags &
                 filair::FEAT_USES_SUBPASS, 0u);
         validateGraphicsPackage(parsed.view, /*isPostProcess=*/true);
+
+        filair::TextBuffer mslBuf;
+        ASSERT_TRUE(filair::rehydrateMsl(parsed.view, static_cast<uint32_t>(fsIdx),
+                filair::RehydrateOptions{}, mslBuf));
+        std::string_view const mslSv(mslBuf.data(), mslBuf.size());
+        EXPECT_NE(mslSv.find("float4 materialParams_colorBuffer [[color(0)]]"),
+                std::string_view::npos) << mslSv;
+        EXPECT_EQ(mslSv.find("spvDescriptorSet2.materialParams_colorBuffer"),
+                std::string_view::npos) << mslSv;
+        EXPECT_EQ(mslSv.find("spvDescriptorSetBuffer2"), std::string_view::npos) << mslSv;
+        EXPECT_EQ(mslSv.find("gl_FragCoord"), std::string_view::npos) << mslSv;
+    }
+
+    // Coexisting MaterialParams UBO + subpassInput at (set=2, binding=0) across -O and -g
+    // (regression test for D3 + D4, mirroring customResolveAsSubpass.mat).
+    for (MaterialBuilder::Optimization const opt : {
+            MaterialBuilder::Optimization::PERFORMANCE,
+            MaterialBuilder::Optimization::NONE }) {
+        MaterialBuilder builder;
+        builder.name("uir_pp_custom_resolve_subpass")
+                .materialDomain(MaterialDomain::POST_PROCESS)
+                .parameter("direction", UniformType::FLOAT,
+                        MaterialBuilder::ParameterPrecision::LOW)
+                .subpass(SubpassType::SUBPASS_INPUT, SamplerFormat::FLOAT,
+                        MaterialBuilder::ParameterPrecision::MEDIUM, "colorBuffer")
+                .output(MaterialBuilder::VariableQualifier::OUT,
+                        MaterialBuilder::OutputTarget::COLOR,
+                        MaterialBuilder::Precision::DEFAULT,
+                        MaterialBuilder::OutputType::FLOAT4, "tonemappedOutput", 0)
+                .enableFramebufferFetch()
+                .platform(MaterialBuilder::Platform::ALL)
+                .targetApi(MaterialBuilder::TargetApi::VULKAN |
+                           MaterialBuilder::TargetApi::METAL)
+                .optimization(opt)
+                .useUniversalIr(true, false)
+                .material(R"(
+                    void postProcess(inout PostProcessInputs postProcess) {
+                        vec4 c = subpassLoad(materialParams_colorBuffer);
+                        float d = materialParams.direction;
+                        postProcess.tonemappedOutput = c / (1.0 + d * max(c.r, max(c.g, c.b)));
+                    }
+                )");
+        Package const pkg = builder.build(*mJs);
+        ParsedUirChunks parsed;
+        extractAndVerifyUirChunks(pkg, /*expectSideband=*/true, parsed);
+        validateGraphicsPackage(parsed.view, /*isPostProcess=*/true);
+
+        for (uint8_t const model : { uint8_t(1u), uint8_t(2u) }) {
+            int32_t const vsIdx = parsed.view.findEntry(model, 0u, 0u);
+            int32_t const fsIdx = parsed.view.findEntry(model, 0u, 1u);
+            ASSERT_GE(vsIdx, 0);
+            ASSERT_GE(fsIdx, 0);
+            filair::RehydrateOptions ro{};
+            ro.forceDesktopGlsl = (model == 2u);
+            filair::TextBuffer vsGlsl, fsGlsl;
+            ASSERT_TRUE(filair::rehydrateGlsl(
+                    parsed.view, static_cast<uint32_t>(vsIdx), ro, vsGlsl));
+            ASSERT_TRUE(filair::rehydrateGlsl(
+                    parsed.view, static_cast<uint32_t>(fsIdx), ro, fsGlsl));
+            EXPECT_TRUE(linkGlslPair(
+                    std::string_view(vsGlsl.data(), vsGlsl.size()),
+                    std::string_view(fsGlsl.data(), fsGlsl.size()),
+                    (model == 2u) ? 410 : 300));
+
+            filair::TextBuffer mslBuf;
+            ASSERT_TRUE(filair::rehydrateMsl(parsed.view, static_cast<uint32_t>(fsIdx),
+                    filair::RehydrateOptions{}, mslBuf));
+            std::string_view const mslSv(mslBuf.data(), mslBuf.size());
+            EXPECT_NE(mslSv.find("constant MaterialParams* materialParams [[id(0)]];"),
+                    std::string_view::npos) << mslSv;
+            EXPECT_NE(mslSv.find("float4 materialParams_colorBuffer [[color(0)]]"),
+                    std::string_view::npos) << mslSv;
+            EXPECT_NE(mslSv.find("float4 output_tonemappedOutput [[color(0)]];"),
+                    std::string_view::npos) << mslSv;
+            EXPECT_EQ(mslSv.find("spvDescriptorSet2.materialParams_colorBuffer"),
+                    std::string_view::npos) << mslSv;
+            EXPECT_EQ(mslSv.find("materialParams_colorBuffer._f0"),
+                    std::string_view::npos) << mslSv;
+        }
     }
 }
 
@@ -2095,6 +2174,32 @@ TEST_F(UirEncoderTest, DebugOptimizationPreservationAndLodBias) {
                 parsedNone.view, static_cast<uint32_t>(fsNone), ro, glsl));
         std::string_view const glslSv(glsl.data(), glsl.size());
         EXPECT_EQ(countFirstCallArgs(glslSv, "texture"), 3) << glslSv;
+
+        int32_t const vsNone = parsedNone.view.findEntry(1u, 0u, 0u);
+        ASSERT_GE(vsNone, 0);
+        filair::TextBuffer vsGlsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(
+                parsedNone.view, static_cast<uint32_t>(vsNone), ro, vsGlsl));
+        EXPECT_TRUE(linkGlslPair(
+                std::string_view(vsGlsl.data(), vsGlsl.size()), glslSv, 300));
+    }
+
+    // -g surface material with Metal sideband also rehydrates cleanly to MSL without undeclared _g.
+    {
+        PeekableMaterialBuilder b = makeSurfaceFl0(MaterialBuilder::Optimization::NONE);
+        b.targetApi(MaterialBuilder::TargetApi::VULKAN | MaterialBuilder::TargetApi::METAL);
+        Package const pkgMtl = b.build(*mJs);
+        ParsedUirChunks parsedMtl;
+        extractAndVerifyUirChunks(pkgMtl, /*expectSideband=*/true, parsedMtl);
+        for (uint8_t const st : { uint8_t(0u), uint8_t(1u) }) {
+            int32_t const idx = parsedMtl.view.findEntry(1u, 0u, st);
+            ASSERT_GE(idx, 0);
+            filair::TextBuffer mslBuf;
+            ASSERT_TRUE(filair::rehydrateMsl(parsedMtl.view, static_cast<uint32_t>(idx),
+                    filair::RehydrateOptions{}, mslBuf));
+            std::string_view const mslSv(mslBuf.data(), mslBuf.size());
+            EXPECT_EQ(mslSv.find("_g"), std::string_view::npos) << mslSv;
+        }
     }
 
     // Raw pre-strip SPIR-V from compileToRawSpirv() carries OpName %filament_lodBias + Bias.
@@ -5026,6 +5131,411 @@ TEST_F(UirEncoderTest, TrickyOpcodeDrefGatherQuerySamplesShuffleUndefAndImageRea
         ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, filair::RehydrateOptions{}, reSpv));
         EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
     }
+}
+
+TEST_F(UirEncoderTest, PrivateGlobalOpInBoundsAccessChainRoundTrip) {
+    // PrivateToLocalPass skips OpInBoundsAccessChain uses; surviving StorageClass::Private array
+    // globals must set FEAT_USES_UNSAFE_ARRAY and declare cleanly in GLSL (module scope) and MSL
+    // (inside main0) under both -O and -g.
+    static char const* const kSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpName %out "outColor"
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %i32 = OpTypeInt 32 1
+        %u32 = OpTypeInt 32 0
+        %v4 = OpTypeVector %f32 4
+        %u2 = OpConstant %u32 2
+        %arr = OpTypeArray %f32 %u2
+        %ptr_priv_arr = OpTypePointer Private %arr
+        %ptr_priv_f32 = OpTypePointer Private %f32
+        %ptr_out_v4 = OpTypePointer Output %v4
+        %priv = OpVariable %ptr_priv_arr Private
+        %out = OpVariable %ptr_out_v4 Output
+        %i0 = OpConstant %i32 0
+        %f1 = OpConstant %f32 1.0
+        %main = OpFunction %void None %fn
+        %bb = OpLabel
+        %elPtr = OpInBoundsAccessChain %ptr_priv_f32 %priv %i0
+        OpStore %elPtr %f1
+        %val = OpLoad %f32 %elPtr
+        %res = OpCompositeConstruct %v4 %val %val %val %val
+        OpStore %out %res
+        OpReturn
+        OpFunctionEnd
+    )";
+
+    for (MaterialBuilder::Optimization const opt : {
+            MaterialBuilder::Optimization::PERFORMANCE,
+            MaterialBuilder::Optimization::NONE }) {
+        EncodedUirPackage enc{};
+        std::string err, valLog;
+        ASSERT_TRUE(encodeSingleSpirv(kSpv, ShaderStage::FRAGMENT, opt, enc, err)) << err;
+        filair::UirPackageView view;
+        ASSERT_TRUE(view.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        ASSERT_EQ(view.entryCount(), 1u);
+        EXPECT_NE(view.entry(0u).featureFlags & filair::FEAT_USES_UNSAFE_ARRAY, 0u);
+
+        std::vector<uint32_t> reSpv;
+        ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, valLog)) << valLog;
+
+        filair::TextBuffer glslBuf;
+        ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, filair::RehydrateOptions{}, glslBuf));
+        std::string_view const glslSv(glslBuf.data(), glslBuf.size());
+        size_t const mainGlsl = glslSv.find("void main()");
+        ASSERT_NE(mainGlsl, std::string_view::npos) << glslSv;
+        EXPECT_NE(glslSv.substr(0u, mainGlsl).find("_g"), std::string_view::npos) << glslSv;
+
+        {
+            glslang::TShader fs(EShLangFragment);
+            filamat::GLSLangCleaner const cleaner;
+            std::string const fsCopy(glslSv);
+            char const* fsPtr = fsCopy.c_str();
+            fs.setStrings(&fsPtr, 1);
+            EXPECT_TRUE(fs.parse(&DefaultTBuiltInResource, 300, false, EShMsgDefault))
+                    << fs.getInfoLog() << "\n" << fsCopy;
+        }
+
+        filair::TextBuffer mslBuf;
+        ASSERT_TRUE(filair::rehydrateMsl(view, 0u, filair::RehydrateOptions{}, mslBuf));
+        std::string_view const mslSv(mslBuf.data(), mslBuf.size());
+        size_t const mainMsl = mslSv.find("main0(");
+        ASSERT_NE(mainMsl, std::string_view::npos) << mslSv;
+        size_t const bodyOpen = mslSv.find('{', mainMsl);
+        ASSERT_NE(bodyOpen, std::string_view::npos) << mslSv;
+        EXPECT_EQ(mslSv.substr(0u, mainMsl).find("_g"), std::string_view::npos) << mslSv;
+        EXPECT_NE(mslSv.substr(bodyOpen).find("spvUnsafeArray<float, 2> _g"),
+                std::string_view::npos) << mslSv;
+        EXPECT_NE(mslSv.substr(bodyOpen).find(" = {};"), std::string_view::npos) << mslSv;
+    }
+}
+
+TEST_F(UirEncoderTest, DualModelSameNamedBlockRehydrateMslNoRedefinition) {
+    // Platform::ALL interns distinct mobile (mediump) and desktop (highp) FrameUniforms and
+    // MaterialParams TypeRecords; each rehydrated MSL entry must emit each block struct once.
+    MaterialBuilder builder;
+    builder.name("uir_dual_model_blocks")
+            .shading(Shading::UNLIT)
+            .parameter("tint", UniformType::FLOAT4, MaterialBuilder::ParameterPrecision::DEFAULT)
+            .platform(MaterialBuilder::Platform::ALL)
+            .targetApi(MaterialBuilder::TargetApi::VULKAN | MaterialBuilder::TargetApi::METAL)
+            .variantFilter(kFilterAll)
+            .useUniversalIr(true, false)
+            .material(R"(
+                void material(inout MaterialInputs material) {
+                    prepareMaterial(material);
+                    material.baseColor = materialParams.tint * getUserTime().x;
+                }
+            )");
+    Package const pkg = builder.build(*mJs);
+    ParsedUirChunks parsed;
+    extractAndVerifyUirChunks(pkg, /*expectSideband=*/true, parsed);
+    ASSERT_GE(parsed.view.entryCount(), 4u);
+
+    uint32_t sawFrameUniforms = 0u;
+    uint32_t sawMaterialParams = 0u;
+    for (uint32_t e = 0u; e < parsed.view.entryCount(); ++e) {
+        filair::TextBuffer mslBuf;
+        ASSERT_TRUE(filair::rehydrateMsl(
+                parsed.view, e, filair::RehydrateOptions{}, mslBuf)) << "entry=" << e;
+        std::string_view const mslSv(mslBuf.data(), mslBuf.size());
+        size_t const fuCnt = countOccurrences(mslSv, "struct alignas(16) FrameUniforms {");
+        size_t const mpCnt = countOccurrences(mslSv, "struct alignas(16) MaterialParams {");
+        EXPECT_LE(fuCnt, 1u) << "entry=" << e << "\n" << mslSv;
+        EXPECT_LE(mpCnt, 1u) << "entry=" << e << "\n" << mslSv;
+        sawFrameUniforms += (fuCnt == 1u) ? 1u : 0u;
+        sawMaterialParams += (mpCnt == 1u) ? 1u : 0u;
+    }
+    EXPECT_GT(sawFrameUniforms, 0u);
+    EXPECT_GT(sawMaterialParams, 0u);
+}
+
+TEST_F(UirEncoderTest, InputAttachmentUnnamedDoesNotStealUboAbiName) {
+    // An unnamed subpassInput at (set=2, binding=0, InputAttachmentIndex=0) coexisting with a
+    // named MaterialParams UBO at (set=2, binding=0) must not steal "materialParams" via reverse
+    // descNames fallback, and the UBO must retain "materialParams".
+    static char const* const kSpv = R"(
+        OpCapability Shader
+        OpCapability InputAttachment
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpName %MaterialParams "MaterialParams"
+        OpName %ubo "materialParams"
+        OpDecorate %MaterialParams Block
+        OpMemberDecorate %MaterialParams 0 Offset 0
+        OpDecorate %ubo DescriptorSet 2
+        OpDecorate %ubo Binding 0
+        OpDecorate %ia DescriptorSet 2
+        OpDecorate %ia Binding 0
+        OpDecorate %ia InputAttachmentIndex 0
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %i32 = OpTypeInt 32 1
+        %v4 = OpTypeVector %f32 4
+        %iv2 = OpTypeVector %i32 2
+        %MaterialParams = OpTypeStruct %f32
+        %ptr_u = OpTypePointer Uniform %MaterialParams
+        %ptr_uf = OpTypePointer Uniform %f32
+        %img = OpTypeImage %f32 SubpassData 0 0 0 2 Unknown
+        %ptr_ia = OpTypePointer UniformConstant %img
+        %ptr_o = OpTypePointer Output %v4
+        %ubo = OpVariable %ptr_u Uniform
+        %ia = OpVariable %ptr_ia UniformConstant
+        %out = OpVariable %ptr_o Output
+        %i0 = OpConstant %i32 0
+        %c0 = OpConstantComposite %iv2 %i0 %i0
+        %main = OpFunction %void None %fn
+        %bb = OpLabel
+        %im = OpLoad %img %ia
+        %col = OpImageRead %v4 %im %c0
+        %p0 = OpAccessChain %ptr_uf %ubo %i0
+        %s = OpLoad %f32 %p0
+        %res = OpVectorTimesScalar %v4 %col %s
+        OpStore %out %res
+        OpReturn
+        OpFunctionEnd
+    )";
+
+    EncodedUirPackage enc{};
+    std::string err;
+    ASSERT_TRUE(encodeSingleSpirv(kSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::PERFORMANCE, enc, err)) << err;
+    filair::UirPackageView view;
+    ASSERT_TRUE(view.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+
+    bool sawUbo = false;
+    bool sawIa = false;
+    filair::EntryRecord const& e0 = view.entry(0u);
+    for (uint32_t i = 0u; i < e0.ifaceCount; ++i) {
+        filair::GlobalRecord const& gr = view.global(view.ifaceGlobalId(e0.ifaceStart + i));
+        auto const sc = static_cast<spv::StorageClass>(gr.storageClass);
+        if (sc == spv::StorageClass::Uniform) {
+            sawUbo = true;
+            EXPECT_STREQ(view.getString(gr.abiNameStrId), "materialParams");
+        } else if ((gr.flags & filair::GF_HAS_INPUT_ATT) != 0u) {
+            sawIa = true;
+            EXPECT_EQ(gr.abiNameStrId, 0u);
+        }
+    }
+    EXPECT_TRUE(sawUbo);
+    EXPECT_TRUE(sawIa);
+
+    filair::TextBuffer glslBuf;
+    ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, filair::RehydrateOptions{}, glslBuf));
+    glslang::TShader fs(EShLangFragment);
+    filamat::GLSLangCleaner const cleaner;
+    std::string const fsCopy(glslBuf.data(), glslBuf.size());
+    char const* fsPtr = fsCopy.c_str();
+    fs.setStrings(&fsPtr, 1);
+    EXPECT_TRUE(fs.parse(&DefaultTBuiltInResource, 300, false, EShMsgDefault))
+            << fs.getInfoLog() << "\n" << fsCopy;
+}
+
+TEST_F(UirEncoderTest, MetalSidebandMultisampleSamplerKinds) {
+    // 1. SAMPLER_2D + multisample=true (mirroring resolveDepth.mat) encodes kind=8 (texture2d_ms).
+    {
+        MaterialBuilder builder;
+        builder.name("uir_pp_ms2d")
+                .materialDomain(MaterialDomain::POST_PROCESS)
+                .parameter("depth", SamplerType::SAMPLER_2D, SamplerFormat::FLOAT,
+                        MaterialBuilder::ParameterPrecision::HIGH,
+                        /*filterable=*/false, /*multisample=*/true)
+                .output(MaterialBuilder::VariableQualifier::OUT,
+                        MaterialBuilder::OutputTarget::COLOR,
+                        MaterialBuilder::Precision::DEFAULT,
+                        MaterialBuilder::OutputType::FLOAT4, "outColor", 0)
+                .platform(MaterialBuilder::Platform::ALL)
+                .targetApi(MaterialBuilder::TargetApi::VULKAN |
+                           MaterialBuilder::TargetApi::METAL)
+                .useUniversalIr(true, false)
+                .material(R"(
+                    void postProcess(inout PostProcessInputs postProcess) {
+                        vec4 d = texelFetch(materialParams_depth, ivec2(0, 0), 0);
+                        postProcess.outColor = d;
+                    }
+                )");
+        Package const pkg = builder.build(*mJs);
+        ParsedUirChunks parsed;
+        extractAndVerifyUirChunks(pkg, /*expectSideband=*/true, parsed);
+
+        bool foundMs2d = false;
+        for (uint32_t i = 0u; i < parsed.view.mslDescCount(); ++i) {
+            filair::MslSidebandDesc const& sd = parsed.view.mslDescs()[i];
+            if (std::string_view(parsed.view.getString(sd.nameStrId)) == "materialParams_depth") {
+                foundMs2d = true;
+                EXPECT_EQ(sd.kindAndFlags & 0x1Fu, 8u);
+                EXPECT_EQ((sd.kindAndFlags >> 5u) & 0x3u, 0u);
+            }
+        }
+        EXPECT_TRUE(foundMs2d);
+
+        int32_t const fsIdx = parsed.view.findEntry(1u, 0u, 1u);
+        ASSERT_GE(fsIdx, 0);
+        filair::TextBuffer mslBuf;
+        ASSERT_TRUE(filair::rehydrateMsl(parsed.view, static_cast<uint32_t>(fsIdx),
+                filair::RehydrateOptions{}, mslBuf));
+        std::string_view const mslSv(mslBuf.data(), mslBuf.size());
+        EXPECT_NE(mslSv.find("texture2d_ms<float> materialParams_depth [[id(2)]];"),
+                std::string_view::npos) << mslSv;
+        EXPECT_EQ(mslSv.find("texture2d<float> materialParams_depth"),
+                std::string_view::npos) << mslSv;
+    }
+
+    // 2. SAMPLER_2D_ARRAY + multisample=true encodes kind=9 (texture2d_ms_array<int/uint/float>).
+    static char const* const kMinFragSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %out = OpVariable %ptr_o Output
+        %f1 = OpConstant %f32 1.0
+        %c1 = OpConstantComposite %v4 %f1 %f1 %f1 %f1
+        %main = OpFunction %void None %fn
+        %bb = OpLabel
+        OpStore %out %c1
+        OpReturn
+        OpFunctionEnd
+    )";
+
+    auto makeMsDescSet = [](DescriptorType dt, SamplerType st, SamplerFormat fmt,
+            char const* name) {
+        DescriptorSets sets{};
+        size_t const perMat = static_cast<size_t>(DescriptorSetBindingPoints::PER_MATERIAL);
+        sets[perMat] = DescriptorSetInfo::with_capacity(1u);
+        DescriptorSetLayoutDescriptor layout{};
+        layout.type = dt;
+        layout.stageFlags = ShaderStageFlags::FRAGMENT;
+        layout.binding = 1u;
+        layout.flags = DescriptorFlags::NONE;
+        layout.count = 0u;
+        SamplerInterfaceBlock::SamplerInfo si{};
+        si.name = utils::CString(name);
+        si.binding = 1u;
+        si.type = st;
+        si.format = fmt;
+        si.precision = Precision::HIGH;
+        si.multisample = true;
+        sets[perMat].emplace_back(utils::CString(name), layout, si);
+        return sets;
+    };
+
+    auto makeMsArrayFragSpv = [](char const* extraTypes, char const* elemType,
+            char const* fetchVecType, char const* convertOp) {
+        std::string spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %tex DescriptorSet 2
+            OpDecorate %tex Binding 1
+            OpDecorate %out Location 0
+            %void = OpTypeVoid
+            %fn = OpTypeFunction %void
+            %f32 = OpTypeFloat 32
+            %i32 = OpTypeInt 32 1
+            %v4f = OpTypeVector %f32 4
+            %iv3 = OpTypeVector %i32 3
+        )";
+        spv += extraTypes;
+        spv += "\n%img = OpTypeImage ";
+        spv += elemType;
+        spv += R"( 2D 0 1 1 1 Unknown
+            %simg = OpTypeSampledImage %img
+            %ptr_s = OpTypePointer UniformConstant %simg
+            %ptr_o = OpTypePointer Output %v4f
+            %tex = OpVariable %ptr_s UniformConstant
+            %out = OpVariable %ptr_o Output
+            %i0 = OpConstant %i32 0
+            %c3 = OpConstantComposite %iv3 %i0 %i0 %i0
+            %main = OpFunction %void None %fn
+            %bb = OpLabel
+            %s = OpLoad %simg %tex
+            %im = OpImage %img %s
+            %raw = OpImageFetch )";
+        spv += fetchVecType;
+        spv += " %im %c3 Sample %i0\n";
+        spv += convertOp;
+        spv += R"(
+            OpStore %out %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        return spv;
+    };
+
+    struct MsArrCase {
+        DescriptorType dt;
+        SamplerFormat fmt;
+        uint32_t fmtCode;
+        char const* extraTypes;
+        char const* elemType;
+        char const* fetchVecType;
+        char const* convertOp;
+        char const* expectedMsl;
+    };
+    MsArrCase const msArrCases[] = {
+        { DescriptorType::SAMPLER_2D_ARRAY_FLOAT, SamplerFormat::FLOAT, 0u,
+          "", "%f32", "%v4f", "%res = OpCopyObject %v4f %raw",
+          "texture2d_ms_array<float> materialParams_msArr [[id(2)]];" },
+        { DescriptorType::SAMPLER_2D_ARRAY_INT, SamplerFormat::INT, 1u,
+          "%v4i = OpTypeVector %i32 4", "%i32", "%v4i", "%res = OpConvertSToF %v4f %raw",
+          "texture2d_ms_array<int> materialParams_msArr [[id(2)]];" },
+        { DescriptorType::SAMPLER_2D_ARRAY_UINT, SamplerFormat::UINT, 2u,
+          "%u32 = OpTypeInt 32 0\n%v4u = OpTypeVector %u32 4", "%u32", "%v4u",
+          "%res = OpConvertUToF %v4f %raw",
+          "texture2d_ms_array<uint> materialParams_msArr [[id(2)]];" },
+    };
+    for (MsArrCase const& tc : msArrCases) {
+        EncodedUirPackage enc{};
+        std::string err;
+        DescriptorSets descs = makeMsDescSet(tc.dt,
+                SamplerType::SAMPLER_2D_ARRAY, tc.fmt, "materialParams_msArr");
+        std::string const spv = makeMsArrayFragSpv(
+                tc.extraTypes, tc.elemType, tc.fetchVecType, tc.convertOp);
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err,
+                /*emitMetalSideband=*/true, filair::API_VULKAN | filair::API_METAL,
+                std::move(descs))) << err;
+        filair::UirPackageView view;
+        ASSERT_TRUE(view.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        ASSERT_EQ(view.mslDescCount(), 1u);
+        filair::MslSidebandDesc const& sd = view.mslDescs()[0];
+        EXPECT_EQ(sd.kindAndFlags & 0x1Fu, 9u);
+        EXPECT_EQ((sd.kindAndFlags >> 5u) & 0x3u, tc.fmtCode);
+
+        filair::TextBuffer mslBuf;
+        ASSERT_TRUE(filair::rehydrateMsl(view, 0u, filair::RehydrateOptions{}, mslBuf));
+        std::string_view const mslSv(mslBuf.data(), mslBuf.size());
+        EXPECT_NE(mslSv.find(tc.expectedMsl), std::string_view::npos) << mslSv;
+    }
+
+    // 3. Invalid multisample shadow sampler and unsupported multisample 3D kind must fail loudly.
+    expectEncodeFailure(kMinFragSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::PERFORMANCE, "multisample shadow",
+            /*emitMetalSideband=*/true, filair::API_VULKAN | filair::API_METAL,
+            makeMsDescSet(DescriptorType::SAMPLER_2D_DEPTH, SamplerType::SAMPLER_2D,
+                    SamplerFormat::SHADOW, "materialParams_msShadow"));
+    expectEncodeFailure(kMinFragSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::PERFORMANCE, "unsupported multisample",
+            /*emitMetalSideband=*/true, filair::API_VULKAN | filair::API_METAL,
+            makeMsDescSet(DescriptorType::SAMPLER_3D_FLOAT, SamplerType::SAMPLER_3D,
+                    SamplerFormat::FLOAT, "materialParams_ms3d"));
 }
 
 } // namespace

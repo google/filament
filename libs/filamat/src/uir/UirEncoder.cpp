@@ -1114,20 +1114,22 @@ bool harvestAbiNamesPreStrip(IRContext* ctx, uint8_t stage, const std::string& p
         if (sc == spv::StorageClass::Uniform || sc == spv::StorageClass::UniformConstant ||
                 sc == spv::StorageClass::StorageBuffer) {
             auto iaIt = iaMap.find(vid);
-            if (iaIt != iaMap.end() && iaIt->second <= 0x0Fu && !vname.empty()) {
-                std::string& eIa = entryAbi.inputAttNames[iaIt->second];
-                if (eIa.empty()) {
-                    eIa = vname;
+            if (iaIt != iaMap.end()) {
+                if (iaIt->second <= 0x0Fu && !vname.empty()) {
+                    std::string& eIa = entryAbi.inputAttNames[iaIt->second];
+                    if (eIa.empty()) {
+                        eIa = vname;
+                    }
+                    auto& sIa = sym.descNames[{ 0x100u, iaIt->second }];
+                    if (sIa.first.empty()) {
+                        sIa.first = vname;
+                    }
                 }
-                auto& sIa = sym.descNames[{ 0x100u, iaIt->second }];
-                if (sIa.first.empty()) {
-                    sIa.first = vname;
-                }
-            }
-            auto sit = setMap.find(vid);
-            auto bit = bndMap.find(vid);
-            if (sit != setMap.end() && bit != bndMap.end()) {
-                if (sit->second <= 0x0Fu && bit->second <= 0xFFu) {
+            } else {
+                auto sit = setMap.find(vid);
+                auto bit = bndMap.find(vid);
+                if (sit != setMap.end() && bit != bndMap.end() &&
+                        sit->second <= 0x0Fu && bit->second <= 0xFFu) {
                     if (vname.empty() && !tname.empty()) {
                         vname = tname;
                         vname[0] = static_cast<char>(
@@ -1139,19 +1141,19 @@ bool harvestAbiNamesPreStrip(IRContext* ctx, uint8_t stage, const std::string& p
                         if (edst.first.empty() && !vname.empty()) {
                             edst.first = vname;
                         }
-                        if (edst.second.empty() && !tname.empty()) {
+                        if (edst.second.empty() && !tname.empty() &&
+                                (edst.first.empty() || vname.empty() ||
+                                        edst.first == vname)) {
                             edst.second = tname;
                         }
-                        if (iaIt == iaMap.end()) {
-                            auto& sdst = sym.descNames[dKey];
-                            if (sdst.first.empty() && !vname.empty()) {
-                                sdst.first = vname;
-                            }
-                            if (sdst.second.empty() && !tname.empty() &&
-                                    (sdst.first.empty() || vname.empty() ||
-                                            sdst.first == vname)) {
-                                sdst.second = tname;
-                            }
+                        auto& sdst = sym.descNames[dKey];
+                        if (sdst.first.empty() && !vname.empty()) {
+                            sdst.first = vname;
+                        }
+                        if (sdst.second.empty() && !tname.empty() &&
+                                (sdst.first.empty() || vname.empty() ||
+                                        sdst.first == vname)) {
+                            sdst.second = tname;
                         }
                     }
                 }
@@ -2190,6 +2192,7 @@ bool runStageAOnEntry(const InputEntry& entry, const EncodeOptions& opts, bool i
         pm.SetMessageConsumer(makeDiagnosticConsumer(diag));
         pm.AddPass<spvtools::opt::InlineExhaustivePass>();
         pm.AddPass<spvtools::opt::EliminateDeadFunctionsPass>();
+        pm.AddPass<spvtools::opt::PrivateToLocalPass>();
         pm.AddPass<spvtools::opt::CompactIdsPass>();
         if (!runPassManagerChecked(pe.ctx.get(), pm, prefix, "StageA-Debug", diag, outError)) {
             return false;
@@ -2436,6 +2439,7 @@ bool buildMetalSidebandProfiles(const std::vector<const InputEntry*>& sortedEntr
             for (const DescriptorInfo* diPtr : sortedDescs) {
                 const utils::CString& rawName = std::get<0>(*diPtr);
                 const auto& layout = std::get<1>(*diPtr);
+                const auto& samplerOpt = std::get<2>(*diPtr);
                 const uint32_t binding = uint32_t(layout.binding);
                 if (binding > 0xFFu) {
                     outError = "UirEncoder: " + prefix + ": Metal descriptor binding " +
@@ -2459,6 +2463,24 @@ bool buildMetalSidebandProfiles(const std::vector<const InputEntry*>& sortedEntr
                             std::to_string(uint32_t(layout.type)) + ") at set " +
                             std::to_string(setIdx) + " binding " + std::to_string(binding);
                     return false;
+                }
+                if (samplerOpt.has_value() && samplerOpt->multisample) {
+                    if (samplerOpt->format == filament::backend::SamplerFormat::SHADOW) {
+                        outError = "UirEncoder: " + prefix +
+                                ": multisample shadow sampler is not supported at set " +
+                                std::to_string(setIdx) + " binding " + std::to_string(binding);
+                        return false;
+                    }
+                    if (kind == 2u) {
+                        kind = 8u;
+                    } else if (kind == 3u) {
+                        kind = 9u;
+                    } else if (kind != 8u && kind != 9u) {
+                        outError = "UirEncoder: " + prefix +
+                                ": unsupported multisample sampler kind at set " +
+                                std::to_string(setIdx) + " binding " + std::to_string(binding);
+                        return false;
+                    }
                 }
 
                 const bool hasDyn = any(
@@ -5443,9 +5465,6 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                 } else if (auto eIaIt = pe.abiNames.inputAttNames.find(iaVal);
                         eIaIt != pe.abiNames.inputAttNames.end()) {
                     nm = eIaIt->second;
-                } else if (auto eDescIt = pe.abiNames.descNames.find({ setVal, bndVal });
-                        eDescIt != pe.abiNames.descNames.end()) {
-                    nm = eDescIt->second.first;
                 } else if (auto sIaIt = abiSyms.descNames.find({ 0x100u, iaVal });
                         sIaIt != abiSyms.descNames.end()) {
                     nm = sIaIt->second.first;
@@ -9058,12 +9077,17 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
             featureFlags |= FEAT_USES_SUBPASS;
         }
         const TypeRecord* vt = mb.tryGetType(gr->valueTypeId);
-        if (vt && TypeKind(vt->kind) == TypeKind::Image) {
-            if ((vt->flags & TF_IMAGE_SUBPASS) != 0u) {
-                featureFlags |= FEAT_USES_SUBPASS;
-            }
-            if ((vt->flags & TF_IMAGE_STORAGE) != 0u) {
-                featureFlags |= FEAT_USES_STORAGE_IMAGE;
+        if (vt) {
+            if (TypeKind(vt->kind) == TypeKind::Image) {
+                if ((vt->flags & TF_IMAGE_SUBPASS) != 0u) {
+                    featureFlags |= FEAT_USES_SUBPASS;
+                }
+                if ((vt->flags & TF_IMAGE_STORAGE) != 0u) {
+                    featureFlags |= FEAT_USES_STORAGE_IMAGE;
+                }
+            } else if (sc == spv::StorageClass::Private &&
+                    TypeKind(vt->kind) == TypeKind::Array) {
+                featureFlags |= FEAT_USES_UNSAFE_ARRAY;
             }
         }
     }
