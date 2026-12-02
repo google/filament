@@ -58,11 +58,13 @@ public:
     CodeGenerator(ShaderModel shaderModel,
             TargetApi targetApi,
             TargetLanguage targetLanguage,
-            FeatureLevel featureLevel) noexcept
+            FeatureLevel featureLevel,
+            bool universalIr = false) noexcept
             : mShaderModel(shaderModel),
               mTargetApi(targetApi),
               mTargetLanguage(targetLanguage),
-              mFeatureLevel(featureLevel) {
+              mFeatureLevel(featureLevel),
+              mUniversalIr(universalIr) {
         if (targetApi == TargetApi::ALL) {
             utils::slog.e << "Must resolve target API before codegen." << utils::io::endl;
             std::terminate();
@@ -120,7 +122,8 @@ public:
             const utils::CString& name, size_t index,
             MaterialBuilder::VariableQualifier qualifier,
             MaterialBuilder::Precision precision,
-            MaterialBuilder::OutputType outputType) const;
+            MaterialBuilder::OutputType outputType,
+            bool widenFloat3 = false) const;
 
     // generate no-op shader for depth prepass
     static utils::io::sstream& generateSurfaceDepthMain(utils::io::sstream& out, ShaderStage stage);
@@ -193,6 +196,8 @@ public:
     static constexpr uint32_t METAL_DESCRIPTOR_SET_BINDING_START = 21u;
     static constexpr uint32_t METAL_DYNAMIC_OFFSET_BINDING = 25u;
 
+    static constexpr char const* PUSH_CONSTANT_STRUCT_NAME = "Constants";
+
     uint32_t getUniqueSamplerBindingPoint() const noexcept {
         return mUniqueSamplerBindingPoint++;
     }
@@ -248,6 +253,7 @@ private:
     TargetApi mTargetApi;
     TargetLanguage mTargetLanguage;
     FeatureLevel mFeatureLevel;
+    bool mUniversalIr = false;
     mutable uint32_t mUniqueSamplerBindingPoint = 0;
     mutable uint32_t mUniqueUboBindingPoint = 0;
     mutable uint32_t mUniqueSsboBindingPoint = 0;

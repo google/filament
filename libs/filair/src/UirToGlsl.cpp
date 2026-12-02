@@ -3301,40 +3301,51 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
                 emitGlslDeclName(ctx, gr.valueTypeId, gnm.c_str(), 0u, false, outGlsl, false);
             }
             outGlsl += ";\n";
-        } else if (sc == spv::StorageClass::Input || sc == spv::StorageClass::Output) {
-            if (TypeKind(vt.kind) == TypeKind::Struct && (vt.flags & TF_IS_BLOCK) != 0u) {
-                if (sc == spv::StorageClass::Output && !emittedPerVertexInv &&
-                        isPerVertexStructType(pkg, gr.valueTypeId)) {
-                    emittedPerVertexInv = true;
-                    for (uint32_t f = 0; f < vt.rowsOrFmt && checkSize(ctx, outGlsl); ++f) {
-                        const uint16_t ff = pkg.field(vt.subTypeId + f).flags;
-                        if ((ff & FF_BUILTIN_POS) != 0u && (ff & FF_INVARIANT) != 0u) {
-                            outGlsl += "invariant gl_Position;\n";
+        } else if (sc == spv::StorageClass::Input || sc == spv::StorageClass::Output ||
+                sc == spv::StorageClass::Private) {
+            if (sc == spv::StorageClass::Private) {
+                const TypeKind vk = TypeKind(vt.kind);
+                if (FILAIR_UNLIKELY(vk == TypeKind::Void || vk == TypeKind::RuntimeArray ||
+                        vk == TypeKind::Image || vk == TypeKind::SampledImage ||
+                        (vk == TypeKind::Struct && (vt.flags & TF_IS_BLOCK) != 0u))) {
+                    ctx.failed = true;
+                    break;
+                }
+            } else {
+                if (TypeKind(vt.kind) == TypeKind::Struct && (vt.flags & TF_IS_BLOCK) != 0u) {
+                    if (sc == spv::StorageClass::Output && !emittedPerVertexInv &&
+                            isPerVertexStructType(pkg, gr.valueTypeId)) {
+                        emittedPerVertexInv = true;
+                        for (uint32_t f = 0; f < vt.rowsOrFmt && checkSize(ctx, outGlsl); ++f) {
+                            const uint16_t ff = pkg.field(vt.subTypeId + f).flags;
+                            if ((ff & FF_BUILTIN_POS) != 0u && (ff & FF_INVARIANT) != 0u) {
+                                outGlsl += "invariant gl_Position;\n";
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
+                if ((gr.flags & GF_INVARIANT) != 0u &&
+                        (!ctx.isEs || sc == spv::StorageClass::Output)) {
+                    outGlsl += "invariant ";
+                }
+                const bool isVarying =
+                        (entry.stage == 0u && sc == spv::StorageClass::Output) ||
+                        (entry.stage == 1u && sc == spv::StorageClass::Input);
+                const bool allowLoc = !(ctx.isEs && !ctx.useModernVer && isVarying);
+                if ((gr.flags & GF_HAS_LOC) != 0u && allowLoc) {
+                    outGlsl += "layout(location = ";
+                    appendU32(outGlsl, gr.bindingOrLoc);
+                    outGlsl += ") ";
+                }
+                if ((gr.flags & GF_FLAT) != 0u) {
+                    outGlsl += "flat ";
+                }
+                if ((gr.flags & GF_CENTROID) != 0u) {
+                    outGlsl += "centroid ";
+                }
+                outGlsl += (sc == spv::StorageClass::Input) ? "in " : "out ";
             }
-            if ((gr.flags & GF_INVARIANT) != 0u &&
-                    (!ctx.isEs || sc == spv::StorageClass::Output)) {
-                outGlsl += "invariant ";
-            }
-            const bool isVarying =
-                    (entry.stage == 0u && sc == spv::StorageClass::Output) ||
-                    (entry.stage == 1u && sc == spv::StorageClass::Input);
-            const bool allowLoc = !(ctx.isEs && !ctx.useModernVer && isVarying);
-            if ((gr.flags & GF_HAS_LOC) != 0u && allowLoc) {
-                outGlsl += "layout(location = ";
-                appendU32(outGlsl, gr.bindingOrLoc);
-                outGlsl += ") ";
-            }
-            if ((gr.flags & GF_FLAT) != 0u) {
-                outGlsl += "flat ";
-            }
-            if ((gr.flags & GF_CENTROID) != 0u) {
-                outGlsl += "centroid ";
-            }
-            outGlsl += (sc == spv::StorageClass::Input) ? "in " : "out ";
             outGlsl += precQual(ctx, PrecisionClass(gr.precClass), gr.valueTypeId);
             {
                 ScopedTmpMark tmpMark(ctx);

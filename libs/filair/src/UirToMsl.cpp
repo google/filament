@@ -338,7 +338,8 @@ struct MslEmitCtx {
     bool                    hasFragDepthOut = false;
     bool                    emittedPointSize = false;
     bool                    emittedClipDistance = false;
-    bool                    emittedSubpassFragCoord = false;
+    uint16_t                subpassGlobals[16] = {};
+    uint16_t                subpassAttachMask = 0u;
     bool                    failed = false;
 };
 
@@ -516,6 +517,18 @@ bool checkSize(MslEmitCtx& ctx, const TextBuffer& curOut) noexcept {
 inline bool isScalarElemKind(TypeKind k) noexcept {
     return k == TypeKind::Bool || k == TypeKind::Int ||
             k == TypeKind::UInt || k == TypeKind::Float;
+}
+
+inline bool isSubpassImageType(const TypeRecord& tr) noexcept {
+    return TypeKind(tr.kind) == TypeKind::Image &&
+            ((tr.flags & TF_IMAGE_SUBPASS) != 0u ||
+             spv::Dim(tr.widthOrDim) == spv::Dim::SubpassData);
+}
+
+inline bool isSubpassGlobal(const UirPackageView& pkg, const GlobalRecord& gr) noexcept {
+    return spv::StorageClass(gr.storageClass) == spv::StorageClass::UniformConstant &&
+            pkg.isTypePresent(gr.valueTypeId) &&
+            isSubpassImageType(pkg.type(gr.valueTypeId));
 }
 
 bool getValidMatrixElem16(const UirPackageView& pkg, const TypeRecord& tr,
@@ -1525,6 +1538,10 @@ void emitGlobalAccess(MslEmitCtx& ctx, uint32_t gIdx, TextBuffer& out,
         return;
     }
     if (sc == spv::StorageClass::UniformConstant) {
+        if (isSubpassGlobal(ctx.pkg, gr)) {
+            emitVarIdentifier(ctx.pkg, gIdx, out);
+            return;
+        }
         const uint8_t setIdx = gr.setOrBuiltIn & 0xFu;
         appendPrefixedU32(out, "spvDescriptorSet", setIdx);
         out.push_back('.');
@@ -2744,7 +2761,12 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             }
 
             const uint8_t myPrec = info.prec;
-            const uint8_t rhsPrec = uint8_t(myPrec + 1u);
+            // Parenthesize operands that trigger Clang/Metal -Wshift-op-parentheses,
+            // -Wbitwise-op-parentheses, or -Wlogical-op-parentheses under -Wall -Werror.
+            const uint8_t lhsPrec = (myPrec == 9u) ? 11u
+                    : ((myPrec == 4u || myPrec == 5u) ? 7u
+                    : ((myPrec == 2u) ? 4u : myPrec));
+            const uint8_t rhsPrec = (lhsPrec > myPrec) ? lhsPrec : uint8_t(myPrec + 1u);
 
             if (info.flags & BOF_SHIFT) {
                 const ExprTypePrec lhsTp = inferNext(ctx, cur);
@@ -2763,7 +2785,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 } else if (myPrec < parentPrec) {
                     out.push_back('(');
                 }
-                emitExprIntSign(ctx, cur, lhsUns, lhsIs16, myPrec, out);
+                emitExprIntSign(ctx, cur, lhsUns, lhsIs16, lhsPrec, out);
                 out += info.infix;
                 emitExprIntSign(ctx, cur, lhsUns, lhsIs16, rhsPrec, out);
                 if (needWrap || myPrec < parentPrec) {
@@ -2778,7 +2800,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 if (wrap) {
                     out.push_back('(');
                 }
-                emitExprIntSign(ctx, cur, resUns, resIs16, myPrec, out);
+                emitExprIntSign(ctx, cur, resUns, resIs16, lhsPrec, out);
                 out += info.infix;
                 emitExprIntSign(ctx, cur, resUns, resIs16, rhsPrec, out);
                 if (wrap) {
@@ -2798,7 +2820,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                     if (wrap) {
                         out.push_back('(');
                     }
-                    emitExprIntSign(ctx, cur, opUns, lIs16, myPrec, out);
+                    emitExprIntSign(ctx, cur, opUns, lIs16, lhsPrec, out);
                     out += info.infix;
                     emitExprIntSign(ctx, cur, opUns, lIs16, rhsPrec, out);
                     if (wrap) {
@@ -2813,7 +2835,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                     } else if (myPrec < parentPrec) {
                         out.push_back('(');
                     }
-                    emitExprIntSign(ctx, cur, opUns, resIs16, myPrec, out);
+                    emitExprIntSign(ctx, cur, opUns, resIs16, lhsPrec, out);
                     out += info.infix;
                     emitExprIntSign(ctx, cur, opUns, resIs16, rhsPrec, out);
                     if (castRes || myPrec < parentPrec) {
@@ -2832,7 +2854,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 if (wrap) {
                     out.push_back('(');
                 }
-                emitExpr(ctx, cur, myPrec, out);
+                emitExpr(ctx, cur, lhsPrec, out);
                 out += info.infix;
                 emitExprIntSign(ctx, cur, lUns,
                         isExpr16Bit(ctx.pkg, l.typeId, l.prec), rhsPrec, out);
@@ -2847,7 +2869,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             if (wrap) {
                 out.push_back('(');
             }
-            emitExpr(ctx, cur, myPrec, out);
+            emitExpr(ctx, cur, lhsPrec, out);
             out += info.infix;
             emitExpr(ctx, cur, rhsPrec, out);
             if (wrap) {
@@ -3047,16 +3069,32 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             const bool isArrayed = (imgTr.flags & TF_IMAGE_ARRAYED) != 0u;
             const bool isMs = (imgTr.flags & TF_IMAGE_MS) != 0u;
 
-            if (spvOp == spv::Op::OpImageRead || (imgTr.flags & TF_IMAGE_SUBPASS) != 0u) {
-                ScopedTmp coordTmp(ctx);
-                emitExpr(ctx, cur, 0u, coordTmp.buf);
+            if (spvOp == spv::Op::OpImageRead || isSubpassImageType(imgTr)) {
+                const GlobalRecord& sgr = ctx.pkg.global(uint16_t(sampGlob));
+                if (FILAIR_UNLIKELY(spvOp != spv::Op::OpImageRead ||
+                        !isSubpassImageType(imgTr) ||
+                        ctx.entry.stage != 1u ||
+                        !isSubpassGlobal(ctx.pkg, sgr) ||
+                        ctx.pkg.type(sgr.valueTypeId).rowsOrFmt != imgTr.rowsOrFmt ||
+                        !skipExprChecked(ctx, cur))) {
+                    ctx.failed = true;
+                    return;
+                }
                 for (uint32_t i = 0u; i < extraCount; ++i) {
                     if (FILAIR_UNLIKELY(!skipExprChecked(ctx, cur))) {
                         return;
                     }
                 }
-                if (FILAIR_UNLIKELY(ctx.failed ||
-                        combinedExceedsCap(out.size(), coordTmp.buf.size()))) {
+                if (FILAIR_UNLIKELY(ctx.failed)) {
+                    return;
+                }
+                const uint32_t attachIdx = (sgr.flags & GF_HAS_INPUT_ATT)
+                        ? uint32_t(sgr.setOrBuiltIn >> 4u) : 0u;
+                const uint16_t attachBit = uint16_t(1u << attachIdx);
+                if ((ctx.subpassAttachMask & attachBit) == 0u) {
+                    ctx.subpassAttachMask |= attachBit;
+                    ctx.subpassGlobals[attachIdx] = uint16_t(sampGlob);
+                } else if (FILAIR_UNLIKELY(ctx.subpassGlobals[attachIdx] != uint16_t(sampGlob))) {
                     ctx.failed = true;
                     return;
                 }
@@ -3064,11 +3102,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                     emitMslType(ctx, resTy, resPc, out);
                     out.push_back('(');
                 }
-                ctx.emittedSubpassFragCoord = true;
                 emitGlobalAccess(ctx, sampGlob, out, false);
-                out += ".read(uint2(gl_FragCoord.xy) + uint2(";
-                out += coordTmp.buf;
-                out += "))";
                 if (isHalfPrec(resPc)) {
                     out.push_back(')');
                 }
@@ -4202,9 +4236,6 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
     if (entry.stage == 0u) {
         ctx.hasMainOut = true;
     }
-    if (entry.featureFlags & FEAT_USES_SUBPASS) {
-        mainParamMask |= (1u << 3u);
-    }
 
     sortGlobalsByLoc(pkg, inGlobals, ctx.scratch.setDescs);
     sortGlobalsByLoc(pkg, outGlobals, ctx.scratch.setDescs);
@@ -4245,19 +4276,34 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
             const uint32_t bmCap = nextPow2U32(blockCount * 2u);
             auto& bm = ctx.scratch.blockTypeMap;
             bm.assign(bmCap, 0xFFFFFFFFu);
-            for (uint32_t t = kSharedTypeBase; t < pkg.typeCount() && !ctx.failed; ++t) {
-                if (!pkg.isTypePresent(uint16_t(t))) {
-                    continue;
+            auto insertBlock = [&](uint16_t tid) {
+                if (tid == ctx.pushConstTypeId || !pkg.isTypePresent(tid)) {
+                    return;
                 }
-                const TypeRecord& tr = pkg.type(uint16_t(t));
+                const TypeRecord& tr = pkg.type(tid);
                 if (TypeKind(tr.kind) != TypeKind::Struct || !(tr.flags & TF_IS_BLOCK)) {
-                    continue;
+                    return;
+                }
+                const char* nm = pkg.getString(tr.countOrNameId);
+                if (!nm || !nm[0]) {
+                    return;
                 }
                 size_t slot = 0u;
-                if (!findBlockTypeSlot(ctx, pkg.getString(tr.countOrNameId), slot) &&
-                        !ctx.failed) {
-                    bm[slot] = t;
+                if (!findBlockTypeSlot(ctx, nm, slot) && !ctx.failed) {
+                    bm[slot] = tid;
                 }
+            };
+            // Prefer this entry's own UBO/SSBO block TypeIds over other entries' variants
+            // (e.g., desktop highp vs mobile mediump blocks sharing a name in -p all packages).
+            for (uint32_t i = 0u; i < entry.ifaceCount && !ctx.failed; ++i) {
+                const GlobalRecord& gr = pkg.global(pkg.ifaceGlobalId(entry.ifaceStart + i));
+                const auto sc = spv::StorageClass(gr.storageClass);
+                if (sc == spv::StorageClass::Uniform || sc == spv::StorageClass::StorageBuffer) {
+                    insertBlock(gr.valueTypeId);
+                }
+            }
+            for (uint32_t t = kSharedTypeBase; t < pkg.typeCount() && !ctx.failed; ++t) {
+                insertBlock(uint16_t(t));
             }
         }
     }
@@ -4284,6 +4330,34 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         markStructReach(ctx, pkg.global(uint16_t(gId)).valueTypeId, false, false);
     }
 
+    bool hasPrivGlobals = false;
+    for (uint32_t i = 0u; i < entry.ifaceCount && checkSize(ctx, ctx.scratch.bodyBuf); ++i) {
+        const uint16_t gId = pkg.ifaceGlobalId(entry.ifaceStart + i);
+        if (ctx.scratch.bodyUsedGlobals[gId]) {
+            continue;
+        }
+        const GlobalRecord& gr = pkg.global(gId);
+        if (spv::StorageClass(gr.storageClass) != spv::StorageClass::Private ||
+                (gr.flags & GF_HAS_BUILTIN) != 0u) {
+            continue;
+        }
+        const TypeRecord& vt = pkg.type(gr.valueTypeId);
+        if (FILAIR_UNLIKELY(TypeKind(vt.kind) == TypeKind::Void ||
+                (TypeKind(vt.kind) == TypeKind::Struct && (vt.flags & TF_IS_BLOCK) != 0u))) {
+            ctx.failed = true;
+            break;
+        }
+        ctx.scratch.bodyUsedGlobals[gId] = 1u;
+        hasPrivGlobals = true;
+        ctx.scratch.bodyBuf += "    ";
+        emitMslType(ctx, gr.valueTypeId, PrecisionClass(gr.precClass), ctx.scratch.bodyBuf);
+        ctx.scratch.bodyBuf.push_back(' ');
+        emitVarIdentifier(pkg, gId, ctx.scratch.bodyBuf);
+        ctx.scratch.bodyBuf += " = {};\n";
+    }
+    if (hasPrivGlobals) {
+        ctx.scratch.bodyUsedGlobals.assign(pkg.globalCount(), 0u);
+    }
     for (uint32_t lv = 0u; lv < fn.localVarCount && checkSize(ctx, ctx.scratch.bodyBuf); ++lv) {
         const LocalVarDecl& lvd = pkg.localVar(fn.localVarStart + lv);
         ctx.scratch.bodyBuf += "    ";
@@ -4314,7 +4388,8 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         const auto sc = spv::StorageClass(gr.storageClass);
         const TypeRecord& vt = pkg.type(gr.valueTypeId);
         if ((sc == spv::StorageClass::Uniform || sc == spv::StorageClass::StorageBuffer ||
-                sc == spv::StorageClass::UniformConstant) && (gr.flags & GF_HAS_SET_BND)) {
+                (sc == spv::StorageClass::UniformConstant && !isSubpassImageType(vt))) &&
+                (gr.flags & GF_HAS_SET_BND)) {
             const uint8_t s = gr.setOrBuiltIn & 0xFu;
             if (FILAIR_UNLIKELY(s >= kMslMaxDescriptorSets)) {
                 return failExit(); // no argument-buffer slot for this set: fail loudly
@@ -4896,13 +4971,25 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
     if (stageHasAnyDynamicDesc || !dynBufParams.empty()) {
         mainParamMask |= (1u << 0u);
     }
-    if (ctx.emittedSubpassFragCoord) {
-        mainParamMask |= (1u << 3u);
-    }
     for (uint32_t i = 0u; i < 9u; ++i) {
         if ((mainParamMask & (1u << i)) != 0u) {
             comma();
             outMsl += kMainParamDecls[i];
+        }
+    }
+    if (ctx.subpassAttachMask != 0u) {
+        for (uint32_t a = 0u; a < 16u && checkSize(ctx, outMsl); ++a) {
+            if ((ctx.subpassAttachMask & (1u << a)) == 0u) {
+                continue;
+            }
+            const uint16_t gId = ctx.subpassGlobals[a];
+            const TypeRecord& vt = pkg.type(pkg.global(gId).valueTypeId);
+            comma();
+            outMsl += (vt.rowsOrFmt == 1u) ? "int4 "
+                    : (vt.rowsOrFmt == 2u) ? "uint4 " : "float4 ";
+            emitVarIdentifier(pkg, gId, outMsl);
+            appendPrefixedU32(outMsl, " [[color(", a);
+            outMsl += ")]]";
         }
     }
 
