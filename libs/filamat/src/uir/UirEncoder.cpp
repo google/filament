@@ -1444,20 +1444,32 @@ uint32_t getCompositeElemCountRaw(DefUseManager* defUse, uint32_t typeId) noexce
     return 0u;
 }
 
+bool foldHasBlockingDec(const std::unordered_map<uint32_t, FoldDecSummary>& decMap,
+        uint32_t id) noexcept {
+    auto it = decMap.find(id);
+    return it != decMap.end() && it->second.hasOther;
+}
+
 bool foldDecsMatch(const std::unordered_map<uint32_t, FoldDecSummary>& decMap,
         uint32_t idA, uint32_t idB) noexcept {
+    // RelaxedPrecision does not block composite extract/insert/shuffle data-movement folding:
+    // structs and constants never carry OpDecorate RelaxedPrecision, and DualPrecisionPass +
+    // emitValueExpr preserve exact consumer widths. Non-relaxed decorations (e.g., NoContraction)
+    // still block folding.
+    return !foldHasBlockingDec(decMap, idA) && !foldHasBlockingDec(decMap, idB);
+}
+
+bool foldCopyDecsSubset(const std::unordered_map<uint32_t, FoldDecSummary>& decMap,
+        uint32_t rid, uint32_t srcId) noexcept {
     FoldDecSummary a{};
-    if (auto it = decMap.find(idA); it != decMap.end()) {
+    if (auto it = decMap.find(rid); it != decMap.end()) {
         a = it->second;
     }
     FoldDecSummary b{};
-    if (auto it = decMap.find(idB); it != decMap.end()) {
+    if (auto it = decMap.find(srcId); it != decMap.end()) {
         b = it->second;
     }
-    if (a.hasOther || b.hasOther) {
-        return false;
-    }
-    return a.relaxed == b.relaxed;
+    return !a.hasOther && !b.hasOther && (!a.relaxed || b.relaxed);
 }
 
 uint32_t resolveCompositeExtractRec(DefUseManager* defUse,
@@ -1600,8 +1612,10 @@ uint32_t resolveCompositeExtractRec(DefUseManager* defUse,
     return 0u;
 }
 
-// Precision-preserving in-place composite extract/copy/insert folder. Avoids get_type_mgr(),
-// preserves RelaxedPrecision (never transfers OpDecorate onto replacements), updates DefUseManager
+// In-place composite extract/copy/insert folder. Avoids get_type_mgr(), allows composite
+// extract/insert/shuffle data-movement folds across RelaxedPrecision differences (matching
+// SPIRV-Tools SimplificationPass, while blocking non-RelaxedPrecision decorations such as
+// NoContraction and retaining subset safety on standalone OpCopyObject), updates DefUseManager
 // via ForgetUses/AnalyzeUses, skips unreachable blocks, and bounds all traversals.
 bool foldCompositeExtractsSafe(IRContext* ctx) {
     DefUseManager* defUse = ctx->get_def_use_mgr();
@@ -1674,7 +1688,7 @@ bool foldCompositeExtractsSafe(IRContext* ctx) {
                         if (!srcDef || srcDef->type_id() != inst->type_id()) {
                             continue;
                         }
-                        if (!foldDecsMatch(decMap, rid, srcId)) {
+                        if (!foldCopyDecsSubset(decMap, rid, srcId)) {
                             continue;
                         }
                         if (ctx->ReplaceAllUsesWithPredicate(rid, srcId, isNonMetaUser)) {
@@ -4464,6 +4478,16 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
     const std::string& prefix = pe.prefix;
     const uint8_t stage = uint8_t(entry.stage);
 
+    ModuleBuilder valMb;
+    std::unordered_map<uint32_t, uint16_t> valTypeMap;
+    std::unordered_map<uint32_t, uint16_t> valConstMap;
+    uint32_t valFeatureFlags = 0u;
+
+    ModuleBuilder* curMb = &valMb;
+    std::unordered_map<uint32_t, uint16_t>* curTypeMap = &valTypeMap;
+    std::unordered_map<uint32_t, uint16_t>* curConstMap = &valConstMap;
+    uint32_t* curFeatureFlags = &valFeatureFlags;
+
     std::unordered_set<uint32_t> visitingTypes;
     std::unordered_set<uint32_t> visitingConsts;
     std::unordered_map<uint32_t, uint32_t> typeHeight;
@@ -4473,8 +4497,8 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
     std::function<bool(uint32_t, uint32_t, uint16_t&)> mapConst;
 
     mapType = [&](uint32_t spvTyId, uint32_t depth, uint16_t& outTid) -> bool {
-        auto it = pe.spvToTypeId.find(spvTyId);
-        if (it != pe.spvToTypeId.end()) {
+        auto it = curTypeMap->find(spvTyId);
+        if (it != curTypeMap->end()) {
             outTid = it->second;
             return true;
         }
@@ -4578,7 +4602,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     break;
                 }
                 noteChildTypeHeight(elemSpv);
-                const TypeRecord* elemTr = mb.tryGetType(elemTid);
+                const TypeRecord* elemTr = curMb->tryGetType(elemTid);
                 if (!elemTr || ((1u << elemTr->kind) & kScalarElemKindMask) == 0u) {
                     outError = formatEntryOpId(prefix, op, spvTyId,
                             "vector element must be a scalar bool/int/uint/float");
@@ -4611,8 +4635,8 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     break;
                 }
                 noteChildTypeHeight(colSpv);
-                const TypeRecord* colTr = mb.tryGetType(colTid);
-                const TypeRecord* colElemTr = colTr ? mb.tryGetType(colTr->subTypeId) : nullptr;
+                const TypeRecord* colTr = curMb->tryGetType(colTid);
+                const TypeRecord* colElemTr = colTr ? curMb->tryGetType(colTr->subTypeId) : nullptr;
                 if (!colTr || TypeKind(colTr->kind) != TypeKind::Vector ||
                         colTr->widthOrDim < 2u || colTr->widthOrDim > 4u ||
                         !colElemTr || TypeKind(colElemTr->kind) != TypeKind::Float) {
@@ -4641,7 +4665,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     break;
                 }
                 noteChildTypeHeight(elemSpv);
-                const TypeRecord* elemTr = mb.tryGetType(elemTid);
+                const TypeRecord* elemTr = curMb->tryGetType(elemTid);
                 if (!elemTr || TypeKind(elemTr->kind) == TypeKind::Void) {
                     outError = formatEntryOpId(prefix, op, spvTyId,
                             "array element type cannot be void");
@@ -4653,8 +4677,8 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     ok = false;
                     break;
                 }
-                const ConstRecord* lcr = mb.tryGetConst(lenCid);
-                const TypeRecord* lenTy = lcr ? mb.tryGetType(lcr->typeId) : nullptr;
+                const ConstRecord* lcr = curMb->tryGetConst(lenCid);
+                const TypeRecord* lenTy = lcr ? curMb->tryGetType(lcr->typeId) : nullptr;
                 if (!lcr || !lenTy || (TypeKind(lenTy->kind) != TypeKind::Int &&
                         TypeKind(lenTy->kind) != TypeKind::UInt)) {
                     outError = formatEntryOpId(prefix, op, spvTyId,
@@ -4665,7 +4689,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                 const auto lck = ConstKind(lcr->kind);
                 if (lck == ConstKind::Scalar32) {
                     const uint32_t rawLen = (lenCid < kBuiltinConstCount)
-                            ? kBuiltinConstLit32[lenCid] : mb.constLit32[lcr->payloadIdx];
+                            ? kBuiltinConstLit32[lenCid] : curMb->constLit32[lcr->payloadIdx];
                     const bool isInvalidLen = (TypeKind(lenTy->kind) == TypeKind::Int)
                             ? (int32_t(rawLen) < 1) : (rawLen < 1u);
                     if (isInvalidLen) {
@@ -4693,14 +4717,14 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                         tr.setInlineArrayStride(stride);
                     } else {
                         uint16_t litIdx = 0u;
-                        if (!mb.internLit32(stride, litIdx, outError)) {
+                        if (!curMb->internLit32(stride, litIdx, outError)) {
                             ok = false;
                             break;
                         }
                         tr.setEscapedArrayStride(litIdx);
                     }
                 } else {
-                    pe.featureFlags |= FEAT_USES_UNSAFE_ARRAY;
+                    *curFeatureFlags |= FEAT_USES_UNSAFE_ARRAY;
                 }
                 break;
             }
@@ -4718,7 +4742,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     break;
                 }
                 noteChildTypeHeight(elemSpv);
-                const TypeRecord* elemTr = mb.tryGetType(elemTid);
+                const TypeRecord* elemTr = curMb->tryGetType(elemTid);
                 if (!elemTr || TypeKind(elemTr->kind) == TypeKind::Void) {
                     outError = formatEntryOpId(prefix, op, spvTyId,
                             "runtime array element type cannot be void");
@@ -4737,7 +4761,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     } else {
                         tr.countOrNameId = 0u;
                         uint16_t litIdx = 0u;
-                        if (!mb.internLit32(stride, litIdx, outError)) {
+                        if (!curMb->internLit32(stride, litIdx, outError)) {
                             ok = false;
                             break;
                         }
@@ -4763,7 +4787,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                 auto nmIt = pe.structAbiNames.find(spvTyId);
                 if (nmIt != pe.structAbiNames.end() && !nmIt->second.empty()) {
                     uint16_t strId = 0u;
-                    if (!mb.internString(nmIt->second, strId, outError)) {
+                    if (!curMb->internString(nmIt->second, strId, outError)) {
                         ok = false;
                         break;
                     }
@@ -4774,7 +4798,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                 auto fieldHasHighp = [&](uint16_t ftyId, bool relaxedMember) -> bool {
                     uint16_t cur = ftyId;
                     for (uint32_t step = 0u; step < kMaxTypeNesting; ++step) {
-                        const TypeRecord* curTr = mb.tryGetType(cur);
+                        const TypeRecord* curTr = curMb->tryGetType(cur);
                         if (!curTr) {
                             return false;
                         }
@@ -4784,7 +4808,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                         }
                         cur = curTr->subTypeId;
                     }
-                    const TypeRecord* ft = mb.tryGetType(cur);
+                    const TypeRecord* ft = curMb->tryGetType(cur);
                     if (!ft) {
                         return false;
                     }
@@ -4792,7 +4816,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                         return (ft->flags & TF_HAS_HIGHP_MEMBER) != 0u;
                     }
                     if (TypeKind(ft->kind) == TypeKind::Matrix) {
-                        const TypeRecord* col = mb.tryGetType(ft->subTypeId);
+                        const TypeRecord* col = curMb->tryGetType(ft->subTypeId);
                         if (!col) {
                             return false;
                         }
@@ -4800,7 +4824,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     } else if (TypeKind(ft->kind) == TypeKind::Vector) {
                         cur = ft->subTypeId;
                     }
-                    const TypeRecord* skTr = mb.tryGetType(cur);
+                    const TypeRecord* skTr = curMb->tryGetType(cur);
                     if (!skTr) {
                         return false;
                     }
@@ -4824,7 +4848,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                         break;
                     }
                     noteChildTypeHeight(fSpv);
-                    const TypeRecord* fTr = mb.tryGetType(fTid);
+                    const TypeRecord* fTr = curMb->tryGetType(fTid);
                     if (!fTr || TypeKind(fTr->kind) == TypeKind::Void) {
                         outError = formatEntryOpId(prefix, op, spvTyId,
                                 "struct member cannot have void type");
@@ -4845,14 +4869,14 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                         const std::string pcFieldName = resolvePushConstantFieldName(
                                 pe.abiNames, abiSyms, stage, uint32_t(m));
                         uint16_t pcStrId = 0u;
-                        if (!mb.internString(pcFieldName, pcStrId, outError)) {
+                        if (!curMb->internString(pcFieldName, pcStrId, outError)) {
                             ok = false;
                             break;
                         }
                         fr.stride = pcStrId;
                     }
                     if (fr.byteOffset == 0xFFFFu && TypeKind(fTr->kind) == TypeKind::Array) {
-                        pe.featureFlags |= FEAT_USES_UNSAFE_ARRAY;
+                        *curFeatureFlags |= FEAT_USES_UNSAFE_ARRAY;
                     }
                     if (fieldHasHighp(fTid, (fr.flags & FF_RELAXED_PREC) != 0u)) {
                         hasHighp = true;
@@ -4887,7 +4911,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     ok = false;
                     break;
                 }
-                const TypeRecord* sTr = mb.tryGetType(sampTy);
+                const TypeRecord* sTr = curMb->tryGetType(sampTy);
                 const auto sk = sTr ? TypeKind(sTr->kind) : TypeKind::Void;
                 if (!sTr || (sk != TypeKind::Float && sk != TypeKind::Int &&
                         sk != TypeKind::UInt) || sTr->widthOrDim != 32u) {
@@ -4965,7 +4989,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     break;
                 }
                 noteChildTypeHeight(imgSpv);
-                const TypeRecord* imgTr = mb.tryGetType(imgTid);
+                const TypeRecord* imgTr = curMb->tryGetType(imgTid);
                 if (!imgTr || TypeKind(imgTr->kind) != TypeKind::Image) {
                     outError = formatEntryOpId(prefix, op, spvTyId,
                             "OpTypeSampledImage operand must be OpTypeImage");
@@ -5017,7 +5041,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
             return false;
         }
         uint16_t tid = 0u;
-        if (!mb.internType(tr, sfields.empty() ? nullptr : sfields.data(),
+        if (!curMb->internType(tr, sfields.empty() ? nullptr : sfields.data(),
                 uint8_t(sfields.size()), tid, outError)) {
             return false;
         }
@@ -5029,15 +5053,15 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     "type nesting depth (" + std::to_string(myHeight) + ") exceeds limit (32)");
             return false;
         }
-        pe.spvToTypeId[spvTyId] = tid;
+        (*curTypeMap)[spvTyId] = tid;
         typeHeight[spvTyId] = myHeight;
         outTid = tid;
         return true;
     };
 
     mapConst = [&](uint32_t spvCId, uint32_t depth, uint16_t& outCid) -> bool {
-        auto it = pe.spvToConstId.find(spvCId);
-        if (it != pe.spvToConstId.end()) {
+        auto it = curConstMap->find(spvCId);
+        if (it != curConstMap->end()) {
             outCid = it->second;
             return true;
         }
@@ -5065,13 +5089,14 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
             visitingConsts.erase(spvCId);
             return false;
         }
-        const TypeRecord* resTr = mb.tryGetType(resTid);
+        const TypeRecord* resTr = curMb->tryGetType(resTid);
         if (!resTr) {
             visitingConsts.erase(spvCId);
             outError = formatEntryOpId(prefix, def->opcode(), spvCId,
                     "missing mapped constant result type");
             return false;
         }
+        const TypeKind resKind = TypeKind(resTr->kind);
         const uint32_t tkm = uint32_t(1u) << resTr->kind;
         cr.typeId = resTid;
 
@@ -5084,7 +5109,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
         switch (op) {
             case spv::Op::OpConstantTrue:
             case spv::Op::OpConstantFalse:
-                if (TypeKind(resTr->kind) != TypeKind::Bool) {
+                if (resKind != TypeKind::Bool) {
                     outError = formatEntryOpId(prefix, op, spvCId,
                             "boolean constant must have OpTypeBool type");
                     ok = false;
@@ -5118,7 +5143,17 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     ok = false;
                     break;
                 }
-                cr.kind = uint8_t(ConstKind::Null);
+                // Collapse built-in 32-bit/bool scalar null/undef constants to built-in
+                // constants (CONST_FALSE/CONST_I0/CONST_U0/CONST_F0) instead of Null records.
+                if (resTid == TYPE_BOOL) {
+                    cr.kind = uint8_t(ConstKind::Bool);
+                    cr.payloadIdx = 0u;
+                } else if (resTid == TYPE_INT || resTid == TYPE_UINT || resTid == TYPE_FLOAT) {
+                    cr.kind = uint8_t(ConstKind::Scalar32);
+                    rawWord = 0u;
+                } else {
+                    cr.kind = uint8_t(ConstKind::Null);
+                }
                 break;
             case spv::Op::OpConstantComposite:
             case spv::Op::OpSpecConstantComposite: {
@@ -5171,8 +5206,8 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     }
                 }
                 myConstHeight = 1u + maxChildConstHeight;
-                if (ok && TypeKind(resTr->kind) == TypeKind::Array) {
-                    pe.featureFlags |= FEAT_USES_UNSAFE_ARRAY;
+                if (ok && resKind == TypeKind::Array) {
+                    *curFeatureFlags |= FEAT_USES_UNSAFE_ARRAY;
                 }
                 break;
             }
@@ -5185,7 +5220,7 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     ok = false;
                     break;
                 }
-                if (TypeKind(resTr->kind) != TypeKind::Bool) {
+                if (resKind != TypeKind::Bool) {
                     outError = formatEntryOpId(prefix, op, spvCId,
                             "OpSpecConstantTrue/False must have OpTypeBool type");
                     ok = false;
@@ -5291,17 +5326,19 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
             return false;
         }
         uint16_t cid = 0u;
-        if (!mb.internConst(cr, rawWord, kids.empty() ? nullptr : kids.data(),
+        if (!curMb->internConst(cr, rawWord, kids.empty() ? nullptr : kids.data(),
                 uint16_t(kids.size()), cid, outError)) {
             return false;
         }
-        pe.spvToConstId[spvCId] = cid;
+        (*curConstMap)[spvCId] = cid;
         constHeight[spvCId] = myConstHeight;
         outCid = cid;
         return true;
     };
 
-    // Map all module-scope types and constants.
+    // Validate ALL module-scope types/constants and entry-function OpUndef instructions upfront
+    // into a scratch ModuleBuilder so malformed unused declarations still fail loudly without
+    // polluting the output SEC_TYPES / SEC_CONSTS pools.
     for (const Instruction& tv : ctx->module()->types_values()) {
         const spv::Op op = tv.opcode();
         if (op == spv::Op::OpTypeFunction || op == spv::Op::OpVariable || tv.result_id() == 0u) {
@@ -5319,7 +5356,6 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
         }
     }
 
-    // Map OpUndef instructions inside the entry point function ONLY (not dead/sentinel helpers).
     Function* entryFn = ctx->GetFunction(pe.entryFnId);
     if (!entryFn) {
         outError = formatEntryOpId(prefix, spv::Op::OpEntryPoint, pe.entryFnId,
@@ -5336,6 +5372,18 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
             }
         }
     }
+
+    // Switch to the real ModuleBuilder and intern only types/constants reachable from live
+    // globals, live entry instructions/locals, and ComputeEntryMeta (skipping dead intermediate
+    // OpAccessChain OpTypePointers and unreferenced non-block OpTypeStructs).
+    curMb = &mb;
+    curTypeMap = &pe.spvToTypeId;
+    curConstMap = &pe.spvToConstId;
+    curFeatureFlags = &pe.featureFlags;
+    visitingTypes.clear();
+    visitingConsts.clear();
+    typeHeight.clear();
+    constHeight.clear();
 
     // Validate, collect, and deterministically sort module-scope globals before interning.
     struct PendingGlob {
@@ -5526,10 +5574,66 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
         pe.spvToGlobalId[pg.vid] = gid;
     }
 
+    // Intern value types, local variable pointee types, and constants reachable from entryFn.
+    for (const BasicBlock& bb : *entryFn) {
+        for (const Instruction& ins : bb) {
+            const spv::Op op = ins.opcode();
+            if (op == spv::Op::OpNop || op == spv::Op::OpLifetimeStart ||
+                    op == spv::Op::OpLifetimeStop || op == spv::Op::OpLine ||
+                    op == spv::Op::OpNoLine || op == spv::Op::OpUndef) {
+                continue;
+            }
+            if (op == spv::Op::OpVariable) {
+                Instruction* pDef = defUse->GetDef(ins.type_id());
+                if (pDef && pDef->opcode() == spv::Op::OpTypePointer &&
+                        hasSingleWordOperand(*pDef, 1u)) {
+                    uint16_t ignored = 0u;
+                    if (!mapType(pDef->GetSingleWordInOperand(1u), 0u, ignored)) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            if (op != spv::Op::OpAccessChain && op != spv::Op::OpInBoundsAccessChain &&
+                    ins.type_id() != 0u) {
+                Instruction* tyDef = defUse->GetDef(ins.type_id());
+                if (tyDef && tyDef->opcode() != spv::Op::OpTypePointer) {
+                    uint16_t ignored = 0u;
+                    if (!mapType(ins.type_id(), 0u, ignored)) {
+                        return false;
+                    }
+                }
+            }
+            bool constOk = true;
+            ins.ForEachInId([&](const uint32_t* idp) {
+                if (!constOk) {
+                    return;
+                }
+                const uint32_t refId = *idp;
+                Instruction* refDef = defUse->GetDef(refId);
+                if (refDef && isWhitelistedConstOpcode(refDef->opcode())) {
+                    uint16_t ignored = 0u;
+                    if (!mapConst(refId, 0u, ignored)) {
+                        constOk = false;
+                    }
+                }
+            });
+            if (!constOk) {
+                return false;
+            }
+        }
+    }
+
     // Resolve ComputeEntryMeta for compute entries (WorkgroupSize overrides LocalSize).
     if (stage == uint8_t(filament::backend::ShaderStage::COMPUTE)) {
         ComputeEntryMeta cm{};
         auto populateDimFromConstId = [&](uint32_t dimIdx, uint32_t spvCId, spv::Op srcOp) -> bool {
+            if (valConstMap.find(spvCId) != valConstMap.end()) {
+                uint16_t ignored = 0u;
+                if (!mapConst(spvCId, 0u, ignored)) {
+                    return false;
+                }
+            }
             auto cit = pe.spvToConstId.find(spvCId);
             if (cit == pe.spvToConstId.end()) {
                 outError = formatEntryOpId(prefix, srcOp, spvCId,
@@ -5598,6 +5702,12 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                         pe.workgroupSizeConstSpvId,
                         "BuiltIn WorkgroupSize composite must have exactly 3 components");
                 return false;
+            }
+            if (valTypeMap.find(wgDef->type_id()) != valTypeMap.end()) {
+                uint16_t ignored = 0u;
+                if (!mapType(wgDef->type_id(), 0u, ignored)) {
+                    return false;
+                }
             }
             auto wgTyIt = pe.spvToTypeId.find(wgDef->type_id());
             const TypeRecord* wgTy = (wgTyIt != pe.spvToTypeId.end())
@@ -5914,7 +6024,7 @@ bool checkAccessDoesNotTouchCullDistance(DefUseManager* defUse, const PreparedEn
 }
 
 bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const EncodeOptions& opts,
-        PreparedEntry& pe, ModuleBuilder& mb, EncodeStats& outStats,
+        bool isOptimized, PreparedEntry& pe, ModuleBuilder& mb, EncodeStats& outStats,
         std::vector<uint16_t>& outEntrySpecConsts, std::string& outError) {
     IRContext* ctx = pe.ctx.get();
     DefUseManager* defUse = ctx->get_def_use_mgr();
@@ -6742,24 +6852,43 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                             "undefined operand on filament_uirClipSpaceFixup call");
                     return false;
                 }
-                uint16_t clipTid = 0u;
-                uint16_t posTid = 0u;
-                if (!lookupType(clipDef->type_id(), call.opcode(), call.result_id(), clipTid) ||
-                        !lookupType(posDef->type_id(), call.opcode(), call.result_id(), posTid)) {
+                Instruction* clipTyDef = defUse->GetDef(clipDef->type_id());
+                Instruction* posTyDef = defUse->GetDef(posDef->type_id());
+                if (!clipTyDef || !posTyDef) {
+                    outError = formatEntryOpId(prefix, call.opcode(), call.result_id(),
+                            "missing operand type on filament_uirClipSpaceFixup call");
                     return false;
                 }
-                const TypeRecord* clipTr = mb.tryGetType(clipTid);
-                const TypeRecord* posTr = mb.tryGetType(posTid);
-                if (!clipTr || !posTr) {
-                    outError = formatEntryOpId(prefix, call.opcode(), call.result_id(),
-                            "missing mapped operand type on filament_uirClipSpaceFixup call");
-                    return false;
+                const bool clipIsPtr = (clipTyDef->opcode() == spv::Op::OpTypePointer &&
+                        hasSingleWordOperand(*clipTyDef, 0u));
+                const uint32_t clipPtrSc = clipIsPtr
+                        ? clipTyDef->GetSingleWordInOperand(0u) : UINT32_MAX;
+                bool posIsVec4 = false;
+                bool posIsFuncPtrToVec4 = false;
+                if (posTyDef->opcode() == spv::Op::OpTypePointer &&
+                        hasSingleWordOperand(*posTyDef, 0u) &&
+                        hasSingleWordOperand(*posTyDef, 1u)) {
+                    if (posDef->opcode() == spv::Op::OpVariable &&
+                            spv::StorageClass(posTyDef->GetSingleWordInOperand(0u)) ==
+                                    spv::StorageClass::Function) {
+                        uint16_t ptTid = 0u;
+                        if (!lookupType(posTyDef->GetSingleWordInOperand(1u), call.opcode(),
+                                call.result_id(), ptTid)) {
+                            return false;
+                        }
+                        posIsFuncPtrToVec4 = (ptTid == TYPE_VEC4);
+                    }
+                } else {
+                    uint16_t posTid = 0u;
+                    if (!lookupType(posDef->type_id(), call.opcode(), call.result_id(), posTid)) {
+                        return false;
+                    }
+                    posIsVec4 = (posTid == TYPE_VEC4);
                 }
 
                 ResolvedSentinelCall rsc{};
                 const Instruction* elidableCcStore = nullptr;
-                if (TypeKind(clipTr->kind) == TypeKind::Pointer &&
-                        spv::StorageClass(clipTr->widthOrDim) == spv::StorageClass::Function) {
+                if (clipIsPtr && clipPtrSc == uint32_t(spv::StorageClass::Function)) {
                     if (clipDef->opcode() != spv::Op::OpVariable) {
                         outError = formatEntryOpId(prefix, call.opcode(), call.result_id(),
                                 "filament_uirClipSpaceFixup Function-pointer clipControl must be "
@@ -6816,8 +6945,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         elidedLocalVars.insert(clipArg);
                         elidedStores.insert(foundStore);
                     }
-                } else if (TypeKind(clipTr->kind) == TypeKind::Pointer &&
-                        spv::StorageClass(clipTr->widthOrDim) == spv::StorageClass::Uniform) {
+                } else if (clipIsPtr && clipPtrSc == uint32_t(spv::StorageClass::Uniform)) {
                     if (!traceClipControlPtr(clipArg, call, rsc.uboGlobId, rsc.fieldIdx)) {
                         return false;
                     }
@@ -6827,13 +6955,10 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                     }
                 }
 
-                if (posTid == TYPE_VEC4) {
+                if (posIsVec4) {
                     rsc.posIsLocalVar = false;
                     rsc.posSpvId = posArg;
-                } else if (TypeKind(posTr->kind) == TypeKind::Pointer &&
-                        spv::StorageClass(posTr->widthOrDim) == spv::StorageClass::Function &&
-                        posTr->subTypeId == TYPE_VEC4 &&
-                        posDef->opcode() == spv::Op::OpVariable) {
+                } else if (posIsFuncPtrToVec4) {
                     const Instruction* foundPosStore = nullptr;
                     bool cleanBetween = true;
                     for (size_t back = idx; back > 0u; --back) {
@@ -6901,6 +7026,8 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                     "cannot allocate local variable of void or missing type");
             return false;
         }
+        // Snapshot kind before mb.internType() can reallocate mb.matTypes.
+        const TypeKind valKind = TypeKind(vtr->kind);
         TypeRecord ptrRec{};
         ptrRec.kind = uint8_t(TypeKind::Pointer);
         ptrRec.widthOrDim = uint8_t(spv::StorageClass::Function);
@@ -6920,7 +7047,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
         lvd.ptrTypeId = ptrTy;
         lvd.precClass = uint8_t(pc);
         fnLocals.push_back(lvd);
-        if (TypeKind(vtr->kind) == TypeKind::Array) {
+        if (valKind == TypeKind::Array) {
             featureFlags |= FEAT_USES_UNSAFE_ARRAY;
         }
         outIdx = idx;
@@ -7094,9 +7221,31 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
     std::map<std::pair<uint32_t, bool>, uint16_t> hoistedCastLocal;
     std::unordered_set<uint16_t> entryUsedConstIds;
     std::unordered_set<uint16_t> entryUsedTypeIds;
+    std::vector<uint32_t> firstTouchRank;
+    uint32_t nextTouchRank = 0u;
+    std::vector<uint16_t> localRemap;
 
     auto runStructuredPass = [&](int passMode, uint32_t& outRootBlkId) -> bool {
         const bool dryRun = (passMode < 2);
+        if (passMode == 1) {
+            firstTouchRank.assign(fnLocals.size(), UINT32_MAX);
+            nextTouchRank = 0u;
+        }
+        auto emitLocalIdx = [&](uint16_t oldIdx) -> uint16_t {
+            if (passMode == 1) {
+                if (oldIdx >= firstTouchRank.size()) {
+                    firstTouchRank.resize(size_t(oldIdx) + 1u, UINT32_MAX);
+                }
+                if (firstTouchRank[oldIdx] == UINT32_MAX) {
+                    firstTouchRank[oldIdx] = nextTouchRank++;
+                }
+                return oldIdx;
+            }
+            if (passMode == 2 && oldIdx < localRemap.size()) {
+                return localRemap[oldIdx];
+            }
+            return oldIdx;
+        };
         std::vector<uint32_t> activeLetStack;
         std::unordered_set<uint32_t> emittedAsLetInPass;
         std::vector<bool> loopHasContStack;
@@ -7107,17 +7256,13 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
         std::unordered_map<uint32_t, uint32_t> foldedExprDepth;
 
         auto isPointerOrOpaqueType = [&](uint32_t spvTyId) noexcept -> bool {
-            auto tit = spvToTypeId.find(spvTyId);
-            if (tit == spvToTypeId.end()) {
+            const Instruction* tdef = defUse->GetDef(spvTyId);
+            if (!tdef) {
                 return false;
             }
-            const TypeRecord* tr = mb.tryGetType(tit->second);
-            if (!tr) {
-                return false;
-            }
-            const auto tk = TypeKind(tr->kind);
-            return tk == TypeKind::Pointer || tk == TypeKind::SampledImage ||
-                    tk == TypeKind::Image || tk == TypeKind::Sampler;
+            const spv::Op top = tdef->opcode();
+            return top == spv::Op::OpTypePointer || top == spv::Op::OpTypeSampledImage ||
+                    top == spv::Op::OpTypeImage || top == spv::Op::OpTypeSampler;
         };
 
         auto isZeroCostMultiUseLeaf = [&](Instruction* ins) -> bool {
@@ -7464,7 +7609,8 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 auto hIt = hoistedCastLocal.find({ valId, dstIsHalf });
                 if (hIt != hoistedCastLocal.end()) {
                     buf.ops.push_back(uint8_t(IrOp::ExprLoadLocal));
-                    writeUleb(buf.opnds, (uint32_t(hIt->second) << 2u) | uint32_t(dstPc));
+                    writeUleb(buf.opnds,
+                            (uint32_t(emitLocalIdx(hIt->second)) << 2u) | uint32_t(dstPc));
                     return true;
                 }
                 if (!dryRun) {
@@ -7478,7 +7624,8 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
             auto pit = promotedSsaToLocal.find(valId);
             if (pit != promotedSsaToLocal.end()) {
                 buf.ops.push_back(uint8_t(IrOp::ExprLoadLocal));
-                writeUleb(buf.opnds, (uint32_t(pit->second) << 2u) | uint32_t(nativePc));
+                writeUleb(buf.opnds,
+                        (uint32_t(emitLocalIdx(pit->second)) << 2u) | uint32_t(nativePc));
                 return true;
             }
 
@@ -7524,7 +7671,8 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                     }
                     promotedSsaToLocal[valId] = lidx;
                     buf.ops.push_back(uint8_t(IrOp::ExprLoadLocal));
-                    writeUleb(buf.opnds, (uint32_t(lidx) << 2u) | uint32_t(nativePc));
+                    writeUleb(buf.opnds,
+                            (uint32_t(emitLocalIdx(lidx)) << 2u) | uint32_t(nativePc));
                     return true;
                 }
                 outError = formatEntryOpId(prefix, def->opcode(), valId,
@@ -7613,7 +7761,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                             return false;
                         }
                         buf.ops.push_back(uint8_t(IrOp::ExprLoadLocal));
-                        writeUleb(buf.opnds, (uint32_t(lit->second) << 2u) |
+                        writeUleb(buf.opnds, (uint32_t(emitLocalIdx(lit->second)) << 2u) |
                                 uint32_t(fnLocals[lit->second].precClass));
                         return true;
                     }
@@ -7636,7 +7784,8 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                             return false;
                         }
                         buf.ops.push_back(uint8_t(IrOp::ExprLoadLocal));
-                        writeUleb(buf.opnds, (uint32_t(lit->second) << 2u) | uint32_t(pc));
+                        writeUleb(buf.opnds,
+                                (uint32_t(emitLocalIdx(lit->second)) << 2u) | uint32_t(pc));
                         return true;
                     }
                     auto git = spvToGlobalId.find(ptrId);
@@ -7669,7 +7818,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                     }
                     buf.ops.push_back(uint8_t(
                             isLocal ? IrOp::ExprLoadChainLocal : IrOp::ExprLoadChainGlobal));
-                    writeUleb(buf.opnds, isLocal ? blit->second : bgit->second);
+                    writeUleb(buf.opnds, isLocal ? emitLocalIdx(blit->second) : bgit->second);
                     writeUleb(buf.opnds, (uint32_t(flatIdxs.size()) << 2u) | uint32_t(pc));
                     for (uint32_t idxId : flatIdxs) {
                         if (!emitValueExpr(idxId, 0, buf, exprDepth + 1u)) {
@@ -8128,7 +8277,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         return false;
                     }
                     buf.ops.push_back(uint8_t(IrOp::StmtStoreLocal));
-                    writeUleb(buf.opnds, hIt->second);
+                    writeUleb(buf.opnds, emitLocalIdx(hIt->second));
                     buf.ops.push_back(uint8_t(IrOp::ExprWidthCast));
                     writeUleb(buf.tags, (uint32_t(valTyId) << 2u) | uint32_t(dstPc));
                     if (!emitValueExpr(rid, -1, buf, 1u)) {
@@ -8218,9 +8367,10 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                     auto prIt = promotedSsaToLocal.find(rid);
                     if (prIt != promotedSsaToLocal.end()) {
                         buf.ops.push_back(uint8_t(IrOp::StmtStoreLocal));
-                        writeUleb(buf.opnds, prIt->second);
+                        writeUleb(buf.opnds, emitLocalIdx(prIt->second));
                         buf.ops.push_back(uint8_t(IrOp::ExprLoadLocal));
-                        writeUleb(buf.opnds, (uint32_t(lidx) << 2u) | uint32_t(pc));
+                        writeUleb(buf.opnds,
+                                (uint32_t(emitLocalIdx(lidx)) << 2u) | uint32_t(pc));
                     } else {
                         if (!dryRun) {
                             outStats.totalLetBindings =
@@ -8228,7 +8378,8 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         }
                         buf.ops.push_back(uint8_t(IrOp::StmtLet));
                         buf.ops.push_back(uint8_t(IrOp::ExprLoadLocal));
-                        writeUleb(buf.opnds, (uint32_t(lidx) << 2u) | uint32_t(pc));
+                        writeUleb(buf.opnds,
+                                (uint32_t(emitLocalIdx(lidx)) << 2u) | uint32_t(pc));
                         activeLetStack.push_back(rid);
                         emittedAsLetInPass.insert(rid);
                     }
@@ -8262,7 +8413,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         const int wantH = isHalfPrec(PrecisionClass(fnLocals[lidx].precClass))
                                 ? 1 : 0;
                         buf.ops.push_back(uint8_t(IrOp::StmtStoreLocal));
-                        writeUleb(buf.opnds, lidx);
+                        writeUleb(buf.opnds, emitLocalIdx(lidx));
                         if (!emitValueExpr(valId, wantH, buf, 0u)) {
                             return false;
                         }
@@ -8298,7 +8449,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         }
                         buf.ops.push_back(uint8_t(
                                 isLocal ? IrOp::StmtStoreChainLocal : IrOp::StmtStoreChainGlobal));
-                        writeUleb(buf.opnds, isLocal ? blit->second : bgit->second);
+                        writeUleb(buf.opnds, isLocal ? emitLocalIdx(blit->second) : bgit->second);
                         writeUleb(buf.opnds, uint32_t(flatIdxs.size()));
                         for (uint32_t idxId : flatIdxs) {
                             if (!emitValueExpr(idxId, 0, buf, 0u)) {
@@ -8342,7 +8493,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 auto prIt = promotedSsaToLocal.find(rid);
                 if (prIt != promotedSsaToLocal.end()) {
                     buf.ops.push_back(uint8_t(IrOp::StmtStoreLocal));
-                    writeUleb(buf.opnds, prIt->second);
+                    writeUleb(buf.opnds, emitLocalIdx(prIt->second));
                     if (!emitInlineInstExpr(&ins, buf, 0u)) {
                         return false;
                     }
@@ -8373,7 +8524,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         return false;
                     }
                     buf.ops.push_back(uint8_t(IrOp::StmtStoreLocal));
-                    writeUleb(buf.opnds, ps.localIdx);
+                    writeUleb(buf.opnds, emitLocalIdx(ps.localIdx));
                     if (!emitValueExpr(ps.valSpvId, ps.dstHalf ? 1 : 0, buf, 0u)) {
                         return false;
                     }
@@ -8971,17 +9122,41 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 "SSA-to-local promotion failed to converge across dry-run passes");
         return false;
     }
-    uint32_t rootBlockId = 0u;
-    if (!runStructuredPass(2, rootBlockId)) {
-        return false;
-    }
-
-    // 5. Deduplicate FuncRecord and compute deterministic 32-bit FNV-1a contentHash32.
     if (fnLocals.size() > 0xFFFFu) {
         outError = formatEntryOpId(prefix, spv::Op::OpFunction, pe.entryFnId,
                 "local variable count exceeds uint16_t");
         return false;
     }
+    if (isOptimized && fnLocals.size() > 1u) {
+        // Pure 1-to-1 bijective alpha-renaming by canonical first-use order in the converged
+        // structured traversal (never coalesces or drops slots; -g keeps debug allocation order).
+        std::vector<uint16_t> order(fnLocals.size());
+        for (size_t i = 0u; i < fnLocals.size(); ++i) {
+            order[i] = uint16_t(i);
+        }
+        std::stable_sort(order.begin(), order.end(), [&](uint16_t a, uint16_t b) {
+            const uint32_t ra = (a < firstTouchRank.size()) ? firstTouchRank[a] : UINT32_MAX;
+            const uint32_t rb = (b < firstTouchRank.size()) ? firstTouchRank[b] : UINT32_MAX;
+            return ra < rb;
+        });
+        localRemap.resize(fnLocals.size());
+        for (size_t newIdx = 0u; newIdx < order.size(); ++newIdx) {
+            localRemap[order[newIdx]] = uint16_t(newIdx);
+        }
+    }
+    uint32_t rootBlockId = 0u;
+    if (!runStructuredPass(2, rootBlockId)) {
+        return false;
+    }
+    if (!localRemap.empty()) {
+        std::vector<LocalVarDecl> reordered(fnLocals.size());
+        for (size_t oldIdx = 0u; oldIdx < fnLocals.size(); ++oldIdx) {
+            reordered[localRemap[oldIdx]] = fnLocals[oldIdx];
+        }
+        fnLocals = std::move(reordered);
+    }
+
+    // 5. Deduplicate FuncRecord and compute deterministic 32-bit FNV-1a contentHash32.
     const uint16_t lvCnt = uint16_t(fnLocals.size());
     std::string fnKey;
     fnKey.reserve(6u + size_t(lvCnt) * sizeof(LocalVarDecl));
@@ -10093,8 +10268,8 @@ bool encodeMaterialToUir(
     std::vector<std::vector<uint16_t>> entrySpecConsts(sortedEntries.size());
     for (PreparedEntry& pe : prepared) {
         const size_t entryIdx = pe.entryIdx;
-        if (!encodeEntryBody(*sortedEntries[entryIdx], entryMslProfileIdx[entryIdx], opts, pe, mb,
-                out.stats, entrySpecConsts[entryIdx], outError)) {
+        if (!encodeEntryBody(*sortedEntries[entryIdx], entryMslProfileIdx[entryIdx], opts,
+                isOptimized, pe, mb, out.stats, entrySpecConsts[entryIdx], outError)) {
             return fail();
         }
     }
