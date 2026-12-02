@@ -20,12 +20,17 @@
 #include "VulkanConstants.h"
 #include "VulkanHandles.h"
 
+#include "vulkan/memory/ResourcePointer.h"
+#include "vulkan/utils/Definitions.h"
+
 #include <utils/compiler.h>
+#include <utils/debug.h>
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace filament::backend {
@@ -271,9 +276,11 @@ private:
 
 
 VulkanDescriptorSetCache::VulkanDescriptorSetCache(VkDevice device,
-        fvkmemory::ResourceManager* resourceManager)
+        fvkmemory::ResourceManager* resourceManager,
+        fvkutils::CommandBufferAgeCounter const& ageCounter)
     : mDevice(device),
       mResourceManager(resourceManager),
+      mAgeCounter(ageCounter),
       mDescriptorPool(std::make_unique<DescriptorInfinitePool>(device)) {}
 
 VulkanDescriptorSetCache::~VulkanDescriptorSetCache() = default;
@@ -294,48 +301,111 @@ void VulkanDescriptorSetCache::bind(uint8_t setIndex,
 }
 
 void VulkanDescriptorSetCache::unbind(uint8_t setIndex) {
+    assert_invariant(setIndex < UNIQUE_DESCRIPTOR_SET_COUNT);
     mStashedSets[setIndex] = {};
+    mLastBoundInfo.boundSets[setIndex] = {};
+    mLastBoundInfo.boundVkSets[setIndex] = VK_NULL_HANDLE;
+    mLastBoundInfo.boundWithLayout.unset(setIndex);
 }
 
 void VulkanDescriptorSetCache::commit(VulkanCommandBuffer* commands,
         VkPipelineLayout pipelineLayout, fvkutils::DescriptorSetMask const& setMask) {
-    // setMask indicates the set of descriptor sets the driver wants to bind, curMask is the
-    // actual set of sets that *needs* to be bound.
-    fvkutils::DescriptorSetMask curMask = setMask;
+    auto& last = mLastBoundInfo;
 
-    auto const& updateSets = mStashedSets;
-    curMask.forEachSetBit([&](size_t index) {
-        if (!updateSets[index]) {
-            curMask.unset(index);
+    // Bindings do not carry over to another command buffer. Rather than relying on every caller
+    // that switches command buffers (a flush, or the switch between the regular and the protected
+    // command buffer) to call resetCachedState(), detect the switch here. Ages are unique across
+    // both command buffer pools.
+    if (UTILS_UNLIKELY(last.age != commands->age())) {
+        last = {};
+        last.age = commands->age();
+    }
+
+    bool const sameLayout = last.pipelineLayout == pipelineLayout;
+
+    // The set this draw executes with at `index`: the one stashed by bind() since the last commit,
+    // or else the one left bound by an earlier commit.
+    //
+    // The frontend does not re-bind a set that it expects to still be bound, even across a
+    // pipeline layout change (e.g. the per-view set in the shadow, structure, SSR, and
+    // post-process passes, see RenderPass::Executor::execute()). This relies on the Vulkan
+    // pipeline layout compatibility rules, which keep set N bound as long as the layouts are
+    // compatible for set N.
+    auto const getSet =
+            [&](size_t index) -> fvkmemory::resource_ptr<VulkanDescriptorSet> const& {
+        return mStashedSets[index] ? mStashedSets[index] : last.boundSets[index];
+    };
+
+    // Work out which sets need to be bound. setMask indicates the sets the draw uses, and
+    // bindMask the ones that actually need a vkCmdBindDescriptorSets. This must go in ascending
+    // order for `disturbedFrom` to work.
+    fvkutils::DescriptorSetMask bindMask;
+    // The lowest index > any set bound with a different pipeline layout. In Vulkan, binding set N
+    // with a pipeline layout incompatible with the previous layout for set N disturbs all sets
+    // > N. Since we do not inspect layout compatibility directly, treat any bind with !sameLayout
+    // as disturbing all higher sets. Lower sets are not disturbed, since the frontend relies on
+    // the layouts being compatible for set N.
+    size_t disturbedFrom = UNIQUE_DESCRIPTOR_SET_COUNT;
+    setMask.forEachSetBit([&](size_t index) {
+        auto const& set = getSet(index);
+        if (!set) {
+            return;
+        }
+        // Compare the VkDescriptorSet rather than the wrapper, since cloneSet() (for external
+        // samplers) changes the VkDescriptorSet of a wrapper in place.
+        bool const sameVkSet = set->getVkSet() == last.boundVkSets[index];
+        bool needsBind;
+        if (mStashedSets[index]) {
+            // Sets with dynamic UBOs are always re-bound, since bind() may have changed their
+            // offsets.
+            bool const alreadyBound = sameLayout && last.boundWithLayout[index] && sameVkSet;
+            needsBind = !alreadyBound || set->uniqueDynamicUboCount > 0;
+        } else {
+            // Still bound from an earlier commit, with unchanged offsets. It only needs to be
+            // re-bound if its VkDescriptorSet has changed (or was cleared by a prior disturbance).
+            needsBind = !sameVkSet;
+        }
+        if (needsBind || index >= disturbedFrom) {
+            bindMask.set(index);
+            if (!sameLayout && index + 1 < disturbedFrom) {
+                disturbedFrom = index + 1;
+            }
         }
     });
 
-    if (mLastBoundInfo.pipelineLayout == pipelineLayout) {
-        auto& lastBoundSets = mLastBoundInfo.boundSets;
-        curMask.forEachSetBit([&](size_t index) {
-            auto& set = updateSets[index];
-            if (set == lastBoundSets[index] && set->uniqueDynamicUboCount == 0) {
-                curMask.unset(index);
-            }
+    if (bindMask.any()) {
+        VkCommandBuffer const cmdbuffer = commands->buffer();
+        bindMask.forEachSetBit([&](size_t index) {
+            // Copy, since getSet() may return a reference to last.boundSets[index], which is
+            // overwritten below.
+            fvkmemory::resource_ptr<VulkanDescriptorSet> set = getSet(index);
+            VkDescriptorSet const vkset = set->getVkSet();
+            commands->acquire(set);
+            vkCmdBindDescriptorSets(cmdbuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+                    index, 1, &vkset, set->uniqueDynamicUboCount, set->getOffsets()->data());
+            set->referencedBy(*commands, mAgeCounter);
+            last.boundSets[index] = set;
+            last.boundVkSets[index] = vkset;
         });
+
+        // Any set above `disturbedFrom` that was not re-bound in this commit may have been
+        // disturbed in Vulkan, so forget its bound VkDescriptorSet (while keeping boundSets so a
+        // later draw can re-bind it).
+        for (size_t index = disturbedFrom; index < UNIQUE_DESCRIPTOR_SET_COUNT; ++index) {
+            if (!bindMask[index]) {
+                last.boundVkSets[index] = VK_NULL_HANDLE;
+            }
+        }
+
+        last.boundWithLayout = sameLayout ? (last.boundWithLayout | bindMask) : bindMask;
+        last.pipelineLayout = pipelineLayout;
     }
 
-    curMask.forEachSetBit([&](size_t index) {
-        // This code actually binds the descriptor sets.
-        auto set = updateSets[index];
-        VkCommandBuffer const cmdbuffer = commands->buffer();
-        VkDescriptorSet const vkset = set->getVkSet();
-        commands->acquire(set);
-        vkCmdBindDescriptorSets(cmdbuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, index,
-                1, &vkset, set->uniqueDynamicUboCount, set->getOffsets()->data());
-        set->referencedBy(*commands);
+    // Only clear stashed sets that this draw actually consumed; sets outside setMask remain
+    // stashed for a subsequent draw that uses them.
+    setMask.forEachSetBit([&](size_t index) {
+        mStashedSets[index] = {};
     });
-    mLastBoundInfo = {
-        pipelineLayout,
-        setMask,
-        updateSets,
-    };
-    mStashedSets = {};
 }
 
 void VulkanDescriptorSetCache::updateBuffer(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
@@ -439,7 +509,8 @@ void VulkanDescriptorSetCache::cloneSet(fvkmemory::resource_ptr<VulkanDescriptor
     copySet(srcSet, newSet, copyBindings);
     set->addNewSet(newSet,
             [this, layoutCount = layout->count, genLayout, newSet](
-                    VulkanDescriptorSet*) { this->manualRecycle(layoutCount, genLayout, newSet); });
+                    VulkanDescriptorSet*) { this->manualRecycle(layoutCount, genLayout, newSet); },
+            mAgeCounter);
 }
 
 VkDescriptorSet VulkanDescriptorSetCache::getVkSet(DescriptorCount const& count,
