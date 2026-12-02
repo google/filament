@@ -175,18 +175,22 @@ public:
         return &mOffsets;
     }
 
-    template<typename Resource>
-    void acquire(fvkmemory::resource_ptr<Resource> res) {
-        if (res->template isType<VulkanBufferObject>()) {
-            mUboMask.set(mResources.size());
-        }
-        mResources.push_back(res);
-    }
+    // Holds a reference to a texture bound at `binding`.
+    void acquire(uint8_t binding, fvkmemory::resource_ptr<VulkanTexture> texture);
+
+    // Holds a reference to a uniform buffer bound at `binding`, along with the range that was
+    // written into the descriptor and the buffer's generation at the time of the write.
+    void acquire(uint8_t binding, fvkmemory::resource_ptr<VulkanBufferObject> bo,
+            VkDeviceSize offset, VkDeviceSize size);
 
     // Records that `commands` binds the current VkDescriptorSet, and reads from its uniform
     // buffers.
     void referencedBy(VulkanCommandBuffer& commands,
             fvkutils::CommandBufferAgeCounter const& ageCounter);
+
+    // Returns the indices (in the same space as the internal UBO mask) of the uniform buffers whose
+    // backing VkBuffer has been swapped since they were written into this set's descriptors.
+    fvkutils::UniformBufferBitmask getStaleUbos() const noexcept;
 
     // The current layout used by the descriptor set. This one will match the bindings, including
     // external samplers data.
@@ -205,6 +209,23 @@ public:
 
 private:
     friend class VulkanDescriptorSetCache;
+
+    struct BoundResource {
+        fvkmemory::resource_ptr<fvkmemory::Resource> resource;
+        // The fields below are only meaningful for uniform buffers.
+        uint64_t generation = 0;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+        uint8_t binding = 0;
+    };
+
+    // Returns the index in mResources of the entry for `binding`, adding one if needed.
+    size_t getResourceIndex(uint8_t binding);
+
+    // Retains a replaced resource on any unrecycled retired VkDescriptorSet that may still
+    // reference it while in flight.
+    void retainRetiredResource(fvkmemory::resource_ptr<fvkmemory::Resource> const& previous,
+            fvkmemory::Resource const* next);
 
     // Makes `vkSet` the current VkDescriptorSet. Every previous set, including the one that was
     // current until now, is retired and recycled once no command buffer can use it anymore.
@@ -227,15 +248,23 @@ private:
         // have completed before the VkDescriptorSet can be recycled. A single fence would not do,
         // because the regular and the protected queues may complete out of order.
         fvkutils::AgeSet ages;
+        // Resources previously bound in this set and later replaced on newer sets, kept alive
+        // until this retired VkDescriptorSet is recycled.
+        std::vector<fvkmemory::resource_ptr<fvkmemory::Resource>> retiredResources;
     };
 
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> mLayout;
     backend::DescriptorSetOffsetArray mOffsets;
-    std::vector<fvkmemory::resource_ptr<fvkmemory::Resource>> mResources;
+    std::vector<BoundResource> mResources;
     size_t mCurrentSetIndex;
     std::vector<InternalVkSet> mSets;
     // Bit `i` is set if mResources[i] is a uniform buffer.
     fvkutils::UniformBufferBitmask mUboMask;
+    // Bit `b` is set once binding `b` has been written into the descriptor set. This is in the
+    // folded (one bit per binding) space that VulkanDescriptorSetCache::copySet() takes. A clone
+    // only copies these bindings, because the source descriptor of a binding that was never
+    // written is undefined and must not be copied.
+    fvkutils::SamplerBitmask mWrittenBindings;
 };
 
 struct VulkanMemoryMappedBuffer : public HwMemoryMappedBuffer, Resource {
@@ -510,6 +539,13 @@ struct VulkanBufferObject : public HwBufferObject, fvkmemory::Resource {
     inline void referencedBy(VulkanCommandBuffer& commands,
             fvkutils::CommandBufferAgeCounter const& ageCounter) {
         mBuffer.referencedBy(commands, ageCounter);
+    }
+
+    inline uint64_t getGeneration() const noexcept { return mBuffer.getGeneration(); }
+
+    // See VulkanBufferProxy::reset().
+    inline void reset(fvkutils::CommandBufferAgeCounter const& ageCounter) {
+        mBuffer.reset(ageCounter);
     }
 
     BufferObjectBinding const bindingType;
