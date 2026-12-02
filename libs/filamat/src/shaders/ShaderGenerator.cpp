@@ -883,8 +883,10 @@ std::string ShaderGenerator::createPostProcessFragmentProgram(ShaderModel const 
         CodeGenerator::generateValueDefine(fs, "HAS_CUSTOM_OUTPUT", 1u);
         for (const auto& output: mOutputs) {
             if (output.target == MaterialBuilder::OutputTarget::COLOR) {
+                // Only post_process_main.fs applies FRAG_OUTPUT_SWIZZLE (surface_main.fs does not),
+                // so widen float3 outputs for universal IR here without affecting surface shaders.
                 cg.generateOutput(fs, ShaderStage::FRAGMENT, output.name, output.location,
-                        output.qualifier, output.precision, output.type);
+                        output.qualifier, output.precision, output.type, universalIr);
             }
             if (output.target == MaterialBuilder::OutputTarget::DEPTH) {
                 CodeGenerator::generateValueDefine(fs, "FRAG_OUTPUT_DEPTH", 1u);

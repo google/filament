@@ -522,7 +522,8 @@ io::sstream& CodeGenerator::generateOutput(io::sstream& out, ShaderStage const s
         const CString& name, size_t const index,
         MaterialBuilder::VariableQualifier const qualifier,
         MaterialBuilder::Precision const precision,
-        MaterialBuilder::OutputType outputType) const {
+        MaterialBuilder::OutputType outputType,
+        bool const widenFloat3) const {
     if (name.empty() || stage == ShaderStage::VERTEX) {
         return out;
     }
@@ -549,7 +550,8 @@ io::sstream& CodeGenerator::generateOutput(io::sstream& out, ShaderStage const s
     // components.
     //
     // Meanwhile, ESSL 1.0 must always write to gl_FragColor, a vec4.
-    if (mTargetApi == TargetApi::METAL || mTargetApi == TargetApi::WEBGPU ||
+    // Canonical universal IR post-process shaders also widen float3 so Metal/WebGPU stay valid.
+    if (widenFloat3 || mTargetApi == TargetApi::METAL || mTargetApi == TargetApi::WEBGPU ||
             mFeatureLevel == FeatureLevel::FEATURE_LEVEL_0) {
         if (outputType == MaterialBuilder::OutputType::FLOAT3) {
             outputType = MaterialBuilder::OutputType::FLOAT4;

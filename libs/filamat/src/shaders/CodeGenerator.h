@@ -122,7 +122,8 @@ public:
             const utils::CString& name, size_t index,
             MaterialBuilder::VariableQualifier qualifier,
             MaterialBuilder::Precision precision,
-            MaterialBuilder::OutputType outputType) const;
+            MaterialBuilder::OutputType outputType,
+            bool widenFloat3 = false) const;
 
     // generate no-op shader for depth prepass
     static utils::io::sstream& generateSurfaceDepthMain(utils::io::sstream& out, ShaderStage stage);

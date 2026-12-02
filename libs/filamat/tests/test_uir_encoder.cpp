@@ -7567,4 +7567,139 @@ TEST_F(UirEncoderTest, ValidateSpecConstArrayLengthDefaults) {
             "spec_select_untaken_div0");
 }
 
+TEST_F(UirEncoderTest, PostProcessFloat3OutputWidenedToFloat4) {
+    // 1. POST_PROCESS OutputType::FLOAT3 under canonical universal IR must widen to float4
+    //    for Metal/WebGPU attachment compatibility while validating on SPIR-V and GLSL.
+    for (MaterialBuilder::Optimization opt : {
+            MaterialBuilder::Optimization::NONE,
+            MaterialBuilder::Optimization::PERFORMANCE }) {
+        MaterialBuilder builder;
+        builder.name("uir_pp_float3_widen")
+                .materialDomain(MaterialDomain::POST_PROCESS)
+                .output(MaterialBuilder::VariableQualifier::OUT,
+                        MaterialBuilder::OutputTarget::COLOR,
+                        MaterialBuilder::Precision::HIGH,
+                        MaterialBuilder::OutputType::FLOAT3, "customRgb", 0)
+                .platform(MaterialBuilder::Platform::MOBILE)
+                .targetApi(MaterialBuilder::TargetApi::OPENGL |
+                           MaterialBuilder::TargetApi::VULKAN |
+                           MaterialBuilder::TargetApi::METAL)
+                .optimization(opt)
+                .useUniversalIr(true, false)
+                .material(R"(
+                    void postProcess(inout PostProcessInputs postProcess) {
+                        postProcess.customRgb = vec3(0.25, 0.5, 0.75);
+                    }
+                )");
+        Package const pkg = builder.build(*mJs);
+        ParsedUirChunks parsed;
+        extractAndVerifyUirChunks(pkg, /*expectSideband=*/true, parsed);
+
+        uint8_t const ppOpaque = static_cast<uint8_t>(PostProcessVariant::OPAQUE);
+        int32_t const vsIdx = parsed.view.findEntry(1u, ppOpaque, 0u);
+        int32_t const fsIdx = parsed.view.findEntry(1u, ppOpaque, 1u);
+        ASSERT_GE(vsIdx, 0);
+        ASSERT_GE(fsIdx, 0);
+
+        for (filair::SpecConstMode mode :
+                { filair::SpecConstMode::FOLD_AND_PRUNE, filair::SpecConstMode::NATIVE }) {
+            filair::RehydrateOptions ropts{};
+            ropts.specMode = mode;
+            std::vector<uint32_t> reSpv;
+            std::string log;
+            ASSERT_TRUE(filair::rehydrateSpirv(
+                    parsed.view, static_cast<uint32_t>(fsIdx), ropts, reSpv));
+            EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        }
+
+        filair::TextBuffer vsEs, fsEs, vsDk, fsDk, fsMsl;
+        filair::RehydrateOptions esOpts{};
+        filair::RehydrateOptions dkOpts{};
+        dkOpts.forceDesktopGlsl = true;
+        ASSERT_TRUE(filair::rehydrateGlsl(
+                parsed.view, static_cast<uint32_t>(vsIdx), esOpts, vsEs));
+        ASSERT_TRUE(filair::rehydrateGlsl(
+                parsed.view, static_cast<uint32_t>(fsIdx), esOpts, fsEs));
+        ASSERT_TRUE(filair::rehydrateGlsl(
+                parsed.view, static_cast<uint32_t>(vsIdx), dkOpts, vsDk));
+        ASSERT_TRUE(filair::rehydrateGlsl(
+                parsed.view, static_cast<uint32_t>(fsIdx), dkOpts, fsDk));
+        EXPECT_TRUE(linkGlslPair(
+                std::string_view(vsEs.data(), vsEs.size()),
+                std::string_view(fsEs.data(), fsEs.size()), 300));
+        EXPECT_TRUE(linkGlslPair(
+                std::string_view(vsDk.data(), vsDk.size()),
+                std::string_view(fsDk.data(), fsDk.size()), 410));
+
+        ASSERT_TRUE(filair::rehydrateMsl(
+                parsed.view, static_cast<uint32_t>(fsIdx), filair::RehydrateOptions{}, fsMsl));
+        std::string_view const mslView(fsMsl.data(), fsMsl.size());
+        EXPECT_NE(mslView.find("float4 output_customRgb [[color(0)]]"), std::string_view::npos)
+                << mslView;
+        EXPECT_EQ(mslView.find("float3 output_customRgb"), std::string_view::npos) << mslView;
+    }
+
+    // 2. Legacy (useUniversalIr(false)) OpenGL/Vulkan post-process output stays un-widened (vec3).
+    {
+        MaterialBuilder builder;
+        builder.name("legacy_pp_float3")
+                .materialDomain(MaterialDomain::POST_PROCESS)
+                .output(MaterialBuilder::VariableQualifier::OUT,
+                        MaterialBuilder::OutputTarget::COLOR,
+                        MaterialBuilder::Precision::HIGH,
+                        MaterialBuilder::OutputType::FLOAT3, "customRgb", 0)
+                .platform(MaterialBuilder::Platform::MOBILE)
+                .targetApi(MaterialBuilder::TargetApi::OPENGL)
+                .optimization(MaterialBuilder::Optimization::NONE)
+                .useUniversalIr(false)
+                .material(R"(
+                    void postProcess(inout PostProcessInputs postProcess) {
+                        postProcess.customRgb = vec3(0.25, 0.5, 0.75);
+                    }
+                )");
+        Package const pkg = builder.build(*mJs);
+        ASSERT_TRUE(pkg.isValid());
+        std::string_view const raw(
+                reinterpret_cast<char const*>(pkg.getData()), pkg.getSize());
+        EXPECT_NE(raw.find("out highp vec3 output_customRgb;"), std::string_view::npos);
+        EXPECT_EQ(raw.find("out highp vec4 output_customRgb;"), std::string_view::npos);
+    }
+
+    // 3. SURFACE domain custom OutputType::FLOAT3 is NOT widened (surface_main.fs omits
+    //    FRAG_OUTPUT_SWIZZLE0), so OpenGL/Vulkan universal IR compilation remains intact.
+    {
+        MaterialBuilder builder;
+        builder.name("uir_surface_float3_gl")
+                .shading(Shading::UNLIT)
+                .output(MaterialBuilder::VariableQualifier::OUT,
+                        MaterialBuilder::OutputTarget::COLOR,
+                        MaterialBuilder::Precision::MEDIUM,
+                        MaterialBuilder::OutputType::FLOAT3, "customRgb", 0)
+                .platform(MaterialBuilder::Platform::MOBILE)
+                .targetApi(MaterialBuilder::TargetApi::OPENGL |
+                           MaterialBuilder::TargetApi::VULKAN)
+                .variantFilter(kFilterAll)
+                .useUniversalIr(true, false)
+                .material(R"(
+                    void material(inout MaterialInputs material) {
+                        prepareMaterial(material);
+                        material.customRgb = vec3(0.1, 0.2, 0.3);
+                    }
+                )");
+        Package const pkg = builder.build(*mJs);
+        ParsedUirChunks parsed;
+        extractAndVerifyUirChunks(pkg, /*expectSideband=*/false, parsed);
+        int32_t const fsIdx = parsed.view.findEntry(1u, 0u, 1u);
+        ASSERT_GE(fsIdx, 0);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(
+                parsed.view, static_cast<uint32_t>(fsIdx), filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer fsGlsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(
+                parsed.view, static_cast<uint32_t>(fsIdx), filair::RehydrateOptions{}, fsGlsl));
+    }
+}
+
 } // namespace
