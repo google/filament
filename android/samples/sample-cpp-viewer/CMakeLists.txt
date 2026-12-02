@@ -68,6 +68,10 @@ set_target_properties(smol-v PROPERTIES IMPORTED_LOCATION ${FILAMENT_DIR}/lib/${
 add_library(filabridge STATIC IMPORTED)
 set_target_properties(filabridge PROPERTIES IMPORTED_LOCATION ${FILAMENT_DIR}/lib/${ANDROID_ABI}/libfilabridge.a)
 
+add_library(filair STATIC IMPORTED)
+set_target_properties(filair PROPERTIES IMPORTED_LOCATION
+        ${FILAMENT_DIR}/lib/${ANDROID_ABI}/libfilair.a)
+
 add_library(utils STATIC IMPORTED)
 set_target_properties(utils PROPERTIES IMPORTED_LOCATION ${FILAMENT_DIR}/lib/${ANDROID_ABI}/libutils.a)
 
@@ -114,6 +118,7 @@ target_link_libraries(sample-cpp-viewer-jni PRIVATE
         filaflat
         smol-v
         filabridge
+        filair
         utils
         perfetto
         stb

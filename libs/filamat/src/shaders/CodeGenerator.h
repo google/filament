@@ -58,11 +58,13 @@ public:
     CodeGenerator(ShaderModel shaderModel,
             TargetApi targetApi,
             TargetLanguage targetLanguage,
-            FeatureLevel featureLevel) noexcept
+            FeatureLevel featureLevel,
+            bool universalIr = false) noexcept
             : mShaderModel(shaderModel),
               mTargetApi(targetApi),
               mTargetLanguage(targetLanguage),
-              mFeatureLevel(featureLevel) {
+              mFeatureLevel(featureLevel),
+              mUniversalIr(universalIr) {
         if (targetApi == TargetApi::ALL) {
             utils::slog.e << "Must resolve target API before codegen." << utils::io::endl;
             std::terminate();
@@ -250,6 +252,7 @@ private:
     TargetApi mTargetApi;
     TargetLanguage mTargetLanguage;
     FeatureLevel mFeatureLevel;
+    bool mUniversalIr = false;
     mutable uint32_t mUniqueSamplerBindingPoint = 0;
     mutable uint32_t mUniqueUboBindingPoint = 0;
     mutable uint32_t mUniqueSsboBindingPoint = 0;

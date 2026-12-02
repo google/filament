@@ -159,29 +159,35 @@ io::sstream& CodeGenerator::generateCommonProlog(io::sstream& out, ShaderStage c
             break;
     }
 
-    switch (mTargetApi) {
-        case TargetApi::OPENGL:
-            switch (mShaderModel) {
-                case ShaderModel::MOBILE:
-                    out << "#define TARGET_GLES_ENVIRONMENT\n";
-                    break;
-                case ShaderModel::DESKTOP:
-                    out << "#define TARGET_GL_ENVIRONMENT\n";
-                    break;
-            }
-            break;
-        case TargetApi::VULKAN:
-            out << "#define TARGET_VULKAN_ENVIRONMENT\n";
-            break;
-        case TargetApi::METAL:
-            out << "#define TARGET_METAL_ENVIRONMENT\n";
-            break;
-        case TargetApi::WEBGPU:
-            out << "#define TARGET_WEBGPU_ENVIRONMENT\n";
-            break;
-        case TargetApi::ALL:
-            // invalid should never happen
-            break;
+    if (mUniversalIr) {
+        // Emit bare FILAMENT_MAT_UIR (never `0`) before SHADERS_COMMON_DEFINES_GLSL_DATA and
+        // suppress all TARGET_*_ENVIRONMENT macros so shaders stay backend-neutral.
+        out << "#define FILAMENT_MAT_UIR\n";
+    } else {
+        switch (mTargetApi) {
+            case TargetApi::OPENGL:
+                switch (mShaderModel) {
+                    case ShaderModel::MOBILE:
+                        out << "#define TARGET_GLES_ENVIRONMENT\n";
+                        break;
+                    case ShaderModel::DESKTOP:
+                        out << "#define TARGET_GL_ENVIRONMENT\n";
+                        break;
+                }
+                break;
+            case TargetApi::VULKAN:
+                out << "#define TARGET_VULKAN_ENVIRONMENT\n";
+                break;
+            case TargetApi::METAL:
+                out << "#define TARGET_METAL_ENVIRONMENT\n";
+                break;
+            case TargetApi::WEBGPU:
+                out << "#define TARGET_WEBGPU_ENVIRONMENT\n";
+                break;
+            case TargetApi::ALL:
+                // invalid should never happen
+                break;
+        }
     }
 
     switch (mTargetLanguage) {
