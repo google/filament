@@ -150,6 +150,15 @@ std::unique_ptr<MaterialDefinition> MaterialDefinition::create(FEngine& engine,
         return nullptr;
     }
 
+    SamplerInterfaceBlock samplerInterfaceBlock;
+    if (!parser->getSIB(&samplerInterfaceBlock)) {
+        CString name;
+        parser->getName(&name);
+        LOG(ERROR) << "The material '" << name.c_str_safe()
+                   << "' has an invalid sampler interface block.";
+        return nullptr;
+    }
+
     // ChunkDescriptorBindingsInfo and ChunkDescriptorSetLayoutInfo are independent chunks.
     // Every binding declared for the program's per-material set must exist in the layout with
     // the same type.
@@ -164,6 +173,24 @@ std::unique_ptr<MaterialDefinition> MaterialDefinition::create(FEngine& engine,
             parser->getName(&name);
             LOG(ERROR) << "The material '" << name.c_str_safe()
                        << "' has a descriptor binding (" << +binding.binding
+                       << ") that does not match its descriptor set layout.";
+            return nullptr;
+        }
+    }
+
+    // MaterialSib and MaterialDescriptorSetLayoutInfo are independent chunks, so cross-check them.
+    for (auto const& sampler : samplerInterfaceBlock.getSamplerInfoList()) {
+        DescriptorType const expectedType =
+                descriptor_sets::getDescriptorType(sampler.type, sampler.format);
+        bool const found = std::any_of(layoutDescriptors.begin(), layoutDescriptors.end(),
+                [&sampler, expectedType](DescriptorSetLayoutDescriptor const& d) {
+                    return d.binding == sampler.binding && d.type == expectedType;
+                });
+        if (!found) {
+            CString name;
+            parser->getName(&name);
+            LOG(ERROR) << "The material '" << name.c_str_safe()
+                       << "' has a sampler binding (" << +sampler.binding
                        << ") that does not match its descriptor set layout.";
             return nullptr;
         }
