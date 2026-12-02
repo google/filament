@@ -345,12 +345,6 @@ void FrameInfoManager::updateUserHistory(FSwapChain* swapChain, DriverApi& drive
                         entry.frameId, &frameTimestamps);
                 if (success) {
                     entry.displayPresent = frameTimestamps.displayPresentTime;
-                } else if (entry.displayPresent == Renderer::FrameInfo::INITIAL) {
-                    // Retry once while waiting for the first result.
-                    if (entry.initialDisplayPresentQueryFailed) {
-                        entry.displayPresent = Renderer::FrameInfo::INVALID;
-                    }
-                    entry.initialDisplayPresentQueryFailed = true;
                 }
             } else {
                 entry.displayPresent = Renderer::FrameInfo::INVALID;
