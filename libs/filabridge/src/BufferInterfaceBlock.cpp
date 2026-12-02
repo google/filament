@@ -17,6 +17,7 @@
 #include <private/filament/BufferInterfaceBlock.h>
 
 #include <utils/compiler.h>
+#include <utils/debug.h>
 #include <utils/Panic.h>
 
 #include <limits>
@@ -100,6 +101,32 @@ BufferInterfaceBlock BufferInterfaceBlock::Builder::build() {
     return BufferInterfaceBlock(*this);
 }
 
+bool BufferInterfaceBlock::Builder::tryBuild(BufferInterfaceBlock* out) const {
+    assert_invariant(out);
+
+    auto pos = std::find_if(mEntries.begin(), mEntries.end(),
+            [](FieldInfo const& item) -> bool {
+        return item.isArray && !item.size;
+    });
+
+    if (UTILS_UNLIKELY(pos != mEntries.end() && pos != mEntries.end() - 1)) {
+        return false;
+    }
+    if (UTILS_UNLIKELY(pos != mEntries.end() && mTarget != Target::SSBO)) {
+        return false;
+    }
+    if (UTILS_UNLIKELY(mAlignment != Alignment::std140 && mTarget != Target::SSBO)) {
+        return false;
+    }
+
+    BufferInterfaceBlock result;
+    if (UTILS_UNLIKELY(!result.init(*this))) {
+        return false;
+    }
+    *out = std::move(result);
+    return true;
+}
+
 bool BufferInterfaceBlock::Builder::hasVariableSizeArray() const {
     return mHasVariableSizeArray;
 }
@@ -111,14 +138,22 @@ BufferInterfaceBlock::BufferInterfaceBlock(BufferInterfaceBlock&& rhs) noexcept 
 BufferInterfaceBlock& BufferInterfaceBlock::operator=(BufferInterfaceBlock&& rhs) noexcept = default;
 BufferInterfaceBlock::~BufferInterfaceBlock() noexcept = default;
 
-BufferInterfaceBlock::BufferInterfaceBlock(Builder const& builder)
-    : mName(builder.mName),
-      mFieldInfoList(builder.mEntries.size()),
-      mAlignment(builder.mAlignment),
-      mTarget(builder.mTarget)
-{
+BufferInterfaceBlock::BufferInterfaceBlock(Builder const& builder) {
+    bool const ok = init(builder);
+    FILAMENT_CHECK_POSTCONDITION(ok)
+            << "BufferInterfaceBlock \"" << mName.c_str_safe()
+            << "\" size exceeds maximum supported size";
+}
+
+bool BufferInterfaceBlock::init(Builder const& builder) {
     auto& infoMap = mInfoMap;
+    infoMap.clear();
     infoMap.reserve(builder.mEntries.size());
+
+    mName = builder.mName;
+    mFieldInfoList = FixedCapacityVector<FieldInfo>(builder.mEntries.size());
+    mAlignment = builder.mAlignment;
+    mTarget = builder.mTarget;
 
     auto& uniformsInfoList = mFieldInfoList;
 
@@ -140,9 +175,9 @@ BufferInterfaceBlock::BufferInterfaceBlock(Builder const& builder)
         // calculate the offset for this uniform
         size_t padding = (alignment - (offset % alignment)) % alignment;
         offset += padding;
-        FILAMENT_CHECK_POSTCONDITION(offset <= std::numeric_limits<uint16_t>::max())
-                << "BufferInterfaceBlock \"" << mName.c_str_safe()
-                << "\" field offset exceeds maximum supported size";
+        if (UTILS_UNLIKELY(offset > std::numeric_limits<uint16_t>::max())) {
+            return false;
+        }
 
         FieldInfo& info = uniformsInfoList[i];
         info = { e.name, uint16_t(offset), uint8_t(stride), e.type, e.isArray, e.size,
@@ -153,14 +188,15 @@ BufferInterfaceBlock::BufferInterfaceBlock(Builder const& builder)
 
         // advance offset to next slot
         offset += uint64_t(stride) * std::max(1u, e.size);
-        FILAMENT_CHECK_POSTCONDITION(offset <= std::numeric_limits<uint16_t>::max())
-                << "BufferInterfaceBlock \"" << mName.c_str_safe()
-                << "\" size exceeds maximum supported size";
+        if (UTILS_UNLIKELY(offset > std::numeric_limits<uint16_t>::max())) {
+            return false;
+        }
         ++i;
     }
 
     // round size to the next multiple of 4 and convert to bytes
     mSize = sizeof(uint32_t) * ((offset + 3) & ~3);
+    return true;
 }
 
 ssize_t BufferInterfaceBlock::getFieldOffset(std::string_view name, size_t index) const {

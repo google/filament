@@ -145,6 +145,8 @@ public:
 
         BufferInterfaceBlock build();
 
+        bool tryBuild(BufferInterfaceBlock* out) const;
+
         bool hasVariableSizeArray() const;
 
     private:
@@ -191,6 +193,8 @@ private:
     friend class Builder;
 
     explicit BufferInterfaceBlock(Builder const& builder);
+
+    bool init(Builder const& builder);
 
     static uint8_t baseAlignmentForType(Type type) noexcept;
     static uint8_t strideForType(Type type, uint32_t stride) noexcept;
