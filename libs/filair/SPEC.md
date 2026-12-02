@@ -12,8 +12,8 @@ The normative definitions are the structures and enums in
 document must be fixed.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are used as in RFC 2119. Requirements on *encoders*
-apply to producers of `MAT_UIR ` (a future `matc` / `filamat` stage). Requirements on *readers*
-apply to `libs/filair`.
+apply to producers of `MAT_UIR ` (such as Filament's offline encoder in `libs/filamat/src/uir/`,
+invoked via `matc --universal-ir`). Requirements on *readers* apply to `libs/filair`.
 
 ## 1. Overview
 
@@ -533,7 +533,7 @@ Reserved compute opcodes:
 | 39 | `ExprArrayLength` | — | global ID, member index | — (always `highp uint`) |
 | 40 | `ExprSubgroupOp` | yes | group `spv::Op`, execution scope, group operation, argument count *N* | *N* arguments |
 
-The encoding of opcodes 34..40 is frozen, and readers can skip and type them, but no
+The encoding of opcodes 34..40 is defined above, and readers can skip and type them, but no
 `irVersion = 1` emitter generates code for them yet: rehydration fails if they are reached.
 
 Opcode values 0 and 41..255 are invalid.
@@ -771,11 +771,13 @@ are formatted independently of the C locale.
 ## 12. Compatibility
 
 - Readers MUST reject payloads with `irVersion != 1`.
-- `irVersion = 1` is frozen from the first release of an encoder that writes `MAT_UIR `. Until
-  then (no persisted payloads exist), the format may still change without a version bump.
-- The built-in ID tables and ID ranges (section 4), the record layouts (sections 3 and 5), and
-  the opcode and sub-op numbering (section 6) are frozen for `irVersion = 1`. Changing them
-  requires a new `irVersion`.
+- `irVersion = 1` is **not yet frozen**: the offline encoder (`libs/filamat/src/uir/`, gated
+  behind the opt-in `matc --universal-ir` flag) is pre-release and experimental, and the runtime
+  does not consume `MAT_UIR ` yet. Until `irVersion = 1` is frozen for release, the format may
+  still change without a version bump.
+- Once frozen, the built-in ID tables and ID ranges (section 4), the record layouts (sections 3
+  and 5), and the opcode and sub-op numbering (section 6) are fixed for `irVersion = 1`;
+  changing them requires a new `irVersion`.
 - Shared-ID assignments, spec IDs outside the intrinsic range, and all names are encoder
   conventions, not part of the format. Changes to the engine's shaders (new, renamed, or removed
   uniform blocks, samplers, structs, or spec constants) therefore never require a new `irVersion`;
