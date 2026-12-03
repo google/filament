@@ -20,6 +20,7 @@
 #include "LocalProgramCache.h"
 #include "MaterialCache.h"
 #include "MaterialParser.h"
+#include "ProgramSlotMap.h"
 
 #include "details/Engine.h"
 #include "details/Material.h"
@@ -429,6 +430,15 @@ void MaterialDefinition::processMain() {
     }
 
     isVariantLit = shading != Shading::UNLIT || hasShadowMultiplier;
+
+    if (UTILS_UNLIKELY(materialDomain == MaterialDomain::COMPUTE)) {
+        // TODO: implement MaterialDomain::COMPUTE
+        Variant const computeVariants[] = { Variant{ 0 } };
+        mProgramSlotMap = ProgramSlotMap({ computeVariants, 1 }, {}, materialDomain, false);
+    } else {
+        mProgramSlotMap = ProgramSlotMap(getVariants(), getDepthVariants(), materialDomain,
+                isVariantLit);
+    }
 
     // color write
     bool colorWrite = false;
@@ -983,6 +993,8 @@ void MaterialDefinition::acquirePrograms(FEngine& engine,
     MaterialCache& materialCache = engine.getMaterialCache();
     ShaderModel const shaderModel = engine.getShaderModel();
     bool const isStereoSupported = engine.getDriverApi().isStereoSupported();
+    ProgramSlotMap const& slotMap = getProgramSlotMap();
+    assert_invariant(programCache.size() == slotMap.size());
 
     ProgramSpecialization specialization = {
         .definitionId = uniqueId,
@@ -1001,9 +1013,7 @@ void MaterialDefinition::acquirePrograms(FEngine& engine,
                             isStereoSupported))) {
                     specialization.specKey = specKey;
                     if (Handle<HwProgram> program = materialCache.acquireProgram(specialization)) {
-                        LocalProgramCache::CacheKey mappedKey =
-                                LocalProgramCache::mapCacheEntryKey(variant, specKey, programCache.size());
-                        programCache[mappedKey] = program;
+                        programCache[slotMap.map(variant, specKey)] = program;
                     }
                 }
             }
@@ -1019,8 +1029,7 @@ void MaterialDefinition::acquirePrograms(FEngine& engine,
                         isStereoSupported))) {
                 specialization.variant = variant;
                 specialization.specKey = specKey;
-                LocalProgramCache::CacheKey mappedKey = LocalProgramCache::mapCacheEntryKey(variant,
-                        specKey, programCache.size());
+                LocalProgramCache::CacheKey mappedKey = slotMap.map(variant, specKey);
                 // Motion vectors programs are only needed by Views that enable motion vectors,
                 // they're compiled lazily (or by warm-up), never at engine init.
                 bool const precache = !isMotionVectorsVariant(variant);
@@ -1047,9 +1056,7 @@ void MaterialDefinition::acquirePrograms(FEngine& engine,
                 specialization.variant = variant;
                 specialization.specKey = specKey;
                 if (Handle<HwProgram> program = materialCache.acquireProgram(specialization)) {
-                    LocalProgramCache::CacheKey mappedKey =
-                            LocalProgramCache::mapCacheEntryKey(variant, specKey, programCache.size());
-                    programCache[mappedKey] = program;
+                    programCache[slotMap.map(variant, specKey)] = program;
                 }
             }
         }
@@ -1065,6 +1072,8 @@ void MaterialDefinition::releasePrograms(FEngine& engine,
     MaterialCache& materialCache = engine.getMaterialCache();
     ShaderModel const shaderModel = engine.getShaderModel();
     bool const isStereoSupported = engine.getDriverApi().isStereoSupported();
+    ProgramSlotMap const& slotMap = getProgramSlotMap();
+    assert_invariant(programCache.size() == slotMap.size());
 
     ProgramSpecialization specialization = {
         .definitionId = uniqueId,
@@ -1076,9 +1085,7 @@ void MaterialDefinition::releasePrograms(FEngine& engine,
                 materialDomain, isVariantLit)) {
             if (UTILS_LIKELY(isValidProgram(variant, specKey, shaderModel,
                         isStereoSupported))) {
-                LocalProgramCache::CacheKey mappedKey = LocalProgramCache::mapCacheEntryKey(variant,
-                        specKey, programCache.size());
-                Handle<HwProgram>& program = programCache[mappedKey];
+                Handle<HwProgram>& program = programCache[slotMap.map(variant, specKey)];
                 if (useCache) {
                     specialization.variant = variant;
                     specialization.specKey = specKey;
@@ -1096,9 +1103,7 @@ void MaterialDefinition::releasePrograms(FEngine& engine,
     for (auto variant: getDepthVariants()) {
         DynamicSpecConstKey const specKey{ 0 };
         if (UTILS_LIKELY(isValidProgram(variant, specKey, shaderModel, isStereoSupported))) {
-            LocalProgramCache::CacheKey mappedKey =
-                    LocalProgramCache::mapCacheEntryKey(variant, specKey, programCache.size());
-            Handle<HwProgram>& program = programCache[mappedKey];
+            Handle<HwProgram>& program = programCache[slotMap.map(variant, specKey)];
             if (useCache) {
                 specialization.variant = variant;
                 specialization.specKey = specKey;
@@ -1142,22 +1147,15 @@ bool MaterialDefinition::isValidProgram(Variant const variant, DynamicSpecConstK
         }
     }
 
-    if (!DynamicSpecConstKey::isValidProgramSpecKey(variant, specKey, materialDomain,
-                isVariantLit)) {
-        return false;
-    }
-
-    // Materials compiled without fog support (variantFilter: [fog]) have no fog code, so the fog
-    // specialization would be identical to the non-fog one. When FOG was a variant, the missing
-    // shader rejected it implicitly; now that it is a spec constant we must reject it here.
-    if (specKey.hasFog() && !isFogSupported()) {
+    if (filterProgramSpecKey(variant, specKey) != specKey) {
         return false;
     }
 
     return true;
 }
 
-Slice<const Variant> MaterialDefinition::getVariants() const noexcept {
+Slice<const Variant> MaterialDefinition::getVariantsFor(MaterialDomain const materialDomain,
+        bool const isVariantLit) noexcept {
     switch (materialDomain) {
         case MaterialDomain::SURFACE:
             return isVariantLit ? VariantUtils::getLitVariants()
@@ -1170,7 +1168,8 @@ Slice<const Variant> MaterialDefinition::getVariants() const noexcept {
     }
 }
 
-Slice<const Variant> MaterialDefinition::getDepthVariants() const noexcept {
+Slice<const Variant> MaterialDefinition::getDepthVariantsFor(
+        MaterialDomain const materialDomain) noexcept {
     switch (materialDomain) {
         case MaterialDomain::SURFACE:
             return VariantUtils::getDepthVariants();
@@ -1180,6 +1179,14 @@ Slice<const Variant> MaterialDefinition::getDepthVariants() const noexcept {
             // TODO: implement MaterialDomain::COMPUTE
             PANIC_PRECONDITION("Compute shaders not yet supported");
     }
+}
+
+Slice<const Variant> MaterialDefinition::getVariants() const noexcept {
+    return getVariantsFor(materialDomain, isVariantLit);
+}
+
+Slice<const Variant> MaterialDefinition::getDepthVariants() const noexcept {
+    return getDepthVariantsFor(materialDomain);
 }
 
 } // namespace filament
