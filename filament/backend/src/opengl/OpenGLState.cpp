@@ -95,6 +95,26 @@ void OpenGLState::rebindSharedObjects() noexcept {
         }
     }
 
+    // Re-bind active container objects so indirect buffer and texture attachments stay visible.
+    if (state.vao.p && state.vao.p != &mDefaultVAO) {
+        if (GLuint const vao = state.vao.p->vao[contextIndex]) {
+            procs.bindVertexArray(0);
+            procs.bindVertexArray(vao);
+        }
+    }
+    if (mContext.major > 2) {
+#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+        if (state.draw_fbo) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state.draw_fbo);
+        }
+        if (state.read_fbo) {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, state.read_fbo);
+        }
+#endif
+    } else if (state.draw_fbo) {
+        glBindFramebuffer(GL_FRAMEBUFFER, state.draw_fbo);
+    }
+
     constexpr GLenum genericTargets[] = {
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
         GL_UNIFORM_BUFFER,

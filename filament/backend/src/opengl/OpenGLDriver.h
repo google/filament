@@ -490,6 +490,8 @@ private:
     // Bitmask indexed by OpenGLState::contextIndex of backend contexts that waited on mLastWorkerSync.
     uint8_t mLastWorkerSyncWaitedMask = 0;
 #endif
+    // Triggers backend rebind when the worker falls back to glFinish().
+    std::atomic<bool> mPendingWorkerRebind{ false };
 
     // tasks regularly executed on the main thread at until they return true
     void runEveryNowAndThen(std::function<bool()> fn);

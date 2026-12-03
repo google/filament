@@ -442,6 +442,7 @@ void OpenGLDriver::terminate() {
     assert_invariant(mPendingWorkerSync.load(std::memory_order_relaxed) == nullptr);
     assert_invariant(mLastWorkerSync == nullptr);
 #endif
+    assert_invariant(!mPendingWorkerRebind.load(std::memory_order_relaxed));
 
     mContext.destroyState(mBackendState);
     mBackendState = nullptr;
@@ -478,10 +479,12 @@ void OpenGLDriver::syncIfSharedContext() noexcept {
 #endif
         // ES2 or fence allocation failure falls back to finishing on the worker context.
         glFinish();
+        mPendingWorkerRebind.store(true, std::memory_order_release);
     }
 }
 
 void OpenGLDriver::waitPendingWorkerSync() noexcept {
+    bool needsRebind = false;
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
     if (UTILS_UNLIKELY(mPendingWorkerSync.load(std::memory_order_relaxed) != nullptr)) {
         if (GLsync const incoming = mPendingWorkerSync.exchange(nullptr, std::memory_order_acquire)) {
@@ -498,14 +501,22 @@ void OpenGLDriver::waitPendingWorkerSync() noexcept {
         if (!(mLastWorkerSyncWaitedMask & contextBit)) {
             glWaitSync(mLastWorkerSync, 0, GL_TIMEOUT_IGNORED);
             mLastWorkerSyncWaitedMask |= contextBit;
-            gl.rebindSharedObjects();
-            decltype(mInvalidDescriptorSetBindings) allSets;
-            allSets.setValue((1 << MAX_DESCRIPTOR_SET_COUNT) - 1);
-            mInvalidDescriptorSetBindings |= allSets;
+            needsRebind = true;
             CHECK_GL_ERROR()
         }
     }
 #endif
+    if (UTILS_UNLIKELY(mPendingWorkerRebind.load(std::memory_order_relaxed))) {
+        mPendingWorkerRebind.exchange(false, std::memory_order_acquire);
+        needsRebind = true;
+    }
+    if (UTILS_UNLIKELY(needsRebind)) {
+        getBackendState().rebindSharedObjects();
+        decltype(mInvalidDescriptorSetBindings) allSets;
+        allSets.setValue((1 << MAX_DESCRIPTOR_SET_COUNT) - 1);
+        mInvalidDescriptorSetBindings |= allSets;
+        CHECK_GL_ERROR()
+    }
 }
 
 void OpenGLDriver::deleteLastWorkerSync() noexcept {

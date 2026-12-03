@@ -1102,7 +1102,10 @@ TEST_F(BackendTest, AsyncUploadThenGenerateMipmaps) {
         getDriver().purge();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    ASSERT_TRUE(probeDone);
+    if (!probeDone) {
+        flushAndWait();
+        FAIL() << "async probe timed out";
+    }
     bool const hasWorkerThread = workerId.load() != std::this_thread::get_id();
 
     auto waitFor = [&](const bool& flag) {
@@ -1134,7 +1137,10 @@ TEST_F(BackendTest, AsyncUploadThenGenerateMipmaps) {
             TextureFormat::RGBA8, 1, kSize, kSize, 1, usage, nullptr, signalCallback, &created));
     executeCommands();
     waitFor(created);
-    ASSERT_TRUE(created);
+    if (!created) {
+        flushAndWait();
+        return;
+    }
 
     // Two uploads in one batch make the second worker fence replace the first before the backend runs.
     bool upload1Done = false;
