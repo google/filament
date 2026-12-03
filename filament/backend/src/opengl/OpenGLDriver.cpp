@@ -386,6 +386,11 @@ Dispatcher OpenGLDriver::getDispatcher() const noexcept {
     return dispatcher;
 }
 
+void OpenGLDriver::execute(std::function<void(void)> const& fn) {
+    waitPendingWorkerSync();
+    fn();
+}
+
 // ------------------------------------------------------------------------------------------------
 // Driver interface concrete implementation
 // ------------------------------------------------------------------------------------------------
@@ -428,8 +433,15 @@ void OpenGLDriver::terminate() {
         stopServiceThread();
     }
 
+    waitPendingWorkerSync();
+
     // wait for the GPU again because JobWorker might have queued more work.
     glFinish();
+    deleteLastWorkerSync();
+#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+    assert_invariant(mPendingWorkerSync.load(std::memory_order_relaxed) == nullptr);
+    assert_invariant(mLastWorkerSync == nullptr);
+#endif
 
     mContext.destroyState(mBackendState);
     mBackendState = nullptr;
@@ -445,14 +457,65 @@ utils::FixedCapacityVector<ShaderLanguage> OpenGLDriver::getShaderLanguages(
     return { mContext.isES2() ? ShaderLanguage::ESSL1 : ShaderLanguage::ESSL3 };
 }
 
-void OpenGLDriver::flushIfSharedContext() const noexcept {
-    // glFlush() should be called when using a shared context for this operation. Without it,
-    // the driver may delay submitting commands to the GPU, preventing other contexts from
-    // seeing the changes immediately. This ensures submitting the current commands right away.
-    // In AMORTIZATION mode the worker uses the backend's context, so a flush only adds a submit.
+void OpenGLDriver::syncIfSharedContext() noexcept {
+    // Amortization runs on the backend context and needs no cross-context sync.
     if (&getWorkerState() != &getBackendState()) {
-        glFlush();
+#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+        if (UTILS_LIKELY(mContext.hasFences())) {
+            GLsync const sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (UTILS_LIKELY(sync)) {
+                // The GL spec requires flushing the fence before another context waits on it.
+                glFlush();
+                GLsync const prev = mPendingWorkerSync.exchange(sync, std::memory_order_release);
+                if (prev) {
+                    glDeleteSync(prev);
+                }
+                CHECK_GL_ERROR()
+                return;
+            }
+            CHECK_GL_ERROR()
+        }
+#endif
+        // ES2 or fence allocation failure falls back to finishing on the worker context.
+        glFinish();
     }
+}
+
+void OpenGLDriver::waitPendingWorkerSync() noexcept {
+#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+    if (UTILS_UNLIKELY(mPendingWorkerSync.load(std::memory_order_relaxed) != nullptr)) {
+        if (GLsync const incoming = mPendingWorkerSync.exchange(nullptr, std::memory_order_acquire)) {
+            if (mLastWorkerSync) {
+                glDeleteSync(mLastWorkerSync);
+            }
+            mLastWorkerSync = incoming;
+            mLastWorkerSyncWaitedMask = 0;
+        }
+    }
+    if (UTILS_UNLIKELY(mLastWorkerSync != nullptr)) {
+        auto& gl = getBackendState();
+        uint8_t const contextBit = uint8_t(1u << gl.contextIndex);
+        if (!(mLastWorkerSyncWaitedMask & contextBit)) {
+            glWaitSync(mLastWorkerSync, 0, GL_TIMEOUT_IGNORED);
+            mLastWorkerSyncWaitedMask |= contextBit;
+            gl.rebindSharedObjects();
+            decltype(mInvalidDescriptorSetBindings) allSets;
+            allSets.setValue((1 << MAX_DESCRIPTOR_SET_COUNT) - 1);
+            mInvalidDescriptorSetBindings |= allSets;
+            CHECK_GL_ERROR()
+        }
+    }
+#endif
+}
+
+void OpenGLDriver::deleteLastWorkerSync() noexcept {
+#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+    if (mLastWorkerSync) {
+        glDeleteSync(mLastWorkerSync);
+        mLastWorkerSync = nullptr;
+        mLastWorkerSyncWaitedMask = 0;
+    }
+#endif
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -884,7 +947,7 @@ void OpenGLDriver::createIndexBufferAsyncR(
             tag=std::move(tag)]() mutable {
         DEBUG_MARKER_NAME("createIndexBufferAsyncR")
         createIndexBufferCommon(getWorkerState(), ibh, elementType, indexCount, usage, std::move(tag));
-        flushIfSharedContext();
+        syncIfSharedContext();
         scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
     });
 }
@@ -951,7 +1014,7 @@ void OpenGLDriver::createBufferObjectAsyncR(Handle<HwBufferObject> boh, uint32_t
             tag=std::move(tag)]() mutable {
         DEBUG_MARKER_NAME("createBufferObjectAsyncR")
         createBufferObjectCommon(getWorkerState(), boh, byteCount, bindingType, usage, std::move(tag));
-        flushIfSharedContext();
+        syncIfSharedContext();
         scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
     });
 }
@@ -1239,7 +1302,7 @@ void OpenGLDriver::createTextureAsyncR(Handle<HwTexture> th, SamplerType target,
         DEBUG_MARKER_NAME("createTextureAsyncR")
         createTextureCommon(getWorkerState(), th, target, levels, format, samples, width, height, depth, usage,
                 std::move(tag));
-        flushIfSharedContext();
+        syncIfSharedContext();
         scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
     });
 }
@@ -3350,6 +3413,11 @@ void OpenGLDriver::makeCurrent(Handle<HwSwapChain> schDraw, Handle<HwSwapChain> 
 
                 // OpenGL context has changed, resynchronize the state with the cache
                 getBackendState().synchronizeStateAndCache(index);
+#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+                // PlatformEGL recreates the protected context on each switch, so clear its wait bit.
+                mLastWorkerSyncWaitedMask &= ~uint8_t(1u << index);
+#endif
+                waitPendingWorkerSync();
                 DLOG(INFO) << "*** OpenGL context change : " << (index ? "protected" : "default");
             });
 
@@ -3434,7 +3502,7 @@ void OpenGLDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuff
             completion = AsyncCompletion(this, handler, callback, user)]() mutable {
         DEBUG_MARKER_NAME("updateIndexBufferAsyncR")
         updateIndexBufferCommon(getWorkerState(), ibh, bufferRelease.detach(), byteOffset);
-        flushIfSharedContext();
+        syncIfSharedContext();
         completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
@@ -3487,7 +3555,7 @@ void OpenGLDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferOb
             completion = AsyncCompletion(this, handler, callback, user)]() mutable {
         DEBUG_MARKER_NAME("updateBufferObjectAsyncR")
         updateBufferObjectCommon(getWorkerState(), boh, bufferRelease.detach(), byteOffset);
-        flushIfSharedContext();
+        syncIfSharedContext();
         completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
@@ -3592,7 +3660,7 @@ void OpenGLDriver::update3DImageAsyncR(AsyncCallId jobId, Handle<HwTexture> th,
         DEBUG_MARKER_NAME("update3DImageAsync")
         update3DImageCommon(getWorkerState(), th, level, xoffset, yoffset, zoffset, width, height, depth,
                 bufferRelease.detach());
-        flushIfSharedContext();
+        syncIfSharedContext();
         completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
@@ -4700,7 +4768,9 @@ void OpenGLDriver::finish(int) {
     if (getJobWorker()) {
         getJobWorker()->drain();
     }
+    waitPendingWorkerSync();
     glFinish();
+    deleteLastWorkerSync();
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
     executeGpuCommandsCompleteOps(true);
     assert_invariant(mGpuCommandCompleteOps.empty());

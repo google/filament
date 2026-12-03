@@ -88,6 +88,7 @@ class OpenGLDriver final : public OpenGLDriverBase {
             const Platform::DriverConfig& driverConfig) noexcept;
     ~OpenGLDriver() noexcept override;
     Dispatcher getDispatcher() const noexcept override;
+    void execute(std::function<void(void)> const& fn) final;
 
 public:
     static OpenGLDriver* create(OpenGLPlatform* platform, void* sharedGLContext,
@@ -249,7 +250,11 @@ private:
         return *mWorkerState;
     }
     // Call only from async jobs. Reading mWorkerState elsewhere races with the worker's init.
-    void flushIfSharedContext() const noexcept;
+    void syncIfSharedContext() noexcept;
+
+    // Call only from the backend thread.
+    void waitPendingWorkerSync() noexcept;
+    void deleteLastWorkerSync() noexcept;
 
     ShaderCompilerService& getShaderCompilerService() noexcept {
         return mShaderCompilerService;
@@ -477,6 +482,13 @@ private:
 
     void whenFrameComplete(const std::function<void()>& fn);
     std::vector<std::function<void()>> mFrameCompleteOps;
+
+    // Latest fence from the shared worker context, handed off to the backend thread.
+    std::atomic<GLsync> mPendingWorkerSync{ nullptr };
+    // Backend-owned latest worker fence, deleted on replacement, finish(), or terminate().
+    GLsync mLastWorkerSync = nullptr;
+    // Bitmask indexed by OpenGLState::contextIndex of backend contexts that waited on mLastWorkerSync.
+    uint8_t mLastWorkerSyncWaitedMask = 0;
 #endif
 
     // tasks regularly executed on the main thread at until they return true
