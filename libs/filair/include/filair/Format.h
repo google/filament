@@ -279,7 +279,7 @@ enum SectionId : uint32_t {
     SEC_CONSTS    = 2, // [u32 lit32Count, u32 childCount] + ConstRecord[constCount - 32] + u32[] + u16[]
     SEC_GLOBALS   = 3, // [u64 sharedGlobalMask, u32 storedGlobalCount] + GlobalRecord[] + u16[]
     SEC_ENTRIES   = 4, // EntryRecord[entryCount] + optional trailing ComputeEntryMeta[] (0 B on graphics!)
-    SEC_FUNCS     = 5, // FuncRecord[uniqueFuncCount] + LocalVarDecl[]
+    SEC_FUNCS     = 5, // FuncRecord[uniqueFuncCount] + LocalVarDecl[] (+meta if HDR_HAS_FUNC_EXT)
     SEC_BLOCKS    = 6, // RawBlockRecord[] (deduplicated across all variants!)
     SEC_OPCODES   = 7, // uint8_t[] SoA opcode stream
     SEC_TYPETAGS  = 8, // ULEB128[] SoA (typeId << 2) | precClass stream (non-deducible ops ONLY!)
@@ -287,11 +287,16 @@ enum SectionId : uint32_t {
     SEC_COUNT     = 10
 };
 
+enum HeaderFlags : uint16_t {
+    HDR_NONE         = 0,
+    HDR_HAS_FUNC_EXT = 1u << 0, // Extended SEC_FUNCS: [u32 lvCnt], Funcs, Locals, FuncExtMeta[]
+};
+
 // Exact 112-byte header (8-byte aligned): 32B header fields + 10 * 8B SectionDesc = 112B
 struct alignas(8) UirHeader {
     uint32_t magic;             // 'FUIR' = 0x52495546
     uint16_t irVersion;         // 1
-    uint16_t flags;
+    uint16_t flags;             // HeaderFlags
     uint16_t supportedApiMask;
     uint16_t shaderModelMask;
     uint32_t entryCount;
@@ -502,29 +507,63 @@ enum FuncFlags : uint8_t {
     FUNC_ENTRY           = 1u << 0,
     FUNC_NOINLINE        = 1u << 1,
     FUNC_EXTERNAL_IMPORT = 1u << 2,
+    FUNC_RET_PREC_SHIFT  = 3u,
+    FUNC_RET_PREC_MASK   = 3u << 3u,
 };
 
 // 16-byte FuncRecord
 struct FuncRecord {
     uint16_t retTypeId;
-    uint8_t  paramCount;        // Reserved for multi-function / noinline calls
+    uint8_t  paramCount;        // Number of leading parameter slots in LocalVarDecl[] slice
     uint8_t  funcFlags;         // FuncFlags
-    uint16_t localVarStart;     // Slice into trailing LocalVarDecl[] in SEC_FUNCS
+    uint16_t localVarStart;     // Low 16 bits of slice offset into LocalVarDecl[] in SEC_FUNCS
     uint16_t localVarCount;
     uint32_t rootBlockId;
     uint32_t contentHash32;     // Fast 32-bit hash (combined with EntryRecord::contentHash32 for 64-bit BlobCacheKey)
+
+    constexpr PrecisionClass retPrec() const noexcept {
+        return PrecisionClass((funcFlags & FUNC_RET_PREC_MASK) >> FUNC_RET_PREC_SHIFT);
+    }
+    constexpr void setRetPrec(PrecisionClass pc) noexcept {
+        funcFlags = uint8_t((funcFlags & ~uint8_t(FUNC_RET_PREC_MASK)) |
+                ((uint8_t(pc) & 3u) << FUNC_RET_PREC_SHIFT));
+    }
 };
 static_assert(sizeof(FuncRecord) == 16, "FuncRecord must be 16 bytes");
 static_assert(alignof(FuncRecord) <= 4, "FuncRecord alignment must not exceed 4 bytes");
+
+enum LocalVarFlags : uint8_t {
+    LVF_LOCAL        = 0u, // Regular Function-scope local variable (lv >= paramCount)
+    LVF_PARAM_VAL    = 1u, // By-value SSA OpFunctionParameter (ptrTypeId == 0)
+    LVF_PARAM_IN     = 2u, // Read-only Function-pointer param (GLSL: in, MSL: thread const T&)
+    LVF_PARAM_OUT    = 3u, // Write-only Function-pointer param (GLSL: out, MSL: thread T&)
+    LVF_PARAM_INOUT  = 4u, // Read-write Function-pointer param (GLSL: inout, MSL: thread T&)
+    LVF_PARAM_UC     = 5u, // UniformConstant ptr param (SampledImage/Image/Sampler)
+    LVF_PARAM_UC_EXT = 6u, // External-2D UniformConstant ptr param (ESSL: samplerExternalOES)
+};
 
 struct LocalVarDecl {
     uint16_t valueTypeId;
     uint16_t ptrTypeId;
     uint8_t  precClass;         // PrecisionClass
-    uint8_t  pad[3];
+    uint8_t  flags;             // LocalVarFlags
+    uint8_t  pad[2];
 };
 static_assert(sizeof(LocalVarDecl) == 8, "LocalVarDecl must be 8 bytes");
 static_assert(alignof(LocalVarDecl) <= 2, "LocalVarDecl alignment must not exceed 2 bytes");
+
+// Bit 16 of the sampler operand in ExprTexOp / ExprImageQuery selects a function's
+// LVF_PARAM_UC / LVF_PARAM_UC_EXT parameter index (low 8 bits) instead of a GlobalId.
+inline constexpr uint32_t kSamplerParamFlag = 0x10000u;
+
+// Extended per-function metadata appended to SEC_FUNCS only when HDR_HAS_FUNC_EXT is set.
+struct FuncExtMeta {
+    uint32_t ifaceStart;      // Slice into SEC_GLOBALS ifaceGlobals[] (GlobalId 0..65535)
+    uint16_t ifaceCount;      // Transitive global count referenced by this function
+    uint16_t localVarStartHi; // High 16 bits of FuncRecord::localVarStart (0 when < 65536)
+};
+static_assert(sizeof(FuncExtMeta) == 8, "FuncExtMeta must be 8 bytes");
+static_assert(alignof(FuncExtMeta) <= 4, "FuncExtMeta alignment must not exceed 4 bytes");
 
 // Metal Sideband (`MAT_UIRS`) profile slice + descriptor entry
 struct MslProfileSlice {
@@ -797,6 +836,10 @@ enum class IrOp : uint8_t {
     ExprAtomicImage       = 38, // tagged; opnd: spvAtomicOp, memScope, memSemantics, imgGlobIdx, numValArgs; children: coord, sample, vals...
     ExprArrayLength       = 39, // tag-free (always TYPE_UINT High32); opnd: globalIdx, memberIdx
     ExprSubgroupOp        = 40, // tagged; opnd: spvGroupOp, execScope, groupOperation, argCount; children: arg0..argN-1
+
+    // Multi-function Call Opcodes (tag-free; valid only when HDR_HAS_FUNC_EXT is set)
+    StmtCall              = 41, // opnd: funcId, ptrCnt, valCnt, ptrArg[]; children: valArg[]
+    ExprCall              = 42, // opnd: funcId, ptrCnt, valCnt, ptrArg[]; children: valArg[]
 };
 
 // Shared encoder/runtime deducible-type elision contract

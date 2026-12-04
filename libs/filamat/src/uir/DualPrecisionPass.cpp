@@ -842,7 +842,8 @@ bool hasAllUsersRelaxed(IRContext* ctx, const DefUseManager* defUse,
         const uint32_t uid = u->result_id();
         if (uid == 0u || !isFloat32Based(ctx, u->type_id()) ||
                 info.closedRelaxed.count(uid) == 0u ||
-                isImageOp(static_cast<uint32_t>(u->opcode()))) {
+                isImageOp(static_cast<uint32_t>(u->opcode())) ||
+                u->opcode() == spv::Op::OpFunctionCall) {
             allUsersRelaxed = false;
         }
     });
@@ -1202,6 +1203,16 @@ bool computeStageBPrecision(IRContext* ctx, DualPrecisionInfo& outInfo, std::str
             continue;
         }
 
+        // Register native 16-bit by-value OpFunctionParameters (without counting as arith ops,
+        // matching OpLoad/OpPhi/OpVariable/OpFConvert below). RelaxedPrecision parameters stay
+        // out of closedRelaxed/halfIds so precOf() yields RelaxedKeep32OnMsl.
+        fn.ForEachParam([&](const Instruction* param) {
+            const uint32_t pid = param->result_id();
+            if (pid != 0u && isFloat16Based(ctx, param->type_id())) {
+                outInfo.explicit16Ids.insert(pid);
+            }
+        });
+
         // Monotone RelaxedPrecision closure over function body instructions.
         bool changed = true;
         while (changed) {
@@ -1324,7 +1335,8 @@ bool computeStageBPrecision(IRContext* ctx, DualPrecisionInfo& outInfo, std::str
                         anyUser = true;
                         const uint32_t uid = u->result_id();
                         if (uid == 0u || outInfo.closedRelaxed.count(uid) == 0u ||
-                                isImageOp(static_cast<uint32_t>(uop))) {
+                                isImageOp(static_cast<uint32_t>(uop)) ||
+                                uop == spv::Op::OpFunctionCall) {
                             allHalfUsers = false;
                         }
                     });

@@ -19,7 +19,11 @@ The binary format is specified in [SPEC.md](SPEC.md).
 may still evolve before the universal IR becomes the default material format. Today:
 
 - The reader and the GLSL, SPIR-V, and MSL emitters are implemented and tested for vertex and
-  fragment entries. Compute entries can be read and rehydrated to SPIR-V only for opcodes 1..33
+  fragment entries, supporting both single-function payloads (`UirHeader::flags == 0`, fast path)
+  and multi-function acyclic-DAG payloads (`HDR_HAS_FUNC_EXT`, opcodes `StmtCall = 41` and
+  `ExprCall = 42`, `StmtReturnVal = 11`, `FUNC_NOINLINE`, by-value / `Function`-pointer /
+  first-class `UniformConstant` sampler parameters, and structural `FUNC_EXTERNAL_IMPORT`
+  reservation). Compute entries can be read and rehydrated to SPIR-V for opcodes 1..33, 41, and 42
   (the reserved compute opcodes 34..40 are not emitted yet and are rejected by the encoder).
 - An experimental, opt-in offline encoder lives in `libs/filamat/src/uir/`, exposed via the
   internal `matc --universal-ir` (and `--no-legacy`) flags, the root CMake option
@@ -36,7 +40,7 @@ include/filair/Format.h          Wire-format structures, enums, and LEB128 helpe
 include/filair/Reader.h          UirPackageView (zero-copy validating reader) and RehydrateOptions
 include/filair/Rehydrate.h       TextBuffer, rehydrateGlsl(), rehydrateSpirv(), rehydrateMsl()
 src/UirReader.cpp                Parsing, validation, and specialization-constant evaluation
-src/UirEmitCommon.{h,cpp}        Built-in tables, type inference, and locale-safe formatters
+src/UirEmitCommon.{h,cpp}        Built-in tables, type inference, call-graph helpers, and formatters
 src/UirToGlsl.cpp                GLSL / ESSL emitter
 src/UirToSpirv.cpp               SPIR-V emitter
 src/UirToMsl.cpp                 MSL emitter
@@ -67,9 +71,10 @@ if (entry >= 0) {
 }
 ```
 
-- `UirPackageView::parse()` performs no heap allocation. It validates every section, cross-section
-  reference, and the type and constant graphs before returning `true`. After a successful parse,
-  the view is read-only and can be shared between threads.
+- `UirPackageView::parse()` is strictly metadata-only (zero heap allocations and zero bytecode
+  scans). It validates every section, cross-section reference, and the type and constant graphs
+  before returning `true`; call-graph acyclicity is checked during rehydration. After a successful
+  parse, the view is read-only and can be shared between threads.
 - The `rehydrate*()` functions reuse `thread_local` scratch storage. After the first call on a
   thread, they perform no heap allocation beyond growing the caller's output container.
 - On failure, the `rehydrate*()` functions return `false` and clear the output.

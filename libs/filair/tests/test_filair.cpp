@@ -405,6 +405,14 @@ struct SpirvInspection {
     std::vector<SpirvMemberName> memberNames;
     std::vector<uint16_t> opcodes;
     std::vector<std::pair<uint16_t, uint32_t>> imageOpMasks;
+    std::vector<uint32_t> functionControls;
+    std::vector<uint32_t> functionIds;
+    std::vector<uint32_t> paramIds;
+    std::vector<uint32_t> callIds;
+    std::vector<uint32_t> loadIds;
+    std::vector<uint32_t> loadPtrIds;
+    std::vector<uint32_t> relaxedIds;
+    std::vector<uint32_t> entryPointIfaceIds;
 
     bool hasCapability(spv::Capability c) const {
         return std::find(capabilities.begin(), capabilities.end(), uint32_t(c)) !=
@@ -425,6 +433,12 @@ struct SpirvInspection {
     }
     bool hasOpcode(spv::Op op) const {
         return std::find(opcodes.begin(), opcodes.end(), uint16_t(op)) != opcodes.end();
+    }
+    size_t countOpcode(spv::Op op) const {
+        return size_t(std::count(opcodes.begin(), opcodes.end(), uint16_t(op)));
+    }
+    bool isRelaxedId(uint32_t id) const {
+        return std::find(relaxedIds.begin(), relaxedIds.end(), id) != relaxedIds.end();
     }
     bool hasMemberName(const char* name) const {
         for (const auto& mn : memberNames) {
@@ -550,6 +564,30 @@ SpirvInspection inspectSpirv(const std::vector<uint32_t>& words) {
                 info.arrayStrides.push_back(words[idx + 3u]);
             } else if (dec == spv::Decoration::Invariant) {
                 info.invariantGlobals.push_back(words[idx + 1u]);
+            } else if (dec == spv::Decoration::RelaxedPrecision) {
+                info.relaxedIds.push_back(words[idx + 1u]);
+            }
+        } else if (op == spv::Op::OpFunction && wc >= 5u) {
+            info.functionIds.push_back(words[idx + 2u]);
+            info.functionControls.push_back(words[idx + 3u]);
+        } else if (op == spv::Op::OpFunctionParameter && wc >= 3u) {
+            info.paramIds.push_back(words[idx + 2u]);
+        } else if (op == spv::Op::OpFunctionCall && wc >= 4u) {
+            info.callIds.push_back(words[idx + 2u]);
+        } else if (op == spv::Op::OpLoad && wc >= 4u) {
+            info.loadIds.push_back(words[idx + 2u]);
+            info.loadPtrIds.push_back(words[idx + 3u]);
+        } else if (op == spv::Op::OpEntryPoint && wc >= 4u) {
+            size_t k = 3u;
+            while (k < wc) {
+                const uint32_t w = words[idx + k++];
+                if ((w & 0xFFu) == 0u || ((w >> 8u) & 0xFFu) == 0u ||
+                        ((w >> 16u) & 0xFFu) == 0u || ((w >> 24u) & 0xFFu) == 0u) {
+                    break;
+                }
+            }
+            while (k < wc) {
+                info.entryPointIfaceIds.push_back(words[idx + k++]);
             }
         } else if (op == spv::Op::OpMemberDecorate && wc >= 4u) {
             const auto dec = spv::Decoration(words[idx + 3u]);
@@ -897,10 +935,30 @@ public:
         return start;
     }
 
+    void setHeaderFlags(uint16_t flags) { mHeaderFlags = flags; }
+    void enableFuncExt() { mHeaderFlags = uint16_t(mHeaderFlags | HDR_HAS_FUNC_EXT); }
+    static constexpr uint32_t ucGlobalArg(uint16_t gid) { return uint32_t(gid) << 1u; }
+    static constexpr uint32_t ucParamArg(uint8_t pIdx) {
+        return (uint32_t(pIdx) << 1u) | 1u;
+    }
+
     uint16_t addLocalVar(uint16_t valTy, PrecisionClass pc = PrecisionClass::High32) {
         const uint16_t idx = uint16_t(mLocalVars.size());
         const uint16_t ptrTy = addPtrType(spv::StorageClass::Function, valTy);
-        mLocalVars.push_back({ valTy, ptrTy, uint8_t(pc), { 0u, 0u, 0u } });
+        mLocalVars.push_back({ valTy, ptrTy, uint8_t(pc), LVF_LOCAL, { 0u, 0u } });
+        return idx;
+    }
+
+    uint32_t addLocalVarEx(uint16_t valTy, LocalVarFlags flags,
+            PrecisionClass pc = PrecisionClass::High32) {
+        const uint32_t idx = uint32_t(mLocalVars.size());
+        uint16_t ptrTy = 0u;
+        if (flags == LVF_PARAM_UC || flags == LVF_PARAM_UC_EXT) {
+            ptrTy = addPtrType(spv::StorageClass::UniformConstant, valTy);
+        } else if (flags != LVF_PARAM_VAL) {
+            ptrTy = addPtrType(spv::StorageClass::Function, valTy);
+        }
+        mLocalVars.push_back({ valTy, ptrTy, uint8_t(pc), uint8_t(flags), { 0u, 0u } });
         return idx;
     }
 
@@ -909,6 +967,37 @@ public:
         const uint16_t id = uint16_t(mFuncs.size());
         mFuncs.push_back({ retTy, 0u, FUNC_ENTRY, localVarStart, localVarCount, rootBlockId, 0u });
         return id;
+    }
+
+    uint16_t addHelperFunc(uint32_t rootBlockId, uint16_t retTy, uint8_t paramCount,
+            uint32_t localVarStart32, uint16_t localVarCount, uint8_t funcFlags = FUNC_NONE,
+            PrecisionClass retPrec = PrecisionClass::High32, uint32_t ifaceStart = 0u,
+            uint16_t ifaceCount = 0u) {
+        enableFuncExt();
+        const uint16_t id = uint16_t(mFuncs.size());
+        FuncRecord fr{};
+        fr.retTypeId = retTy;
+        fr.paramCount = paramCount;
+        fr.funcFlags = funcFlags;
+        fr.setRetPrec(retPrec);
+        fr.localVarStart = uint16_t(localVarStart32 & 0xFFFFu);
+        fr.localVarCount = localVarCount;
+        fr.rootBlockId = rootBlockId;
+        mFuncs.push_back(fr);
+        if (mFuncExt.size() < id) {
+            mFuncExt.resize(id, FuncExtMeta{ 0u, 0u, 0u });
+        }
+        mFuncExt.push_back({ ifaceStart, ifaceCount, uint16_t(localVarStart32 >> 16u) });
+        return id;
+    }
+
+    void setFuncExtMeta(uint16_t fnId, uint32_t ifaceStart, uint16_t ifaceCount,
+            uint16_t lvStartHi = 0u) {
+        enableFuncExt();
+        if (mFuncExt.size() <= fnId) {
+            mFuncExt.resize(size_t(fnId) + 1u, FuncExtMeta{ 0u, 0u, 0u });
+        }
+        mFuncExt[fnId] = { ifaceStart, ifaceCount, lvStartHi };
     }
 
     uint16_t addComputeMeta(uint32_t x, uint32_t y, uint32_t z, uint8_t isSpecMask) {
@@ -1011,6 +1100,26 @@ public:
     void stmtReturnVal() { emitOp(IrOp::StmtReturnVal); }
     void stmtDiscard() { emitOp(IrOp::StmtDiscard); }
     void stmtLet() { emitOp(IrOp::StmtLet); }
+    void stmtCall(uint16_t funcId, std::initializer_list<uint32_t> ptrArgs,
+            uint8_t valArgCount) {
+        emitOp(IrOp::StmtCall);
+        emitUleb(funcId);
+        emitUleb(uint32_t(ptrArgs.size()));
+        emitUleb(valArgCount);
+        for (uint32_t a : ptrArgs) {
+            emitUleb(a);
+        }
+    }
+    void exprCall(uint16_t funcId, std::initializer_list<uint32_t> ptrArgs,
+            uint8_t valArgCount) {
+        emitOp(IrOp::ExprCall);
+        emitUleb(funcId);
+        emitUleb(uint32_t(ptrArgs.size()));
+        emitUleb(valArgCount);
+        for (uint32_t a : ptrArgs) {
+            emitUleb(a);
+        }
+    }
 
     void exprWidthCast(uint16_t resTy, PrecisionClass pc = PrecisionClass::High32) {
         emitOp(IrOp::ExprWidthCast);
@@ -1164,6 +1273,7 @@ public:
     std::vector<EntryRecord>& rawEntries() { return mEntries; }
     std::vector<FuncRecord>& rawFuncs() { return mFuncs; }
     std::vector<LocalVarDecl>& rawLocalVars() { return mLocalVars; }
+    std::vector<FuncExtMeta>& rawFuncExt() { return mFuncExt; }
     std::vector<RawBlockRecord>& rawBlocks() { return mBlocks; }
     std::vector<uint8_t>& rawStrings() { return mStrings; }
     std::vector<uint8_t>& rawOpcodes() { return mOpcodes; }
@@ -1187,6 +1297,7 @@ public:
         UirHeader hdr{};
         hdr.magic = UIR_MAGIC;
         hdr.irVersion = UIR_VERSION;
+        hdr.flags = mHeaderFlags;
         hdr.supportedApiMask = API_OPENGL | API_VULKAN | API_METAL;
         hdr.shaderModelMask = 0x3u;
         hdr.entryCount = uint32_t(mEntries.size());
@@ -1274,8 +1385,20 @@ public:
         // 5: SEC_FUNCS (align 4)
         alignTo(4u);
         const uint32_t funcsStart = uint32_t(out.size());
-        appendBytes(mFuncs.data(), mFuncs.size() * sizeof(FuncRecord));
-        appendBytes(mLocalVars.data(), mLocalVars.size() * sizeof(LocalVarDecl));
+        if ((mHeaderFlags & HDR_HAS_FUNC_EXT) != 0u) {
+            const uint32_t lvCnt = uint32_t(mLocalVars.size());
+            appendBytes(&lvCnt, sizeof(lvCnt));
+            appendBytes(mFuncs.data(), mFuncs.size() * sizeof(FuncRecord));
+            appendBytes(mLocalVars.data(), mLocalVars.size() * sizeof(LocalVarDecl));
+            std::vector<FuncExtMeta> paddedExt = mFuncExt;
+            if (paddedExt.size() < mFuncs.size()) {
+                paddedExt.resize(mFuncs.size(), FuncExtMeta{ 0u, 0u, 0u });
+            }
+            appendBytes(paddedExt.data(), mFuncs.size() * sizeof(FuncExtMeta));
+        } else {
+            appendBytes(mFuncs.data(), mFuncs.size() * sizeof(FuncRecord));
+            appendBytes(mLocalVars.data(), mLocalVars.size() * sizeof(LocalVarDecl));
+        }
         hdr.sections[SEC_FUNCS] = { funcsStart, uint32_t(out.size() - funcsStart) };
 
         // 6: SEC_BLOCKS (align 4)
@@ -1330,8 +1453,10 @@ private:
     std::vector<uint16_t> mIfaceGlobals;
     std::vector<EntryRecord> mEntries;
     std::vector<ComputeEntryMeta> mComputeMeta;
+    uint16_t mHeaderFlags = HDR_NONE;
     std::vector<FuncRecord> mFuncs;
     std::vector<LocalVarDecl> mLocalVars;
+    std::vector<FuncExtMeta> mFuncExt;
     std::vector<RawBlockRecord> mBlocks;
     RawBlockRecord mCurBlock = {};
     std::vector<uint8_t> mOpcodes;
@@ -5542,7 +5667,6 @@ TEST(FilairTest, adv_UnaryOpsDiscardAndInferExplicit16) {
     }
 
     // 2. Reject StmtDiscard in VS and StmtReturnVal in void entry (BUG-P1-09)
-#if defined(FILAIR_ENABLE_SPIRV)
     {
         UirTestBuilder b;
         const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION,
@@ -5555,9 +5679,22 @@ TEST(FilairTest, adv_UnaryOpsDiscardAndInferExplicit16) {
         const BuiltPackage bp = b.finalize();
         UirPackageView pkg;
         ASSERT_TRUE(bp.parseInto(pkg));
+        (void)pkg;
+#if defined(FILAIR_ENABLE_GLSL)
+        std::string glsl = "dirty";
+        EXPECT_FALSE(rehydrateGlsl(pkg, 0u, {}, glsl));
+        EXPECT_TRUE(glsl.empty());
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+        std::string msl = "dirty";
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_TRUE(msl.empty());
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
         std::vector<uint32_t> spv = { 1u };
         EXPECT_FALSE(rehydrateSpirv(pkg, 0u, {}, spv));
         EXPECT_TRUE(spv.empty());
+#endif
     }
     {
         UirTestBuilder b;
@@ -5569,11 +5706,23 @@ TEST(FilairTest, adv_UnaryOpsDiscardAndInferExplicit16) {
         const BuiltPackage bp = b.finalize();
         UirPackageView pkg;
         ASSERT_TRUE(bp.parseInto(pkg));
+        (void)pkg;
+#if defined(FILAIR_ENABLE_GLSL)
+        std::string glsl = "dirty";
+        EXPECT_FALSE(rehydrateGlsl(pkg, 0u, {}, glsl));
+        EXPECT_TRUE(glsl.empty());
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+        std::string msl = "dirty";
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_TRUE(msl.empty());
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
         std::vector<uint32_t> spv = { 1u };
         EXPECT_FALSE(rehydrateSpirv(pkg, 0u, {}, spv));
         EXPECT_TRUE(spv.empty());
-    }
 #endif
+    }
 
     // 3. Direct inferExprTypeAndPrec: Explicit16 half4.wzyx preserves half4Ty, UOP_ANY,
     //    UOP_IS_NAN, and ExprArrayLength -> { TYPE_UINT, High32 }.
@@ -6325,7 +6474,7 @@ TEST(FilairTest, adv_MalformedRejectionsAndDupIfaceDedup) {
     }, "global_wrong_ptrTypeId");
     expectParseFail([](UirTestBuilder& b) {
         const uint16_t badPtr = b.addPtrType(spv::StorageClass::Output, TYPE_FLOAT);
-        b.rawLocalVars().push_back({ TYPE_FLOAT, badPtr, 0u, { 0u, 0u, 0u } });
+        b.rawLocalVars().push_back({ TYPE_FLOAT, badPtr, 0u, LVF_LOCAL, { 0u, 0u } });
         const uint32_t blk = b.beginBlock(); b.stmtReturn(); b.endBlock();
         b.addEntry(2u, 1u, 0u, b.addFunc(blk, 0u, 1u), 0u, 0u);
     }, "local_wrong_ptrTypeId");
@@ -8733,12 +8882,21 @@ TEST(FilairTest, SharedSlotsUseFullMaskWidth) {
 
     RehydrateOptions opts{};
     opts.es310 = true;
-    std::string glsl;
-    ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
-    EXPECT_NE(glsl.find("AnyBlock"), std::string::npos) << glsl;
-    std::string msl;
-    ASSERT_TRUE(rehydrateMsl(pkg, 0u, opts, msl));
-    EXPECT_NE(msl.find("[[buffer(21)]]"), std::string::npos) << msl;
+    (void)opts;
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("AnyBlock"), std::string::npos) << glsl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, opts, msl));
+        EXPECT_NE(msl.find("[[buffer(21)]]"), std::string::npos) << msl;
+    }
+#endif
 #if defined(FILAIR_ENABLE_SPIRV)
     std::vector<uint32_t> spirv;
     ASSERT_TRUE(rehydrateSpirv(pkg, 0u, opts, spirv));
@@ -8792,22 +8950,31 @@ TEST(FilairTest, MslDescriptorSetLimit) {
     // silently dropped. GLSL/SPIR-V have no such limit.
     RehydrateOptions opts{};
     opts.es310 = true;
+    (void)opts;
     {
         const BuiltPackage bp = buildHighSharedSlotPackage(3u);
         UirPackageView pkg;
         ASSERT_TRUE(bp.parseInto(pkg));
+        (void)pkg;
+#if defined(FILAIR_ENABLE_MSL)
         std::string msl;
         ASSERT_TRUE(rehydrateMsl(pkg, 0u, opts, msl));
         EXPECT_NE(msl.find("spvDescriptorSet3 [[buffer(24)]]"), std::string::npos) << msl;
+#endif
     }
     {
         const BuiltPackage bp = buildHighSharedSlotPackage(4u);
         UirPackageView pkg;
         ASSERT_TRUE(bp.parseInto(pkg));
+        (void)pkg;
+#if defined(FILAIR_ENABLE_MSL)
         std::string msl;
         EXPECT_FALSE(rehydrateMsl(pkg, 0u, opts, msl));
+#endif
+#if defined(FILAIR_ENABLE_GLSL)
         std::string glsl;
         EXPECT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+#endif
     }
 }
 
@@ -8996,6 +9163,7 @@ TEST(FilairTest, ClipSpaceFixupFieldType) {
         b.addEntry(1u, 0u, 0u, fn, b.addIfaceSlice({ uboG, glPos }), 2u);
         return b.finalize();
     };
+#if defined(FILAIR_ENABLE_GLSL)
     RehydrateOptions opts{};
     for (uint16_t ty : { uint16_t(TYPE_VEC2), uint16_t(TYPE_VEC4) }) {
         const BuiltPackage bp = build(ty);
@@ -9012,6 +9180,9 @@ TEST(FilairTest, ClipSpaceFixupFieldType) {
         std::string glsl;
         EXPECT_FALSE(rehydrateGlsl(pkg, 0u, opts, glsl)) << ty;
     }
+#else
+    (void)build;
+#endif
 }
 
 TEST(FilairTest, IntrinsicSpecIdRange) {
@@ -9123,6 +9294,7 @@ TEST(FilairTest, TextBufferEdgeCases) {
 }
 
 TEST(FilairTest, adv_PrivateGlobalsGlslMslSpirv) {
+#if defined(FILAIR_ENABLE_GLSL) || defined(FILAIR_ENABLE_MSL)
     auto countSubstr = [](const std::string& s, const char* needle) -> size_t {
         size_t count = 0u;
         size_t pos = 0u;
@@ -9133,6 +9305,7 @@ TEST(FilairTest, adv_PrivateGlobalsGlslMslSpirv) {
         }
         return count;
     };
+#endif
 
     // Positive: scalar, vector, non-block struct, array, and duplicate ifaceGlobals entry.
     {
@@ -9184,10 +9357,12 @@ TEST(FilairTest, adv_PrivateGlobalsGlslMslSpirv) {
         ASSERT_TRUE(bp.parseInto(pkg));
         (void)pkg;
 
+#if defined(FILAIR_ENABLE_GLSL) || defined(FILAIR_ENABLE_MSL)
         const std::string gScalarNm = "_g" + std::to_string(gScalar);
         const std::string gVecNm = "_g" + std::to_string(gVec);
         const std::string gStructNm = "_g" + std::to_string(gStruct);
         const std::string gArrNm = "_g" + std::to_string(gArr);
+#endif
 
 #if defined(FILAIR_ENABLE_SPIRV)
         {
@@ -9780,6 +9955,3669 @@ TEST(FilairTest, MslOperatorParenthesizationWarnings) {
         EXPECT_NE(msl.find("(_l0 && _l1) || (_l1 && _l2)"), std::string::npos) << msl;
         EXPECT_NE(msl.find("(!(in.inF0 < in.inF1) && !(in.inF0 > in.inF1)) || _l0"),
                 std::string::npos) << msl;
+    }
+#endif
+}
+
+// ============================================================================
+// Multi-Function IR (HDR_HAS_FUNC_EXT) Tests
+// ============================================================================
+
+void expectAllBackendsReject(const UirPackageView& pkg, uint32_t entryIdx = 0u,
+        const RehydrateOptions& opts = {}) {
+    (void)pkg;
+    (void)entryIdx;
+    (void)opts;
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        std::string glsl = "dirty";
+        EXPECT_FALSE(rehydrateGlsl(pkg, entryIdx, opts, glsl));
+        EXPECT_TRUE(glsl.empty());
+    }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl = "dirty";
+        EXPECT_FALSE(rehydrateMsl(pkg, entryIdx, opts, msl));
+        EXPECT_TRUE(msl.empty());
+    }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        std::vector<uint32_t> spv = { 0xDEADBEEFu };
+        EXPECT_FALSE(rehydrateSpirv(pkg, entryIdx, opts, spv));
+        EXPECT_TRUE(spv.empty());
+    }
+#endif
+}
+
+// Group 1: Call chains (depth >= 3), diamond DAG, out-of-order funcId (callee > caller),
+// shared deduplicated block, FUNC_NOINLINE, () -> void OpTypeFunction reuse, OpTypePointer dedup,
+// and StmtCall discarding a non-void return value.
+TEST(FilairTest, MultiFunc_CallGraphDagSharedBlockAndNoInline) {
+    UirTestBuilder b;
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+    const uint32_t bShared = b.beginBlock();
+    b.stmtReturn();
+    b.endBlock();
+
+    // Forward-declared funcIds:
+    //   0: entry (calls 1, 2, 3, 4; discards 1 via StmtCall and consumes 1 via ExprCall)
+    //   1: midA (callee > caller -> calls 5 and 6) [diamond top]
+    //   2: voidHelperA (uses shared bShared; reuses voidFnTypeId)
+    //   3: voidHelperB (uses shared bShared; reuses voidFnTypeId)
+    //   4: midB (calls 5) [diamond right]
+    //   5: deepMid (calls 6) [depth 3: 0 -> 1 -> 5 -> 6]
+    //   6: leaf (FUNC_NOINLINE, takes Function ptr to float, returns float)
+    const uint32_t entryLvStart = b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+    const uint32_t midALvStart = b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+    const uint32_t midBLvStart = b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+    const uint32_t deepLvStart = b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+    const uint32_t leafLvStart = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_INOUT);
+
+    const uint32_t bEntry = b.beginBlock();
+    b.stmtStoreLocal(0u);
+    b.exprConst(CONST_F1);
+    b.stmtCall(2u, {}, 0u);
+    b.stmtCall(3u, {}, 0u);
+    // StmtCall discarding a non-void callee's return value:
+    b.stmtCall(1u, {}, 0u);
+    b.stmtLet();
+    b.exprCall(1u, {}, 0u);
+    b.stmtLet();
+    b.exprCall(4u, {}, 0u);
+    b.stmtStoreGlobal(outC);
+    b.exprConstruct(TYPE_VEC4, 4u);
+    b.exprLocalLet(1u);
+    b.exprLocalLet(0u);
+    b.exprLoadLocal(0u);
+    b.exprConst(CONST_F1);
+    b.endBlock();
+
+    const uint32_t bMidA = b.beginBlock();
+    b.stmtStoreLocal(0u);
+    b.exprConst(CONST_F2);
+    b.stmtReturnVal();
+    b.exprBinary(BOP_FADD);
+    b.exprCall(5u, {}, 0u);
+    b.exprCall(6u, { 0u }, 0u);
+    b.endBlock();
+
+    const uint32_t bMidB = b.beginBlock();
+    b.stmtStoreLocal(0u);
+    b.exprConst(CONST_F0P5);
+    b.stmtReturnVal();
+    b.exprBinary(BOP_FADD);
+    b.exprCall(5u, {}, 0u);
+    b.exprLoadLocal(0u);
+    b.endBlock();
+
+    const uint32_t bDeep = b.beginBlock();
+    b.stmtStoreLocal(0u);
+    b.exprConst(CONST_F4);
+    b.stmtReturnVal();
+    b.exprCall(6u, { 0u }, 0u);
+    b.endBlock();
+
+    const uint32_t bLeaf = b.beginBlock();
+    b.stmtStoreLocal(0u);
+    b.exprBinary(BOP_FADD);
+    b.exprLoadLocal(0u);
+    b.exprConst(CONST_F1);
+    b.stmtReturnVal();
+    b.exprLoadLocal(0u);
+    b.endBlock();
+
+    b.enableFuncExt();
+    const uint16_t f0 = b.addFunc(bEntry, uint16_t(entryLvStart), 1u);
+    const uint16_t f1 = b.addHelperFunc(bMidA, TYPE_FLOAT, 0u, midALvStart, 1u);
+    const uint16_t f2 = b.addHelperFunc(bShared, TYPE_VOID, 0u, 0u, 0u);
+    const uint16_t f3 = b.addHelperFunc(bShared, TYPE_VOID, 0u, 0u, 0u);
+    const uint16_t f4 = b.addHelperFunc(bMidB, TYPE_FLOAT, 0u, midBLvStart, 1u);
+    const uint16_t f5 = b.addHelperFunc(bDeep, TYPE_FLOAT, 0u, deepLvStart, 1u);
+    const uint16_t f6 = b.addHelperFunc(bLeaf, TYPE_FLOAT, 1u, leafLvStart, 1u, FUNC_NOINLINE);
+    ASSERT_EQ(f0, 0u);
+    ASSERT_EQ(f1, 1u);
+    ASSERT_EQ(f2, 2u);
+    ASSERT_EQ(f3, 3u);
+    ASSERT_EQ(f4, 4u);
+    ASSERT_EQ(f5, 5u);
+    ASSERT_EQ(f6, 6u);
+
+    b.addEntry(2u, 1u, 0u, f0, b.addIfaceSlice({ outC }), 1u);
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    EXPECT_TRUE(pkg.hasFuncExt());
+    (void)pkg;
+
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glsl));
+        const size_t posLeaf = glsl.find("float _fn6(inout float _l0)");
+        const size_t posDeep = glsl.find("float _fn5()");
+        const size_t posMidA = glsl.find("float _fn1()");
+        const size_t posMain = glsl.find("void main()");
+        ASSERT_NE(posLeaf, std::string::npos) << glsl;
+        ASSERT_NE(posDeep, std::string::npos) << glsl;
+        ASSERT_NE(posMidA, std::string::npos) << glsl;
+        ASSERT_NE(posMain, std::string::npos) << glsl;
+        EXPECT_LT(posLeaf, posDeep);
+        EXPECT_LT(posDeep, posMidA);
+        EXPECT_LT(posMidA, posMain);
+        EXPECT_NE(glsl.find("_fn1();\n"), std::string::npos) << glsl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_EQ(msl.find("noinline"), std::string::npos) << msl;
+        const size_t posLeaf = msl.find("static float _fn6(thread float& _l0)");
+        const size_t posDeep = msl.find("static float _fn5()");
+        const size_t posMidA = msl.find("static float _fn1()");
+        const size_t posMain = msl.find("fragment main0_out main0(");
+        ASSERT_NE(posLeaf, std::string::npos) << msl;
+        ASSERT_NE(posDeep, std::string::npos) << msl;
+        ASSERT_NE(posMidA, std::string::npos) << msl;
+        ASSERT_NE(posMain, std::string::npos) << msl;
+        EXPECT_LT(posLeaf, posDeep);
+        EXPECT_LT(posDeep, posMidA);
+        EXPECT_LT(posMidA, posMain);
+    }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+        EXPECT_TRUE(validateSpirvVk11(spv, diag)) << diag;
+        const SpirvInspection info = inspectSpirv(spv);
+        EXPECT_EQ(info.countOpcode(spv::Op::OpFunction), 7u);
+        // 3 distinct signatures: ()->void (shared by f0,f2,f3), ()->float (f1,f4,f5),
+        // (ptr:Function float)->float (f6).
+        EXPECT_EQ(info.countOpcode(spv::Op::OpTypeFunction), 3u);
+        // 2 distinct pointer types: Output vec4 and canonicalized Function float (5 distinct
+        // Pointer TypeRecords were allocated by addLocalVarEx!).
+        EXPECT_EQ(info.countOpcode(spv::Op::OpTypePointer), 2u);
+        const size_t dontInlineCnt = size_t(std::count(info.functionControls.begin(),
+                info.functionControls.end(), uint32_t(spv::FunctionControlMask::DontInline)));
+        EXPECT_EQ(dontInlineCnt, 1u);
+    }
+#endif
+}
+
+// Group 2: LVF_PARAM_VAL / IN / OUT / INOUT across scalars, vectors, matrices, nested structs,
+// arrays, interleaved params, nested ExprCall inside VAL arg, and 3-level Function-ptr forwarding.
+TEST(FilairTest, MultiFunc_ValueAndFunctionPtrParamsAndForwarding) {
+    UirTestBuilder b;
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+    const uint16_t innerF0 = b.addField(TYPE_VEC2, 0u);
+    const uint16_t innerSt = b.addStructType(TF_NONE, innerF0, 1u);
+    const uint16_t outerF0 = b.addField(innerSt, 0u);
+    b.addField(TYPE_MAT2X2, 8u);
+    const uint16_t outerSt = b.addStructType(TF_NONE, outerF0, 2u);
+    const uint16_t arrVec4 = b.addArrayTypeInline(TYPE_VEC4, CONST_U2, 16u);
+    const uint16_t arrSt = b.addArrayTypeInline(innerSt, CONST_U2, 8u);
+    const uint16_t cArrVec4 = b.addConstNull(arrVec4);
+    const uint16_t cArrSt = b.addConstNull(arrSt);
+    const uint16_t cOuter = b.addConstNull(outerSt);
+
+    // Helper 0 (fId=0): simple scalar VAL -> float (used nested inside VAL arg!)
+    const uint32_t fAddLv = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL);
+    const uint32_t bAdd = b.beginBlock();
+    b.stmtReturnVal();
+    b.exprBinary(BOP_FADD);
+    b.exprLoadLocal(0u);
+    b.exprConst(CONST_F1);
+    b.endBlock();
+    const uint16_t fAdd = b.addHelperFunc(bAdd, TYPE_FLOAT, 1u, fAddLv, 1u);
+
+    // Helper 1 (fId=1): leaf taking (IN float, INOUT float, OUT vec4) -> void
+    const uint32_t fLeafLv = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_IN);
+    b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_INOUT);
+    b.addLocalVarEx(TYPE_VEC4, LVF_PARAM_OUT);
+    const uint32_t bLeaf = b.beginBlock();
+    b.stmtStoreLocal(1u);
+    b.exprBinary(BOP_FADD);
+    b.exprLoadLocal(0u);
+    b.exprLoadLocal(1u);
+    b.stmtStoreLocal(2u);
+    b.exprConstruct(TYPE_VEC4, 4u);
+    b.exprLoadLocal(1u);
+    b.exprLoadLocal(0u);
+    b.exprConst(CONST_F0);
+    b.exprConst(CONST_F1);
+    b.endBlock();
+    const uint16_t fLeaf = b.addHelperFunc(bLeaf, TYPE_VOID, 3u, fLeafLv, 3u);
+
+    // Helper 2 (fId=2): mid forwarding IN->IN, INOUT->INOUT, INOUT->IN, OUT->OUT
+    const uint32_t fMidLv = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_IN);
+    b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_INOUT);
+    b.addLocalVarEx(TYPE_VEC4, LVF_PARAM_OUT);
+    const uint32_t bMid = b.beginBlock();
+    b.stmtCall(fLeaf, { 0u, 1u, 2u }, 0u);
+    b.stmtCall(fLeaf, { 1u, 1u, 2u }, 0u); // forward INOUT as IN
+    b.endBlock();
+    const uint16_t fMid = b.addHelperFunc(bMid, TYPE_VOID, 3u, fMidLv, 3u);
+
+    // Helper 3 (fId=3): interleaved (VAL float, INOUT vec4[2], VAL outerSt, IN innerSt[2]) -> vec4
+    const uint32_t fMixLv = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL);
+    b.addLocalVarEx(arrVec4, LVF_PARAM_INOUT);
+    b.addLocalVarEx(outerSt, LVF_PARAM_VAL);
+    b.addLocalVarEx(arrSt, LVF_PARAM_IN);
+    const uint32_t bMix = b.beginBlock();
+    b.stmtStoreChainLocal(1u, 1u);
+    b.exprConst(CONST_I0);
+    b.exprConstruct(TYPE_VEC4, 4u);
+    b.exprLoadLocal(0u);
+    b.exprExtract({ 0u, 0u, 0u });
+    b.exprLoadLocal(2u);
+    b.exprLoadChainLocal(3u, 3u);
+    b.exprConst(CONST_I0);
+    b.exprConst(CONST_I0);
+    b.exprConst(CONST_I0);
+    b.exprConst(CONST_F1);
+    b.stmtReturnVal();
+    b.exprLoadChainLocal(1u, 1u);
+    b.exprConst(CONST_I0);
+    b.endBlock();
+    const uint16_t fMix = b.addHelperFunc(bMix, TYPE_VEC4, 4u, fMixLv, 4u);
+
+    const uint32_t eLv = b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+    b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+    b.addLocalVarEx(TYPE_VEC4, LVF_LOCAL);
+    b.addLocalVarEx(arrVec4, LVF_LOCAL);
+    b.addLocalVarEx(arrSt, LVF_LOCAL);
+    const uint32_t bEntry = b.beginBlock();
+    b.stmtStoreLocal(0u); b.exprConst(CONST_F1);
+    b.stmtStoreLocal(1u); b.exprConst(CONST_F2);
+    b.stmtStoreLocal(3u); b.exprConst(cArrVec4);
+    b.stmtStoreLocal(4u); b.exprConst(cArrSt);
+    b.stmtCall(fMid, { 0u, 1u, 2u }, 0u);
+    b.stmtStoreGlobal(outC);
+    b.exprBinary(BOP_FADD);
+    b.exprLoadLocal(2u);
+    // Nested ExprCall(fAdd) inside first VAL arg exercises callPtrArgs reallocation safety:
+    b.exprCall(fMix, { 3u, 4u }, 2u);
+    b.exprCall(fAdd, {}, 1u);
+    b.exprLoadLocal(0u);
+    b.exprConst(cOuter);
+    b.endBlock();
+
+    const uint16_t fEntry = b.addFunc(bEntry, uint16_t(eLv), 5u);
+    b.addEntry(2u, 1u, 0u, fEntry, b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    (void)pkg;
+
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glsl));
+        // No `const` on LVF_PARAM_VAL (Adreno #5294); single array dim (no [2][2]).
+        EXPECT_NE(glsl.find("float _fn0(float _l0)"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("void _fn1(in float _l0, inout float _l1, out vec4 _l2)"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("inout vec4 _l1[2]"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("[2][2]"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("const float _l0"), std::string::npos) << glsl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_NE(msl.find("static float _fn0(float _l0)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("thread const float& _l0, thread float& _l1, thread float4& _l2"),
+                std::string::npos) << msl;
+        EXPECT_NE(msl.find("thread spvUnsafeArray<float4, 2>& _l1"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("thread const spvUnsafeArray<"), std::string::npos) << msl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+        const SpirvInspection info = inspectSpirv(spv);
+        // topoOrder is [fLeaf(3), fMid(3), fMix(4), fAdd(1)] = 11 params; indices 6, 8, and 10
+        // are LVF_PARAM_VAL SSA params and must NEVER be passed to OpLoad!
+        ASSERT_EQ(info.paramIds.size(), 11u);
+        for (const size_t pi : { size_t(6u), size_t(8u), size_t(10u) }) {
+            EXPECT_EQ(std::find(info.loadPtrIds.begin(), info.loadPtrIds.end(), info.paramIds[pi]),
+                    info.loadPtrIds.end()) << "val param index " << pi;
+        }
+    }
+#endif
+}
+
+// Group 3: First-class UniformConstant sampler params (LVF_PARAM_UC & LVF_PARAM_UC_EXT):
+// 2D, 2DArray, 2DArrayShadow (MSL non-depth + spvDepthCast), Cube, 3D, external 2D (ESSL vs
+// desktop + ES300 gather rejection via sref.isExternal), depth-3 forwarding, ExprImageQuery,
+// precision mismatch both directions, single FUNC_NOINLINE helper called with 2 distinct globals,
+// bare Image OpImageFetch, and bare Sampler forwarding in SPIR-V.
+TEST(FilairTest, MultiFunc_UniformConstantSamplerParams) {
+    UirTestBuilder b;
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+    const uint16_t uv = b.addIoGlobal(spv::StorageClass::Input, TYPE_VEC4, 0u, GF_NONE, "uv");
+    const uint16_t g2dA = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+            2u, 0u, "t2dA", GF_NONE, PrecisionClass::High32);
+    const uint16_t g2dB = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+            2u, 1u, "t2dB", GF_RELAXED, PrecisionClass::RelaxedKeep32OnMsl);
+    const uint16_t gArr = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D_ARR,
+            2u, 2u, "tArr");
+    const uint16_t gShw = b.addSetBndGlobal(spv::StorageClass::UniformConstant,
+            TYPE_SIMG_2D_ARR_SHW, 2u, 3u, "tShw");
+    const uint16_t gCube = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_CUBE,
+            2u, 4u, "tCube");
+    const uint16_t g3d = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_3D,
+            2u, 5u, "t3d");
+    const uint16_t gExt = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+            2u, 6u, "tExt", GF_EXTERNAL_2D);
+    const uint16_t gBareImg = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_IMG_2D,
+            2u, 7u, "tImg");
+
+    const uint16_t s2dANm = b.rawMatGlobals()[g2dA - kMaterialGlobalBase].abiNameStrId;
+    const uint16_t s2dBNm = b.rawMatGlobals()[g2dB - kMaterialGlobalBase].abiNameStrId;
+    const uint16_t sArrNm = b.rawMatGlobals()[gArr - kMaterialGlobalBase].abiNameStrId;
+    const uint16_t sShwNm = b.rawMatGlobals()[gShw - kMaterialGlobalBase].abiNameStrId;
+    const uint16_t sCubeNm = b.rawMatGlobals()[gCube - kMaterialGlobalBase].abiNameStrId;
+    const uint16_t s3dNm = b.rawMatGlobals()[g3d - kMaterialGlobalBase].abiNameStrId;
+    const uint16_t sExtNm = b.rawMatGlobals()[gExt - kMaterialGlobalBase].abiNameStrId;
+    const uint16_t sImgNm = b.rawMatGlobals()[gBareImg - kMaterialGlobalBase].abiNameStrId;
+
+    // fLeaf2d (FUNC_NOINLINE, mediump param called with BOTH highp g2dA and mediump g2dB)
+    const uint32_t lvLeaf2d = b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC,
+            PrecisionClass::RelaxedKeep32OnMsl);
+    b.addLocalVarEx(TYPE_VEC2, LVF_PARAM_VAL);
+    const uint32_t bLeaf2d = b.beginBlock();
+    b.stmtLet();
+    b.exprImageQuery(TYPE_IVEC2, spv::Op::OpImageQuerySizeLod, kSamplerParamFlag | 0u,
+            TYPE_IMG_2D, 1u);
+    b.exprConst(CONST_I0);
+    b.stmtReturnVal();
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, kSamplerParamFlag | 0u,
+            TYPE_IMG_2D, 0u);
+    b.exprLoadLocal(1u);
+    b.endBlock();
+    const uint16_t fLeaf2d = b.addHelperFunc(bLeaf2d, TYPE_VEC4, 2u, lvLeaf2d, 2u, FUNC_NOINLINE);
+
+    // fFwd1 (highp param receiving mediump g2dB -> tests both precision mismatch directions)
+    const uint32_t lvFwd1 = b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC, PrecisionClass::High32);
+    b.addLocalVarEx(TYPE_VEC2, LVF_PARAM_VAL);
+    const uint32_t bFwd1 = b.beginBlock();
+    b.stmtReturnVal();
+    b.exprCall(fLeaf2d, { UirTestBuilder::ucParamArg(0u) }, 1u);
+    b.exprLoadLocal(1u);
+    b.endBlock();
+    const uint16_t fFwd1 = b.addHelperFunc(bFwd1, TYPE_VEC4, 2u, lvFwd1, 2u);
+
+    // fFwd2 (depth-3 transitive UC forwarding: entry -> fFwd2 -> fFwd1 -> fLeaf2d)
+    const uint32_t lvFwd2 = b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC, PrecisionClass::High32);
+    b.addLocalVarEx(TYPE_VEC2, LVF_PARAM_VAL);
+    const uint32_t bFwd2 = b.beginBlock();
+    b.stmtReturnVal();
+    b.exprCall(fFwd1, { UirTestBuilder::ucParamArg(0u) }, 1u);
+    b.exprLoadLocal(1u);
+    b.endBlock();
+    const uint16_t fFwd2 = b.addHelperFunc(bFwd2, TYPE_VEC4, 2u, lvFwd2, 2u);
+
+    // fMulti: (2DArray, 2DArrayShadow, Cube, 3D, ext2D, bareImg, vec4 uv) -> vec4
+    const uint32_t lvMulti = b.addLocalVarEx(TYPE_SIMG_2D_ARR, LVF_PARAM_UC);
+    b.addLocalVarEx(TYPE_SIMG_2D_ARR_SHW, LVF_PARAM_UC);
+    b.addLocalVarEx(TYPE_SIMG_CUBE, LVF_PARAM_UC);
+    b.addLocalVarEx(TYPE_SIMG_3D, LVF_PARAM_UC);
+    b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC_EXT, PrecisionClass::RelaxedKeep32OnMsl);
+    b.addLocalVarEx(TYPE_IMG_2D, LVF_PARAM_UC);
+    b.addLocalVarEx(TYPE_VEC4, LVF_PARAM_VAL);
+    const uint32_t bMulti = b.beginBlock();
+    b.stmtLet(); // 0: arr
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, kSamplerParamFlag | 0u,
+            TYPE_IMG_2D_ARR, 0u);
+    b.exprSwizzleSame({ 0u, 1u, 2u });
+    b.exprLoadLocal(6u);
+    b.stmtLet(); // 1: shadow (dref)
+    b.exprTexOp(TYPE_FLOAT, spv::Op::OpImageSampleDrefImplicitLod, 0u, kSamplerParamFlag | 1u,
+            TYPE_IMG_2D_ARR_SHW, 0u);
+    b.exprSwizzleSame({ 0u, 1u, 2u });
+    b.exprLoadLocal(6u);
+    b.exprConst(CONST_F0P5);
+    b.stmtLet(); // 2: cube
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, kSamplerParamFlag | 2u,
+            TYPE_IMG_CUBE, 0u);
+    b.exprSwizzleSame({ 0u, 1u, 2u });
+    b.exprLoadLocal(6u);
+    b.stmtLet(); // 3: 3d
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, kSamplerParamFlag | 3u,
+            TYPE_IMG_3D, 0u);
+    b.exprSwizzleSame({ 0u, 1u, 2u });
+    b.exprLoadLocal(6u);
+    b.stmtLet(); // 4: ext
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, kSamplerParamFlag | 4u,
+            TYPE_IMG_2D, 0u);
+    b.exprSwizzleSame({ 0u, 1u });
+    b.exprLoadLocal(6u);
+    b.stmtLet(); // 5: bare Image OpImageFetch
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageFetch, uint32_t(spv::ImageOperandsMask::Lod),
+            kSamplerParamFlag | 5u, TYPE_IMG_2D, 1u);
+    b.exprConst(CONST_IVEC2_0);
+    b.exprConst(CONST_I0);
+    b.stmtReturnVal();
+    b.exprBinary(BOP_FADD);
+    b.exprBinary(BOP_FADD);
+    b.exprLocalLet(5u);
+    b.exprLocalLet(3u);
+    b.exprBinary(BOP_FADD);
+    b.exprLocalLet(2u);
+    b.exprBinary(BOP_FADD);
+    b.exprLocalLet(1u);
+    b.exprBinary(BOP_FADD);
+    b.exprLocalLet(0u);
+    b.exprConstruct(TYPE_VEC4, 4u);
+    b.exprLocalLet(4u);
+    b.exprConst(CONST_F0);
+    b.exprConst(CONST_F0);
+    b.exprConst(CONST_F1);
+    b.endBlock();
+    const uint16_t fMulti = b.addHelperFunc(bMulti, TYPE_VEC4, 7u, lvMulti, 7u);
+
+    const uint32_t bEntry = b.beginBlock();
+    b.stmtStoreGlobal(outC);
+    b.exprBinary(BOP_FADD);
+    b.exprBinary(BOP_FADD);
+    b.exprCall(fLeaf2d, { UirTestBuilder::ucGlobalArg(g2dA) }, 1u);
+    b.exprSwizzleSame({ 0u, 1u });
+    b.exprLoadGlobal(uv);
+    b.exprCall(fFwd2, { UirTestBuilder::ucGlobalArg(g2dB) }, 1u);
+    b.exprSwizzleSame({ 0u, 1u });
+    b.exprLoadGlobal(uv);
+    b.exprCall(fMulti, {
+        UirTestBuilder::ucGlobalArg(gArr),
+        UirTestBuilder::ucGlobalArg(gShw),
+        UirTestBuilder::ucGlobalArg(gCube),
+        UirTestBuilder::ucGlobalArg(g3d),
+        UirTestBuilder::ucGlobalArg(gExt),
+        UirTestBuilder::ucGlobalArg(gBareImg),
+    }, 1u);
+    b.exprLoadGlobal(uv);
+    b.endBlock();
+
+    const uint8_t prof = b.addMslProfile({
+        { 2u, 0u, 0x03u, 2u, s2dANm, 0u },
+        { 2u, 1u, 0x03u, 2u, s2dBNm, 0u },
+        { 2u, 2u, 0x03u, 3u, sArrNm, 0u },
+        { 2u, 3u, 0x03u, 3u, sShwNm, 0u },
+        { 2u, 4u, 0x03u, 4u, sCubeNm, 0u },
+        { 2u, 5u, 0x03u, 5u, s3dNm, 0u },
+        { 2u, 6u, 0x03u, 6u, sExtNm, 0u },
+        { 2u, 7u, 0x03u, 2u, sImgNm, 0u },
+    });
+    const uint16_t fEntry = b.addFunc(bEntry);
+    b.addEntry(1u, 1u, 0u, fEntry,
+            b.addIfaceSlice({ outC, uv, g2dA, g2dB, gArr, gShw, gCube, g3d, gExt, gBareImg }),
+            10u, FEAT_USES_IMAGE_QUERY | FEAT_USES_DEPTH_CAST, 0xFFFFu, prof);
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    (void)pkg;
+
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        RehydrateOptions esOpts{};
+        esOpts.es310 = false;
+        std::string glslEs;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, esOpts, glslEs));
+        EXPECT_NE(glslEs.find("#extension GL_OES_EGL_image_external_essl3 : require"),
+                std::string::npos) << glslEs;
+        EXPECT_NE(glslEs.find("mediump samplerExternalOES _l4"), std::string::npos) << glslEs;
+        // Single copy of fLeaf2d despite 2 distinct regular sampler2D globals:
+        const size_t firstDef = glslEs.find("vec4 _fn0(");
+        ASSERT_NE(firstDef, std::string::npos) << glslEs;
+        EXPECT_EQ(glslEs.find("vec4 _fn0(", firstDef + 1u), std::string::npos) << glslEs;
+
+        RehydrateOptions dtOpts{};
+        dtOpts.forceDesktopGlsl = true;
+        std::string glslDt;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, dtOpts, glslDt));
+        EXPECT_EQ(glslDt.find("samplerExternalOES"), std::string::npos) << glslDt;
+        EXPECT_NE(glslDt.find("sampler2D _l4"), std::string::npos) << glslDt;
+    }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+        // Shadow param is non-depth texture2d_array<float> + sampler, cast via spvDepthCast(_l1):
+        EXPECT_NE(msl.find("texture2d_array<float> _l1, sampler _l1Smplr"),
+                std::string::npos) << msl;
+        EXPECT_NE(msl.find("spvDepthCast(_l1)"), std::string::npos) << msl;
+        // Bare Image param has NO companion Smplr parameter:
+        EXPECT_NE(msl.find("texture2d<float> _l5, float4 _l6"), std::string::npos) << msl;
+        EXPECT_EQ(msl.find("_l5Smplr"), std::string::npos) << msl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+        const SpirvInspection info = inspectSpirv(spv);
+        EXPECT_EQ(info.countOpcode(spv::Op::OpFunction), 5u);
+    }
+#endif
+
+    // Sub-case A: ES 3.00 OpImageGather on LVF_PARAM_UC_EXT rejects via sref.isExternal (no OOB!).
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        UirTestBuilder eb;
+        const uint16_t eOut = eb.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint16_t eExt = eb.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+                2u, 0u, "extS", GF_EXTERNAL_2D);
+        const uint32_t eLv = eb.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC_EXT);
+        const uint32_t ebFn = eb.beginBlock();
+        eb.stmtReturnVal();
+        eb.exprTexOp(TYPE_VEC4, spv::Op::OpImageGather, 0u, kSamplerParamFlag | 0u,
+                TYPE_IMG_2D, 0u);
+        eb.exprConst(CONST_VEC2_0);
+        eb.exprConst(CONST_I0);
+        eb.endBlock();
+        const uint16_t ef = eb.addHelperFunc(ebFn, TYPE_VEC4, 1u, eLv, 1u);
+        const uint32_t ebRoot = eb.beginBlock();
+        eb.stmtStoreGlobal(eOut);
+        eb.exprCall(ef, { UirTestBuilder::ucGlobalArg(eExt) }, 0u);
+        eb.endBlock();
+        eb.addEntry(1u, 1u, 0u, eb.addFunc(ebRoot), eb.addIfaceSlice({ eOut, eExt }), 2u);
+        const BuiltPackage ebp = eb.finalize();
+        UirPackageView epkg;
+        ASSERT_TRUE(ebp.parseInto(epkg));
+        RehydrateOptions es300{};
+        es300.es310 = false;
+        std::string glsl = "dirty";
+        EXPECT_FALSE(rehydrateGlsl(epkg, 0u, es300, glsl));
+        EXPECT_TRUE(glsl.empty());
+    }
+#endif
+
+    // Sub-case B: bare TypeKind::Sampler LVF_PARAM_UC forwarded in SPIR-V (no RelaxedPrecision!).
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        UirTestBuilder sb;
+        const uint16_t sOut = sb.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint16_t sGlob = sb.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SAMPLER,
+                2u, 0u, "bareS");
+        const uint32_t lvA = sb.addLocalVarEx(TYPE_SAMPLER, LVF_PARAM_UC,
+                PrecisionClass::RelaxedKeep32OnMsl);
+        const uint32_t bA = sb.beginBlock();
+        sb.stmtReturn();
+        sb.endBlock();
+        const uint16_t fA = sb.addHelperFunc(bA, TYPE_VOID, 1u, lvA, 1u);
+        const uint32_t lvB = sb.addLocalVarEx(TYPE_SAMPLER, LVF_PARAM_UC,
+                PrecisionClass::RelaxedKeep32OnMsl);
+        const uint32_t bB = sb.beginBlock();
+        sb.stmtCall(fA, { UirTestBuilder::ucParamArg(0u) }, 0u);
+        sb.endBlock();
+        const uint16_t fB = sb.addHelperFunc(bB, TYPE_VOID, 1u, lvB, 1u);
+        const uint32_t bR = sb.beginBlock();
+        sb.stmtCall(fB, { UirTestBuilder::ucGlobalArg(sGlob) }, 0u);
+        sb.stmtStoreGlobal(sOut); sb.exprConst(CONST_VEC4_1);
+        sb.endBlock();
+        sb.addEntry(2u, 1u, 0u, sb.addFunc(bR), sb.addIfaceSlice({ sOut, sGlob }), 2u);
+        const BuiltPackage sbp = sb.finalize();
+        UirPackageView spkg;
+        ASSERT_TRUE(sbp.parseInto(spkg));
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(spkg, 0u, {}, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+        const SpirvInspection info = inspectSpirv(spv);
+        ASSERT_EQ(info.paramIds.size(), 2u);
+        EXPECT_FALSE(info.isRelaxedId(info.paramIds[0]));
+        EXPECT_FALSE(info.isRelaxedId(info.paramIds[1]));
+    }
+#endif
+}
+
+// Group 4: Scalar/vector/struct/array returns (no double [2][2] in GLSL), early returns in
+// if/loop/switch, OpUnreachable-tail non-void helper, StmtReturn in void helper w/ hasMainOut,
+// and StmtDiscard in fragment callee (accepted) vs vertex & compute callee (rejected).
+TEST(FilairTest, MultiFunc_ReturnsEarlyReturnsUnreachableAndDiscard) {
+    UirTestBuilder b;
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+    const uint16_t inI = b.addIoGlobal(spv::StorageClass::Input, TYPE_INT, 0u, GF_FLAT, "sel");
+    const uint16_t stF0 = b.addField(TYPE_FLOAT, 0u);
+    const uint16_t stTy = b.addStructType(TF_NONE, stF0, 1u);
+    const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+
+    // fVoid: void helper with explicit StmtReturn while entry hasMainOut == true
+    const uint32_t bVoid = b.beginBlock();
+    b.stmtReturn();
+    b.endBlock();
+    const uint16_t fVoid = b.addHelperFunc(bVoid, TYPE_VOID, 0u, 0u, 0u);
+
+    // fArr: array return type float[2]
+    const uint32_t bArr = b.beginBlock();
+    b.stmtReturnVal();
+    b.exprConstruct(arrTy, 2u);
+    b.exprConst(CONST_F1);
+    b.exprConst(CONST_F2);
+    b.endBlock();
+    const uint16_t fArr = b.addHelperFunc(bArr, arrTy, 0u, 0u, 0u);
+
+    // fStruct: struct return with OpUnreachable tail (if/else both returning)
+    const uint32_t lvSt = b.addLocalVarEx(TYPE_BOOL, LVF_PARAM_VAL);
+    const uint32_t bStT = b.beginBlock();
+    b.stmtReturnVal(); b.exprConstruct(stTy, 1u); b.exprConst(CONST_F1);
+    b.endBlock();
+    const uint32_t bStF = b.beginBlock();
+    b.stmtReturnVal(); b.exprConstruct(stTy, 1u); b.exprConst(CONST_F2);
+    b.endBlock();
+    const uint32_t bSt = b.beginBlock();
+    b.stmtIfElse(bStT + 1u, bStF + 1u);
+    b.exprLoadLocal(0u);
+    b.endBlock();
+    const uint16_t fStruct = b.addHelperFunc(bSt, stTy, 1u, lvSt, 1u);
+
+    // fLoopSw: early returns inside StmtLoop and StmtSwitch
+    const uint32_t lvLs = b.addLocalVarEx(TYPE_INT, LVF_PARAM_VAL);
+    const uint32_t bLoopBody = b.beginBlock();
+    b.stmtReturnVal(); b.exprConst(CONST_F4);
+    b.endBlock();
+    const uint32_t bSwCase = b.beginBlock();
+    b.stmtReturnVal(); b.exprConst(CONST_F0P5);
+    b.endBlock();
+    const uint32_t bSwDef = b.beginBlock();
+    b.stmtLoop(bLoopBody, 0u, 0u);
+    b.endBlock();
+    const uint32_t bLs = b.beginBlock();
+    b.stmtSwitch(bSwDef + 1u, { { 1, bSwCase + 1u } });
+    b.exprLoadLocal(0u);
+    b.endBlock();
+    const uint16_t fLoopSw = b.addHelperFunc(bLs, TYPE_FLOAT, 1u, lvLs, 1u);
+
+    // fDiscVoid & fDiscVal: StmtDiscard in fragment callee (void & non-void)
+    const uint32_t bDiscV = b.beginBlock();
+    b.stmtDiscard();
+    b.endBlock();
+    const uint16_t fDiscVoid = b.addHelperFunc(bDiscV, TYPE_VOID, 0u, 0u, 0u);
+    const uint16_t fDiscVal = b.addHelperFunc(bDiscV, TYPE_VEC4, 0u, 0u, 0u);
+
+    const uint32_t bThenDisc = b.beginBlock();
+    b.stmtCall(fDiscVoid, {}, 0u);
+    b.stmtStoreGlobal(outC);
+    b.exprCall(fDiscVal, {}, 0u);
+    b.endBlock();
+    const uint32_t bEntry = b.beginBlock();
+    b.stmtCall(fVoid, {}, 0u);
+    b.stmtIfElse(bThenDisc + 1u, 0u);
+    b.exprBinary(BOP_IEQ);
+    b.exprLoadGlobal(inI);
+    b.exprConst(CONST_IM1);
+    b.stmtStoreGlobal(outC);
+    b.exprConstruct(TYPE_VEC4, 4u);
+    b.exprExtract({ 0u }); b.exprCall(fArr, {}, 0u);
+    b.exprExtract({ 0u }); b.exprCall(fStruct, {}, 1u); b.exprConst(CONST_TRUE);
+    b.exprCall(fLoopSw, {}, 1u); b.exprLoadGlobal(inI);
+    b.exprConst(CONST_F1);
+    b.endBlock();
+
+    b.addEntry(2u, 1u, 0u, b.addFunc(bEntry), b.addIfaceSlice({ outC, inI }), 2u,
+            FEAT_USES_UNSAFE_ARRAY);
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    (void)pkg;
+
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glsl));
+        EXPECT_NE(glsl.find("float[2] _fn1()"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("[2][2]"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("discard;"), std::string::npos) << glsl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+        // void helper emits `return;` (NOT `return out;`) even though hasMainOut == true!
+        EXPECT_NE(msl.find("static void _fn0() {\n    return;\n}"), std::string::npos) << msl;
+        // OpUnreachable-tail and discard-tail non-void helpers emit `return {};`!
+        EXPECT_NE(msl.find("    return {};\n}"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("discard_fragment();"), std::string::npos) << msl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+        const SpirvInspection info = inspectSpirv(spv);
+        EXPECT_GE(info.countOpcode(spv::Op::OpUnreachable), 1u);
+        EXPECT_GE(info.countOpcode(spv::Op::OpKill), 2u);
+    }
+#endif
+
+    // StmtDiscard in vertex callee rejected across GLSL, MSL, and SPIR-V.
+    {
+        UirTestBuilder vb;
+        const uint16_t glPos = vb.addBuiltInGlobal(SGLOB_POSITION,
+                spv::StorageClass::Output, TYPE_VEC4, spv::BuiltIn::Position);
+        const uint32_t bKill = vb.beginBlock();
+        vb.stmtDiscard();
+        vb.endBlock();
+        const uint16_t fKill = vb.addHelperFunc(bKill, TYPE_VOID, 0u, 0u, 0u);
+        const uint32_t bRoot = vb.beginBlock();
+        vb.stmtCall(fKill, {}, 0u);
+        vb.stmtStoreGlobal(glPos); vb.exprConst(CONST_VEC4_0001);
+        vb.endBlock();
+        vb.addEntry(2u, 0u, 0u, vb.addFunc(bRoot), vb.addIfaceSlice({ glPos }), 1u);
+        const BuiltPackage vbp = vb.finalize();
+        UirPackageView vpkg;
+        ASSERT_TRUE(vbp.parseInto(vpkg));
+        expectAllBackendsReject(vpkg);
+    }
+
+    // StmtDiscard in compute callee rejected in SPIR-V.
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        UirTestBuilder cb;
+        const uint32_t bKill = cb.beginBlock();
+        cb.stmtDiscard();
+        cb.endBlock();
+        const uint16_t fKill = cb.addHelperFunc(bKill, TYPE_VOID, 0u, 0u, 0u);
+        const uint32_t bRoot = cb.beginBlock();
+        cb.stmtCall(fKill, {}, 0u);
+        cb.endBlock();
+        const uint16_t cMeta = cb.addComputeMeta(1u, 1u, 1u, 0u);
+        cb.addEntry(2u, 2u, 0u, cb.addFunc(bRoot), 0u, 0u, FEAT_NONE, cMeta);
+        const BuiltPackage cbp = cb.finalize();
+        UirPackageView cpkg;
+        ASSERT_TRUE(cbp.parseInto(cpkg));
+        std::vector<uint32_t> spv = { 1u };
+        EXPECT_FALSE(rehydrateSpirv(cpkg, 0u, {}, spv));
+        EXPECT_TRUE(spv.empty());
+    }
+#endif
+}
+
+// Group 5: Precision qualifiers (High32, RelaxedKeep32OnMsl, RelaxedHalf16, Explicit16),
+// native 16-bit f16, non-decoratable bool/struct/array, and mediump LVF_PARAM_UC sampler.
+TEST(FilairTest, MultiFunc_PrecisionQualifiersAndRelaxedDecorations) {
+    UirTestBuilder b;
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+    const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+            2u, 0u, "t0", GF_RELAXED, PrecisionClass::RelaxedKeep32OnMsl);
+    const uint16_t t0Nm = b.rawMatGlobals()[gTex - kMaterialGlobalBase].abiNameStrId;
+    const uint16_t f16Ty = b.addType({ uint8_t(TypeKind::Float), 16u, 0u, 0u, 0u, 0u });
+    const uint16_t cF16 = b.addConstNull(f16Ty);
+    const uint16_t stF0 = b.addField(TYPE_FLOAT, 0u);
+    const uint16_t stTy = b.addStructType(TF_NONE, stF0, 1u);
+    const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+
+    // fRel (fn0): returns RelaxedKeep32OnMsl float; params:
+    //   p0: VAL RelaxedHalf16 float (decorated RelaxedPrecision; MSL half)
+    //   p1: VAL RelaxedKeep32OnMsl bool (NOT decorated!)
+    //   p2: VAL RelaxedKeep32OnMsl struct (NOT decorated!)
+    //   p3: VAL RelaxedKeep32OnMsl array (NOT decorated!)
+    //   p4: UC  RelaxedKeep32OnMsl sampler2D (decorated RelaxedPrecision + OpLoad decorated!)
+    const uint32_t lv0 = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL, PrecisionClass::RelaxedHalf16);
+    b.addLocalVarEx(TYPE_BOOL, LVF_PARAM_VAL, PrecisionClass::RelaxedKeep32OnMsl);
+    b.addLocalVarEx(stTy, LVF_PARAM_VAL, PrecisionClass::RelaxedKeep32OnMsl);
+    b.addLocalVarEx(arrTy, LVF_PARAM_VAL, PrecisionClass::RelaxedKeep32OnMsl);
+    b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC, PrecisionClass::RelaxedKeep32OnMsl);
+    const uint32_t bFn0 = b.beginBlock();
+    b.stmtLet();
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, kSamplerParamFlag | 4u,
+            TYPE_IMG_2D, 0u, PrecisionClass::RelaxedKeep32OnMsl);
+    b.exprConst(CONST_VEC2_0);
+    b.stmtReturnVal();
+    b.exprSelect(TYPE_FLOAT, PrecisionClass::RelaxedKeep32OnMsl);
+    b.exprLoadLocal(1u);
+    b.exprBinary(BOP_FADD, PrecisionClass::RelaxedKeep32OnMsl);
+    b.exprLoadLocal(0u, PrecisionClass::RelaxedKeep32OnMsl);
+    b.exprExtract({ 0u }, PrecisionClass::RelaxedKeep32OnMsl);
+    b.exprLocalLet(0u);
+    b.exprExtract({ 0u });
+    b.exprLoadLocal(2u);
+    b.endBlock();
+    const uint16_t fRel = b.addHelperFunc(bFn0, TYPE_FLOAT, 5u, lv0, 5u, FUNC_NONE,
+            PrecisionClass::RelaxedKeep32OnMsl);
+
+    // fF16 (fn1): native 16-bit f16 Explicit16 param & return (NOT decorated RelaxedPrecision!)
+    const uint32_t lv1 = b.addLocalVarEx(f16Ty, LVF_PARAM_VAL, PrecisionClass::Explicit16);
+    const uint32_t bFn1 = b.beginBlock();
+    b.stmtReturnVal();
+    b.exprLoadLocal(0u, PrecisionClass::Explicit16);
+    b.endBlock();
+    const uint16_t fF16 = b.addHelperFunc(bFn1, f16Ty, 1u, lv1, 1u, FUNC_NONE,
+            PrecisionClass::Explicit16);
+
+    // fHalfRet (fn2): returns RelaxedHalf16 float from High32 CONST_F1 (MSL emitRhsExpr cast!)
+    const uint32_t bFn2 = b.beginBlock();
+    b.stmtReturnVal();
+    b.exprConst(CONST_F1);
+    b.endBlock();
+    const uint16_t fHalfRet = b.addHelperFunc(bFn2, TYPE_FLOAT, 0u, 0u, 0u, FUNC_NONE,
+            PrecisionClass::RelaxedHalf16);
+
+    const uint32_t bEntry = b.beginBlock();
+    b.stmtCall(fF16, {}, 1u);
+    b.exprConst(cF16, true);
+    b.stmtLet();
+    b.exprCall(fRel, { UirTestBuilder::ucGlobalArg(gTex) }, 4u);
+    b.exprConst(CONST_F1); // High32 -> RelaxedHalf16 param (MSL emitRhsExpr cast, no stray `;`!)
+    b.exprConst(CONST_TRUE);
+    b.exprConst(b.addConstNull(stTy));
+    b.exprConst(b.addConstNull(arrTy));
+    b.stmtLet();
+    b.exprCall(fHalfRet, {}, 0u);
+    b.stmtStoreGlobal(outC);
+    b.exprConstruct(TYPE_VEC4, 4u);
+    b.exprLocalLet(1u);
+    b.exprLocalLet(0u);
+    b.exprConst(CONST_F0);
+    b.exprConst(CONST_F1);
+    b.endBlock();
+
+    const uint8_t prof = b.addMslProfile({ { 2u, 0u, 0x03u, 2u, t0Nm, 0u } });
+    b.addEntry(1u, 1u, 0u, b.addFunc(bEntry), b.addIfaceSlice({ outC, gTex }), 2u,
+            FEAT_USES_UNSAFE_ARRAY, 0xFFFFu, prof);
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    (void)pkg;
+
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glsl));
+        EXPECT_NE(glsl.find("mediump float _fn0(mediump float _l0, bool _l1,"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("mediump sampler2D _l4"), std::string::npos) << glsl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_NE(msl.find("static float _fn0(half _l0,"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("static half _fn1(half _l0)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("static half _fn2() {\n    return half(1.0f);\n}"),
+                std::string::npos) << msl;
+        // emitRhsExpr cast in call arg must NOT inject a stray semicolon!
+        EXPECT_NE(msl.find("_fn0(half(1.0f), true,"), std::string::npos) << msl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+        const SpirvInspection info = inspectSpirv(spv);
+        EXPECT_TRUE(info.hasCapability(spv::Capability::Float16));
+        // topoOrder: fF16, fRel, fHalfRet, entry
+        ASSERT_EQ(info.functionIds.size(), 4u);
+        EXPECT_FALSE(info.isRelaxedId(info.functionIds[0])); // fF16 (native 16-bit)
+        EXPECT_TRUE(info.isRelaxedId(info.functionIds[1]));  // fRel (32-bit RelaxedKeep32OnMsl)
+        EXPECT_TRUE(info.isRelaxedId(info.functionIds[2]));  // fHalfRet (32-bit RelaxedHalf16)
+        // Params: [fF16.p0, fRel.p0(f32), fRel.p1(bool), fRel.p2(st), fRel.p3(arr), fRel.p4(uc)]
+        ASSERT_EQ(info.paramIds.size(), 6u);
+        EXPECT_FALSE(info.isRelaxedId(info.paramIds[0])); // native f16
+        EXPECT_TRUE(info.isRelaxedId(info.paramIds[1]));  // 32-bit float
+        EXPECT_FALSE(info.isRelaxedId(info.paramIds[2])); // bool
+        EXPECT_FALSE(info.isRelaxedId(info.paramIds[3])); // struct
+        EXPECT_FALSE(info.isRelaxedId(info.paramIds[4])); // array
+        EXPECT_TRUE(info.isRelaxedId(info.paramIds[5]));  // mediump UC sampler2D
+        // OpLoad of UC sampler param must be decorated RelaxedPrecision:
+        ASSERT_EQ(info.loadIds.size(), 1u);
+        EXPECT_TRUE(info.isRelaxedId(info.loadIds[0]));
+        // OpFunctionCall results: [fF16, fRel, fHalfRet]
+        ASSERT_EQ(info.callIds.size(), 3u);
+        EXPECT_FALSE(info.isRelaxedId(info.callIds[0]));
+        EXPECT_TRUE(info.isRelaxedId(info.callIds[1]));
+        EXPECT_TRUE(info.isRelaxedId(info.callIds[2]));
+    }
+#endif
+}
+
+// Group 6: Resource threading past GlobalId 63 (GlobalId >= 64) across all 8 canonical MSL
+// categories: Input, Output, PushConstant, set0 UBO, set1 dynamic-offset UBO, set2 sampler,
+// BuiltIns (FragCoord, FrontFacing, ViewIndex, SampleMask in & out), subpass inputs (live +
+// spec-const pruned!), and Private globals (incl. RelaxedHalf16), with unsorted/duplicate
+// FuncExtMeta entries. Also checks SPIR-V OpEntryPoint interface stays strictly Input/Output.
+TEST(FilairTest, MultiFunc_ResourceThreadingPastGlobal63) {
+    UirTestBuilder b;
+    const uint16_t inV = b.addIoGlobal(spv::StorageClass::Input, TYPE_VEC4, 0u, GF_NONE, "vIn");
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "cOut");
+    ASSERT_GE(inV, 64u);
+    ASSERT_GE(outC, 64u);
+
+    // Private globals (High32 & RelaxedHalf16) at GlobalId >= 64
+    GlobalRecord pHiRec{};
+    pHiRec.storageClass = uint8_t(spv::StorageClass::Private);
+    pHiRec.precClass = uint8_t(PrecisionClass::High32);
+    pHiRec.valueTypeId = TYPE_FLOAT;
+    pHiRec.ptrTypeId = b.addPtrType(spv::StorageClass::Private, TYPE_FLOAT);
+    const uint16_t gPrivHi = b.addGlobal(pHiRec);
+
+    GlobalRecord pHalfRec{};
+    pHalfRec.storageClass = uint8_t(spv::StorageClass::Private);
+    pHalfRec.precClass = uint8_t(PrecisionClass::RelaxedHalf16);
+    pHalfRec.valueTypeId = TYPE_FLOAT;
+    pHalfRec.ptrTypeId = b.addPtrType(spv::StorageClass::Private, TYPE_FLOAT);
+    const uint16_t gPrivHalf = b.addGlobal(pHalfRec);
+
+    // PushConstant struct at GlobalId >= 64
+    const uint16_t pcFieldNm = b.addString("gain");
+    const uint16_t pcF0 = b.addField(TYPE_FLOAT, 0u, pcFieldNm);
+    const uint16_t pcTy = b.addStructType(TF_IS_BLOCK, pcF0, 1u);
+    GlobalRecord pcRec{};
+    pcRec.storageClass = uint8_t(spv::StorageClass::PushConstant);
+    pcRec.valueTypeId = pcTy;
+    pcRec.ptrTypeId = b.addPtrType(spv::StorageClass::PushConstant, pcTy);
+    const uint16_t gPc = b.addGlobal(pcRec);
+
+    // Static UBO (set 0 bnd 0) at GlobalId >= 64
+    const uint16_t ubo0TyNm = b.addString("StaticUbo");
+    const uint16_t ubo0F0 = b.addField(TYPE_VEC4, 0u);
+    const uint16_t ubo0Ty = b.addStructType(TF_IS_BLOCK, ubo0F0, 1u, ubo0TyNm);
+    const uint16_t gUbo0 = b.addSetBndGlobal(spv::StorageClass::Uniform, ubo0Ty, 0u, 0u, "u0");
+    const uint16_t u0Nm = b.rawMatGlobals()[gUbo0 - kMaterialGlobalBase].abiNameStrId;
+
+    // Dynamic-offset UBO (set 1 bnd 0, kindAndFlags = 0x80u, slot 0 -> stageMask 0x03 | (1<<2))
+    const uint16_t ubo1TyNm = b.addString("DynUbo");
+    const uint16_t ubo1F0 = b.addField(TYPE_VEC4, 0u);
+    const uint16_t ubo1Ty = b.addStructType(TF_IS_BLOCK, ubo1F0, 1u, ubo1TyNm);
+    const uint16_t gDyn = b.addSetBndGlobal(spv::StorageClass::Uniform, ubo1Ty, 1u, 0u, "uDyn");
+    const uint16_t uDynNm = b.rawMatGlobals()[gDyn - kMaterialGlobalBase].abiNameStrId;
+
+    // Sampler (set 2 bnd 0) at GlobalId >= 64
+    const uint16_t gSamp = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+            2u, 0u, "s2");
+    const uint16_t s2Nm = b.rawMatGlobals()[gSamp - kMaterialGlobalBase].abiNameStrId;
+
+    // Subpass inputs: attach 0 (live) and attach 1 (spec-const pruned inside helper!)
+    GlobalRecord sub0Rec{};
+    sub0Rec.storageClass = uint8_t(spv::StorageClass::UniformConstant);
+    sub0Rec.setOrBuiltIn = 0u; // set 0, attachIdx 0
+    sub0Rec.bindingOrLoc = 0u;
+    sub0Rec.valueTypeId = TYPE_IMG_SUBPASS;
+    sub0Rec.ptrTypeId = b.addPtrType(spv::StorageClass::UniformConstant, TYPE_IMG_SUBPASS);
+    sub0Rec.abiNameStrId = b.addString("sub0");
+    sub0Rec.flags = uint16_t(GF_HAS_SET_BND | GF_HAS_INPUT_ATT);
+    const uint16_t gSub0 = b.addGlobal(sub0Rec);
+
+    GlobalRecord sub1Rec{};
+    sub1Rec.storageClass = uint8_t(spv::StorageClass::UniformConstant);
+    sub1Rec.setOrBuiltIn = uint8_t(1u << 4u); // set 0, attachIdx 1
+    sub1Rec.bindingOrLoc = 1u;
+    sub1Rec.valueTypeId = TYPE_IMG_SUBPASS;
+    sub1Rec.ptrTypeId = b.addPtrType(spv::StorageClass::UniformConstant, TYPE_IMG_SUBPASS);
+    sub1Rec.abiNameStrId = b.addString("sub1");
+    sub1Rec.flags = uint16_t(GF_HAS_SET_BND | GF_HAS_INPUT_ATT);
+    const uint16_t gSub1 = b.addGlobal(sub1Rec);
+
+    // BuiltIns at GlobalId >= 64 (FragCoord, FrontFacing, ViewIndex, SampleMask in & out)
+    auto addMatBuiltIn = [&](spv::StorageClass sc, uint16_t ty, spv::BuiltIn bi) -> uint16_t {
+        GlobalRecord gr{};
+        gr.storageClass = uint8_t(sc);
+        gr.setBuiltIn(uint16_t(bi));
+        gr.valueTypeId = ty;
+        gr.ptrTypeId = b.addPtrType(sc, ty);
+        gr.flags = GF_HAS_BUILTIN;
+        return b.addGlobal(gr);
+    };
+    const uint16_t gFragCoord = addMatBuiltIn(spv::StorageClass::Input, TYPE_VEC4,
+            spv::BuiltIn::FragCoord);
+    const uint16_t gFront = addMatBuiltIn(spv::StorageClass::Input, TYPE_BOOL,
+            spv::BuiltIn::FrontFacing);
+    const uint16_t gView = addMatBuiltIn(spv::StorageClass::Input, TYPE_INT,
+            spv::BuiltIn::ViewIndex);
+    const uint16_t smArrTy = b.addArrayTypeInline(TYPE_INT, CONST_U1, 4u);
+    const uint16_t gSmIn = addMatBuiltIn(spv::StorageClass::Input, smArrTy,
+            spv::BuiltIn::SampleMask);
+    const uint16_t gSmOut = addMatBuiltIn(spv::StorageClass::Output, smArrTy,
+            spv::BuiltIn::SampleMask);
+
+    // Pruned branch referencing gSub1
+    const uint32_t bPruned = b.beginBlock();
+    b.stmtLet();
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, gSub1, TYPE_IMG_SUBPASS, 0u);
+    b.exprConst(CONST_IVEC2_0);
+    b.endBlock();
+
+    const uint32_t bHelper = b.beginBlock();
+    b.stmtIfElse(bPruned + 1u, 0u);
+    b.exprConst(CONST_FALSE);
+    // SampleMask in & out (exercises SampleMask bypasses in UirToMsl)
+    b.stmtStoreChainGlobal(gSmOut, 1u);
+    b.exprConst(CONST_I0);
+    b.exprLoadChainGlobal(gSmIn, 1u);
+    b.exprConst(CONST_I0);
+    // Private writes
+    b.stmtStoreGlobal(gPrivHi);
+    b.exprLoadChainGlobal(gPc, 1u); b.exprConst(CONST_I0);
+    b.stmtStoreGlobal(gPrivHalf);
+    b.exprConst(CONST_F0P5, true);
+    // Combine Input, UBO0, DynUBO, Sampler, Subpass0, FragCoord, FrontFacing, ViewIndex -> Output
+    b.stmtLet(); // 0: sub0
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, gSub0, TYPE_IMG_SUBPASS, 0u);
+    b.exprConst(CONST_IVEC2_0);
+    b.stmtLet(); // 1: samp
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, gSamp, TYPE_IMG_2D, 0u);
+    b.exprSwizzleSame({ 0u, 1u }); b.exprLoadGlobal(gFragCoord);
+    b.stmtLet(); // 2: u0 + uDyn
+    b.exprBinary(BOP_FADD);
+    b.exprLoadChainGlobal(gUbo0, 1u); b.exprConst(CONST_I0);
+    b.exprLoadChainGlobal(gDyn, 1u); b.exprConst(CONST_I0);
+    b.stmtLet(); // 3: view as float
+    b.exprUnary(UOP_CONV_S_TO_F, PrecisionClass::High32, TYPE_FLOAT);
+    b.exprLoadGlobal(gView);
+    b.stmtStoreGlobal(outC);
+    b.exprSelect(TYPE_VEC4);
+    b.exprLoadGlobal(gFront);
+    b.exprBinary(BOP_FADD);
+    b.exprBinary(BOP_FADD);
+    b.exprLoadGlobal(inV);
+    b.exprLocalLet(3u);
+    b.exprBinary(BOP_FADD);
+    b.exprLocalLet(2u);
+    b.exprLocalLet(1u);
+    b.exprConstruct(TYPE_VEC4, 4u);
+    b.exprLoadGlobal(gPrivHi);
+    b.exprLoadGlobal(gPrivHalf, PrecisionClass::High32);
+    b.exprLocalLet(0u);
+    b.exprConst(CONST_F1);
+    b.endBlock();
+
+    // Intentionally unsorted + duplicate entries in FuncExtMeta to test MSL sort & dedup!
+    const std::vector<uint16_t> helperGlobals = {
+        gPrivHalf, gPrivHi, gPrivHalf, gSub1, gSub0, gSmOut, gSmIn, gView, gFront, gFragCoord,
+        gSamp, gDyn, gDyn, gUbo0, gPc, outC, inV, gUbo0,
+    };
+    const uint32_t hIfaceStart = b.addIfaceSlice(helperGlobals);
+    const uint16_t fHelper = b.addHelperFunc(bHelper, TYPE_VOID, 0u, 0u, 0u, FUNC_NONE,
+            PrecisionClass::High32, hIfaceStart, uint16_t(helperGlobals.size()));
+
+    const uint32_t bEntry = b.beginBlock();
+    b.stmtCall(fHelper, {}, 0u);
+    b.endBlock();
+
+    const std::vector<uint16_t> entryGlobals = {
+        inV, outC, gPrivHi, gPrivHalf, gPc, gUbo0, gDyn, gSamp, gSub0, gSub1,
+        gFragCoord, gFront, gView, gSmIn, gSmOut,
+    };
+    const uint8_t prof = b.addMslProfile({
+        { 0u, 0u, 0x03u, 0u, u0Nm, ubo0TyNm },
+        { 1u, 0u, uint8_t(0x03u | (1u << 2u)), 0x80u, uDynNm, ubo1TyNm },
+        { 2u, 0u, 0x03u, 2u, s2Nm, 0u },
+    });
+    b.addEntry(2u, 1u, 0u, b.addFunc(bEntry), b.addIfaceSlice(entryGlobals),
+            uint16_t(entryGlobals.size()), FEAT_USES_SUBPASS | FEAT_USES_MULTIVIEW,
+            0xFFFFu, prof);
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    (void)pkg;
+
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glsl));
+        EXPECT_NE(glsl.find("void _fn0()"), std::string::npos) << glsl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+        const std::string wantSig =
+                "static void _fn0("
+                "thread const main0_in& in, "
+                "thread main0_out& out, "
+                "constant PushConstants& pushConstants, "
+                "constant spvDescriptorSetBuffer0& spvDescriptorSet0, "
+                "constant spvDescriptorSetBuffer2& spvDescriptorSet2, "
+                "constant DynUbo& uDyn, "
+                "float4 gl_FragCoord, "
+                "bool gl_FrontFacing, "
+                "uint gl_ViewIndex, "
+                "uint gl_SampleMaskIn, "
+                "float4 sub0, "
+                "float4 sub1, "
+                "thread float& _g" + std::to_string(gPrivHi) + ", "
+                "thread half& _g" + std::to_string(gPrivHalf) + ")";
+        EXPECT_NE(msl.find(wantSig), std::string::npos) << msl;
+        // Pruned subpass attachment 1 MUST still be declared on main0:
+        EXPECT_NE(msl.find("float4 sub1 [[color(1)]]"), std::string::npos) << msl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+        const SpirvInspection info = inspectSpirv(spv);
+        // OpEntryPoint interface MUST contain ONLY Input/Output globals (7 total:
+        // inV, outC, gFragCoord, gFront, gView, gSmIn, gSmOut; NO Private/UBO/PC/UC!).
+        EXPECT_EQ(info.entryPointIfaceIds.size(), 7u);
+    }
+#endif
+}
+
+// Group 7: Spec-const dead-branch pruning across calls (both StmtIfElse and ExprSelect) with
+// SPEC_ID_EMULATE_TEXTURE_GATHER (2045).
+TEST(FilairTest, MultiFunc_SpecConstDeadBranchPruning) {
+    UirTestBuilder b;
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+    const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+            2u, 0u, "s0");
+    const uint16_t s0Nm = b.rawMatGlobals()[gTex - kMaterialGlobalBase].abiNameStrId;
+    const uint16_t cEmul = b.addSpecBool(SPEC_ID_EMULATE_TEXTURE_GATHER, false);
+
+    // fEmul (fn0): regular sample
+    const uint32_t lv0 = b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC);
+    const uint32_t bEmul = b.beginBlock();
+    b.stmtReturnVal();
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, kSamplerParamFlag | 0u,
+            TYPE_IMG_2D, 0u);
+    b.exprConst(CONST_VEC2_0);
+    b.endBlock();
+    const uint16_t fEmul = b.addHelperFunc(bEmul, TYPE_VEC4, 1u, lv0, 1u);
+
+    // fGather (fn1): OpImageGather
+    const uint32_t lv1 = b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC);
+    const uint32_t bGather = b.beginBlock();
+    b.stmtReturnVal();
+    b.exprTexOp(TYPE_VEC4, spv::Op::OpImageGather, 0u, kSamplerParamFlag | 0u, TYPE_IMG_2D, 0u);
+    b.exprConst(CONST_VEC2_0);
+    b.exprConst(CONST_I0);
+    b.endBlock();
+    const uint16_t fGather = b.addHelperFunc(bGather, TYPE_VEC4, 1u, lv1, 1u);
+
+    // Entry 0 (mobile FS, StmtIfElse)
+    const uint32_t bThen = b.beginBlock();
+    b.stmtStoreGlobal(outC);
+    b.exprCall(fEmul, { UirTestBuilder::ucGlobalArg(gTex) }, 0u);
+    b.endBlock();
+    const uint32_t bElse = b.beginBlock();
+    b.stmtStoreGlobal(outC);
+    b.exprCall(fGather, { UirTestBuilder::ucGlobalArg(gTex) }, 0u);
+    b.endBlock();
+    const uint32_t bRoot0 = b.beginBlock();
+    b.stmtIfElse(bThen + 1u, bElse + 1u);
+    b.exprConst(cEmul);
+    b.endBlock();
+
+    // Entry 1 (mobile FS variant 1, ExprSelect)
+    const uint32_t bRoot1 = b.beginBlock();
+    b.stmtStoreGlobal(outC);
+    b.exprSelect(TYPE_VEC4);
+    b.exprConst(cEmul);
+    b.exprCall(fEmul, { UirTestBuilder::ucGlobalArg(gTex) }, 0u);
+    b.exprCall(fGather, { UirTestBuilder::ucGlobalArg(gTex) }, 0u);
+    b.endBlock();
+
+    const uint8_t prof = b.addMslProfile({ { 2u, 0u, 0x03u, 2u, s0Nm, 0u } });
+    const uint32_t iface = b.addIfaceSlice({ outC, gTex });
+    b.addEntry(1u, 1u, 0u, b.addFunc(bRoot0), iface, 2u, FEAT_NONE, 0xFFFFu, prof);
+    b.addEntry(1u, 1u, 1u, b.addFunc(bRoot1), iface, 2u, FEAT_NONE, 0xFFFFu, prof);
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    (void)pkg;
+
+    for (uint32_t e = 0u; e < 2u; ++e) {
+#if defined(FILAIR_ENABLE_GLSL)
+        {
+            RehydrateOptions es300{};
+            es300.es310 = false;
+            std::string g300;
+            ASSERT_TRUE(rehydrateGlsl(pkg, e, es300, g300));
+            EXPECT_NE(g300.find("_fn0("), std::string::npos) << g300;
+            EXPECT_EQ(g300.find("_fn1("), std::string::npos) << g300;
+
+            RehydrateOptions pvr{};
+            pvr.es310 = true;
+            pvr.workaroundPowerVr = true;
+            std::string gPvr;
+            ASSERT_TRUE(rehydrateGlsl(pkg, e, pvr, gPvr));
+            EXPECT_EQ(gPvr.find("_fn1("), std::string::npos) << gPvr;
+        }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+        {
+            RehydrateOptions pvr{};
+            pvr.workaroundPowerVr = true;
+            std::string mPvr;
+            ASSERT_TRUE(rehydrateMsl(pkg, e, pvr, mPvr));
+            EXPECT_NE(mPvr.find("_fn0("), std::string::npos) << mPvr;
+            EXPECT_EQ(mPvr.find("_fn1("), std::string::npos) << mPvr;
+        }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+        {
+            for (const SpecConstMode sm :
+                    { SpecConstMode::FOLD_AND_PRUNE, SpecConstMode::NATIVE }) {
+                RehydrateOptions pvr{};
+                pvr.specMode = sm;
+                pvr.workaroundPowerVr = true;
+                std::vector<uint32_t> spv;
+                ASSERT_TRUE(rehydrateSpirv(pkg, e, pvr, spv));
+                std::string diag;
+                EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+                const SpirvInspection info = inspectSpirv(spv);
+                EXPECT_EQ(info.countOpcode(spv::Op::OpFunction), 2u);
+                EXPECT_FALSE(info.hasOpcode(spv::Op::OpImageGather));
+            }
+            RehydrateOptions normal{};
+            normal.workaroundPowerVr = false;
+            std::vector<uint32_t> spv;
+            ASSERT_TRUE(rehydrateSpirv(pkg, e, normal, spv));
+            std::string diag;
+            EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+            const SpirvInspection info = inspectSpirv(spv);
+            EXPECT_EQ(info.countOpcode(spv::Op::OpFunction), 2u);
+            EXPECT_TRUE(info.hasOpcode(spv::Op::OpImageGather));
+        }
+#endif
+    }
+}
+
+// Group 8: localVarStartHi != 0 high-offset FuncExtMeta decoding (>= 65,536 locals).
+// Reuses a single Pointer TypeRecord for all 65,536 padding entries (avoids typeCount overflow).
+TEST(FilairTest, MultiFunc_LocalVarStartHiNonZero) {
+    UirTestBuilder b;
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+    const uint16_t fPtr = b.addPtrType(spv::StorageClass::Function, TYPE_FLOAT);
+    b.rawLocalVars().insert(b.rawLocalVars().end(), 65536u,
+            LocalVarDecl{ TYPE_FLOAT, fPtr, 0u, LVF_LOCAL, { 0u, 0u } });
+    // Helper param (LVF_PARAM_VAL) at 65536 and local (LVF_LOCAL) at 65537:
+    const uint32_t hLvStart = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL);
+    b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+    ASSERT_EQ(hLvStart, 65536u);
+
+    const uint32_t bHelper = b.beginBlock();
+    b.stmtStoreLocal(1u);
+    b.exprBinary(BOP_FADD);
+    b.exprLoadLocal(0u);
+    b.exprConst(CONST_F2);
+    b.stmtReturnVal();
+    b.exprLoadLocal(1u);
+    b.endBlock();
+    const uint16_t fHelper = b.addHelperFunc(bHelper, TYPE_FLOAT, 1u, hLvStart, 2u);
+
+    const uint32_t bEntry = b.beginBlock();
+    b.stmtStoreGlobal(outC);
+    b.exprConstruct(TYPE_VEC4, 4u);
+    b.exprCall(fHelper, {}, 1u);
+    b.exprConst(CONST_F1);
+    b.exprConst(CONST_F0);
+    b.exprConst(CONST_F0);
+    b.exprConst(CONST_F1);
+    b.endBlock();
+    b.addEntry(2u, 1u, 0u, b.addFunc(bEntry), b.addIfaceSlice({ outC }), 1u);
+
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    EXPECT_EQ(pkg.funcLocalVarStart(fHelper), 65536u);
+    EXPECT_EQ(pkg.funcExt(fHelper)->localVarStartHi, 1u);
+
+    // Direct inferExprTypeAndPrec with explicit 32-bit fnLocalVarStart == 65536u:
+    const uint8_t ops[] = { uint8_t(IrOp::ExprLoadLocal) };
+    const uint8_t opnds[] = { uint8_t(1u << 2u) };
+    bool failed = false;
+    const ExprTypePrec tp = inferExprTypeAndPrec(pkg, pkg.func(fHelper), nullptr, 0u, nullptr,
+            ops, ops + 1u, nullptr, nullptr, opnds, opnds + 1u, &failed, nullptr, 65536u);
+    EXPECT_FALSE(failed);
+    EXPECT_EQ(tp.typeId, TYPE_FLOAT);
+
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glsl));
+        EXPECT_NE(glsl.find("float _fn0(float _l0)"), std::string::npos) << glsl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_NE(msl.find("static float _fn0(float _l0)"), std::string::npos) << msl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+    }
+#endif
+}
+
+// Group 9: Zero warm ::operator new heap allocations on multi-function rehydrateGlsl(),
+// rehydrateMsl() (direct filair:: TextBuffer API!), and rehydrateSpirv().
+TEST(FilairTest, MultiFunc_ZeroWarmHeapAllocations) {
+    uint64_t controlAllocs = 0u;
+    {
+        ScopedAllocTracker tracker;
+        void* raw = ::operator new(64u);
+        gAllocSink ^= reinterpret_cast<uintptr_t>(raw);
+        ::operator delete(raw);
+        controlAllocs = tracker.stop();
+    }
+    ASSERT_GE(controlAllocs, 1u);
+
+    auto buildMulti = [](float kVal) -> BuiltPackage {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+                2u, 0u, "t0");
+        const uint16_t t0Nm = b.rawMatGlobals()[gTex - kMaterialGlobalBase].abiNameStrId;
+        GlobalRecord pr{};
+        pr.storageClass = uint8_t(spv::StorageClass::Private);
+        pr.valueTypeId = TYPE_FLOAT;
+        pr.ptrTypeId = b.addPtrType(spv::StorageClass::Private, TYPE_FLOAT);
+        const uint16_t gPriv = b.addGlobal(pr);
+        const uint16_t cK = b.addConstFloat(kVal);
+
+        // fLeaf (UC sampler2D, INOUT float, VAL float) -> vec4
+        const uint32_t lv0 = b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC);
+        b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_INOUT);
+        b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL);
+        const uint32_t bLeaf = b.beginBlock();
+        b.stmtStoreLocal(1u);
+        b.exprBinary(BOP_FADD); b.exprLoadLocal(2u); b.exprLoadGlobal(gPriv);
+        b.stmtReturnVal();
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, kSamplerParamFlag | 0u,
+                TYPE_IMG_2D, 0u);
+        b.exprConst(CONST_VEC2_0);
+        b.endBlock();
+        const uint32_t hIface = b.addIfaceSlice({ gPriv });
+        const uint16_t fLeaf = b.addHelperFunc(bLeaf, TYPE_VEC4, 3u, lv0, 3u, FUNC_NOINLINE,
+                PrecisionClass::High32, hIface, 1u);
+
+        // fMid (VAL float) -> void
+        const uint32_t lv1 = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL);
+        const uint32_t bMid = b.beginBlock();
+        b.stmtStoreGlobal(gPriv); b.exprLoadLocal(0u);
+        b.endBlock();
+        const uint16_t fMid = b.addHelperFunc(bMid, TYPE_VOID, 1u, lv1, 1u, FUNC_NONE,
+                PrecisionClass::High32, hIface, 1u);
+
+        const uint32_t eLv = b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+        const uint32_t bEntry = b.beginBlock();
+        b.stmtCall(fMid, {}, 1u); b.exprConst(cK);
+        b.stmtStoreGlobal(outC);
+        b.exprCall(fLeaf, { UirTestBuilder::ucGlobalArg(gTex), 0u }, 1u);
+        b.exprConst(cK);
+        b.endBlock();
+        const uint8_t prof = b.addMslProfile({ { 2u, 0u, 0x03u, 2u, t0Nm, 0u } });
+        b.addEntry(2u, 1u, 0u, b.addFunc(bEntry, uint16_t(eLv), 1u),
+                b.addIfaceSlice({ outC, gTex, gPriv }), 3u, FEAT_NONE, 0xFFFFu, prof);
+        return b.finalize();
+    };
+
+    const BuiltPackage bpA = buildMulti(1.25f);
+    const BuiltPackage bpB = buildMulti(2.75f);
+    UirPackageView pkgA, pkgB;
+    ASSERT_TRUE(bpA.parseInto(pkgA));
+    ASSERT_TRUE(bpB.parseInto(pkgB));
+
+#if defined(FILAIR_ENABLE_GLSL) || defined(FILAIR_ENABLE_MSL) || defined(FILAIR_ENABLE_SPIRV)
+    const RehydrateOptions opts{};
+#endif
+#if defined(FILAIR_ENABLE_GLSL)
+    TextBuffer goldenGlslA, goldenGlslB, reuseGlsl;
+    ASSERT_TRUE(filair::rehydrateGlsl(pkgA, 0u, opts, goldenGlslA));
+    ASSERT_TRUE(filair::rehydrateGlsl(pkgB, 0u, opts, goldenGlslB));
+    EXPECT_NE(toStdString(goldenGlslA), toStdString(goldenGlslB));
+    reuseGlsl.reserve(std::max(goldenGlslA.size(), goldenGlslB.size()) + 4096u);
+    const char* const glslPtr = reuseGlsl.data();
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    TextBuffer goldenMslA, goldenMslB, reuseMsl;
+    ASSERT_TRUE(filair::rehydrateMsl(pkgA, 0u, opts, goldenMslA));
+    ASSERT_TRUE(filair::rehydrateMsl(pkgB, 0u, opts, goldenMslB));
+    EXPECT_NE(toStdString(goldenMslA), toStdString(goldenMslB));
+    reuseMsl.reserve(std::max(goldenMslA.size(), goldenMslB.size()) + 4096u);
+    const char* const mslPtr = reuseMsl.data();
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    std::vector<uint32_t> goldenSpvA, goldenSpvB, reuseSpv;
+    ASSERT_TRUE(rehydrateSpirv(pkgA, 0u, opts, goldenSpvA));
+    ASSERT_TRUE(rehydrateSpirv(pkgB, 0u, opts, goldenSpvB));
+    EXPECT_NE(goldenSpvA, goldenSpvB);
+    reuseSpv.reserve(std::max(goldenSpvA.size(), goldenSpvB.size()) + 1024u);
+    const uint32_t* const spvPtr = reuseSpv.data();
+#endif
+
+    bool okAll = true;
+    uint64_t warmAllocs = 0u;
+    {
+        ScopedAllocTracker tracker;
+        UirPackageView wp;
+        const BuiltPackage* seq[3] = { &bpA, &bpB, &bpA };
+        for (int i = 0; i < 3; ++i) {
+            okAll = okAll && seq[i]->parseInto(wp);
+#if defined(FILAIR_ENABLE_GLSL)
+            okAll = okAll && filair::rehydrateGlsl(wp, 0u, opts, reuseGlsl);
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+            okAll = okAll && filair::rehydrateMsl(wp, 0u, opts, reuseMsl);
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+            okAll = okAll && rehydrateSpirv(wp, 0u, opts, reuseSpv);
+#endif
+        }
+        warmAllocs = tracker.stop();
+    }
+
+    EXPECT_TRUE(okAll);
+    EXPECT_EQ(warmAllocs, 0u);
+#if defined(FILAIR_ENABLE_GLSL)
+    EXPECT_EQ(reuseGlsl.data(), glslPtr);
+    EXPECT_EQ(toStdString(reuseGlsl), toStdString(goldenGlslA));
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+    EXPECT_EQ(reuseMsl.data(), mslPtr);
+    EXPECT_EQ(toStdString(reuseMsl), toStdString(goldenMslA));
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    EXPECT_EQ(reuseSpv.data(), spvPtr);
+    EXPECT_EQ(reuseSpv, goldenSpvA);
+#endif
+}
+
+// Regression: MSL and GLSL 4 MiB output cap must NOT double-count helpersBuf.size().
+// A ~2.1 MiB helper + small body MUST succeed, while ~2.1 MiB helper + ~2.1 MiB body MUST fail.
+TEST(FilairTest, MultiFunc_HelpersSizeCapNoDoubleCount) {
+    auto buildSized = [](uint32_t helperLocalCount, uint32_t entryLocalCount) -> BuiltPackage {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t stF0 = b.addField(TYPE_FLOAT, 0u);
+        const std::string longNm(120u, 'S');
+        const uint16_t stTy = b.addStructType(TF_NONE, stF0, 1u, b.addString(longNm.c_str()));
+        const uint16_t stPtr = b.addPtrType(spv::StorageClass::Function, stTy);
+        // Each local decl is ~138 bytes in MSL ("    SSSS... _l12345 = {};\n").
+        const uint32_t hLvStart = uint32_t(b.rawLocalVars().size());
+        b.rawLocalVars().insert(b.rawLocalVars().end(), helperLocalCount,
+                LocalVarDecl{ stTy, stPtr, 0u, LVF_LOCAL, { 0u, 0u } });
+        const uint32_t bH = b.beginBlock();
+        b.stmtReturn();
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 0u, hLvStart,
+                uint16_t(helperLocalCount));
+
+        const uint32_t eLvStart = uint32_t(b.rawLocalVars().size());
+        b.rawLocalVars().insert(b.rawLocalVars().end(), entryLocalCount,
+                LocalVarDecl{ stTy, stPtr, 0u, LVF_LOCAL, { 0u, 0u } });
+        const uint32_t bE = b.beginBlock();
+        b.stmtCall(fH, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint16_t fE = b.addFunc(bE, uint16_t(eLvStart & 0xFFFFu), uint16_t(entryLocalCount));
+        b.setFuncExtMeta(fE, 0u, 0u, uint16_t(eLvStart >> 16u));
+        b.addEntry(2u, 1u, 0u, fE, b.addIfaceSlice({ outC }), 1u);
+        return b.finalize();
+    };
+
+    // 16500 * ~138 B ~= 2.28 MiB (> 2 MiB, so double-counting would exceed 4 MiB!).
+    const BuiltPackage bpOk = buildSized(16500u, 1u);
+    UirPackageView pkgOk;
+    ASSERT_TRUE(bpOk.parseInto(pkgOk));
+    (void)pkgOk;
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(pkgOk, 0u, {}, msl));
+        EXPECT_GT(msl.size(), 2u * 1024u * 1024u);
+        EXPECT_LE(msl.size(), MAX_REHYDRATED_SHADER_SIZE);
+    }
+#endif
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        // Note: GLSL ignores struct name strings and uses "_S96 _l12345;\n" (~14 B), so this is
+        // well under 4 MiB and must also succeed cleanly.
+        TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(pkgOk, 0u, {}, glsl));
+        EXPECT_LE(glsl.size(), MAX_REHYDRATED_SHADER_SIZE);
+    }
+#endif
+
+    // Combined > 4 MiB in MSL: 16500 + 16500 locals ~= 4.55 MiB -> MUST fail with cleared output.
+    const BuiltPackage bpBig = buildSized(16500u, 16500u);
+    UirPackageView pkgBig;
+    ASSERT_TRUE(bpBig.parseInto(pkgBig));
+    (void)pkgBig;
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        TextBuffer msl;
+        msl.assign("dirty", 5u);
+        EXPECT_FALSE(filair::rehydrateMsl(pkgBig, 0u, {}, msl));
+        EXPECT_TRUE(msl.empty());
+    }
+#endif
+}
+
+// Group 10a: Parse-time negative tests + FUNC_EXTERNAL_IMPORT split contract (parse accepts,
+// all emitters reject both as entry.rootFuncId and when called).
+TEST(FilairTest, MultiFunc_NegativeParseAndImport) {
+    auto makeMinimal = [](bool withExt) -> UirTestBuilder {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        if (withExt) {
+            b.enableFuncExt();
+        }
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC }), 1u);
+        return b;
+    };
+    auto expectParseFail = [](const UirTestBuilder& b, const char* label) {
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        EXPECT_FALSE(bp.parseInto(pkg)) << label;
+    };
+
+    // Unknown header flags bit
+    { auto b = makeMinimal(false); b.setHeaderFlags(0x0002u); expectParseFail(b, "hdr.flags"); }
+    // Reserved funcFlags bit (0x20)
+    {
+        auto b = makeMinimal(true);
+        b.rawFuncs()[0].funcFlags |= 0x20u;
+        expectParseFail(b, "funcFlags 0x20");
+    }
+    // Invalid LocalVarFlags == 7
+    {
+        auto b = makeMinimal(true);
+        b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+        b.rawLocalVars().back().flags = 7u;
+        expectParseFail(b, "LocalVarFlags 7");
+    }
+    // !hasFuncExt() strict checks: paramCount, FUNC_NOINLINE, FUNC_EXTERNAL_IMPORT, retPrec, flags
+    {
+        auto b = makeMinimal(false);
+        b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL);
+        b.rawFuncs()[0].funcFlags = FUNC_NONE;
+        b.rawFuncs()[0].paramCount = 1u;
+        b.rawFuncs()[0].localVarCount = 1u;
+        expectParseFail(b, "!ext paramCount");
+    }
+    {
+        auto b = makeMinimal(false);
+        b.rawFuncs()[0].funcFlags = FUNC_NOINLINE;
+        expectParseFail(b, "!ext FUNC_NOINLINE");
+    }
+    {
+        auto b = makeMinimal(false);
+        b.rawFuncs()[0].funcFlags = FUNC_EXTERNAL_IMPORT;
+        expectParseFail(b, "!ext FUNC_EXTERNAL_IMPORT");
+    }
+    {
+        auto b = makeMinimal(false);
+        b.rawFuncs()[0].funcFlags = FUNC_NONE;
+        b.rawFuncs()[0].setRetPrec(PrecisionClass::RelaxedHalf16);
+        expectParseFail(b, "!ext retPrec");
+    }
+    {
+        auto b = makeMinimal(false);
+        b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_IN);
+        expectParseFail(b, "!ext lvd.flags");
+    }
+    // SubpassData UC param (both with TF_IMAGE_SUBPASS and with flags == 0)
+    {
+        auto b = makeMinimal(true);
+        b.addLocalVarEx(TYPE_IMG_SUBPASS, LVF_PARAM_UC);
+        expectParseFail(b, "UC TF_IMAGE_SUBPASS");
+    }
+    {
+        auto b = makeMinimal(true);
+        const uint16_t rawSub = b.addImageType(spv::Dim::SubpassData, TF_NONE);
+        b.addLocalVarEx(rawSub, LVF_PARAM_UC);
+        expectParseFail(b, "UC Dim::SubpassData flags=0");
+    }
+    // TF_IMAGE_STORAGE UC param
+    {
+        auto b = makeMinimal(true);
+        const uint16_t stImg = b.addImageType(spv::Dim::Dim2D, TF_IMAGE_STORAGE);
+        b.addLocalVarEx(stImg, LVF_PARAM_UC);
+        expectParseFail(b, "UC TF_IMAGE_STORAGE");
+    }
+    // LVF_PARAM_UC_EXT restrictions: bare Sampler, non-2D, depth, arrayed, int format
+    {
+        auto b = makeMinimal(true);
+        b.addLocalVarEx(TYPE_SAMPLER, LVF_PARAM_UC_EXT);
+        expectParseFail(b, "UC_EXT bare Sampler");
+    }
+    {
+        auto b = makeMinimal(true);
+        b.addLocalVarEx(TYPE_SIMG_3D, LVF_PARAM_UC_EXT);
+        expectParseFail(b, "UC_EXT 3D");
+    }
+    {
+        auto b = makeMinimal(true);
+        b.addLocalVarEx(TYPE_SIMG_2D_SHADOW, LVF_PARAM_UC_EXT);
+        expectParseFail(b, "UC_EXT depth");
+    }
+    {
+        auto b = makeMinimal(true);
+        b.addLocalVarEx(TYPE_SIMG_2D_ARR, LVF_PARAM_UC_EXT);
+        expectParseFail(b, "UC_EXT arrayed");
+    }
+    {
+        auto b = makeMinimal(true);
+        b.addLocalVarEx(TYPE_SIMG_2D_I32, LVF_PARAM_UC_EXT);
+        expectParseFail(b, "UC_EXT int");
+    }
+    // FUNC_EXTERNAL_IMPORT with localVarCount != paramCount
+    {
+        auto b = makeMinimal(true);
+        const uint32_t lv = b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+        b.addHelperFunc(0xDEAD0001u, TYPE_VOID, 0u, lv, 1u, FUNC_EXTERNAL_IMPORT);
+        expectParseFail(b, "import localVarCount != paramCount");
+    }
+    // FUNC_ENTRY invariants: non-void, paramCount != 0, FUNC_NOINLINE, retPrec != High32
+    {
+        auto b = makeMinimal(true);
+        b.rawFuncs()[0].retTypeId = TYPE_FLOAT;
+        expectParseFail(b, "entry non-void");
+    }
+    {
+        auto b = makeMinimal(true);
+        b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL);
+        b.rawFuncs()[0].paramCount = 1u;
+        b.rawFuncs()[0].localVarCount = 1u;
+        expectParseFail(b, "entry paramCount=1");
+    }
+    {
+        auto b = makeMinimal(true);
+        b.rawFuncs()[0].funcFlags |= FUNC_NOINLINE;
+        expectParseFail(b, "entry FUNC_NOINLINE");
+    }
+    {
+        auto b = makeMinimal(true);
+        b.rawFuncs()[0].setRetPrec(PrecisionClass::RelaxedKeep32OnMsl);
+        expectParseFail(b, "entry retPrec");
+    }
+    // Duplicate stored Void retTypeId & non-returnable retTypeIds (Pointer/SampledImage/RuntimeArr)
+    {
+        auto b = makeMinimal(true);
+        const uint16_t dupVoid = b.addType({ uint8_t(TypeKind::Void), 0u, 0u, 0u, 0u, 0u });
+        b.addHelperFunc(0u, dupVoid, 0u, 0u, 0u);
+        expectParseFail(b, "dupVoid retTypeId");
+    }
+    {
+        auto b = makeMinimal(true);
+        const uint16_t ptrTy = b.addPtrType(spv::StorageClass::Function, TYPE_FLOAT);
+        b.addHelperFunc(0u, ptrTy, 0u, 0u, 0u);
+        expectParseFail(b, "Pointer retTypeId");
+    }
+    {
+        auto b = makeMinimal(true);
+        b.addHelperFunc(0u, TYPE_SIMG_2D, 0u, 0u, 0u);
+        expectParseFail(b, "SampledImage retTypeId");
+    }
+    {
+        auto b = makeMinimal(true);
+        const uint16_t rArr = b.addRuntimeArrayType(TYPE_FLOAT, 4u);
+        b.addHelperFunc(0u, rArr, 0u, 0u, 0u);
+        expectParseFail(b, "RuntimeArray retTypeId");
+    }
+    // Param slot < paramCount with LVF_LOCAL; LVF_PARAM_VAL with ptrTypeId != 0
+    {
+        auto b = makeMinimal(true);
+        const uint32_t lv = b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+        b.addHelperFunc(0u, TYPE_VOID, 1u, lv, 1u);
+        expectParseFail(b, "param slot LVF_LOCAL");
+    }
+    {
+        auto b = makeMinimal(true);
+        const uint32_t lv = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL);
+        b.rawLocalVars()[lv].ptrTypeId = b.addPtrType(spv::StorageClass::Function, TYPE_FLOAT);
+        expectParseFail(b, "LVF_PARAM_VAL ptrTypeId != 0");
+    }
+    // Patched uniqueFuncCount == 0x10000u (> 65535)
+    {
+        const BuiltPackage bp = makeMinimal(true).finalize();
+        std::vector<uint8_t> bytes(bp.mainBuf.data(), bp.mainBuf.data() + bp.mainBuf.size());
+        UirHeader hdr{};
+        std::memcpy(&hdr, bytes.data(), sizeof(hdr));
+        hdr.uniqueFuncCount = 0x10000u;
+        std::memcpy(bytes.data(), &hdr, sizeof(hdr));
+        const AlignedBuffer patched = makeAlignedBuffer(bytes, 8u);
+        UirPackageView pkg;
+        EXPECT_FALSE(pkg.parse(patched.data(), patched.size()));
+    }
+
+    // FUNC_EXTERNAL_IMPORT split contract:
+    // 1) Accepted by parse() with opaque rootBlockId >= blockCount and localVarCount == paramCount,
+    //    rejected by all 3 emitters when called by entry.
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint32_t bRoot = b.beginBlock();
+        b.stmtCall(1u, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.enableFuncExt();
+        const uint16_t fE = b.addFunc(bRoot);
+        b.addHelperFunc(0xDEAD0001u, TYPE_VOID, 0u, 0u, 0u, FUNC_EXTERNAL_IMPORT);
+        b.addEntry(2u, 1u, 0u, fE, b.addIfaceSlice({ outC }), 1u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+    // 2) Accepted by parse() as entry.rootFuncId (omitting FUNC_ENTRY), rejected by all emitters.
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint16_t fImp = b.addHelperFunc(0xDEAD0002u, TYPE_VOID, 0u, 0u, 0u,
+                FUNC_EXTERNAL_IMPORT);
+        b.addEntry(2u, 1u, 0u, fImp, b.addIfaceSlice({ outC }), 1u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+}
+
+// Group 10b: Emit-time call-graph & call-argument negative tests across all enabled backends.
+TEST(FilairTest, MultiFunc_NegativeCallGraphAndArgs) {
+    // 1. Direct recursion (f1 -> f1)
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint32_t bRec = b.beginBlock();
+        b.stmtCall(0u, {}, 0u);
+        b.endBlock();
+        const uint16_t fRec = b.addHelperFunc(bRec, TYPE_VOID, 0u, 0u, 0u);
+        const uint32_t bRoot = b.beginBlock();
+        b.stmtCall(fRec, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bRoot), b.addIfaceSlice({ outC }), 1u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+    // 2. Mutual recursion (f0 -> f1 -> f0)
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint32_t b0 = b.beginBlock(); b.stmtCall(1u, {}, 0u); b.endBlock();
+        const uint32_t b1 = b.beginBlock(); b.stmtCall(0u, {}, 0u); b.endBlock();
+        b.addHelperFunc(b0, TYPE_VOID, 0u, 0u, 0u);
+        b.addHelperFunc(b1, TYPE_VOID, 0u, 0u, 0u);
+        const uint32_t bRoot = b.beginBlock();
+        b.stmtCall(0u, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bRoot), b.addIfaceSlice({ outC }), 1u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+    // 3. Call to FUNC_ENTRY and call to omitted-FUNC_ENTRY entry.rootFuncId
+    for (const bool stripEntryFlag : { false, true }) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint32_t bRoot = b.beginBlock();
+        b.stmtCall(0u, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.enableFuncExt();
+        const uint16_t fE = b.addFunc(bRoot);
+        if (stripEntryFlag) {
+            b.rawFuncs()[fE].funcFlags = FUNC_NONE;
+        }
+        b.addEntry(2u, 1u, 0u, fE, b.addIfaceSlice({ outC }), 1u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+    // 4. Call depth boundary: depth 64 PASSES, depth 65 FAILS, diamond DAG depth 65 FAILS
+    auto buildDepth = [](uint32_t depth, bool diamondAtRoot) -> BuiltPackage {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        // f[0] = leaf (depth 0 from f[0]); f[i] calls f[i-1]; entry calls f[depth-1] (depth edges)
+        const uint32_t bLeaf = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        b.addHelperFunc(bLeaf, TYPE_VOID, 0u, 0u, 0u);
+        for (uint32_t i = 1u; i < depth; ++i) {
+            const uint32_t bi = b.beginBlock();
+            b.stmtCall(uint16_t(i - 1u), {}, 0u);
+            b.endBlock();
+            b.addHelperFunc(bi, TYPE_VOID, 0u, 0u, 0u);
+        }
+        const uint32_t bRoot = b.beginBlock();
+        if (diamondAtRoot) {
+            // Short path reaches f[0] first, then long path reaches depth edges via f[depth-1]
+            b.stmtCall(0u, {}, 0u);
+        }
+        b.stmtCall(uint16_t(depth - 1u), {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bRoot), b.addIfaceSlice({ outC }), 1u);
+        return b.finalize();
+    };
+    {
+        const BuiltPackage bp64 = buildDepth(64u, false);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp64.parseInto(pkg));
+        (void)pkg;
+#if defined(FILAIR_ENABLE_GLSL)
+        std::string glsl;
+        EXPECT_TRUE(rehydrateGlsl(pkg, 0u, {}, glsl));
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+        std::string msl;
+        EXPECT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
+#endif
+    }
+    for (const bool diamond : { false, true }) {
+        const BuiltPackage bp65 = buildDepth(65u, diamond);
+        UirPackageView pkg;
+        ASSERT_TRUE(bp65.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+    // 5. Arity mismatch (ptrCnt/valCnt), valArg type mismatch, Function-ptr valueTypeId mismatch,
+    //    isHalfPrec mismatch on Function-ptr arg, and IN -> OUT/INOUT forwarding.
+    {
+        // Helper takes (VAL float, INOUT float) -> void
+        auto buildArgErr = [](int kind) -> BuiltPackage {
+            UirTestBuilder b;
+            const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+            const uint32_t hLv = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL);
+            b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_INOUT);
+            const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+            const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 2u, hLv, 2u);
+
+            const uint32_t eLv = b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL, PrecisionClass::High32);
+            b.addLocalVarEx(TYPE_INT, LVF_LOCAL); // local 1: wrong type
+            b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL, PrecisionClass::RelaxedHalf16); // local 2: half
+            const uint32_t bR = b.beginBlock();
+            if (kind == 0) { // arity mismatch: missing valArg
+                b.stmtCall(fH, { 0u }, 0u);
+            } else if (kind == 1) { // valArg type mismatch (int instead of float)
+                b.stmtCall(fH, { 0u }, 1u);
+                b.exprConst(CONST_I0);
+            } else if (kind == 2) { // Function-ptr valueTypeId mismatch
+                b.stmtCall(fH, { 1u }, 1u);
+                b.exprConst(CONST_F0);
+            } else { // Function-ptr isHalfPrec mismatch (High32 vs RelaxedHalf16)
+                b.stmtCall(fH, { 2u }, 1u);
+                b.exprConst(CONST_F0);
+            }
+            b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+            b.endBlock();
+            b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(eLv), 3u),
+                    b.addIfaceSlice({ outC }), 1u);
+            return b.finalize();
+        };
+        for (int k = 0; k < 4; ++k) {
+            const BuiltPackage bp = buildArgErr(k);
+            UirPackageView pkg;
+            ASSERT_TRUE(bp.parseInto(pkg));
+            expectAllBackendsReject(pkg);
+        }
+    }
+    // 6. LVF_PARAM_IN forwarded to LVF_PARAM_OUT / LVF_PARAM_INOUT rejected
+    for (const LocalVarFlags dstFlag : { LVF_PARAM_OUT, LVF_PARAM_INOUT }) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint32_t lv0 = b.addLocalVarEx(TYPE_FLOAT, dstFlag);
+        const uint32_t b0 = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t f0 = b.addHelperFunc(b0, TYPE_VOID, 1u, lv0, 1u);
+        const uint32_t lv1 = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_IN);
+        const uint32_t b1 = b.beginBlock(); b.stmtCall(f0, { 0u }, 0u); b.endBlock();
+        const uint16_t f1 = b.addHelperFunc(b1, TYPE_VOID, 1u, lv1, 1u);
+        const uint32_t eLv = b.addLocalVarEx(TYPE_FLOAT, LVF_LOCAL);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(f1, { 0u }, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(eLv), 1u), b.addIfaceSlice({ outC }), 1u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+    // 7. LVF_PARAM_UC vs LVF_PARAM_UC_EXT mismatch (both directions, global & forwarded param)
+    for (int mode = 0; mode < 4; ++mode) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint16_t gReg = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+                2u, 0u, "tReg");
+        const uint16_t gExt = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+                2u, 1u, "tExt", GF_EXTERNAL_2D);
+        const uint16_t rNm = b.rawMatGlobals()[gReg - kMaterialGlobalBase].abiNameStrId;
+        const uint16_t eNm = b.rawMatGlobals()[gExt - kMaterialGlobalBase].abiNameStrId;
+        const LocalVarFlags calleeF = (mode % 2 == 0) ? LVF_PARAM_UC : LVF_PARAM_UC_EXT;
+        const LocalVarFlags callerF = (mode % 2 == 0) ? LVF_PARAM_UC_EXT : LVF_PARAM_UC;
+        const uint16_t srcG = (mode % 2 == 0) ? gExt : gReg;
+        const uint32_t lv0 = b.addLocalVarEx(TYPE_SIMG_2D, calleeF);
+        const uint32_t b0 = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t f0 = b.addHelperFunc(b0, TYPE_VOID, 1u, lv0, 1u);
+        uint16_t f1 = 0u;
+        if (mode >= 2) {
+            const uint32_t lv1 = b.addLocalVarEx(TYPE_SIMG_2D, callerF);
+            const uint32_t b1 = b.beginBlock();
+            b.stmtCall(f0, { UirTestBuilder::ucParamArg(0u) }, 0u);
+            b.endBlock();
+            f1 = b.addHelperFunc(b1, TYPE_VOID, 1u, lv1, 1u);
+        }
+        const uint32_t bR = b.beginBlock();
+        if (mode < 2) {
+            b.stmtCall(f0, { UirTestBuilder::ucGlobalArg(srcG) }, 0u);
+        } else {
+            b.stmtCall(f1, { UirTestBuilder::ucGlobalArg(srcG) }, 0u);
+        }
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint8_t prof = b.addMslProfile({
+            { 2u, 0u, 0x03u, 2u, rNm, 0u },
+            { 2u, 1u, 0x03u, 6u, eNm, 0u },
+        });
+        b.addEntry(1u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gReg, gExt }), 3u,
+                FEAT_NONE, 0xFFFFu, prof);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+}
+
+// Group 10c: Sampler-ref, local-flag, return, !hasFuncExt(), D1 hasLod>1, and backend-scoped
+// FuncExtMeta (incl. SampleMask!) / entry.ifaceGlobals / missing MAT_UIRS rejections.
+TEST(FilairTest, MultiFunc_NegativeSamplersLocalsReturnsAndBackendChecks) {
+    // 1. OOB kSamplerParamFlag (0x10005, 0x10100, 0x20000) & non-UC param in TexOp/ImageQuery
+    for (const uint32_t badRef : { 0x10005u, 0x10100u, 0x20000u, kSamplerParamFlag | 0u }) {
+        for (const bool isQuery : { false, true }) {
+            UirTestBuilder b;
+            const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+            const uint32_t lv = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL); // p0 is NOT UC!
+            const uint32_t bH = b.beginBlock();
+            b.stmtLet();
+            if (isQuery) {
+                b.exprImageQuery(TYPE_IVEC2, spv::Op::OpImageQuerySizeLod, badRef,
+                        TYPE_IMG_2D, 1u);
+                b.exprConst(CONST_I0);
+            } else {
+                b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, badRef,
+                        TYPE_IMG_2D, 0u);
+                b.exprConst(CONST_VEC2_0);
+            }
+            b.endBlock();
+            const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lv, 1u);
+            const uint32_t bR = b.beginBlock();
+            b.stmtCall(fH, {}, 1u); b.exprConst(CONST_F0);
+            b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+            b.endBlock();
+            b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC }), 1u);
+            const BuiltPackage bp = b.finalize();
+            UirPackageView pkg;
+            ASSERT_TRUE(bp.parseInto(pkg));
+            expectAllBackendsReject(pkg);
+        }
+    }
+    // 2. OpImageRead on valid non-subpass LVF_PARAM_UC Image; bare Image in SampleImplicitLod &
+    //    QueryLod; bare Sampler in TexOp — all rejected across ALL 3 emitters!
+    for (int kind = 0; kind < 4; ++kind) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint16_t ucTy = (kind == 3) ? TYPE_SAMPLER : TYPE_IMG_2D;
+        const uint16_t gUc = b.addSetBndGlobal(spv::StorageClass::UniformConstant, ucTy,
+                2u, 0u, "u");
+        const uint16_t uNm = b.rawMatGlobals()[gUc - kMaterialGlobalBase].abiNameStrId;
+        const uint32_t lv = b.addLocalVarEx(ucTy, LVF_PARAM_UC);
+        const uint32_t bH = b.beginBlock();
+        b.stmtLet();
+        if (kind == 0) {
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, kSamplerParamFlag | 0u,
+                    TYPE_IMG_2D, 0u);
+            b.exprConst(CONST_IVEC2_0);
+        } else if (kind == 1 || kind == 3) {
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, kSamplerParamFlag | 0u,
+                    TYPE_IMG_2D, 0u);
+            b.exprConst(CONST_VEC2_0);
+        } else {
+            b.exprImageQuery(TYPE_VEC2, spv::Op::OpImageQueryLod, kSamplerParamFlag | 0u,
+                    TYPE_IMG_2D, 1u);
+            b.exprConst(CONST_VEC2_0);
+        }
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lv, 1u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, { UirTestBuilder::ucGlobalArg(gUc) }, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint8_t prof = b.addMslProfile({ { 2u, 0u, 0x03u, 2u, uNm, 0u } });
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gUc }), 2u,
+                FEAT_USES_IMAGE_QUERY, 0xFFFFu, prof);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+    // 3. Disallowed local/param accesses:
+    //    UC*: load, store, chain-load, chain-store; VAL: store, chain-load, chain-store;
+    //    IN: store, chain-store.
+    for (int opCase = 0; opCase < 9; ++opCase) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+                2u, 0u, "t");
+        const uint16_t tNm = b.rawMatGlobals()[gTex - kMaterialGlobalBase].abiNameStrId;
+        const bool isUc = (opCase < 4);
+        const bool isVal = (opCase >= 4 && opCase < 7);
+        const uint16_t pTy = isUc ? TYPE_SIMG_2D : TYPE_VEC4;
+        const LocalVarFlags pf = isUc ? LVF_PARAM_UC : (isVal ? LVF_PARAM_VAL : LVF_PARAM_IN);
+        const uint32_t lv = b.addLocalVarEx(pTy, pf);
+        const uint32_t bH = b.beginBlock();
+        if (opCase == 0) {
+            b.stmtLet(); b.exprLoadLocal(0u);
+        } else if (opCase == 1 || opCase == 4 || opCase == 7) {
+            b.stmtStoreLocal(0u); b.exprConst(CONST_VEC4_0);
+        } else if (opCase == 2 || opCase == 5) {
+            b.stmtLet(); b.exprLoadChainLocal(0u, 1u); b.exprConst(CONST_I0);
+        } else {
+            b.stmtStoreChainLocal(0u, 1u); b.exprConst(CONST_I0); b.exprConst(CONST_F0);
+        }
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lv, 1u);
+        const uint32_t eLv = b.addLocalVarEx(TYPE_VEC4, LVF_LOCAL);
+        const uint32_t bR = b.beginBlock();
+        if (isUc) {
+            b.stmtCall(fH, { UirTestBuilder::ucGlobalArg(gTex) }, 0u);
+        } else if (isVal) {
+            b.stmtCall(fH, {}, 1u); b.exprConst(CONST_VEC4_0);
+        } else {
+            b.stmtCall(fH, { 0u }, 0u);
+        }
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint8_t prof = b.addMslProfile({ { 2u, 0u, 0x03u, 2u, tNm, 0u } });
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(eLv), 1u),
+                b.addIfaceSlice({ outC, gTex }), 2u, FEAT_NONE, 0xFFFFu, prof);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+    // 4. Trailing non-LVF_LOCAL slot at lv >= paramCount (both helper and entry)
+    for (const bool onEntry : { false, true }) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint32_t badLv = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 0u, onEntry ? 0u : badLv,
+                onEntry ? 0u : 1u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR, onEntry ? uint16_t(badLv) : 0u, onEntry ? 1u : 0u),
+                b.addIfaceSlice({ outC }), 1u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+    // 5. StmtReturn in non-void callee; StmtReturnVal in void callee / mismatched return type
+    for (int retCase = 0; retCase < 3; ++retCase) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint32_t bH = b.beginBlock();
+        if (retCase == 0) {
+            b.stmtReturn();
+        } else if (retCase == 1) {
+            b.stmtReturnVal(); b.exprConst(CONST_F1);
+        } else {
+            b.stmtReturnVal(); b.exprConst(CONST_I1); // int returned from float fn
+        }
+        b.endBlock();
+        const uint16_t retTy = (retCase == 1) ? TYPE_VOID : TYPE_FLOAT;
+        const uint16_t fH = b.addHelperFunc(bH, retTy, 0u, 0u, 0u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC }), 1u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        expectAllBackendsReject(pkg);
+    }
+    // 6. !hasFuncExt() package containing StmtCall, ExprCall, kSamplerParamFlag, or hasLod == 2u
+    for (int sCase = 0; sCase < 4; ++sCase) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+                2u, 0u, "t");
+        const uint16_t tNm = b.rawMatGlobals()[gTex - kMaterialGlobalBase].abiNameStrId;
+        const uint32_t bR = b.beginBlock();
+        if (sCase == 0) {
+            b.stmtCall(0u, {}, 0u);
+        } else if (sCase == 1) {
+            b.stmtLet(); b.exprCall(0u, {}, 0u);
+        } else if (sCase == 2) {
+            b.stmtLet();
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, kSamplerParamFlag | 0u,
+                    TYPE_IMG_2D, 0u);
+            b.exprConst(CONST_VEC2_0);
+        } else {
+            b.stmtLet();
+            b.exprImageQuery(TYPE_IVEC2, spv::Op::OpImageQuerySizeLod, gTex, TYPE_IMG_2D, 2u);
+            b.exprConst(CONST_I0);
+        }
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint8_t prof = b.addMslProfile({ { 2u, 0u, 0x03u, 2u, tNm, 0u } });
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gTex }), 2u,
+                FEAT_NONE, 0xFFFFu, prof);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        EXPECT_FALSE(pkg.hasFuncExt());
+        expectAllBackendsReject(pkg);
+    }
+    // 7. Backend-scoped MSL FuncExtMeta omissions (Private global, SampleMask in/out, caller
+    //    missing callee's global) and missing MAT_UIRS profile rejection.
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        // 7a: callee accesses Private global omitted from its FuncExtMeta slice
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        GlobalRecord pr{};
+        pr.storageClass = uint8_t(spv::StorageClass::Private);
+        pr.valueTypeId = TYPE_FLOAT;
+        pr.ptrTypeId = b.addPtrType(spv::StorageClass::Private, TYPE_FLOAT);
+        const uint16_t gPriv = b.addGlobal(pr);
+        const uint32_t bH = b.beginBlock();
+        b.stmtStoreGlobal(gPriv); b.exprConst(CONST_F1);
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 0u, 0u, 0u); // empty iface slice!
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gPriv }), 2u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl = "dirty";
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_TRUE(msl.empty());
+    }
+    // 7b: callee accesses SampleMask (in/out, direct/chain) omitted from its FuncExtMeta slice
+    for (int smCase = 0; smCase < 4; ++smCase) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint16_t smArr = b.addArrayTypeInline(TYPE_INT, CONST_U1, 4u);
+        const bool isIn = (smCase < 2);
+        const bool isChain = (smCase % 2 == 1);
+        GlobalRecord sm{};
+        sm.storageClass = uint8_t(isIn ? spv::StorageClass::Input : spv::StorageClass::Output);
+        sm.setBuiltIn(uint16_t(spv::BuiltIn::SampleMask));
+        sm.valueTypeId = smArr;
+        sm.ptrTypeId = b.addPtrType(spv::StorageClass(sm.storageClass), smArr);
+        sm.flags = GF_HAS_BUILTIN;
+        const uint16_t gSm = b.addGlobal(sm);
+        const uint32_t bH = b.beginBlock();
+        if (isIn && !isChain) {
+            b.stmtLet(); b.exprLoadGlobal(gSm);
+        } else if (isIn && isChain) {
+            b.stmtLet(); b.exprLoadChainGlobal(gSm, 1u); b.exprConst(CONST_I0);
+        } else if (!isIn && !isChain) {
+            b.stmtStoreGlobal(gSm); b.exprConst(b.addConstNull(smArr));
+        } else {
+            b.stmtStoreChainGlobal(gSm, 1u); b.exprConst(CONST_I0); b.exprConst(CONST_I1);
+        }
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 0u, 0u, 0u); // omits gSm!
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gSm }), 2u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl = "dirty";
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl)) << "smCase=" << smCase;
+        EXPECT_TRUE(msl.empty());
+    }
+    // 7c: caller helper missing global required by callee's FuncExtMeta slice
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        GlobalRecord pr{};
+        pr.storageClass = uint8_t(spv::StorageClass::Private);
+        pr.valueTypeId = TYPE_FLOAT;
+        pr.ptrTypeId = b.addPtrType(spv::StorageClass::Private, TYPE_FLOAT);
+        const uint16_t gPriv = b.addGlobal(pr);
+        const uint32_t bLeaf = b.beginBlock();
+        b.stmtStoreGlobal(gPriv); b.exprConst(CONST_F1);
+        b.endBlock();
+        const uint16_t fLeaf = b.addHelperFunc(bLeaf, TYPE_VOID, 0u, 0u, 0u, FUNC_NONE,
+                PrecisionClass::High32, b.addIfaceSlice({ gPriv }), 1u);
+        const uint32_t bMid = b.beginBlock();
+        b.stmtCall(fLeaf, {}, 0u);
+        b.endBlock();
+        const uint16_t fMid = b.addHelperFunc(bMid, TYPE_VOID, 0u, 0u, 0u); // omits gPriv!
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fMid, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gPriv }), 2u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl = "dirty";
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_TRUE(msl.empty());
+    }
+    // 7d: missing MAT_UIRS profile rejected in MSL (both threaded set & direct global UC arg)
+    for (const bool directUcArg : { false, true }) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+                2u, 0u, "t");
+        uint16_t fH = 0u;
+        if (directUcArg) {
+            const uint32_t lv = b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC);
+            const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+            fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lv, 1u);
+        } else {
+            const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+            fH = b.addHelperFunc(bH, TYPE_VOID, 0u, 0u, 0u, FUNC_NONE, PrecisionClass::High32,
+                    b.addIfaceSlice({ gTex }), 1u);
+        }
+        const uint32_t bR = b.beginBlock();
+        if (directUcArg) {
+            b.stmtCall(fH, { UirTestBuilder::ucGlobalArg(gTex) }, 0u);
+        } else {
+            b.stmtCall(fH, {}, 0u);
+        }
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        // Deliberately NO addMslProfile()!
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gTex }), 2u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl = "dirty";
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl));
+        EXPECT_TRUE(msl.empty());
+    }
+#endif
+    // 8. entry.ifaceGlobals omission (direct global UC* arg & helper global) -> SPIR-V & MSL reject
+    for (const bool isUcArg : { false, true }) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u);
+        const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+                2u, 0u, "t");
+        const uint16_t tNm = b.rawMatGlobals()[gTex - kMaterialGlobalBase].abiNameStrId;
+        uint16_t fH = 0u;
+        if (isUcArg) {
+            const uint32_t lv = b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC);
+            const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+            fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lv, 1u);
+        } else {
+            const uint32_t bH = b.beginBlock();
+            b.stmtLet();
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, gTex, TYPE_IMG_2D, 0u);
+            b.exprConst(CONST_VEC2_0);
+            b.endBlock();
+            fH = b.addHelperFunc(bH, TYPE_VOID, 0u, 0u, 0u, FUNC_NONE, PrecisionClass::High32,
+                    b.addIfaceSlice({ gTex }), 1u);
+        }
+        const uint32_t bR = b.beginBlock();
+        if (isUcArg) {
+            b.stmtCall(fH, { UirTestBuilder::ucGlobalArg(gTex) }, 0u);
+        } else {
+            b.stmtCall(fH, {}, 0u);
+        }
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint8_t prof = b.addMslProfile({ { 2u, 0u, 0x03u, 2u, tNm, 0u } });
+        // Deliberately omit gTex from entry.ifaceGlobals!
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC }), 1u,
+                FEAT_NONE, 0xFFFFu, prof);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        (void)pkg;
+#if defined(FILAIR_ENABLE_MSL)
+        {
+            std::string msl = "dirty";
+            EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl));
+            EXPECT_TRUE(msl.empty());
+        }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+        {
+            std::vector<uint32_t> spv = { 1u };
+            EXPECT_FALSE(rehydrateSpirv(pkg, 0u, {}, spv));
+            EXPECT_TRUE(spv.empty());
+        }
+#endif
+    }
+}
+
+#if defined(FILAIR_ENABLE_GLSL)
+TEST(FilairTest, MultiFunc_GlslFallbackReturnAndParamImageQueryValidation) {
+    // 1. Non-void helpers with zero emitted StmtReturnVal receive a zero-initialized fallback
+    // return (float, struct, vec4[2], float[2][3]; spec-const fold, empty body, direct discard).
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t scEn = b.addSpecBool(1u, false);
+        const uint16_t stF0 = b.addField(TYPE_FLOAT, 0u);
+        const uint16_t stTy = b.addStructType(TF_NONE, stF0, 1u);
+        const uint16_t arrV4 = b.addArrayTypeInline(TYPE_VEC4, CONST_U2, 16u);
+        const uint16_t arrF3 = b.addArrayTypeInline(TYPE_FLOAT, CONST_U3, 4u);
+        const uint16_t arrF2x3 = b.addArrayTypeInline(arrF3, CONST_U2, 12u);
+        const uint16_t cNullSt = b.addConstNull(stTy);
+        const uint16_t cNullV4A = b.addConstNull(arrV4);
+        const uint16_t cNull2D = b.addConstNull(arrF2x3);
+
+        const uint32_t bDisc = b.beginBlock();
+        b.stmtDiscard();
+        b.endBlock();
+
+        auto makeFoldedHelper = [&](uint16_t retTy, uint16_t retConst, bool withDiscard) {
+            const uint32_t bRet = b.beginBlock();
+            b.stmtReturnVal(); b.exprConst(retConst);
+            b.endBlock();
+            const uint32_t bBody = b.beginBlock();
+            b.stmtIfElse(bRet + 1u, withDiscard ? (bDisc + 1u) : 0u);
+            b.exprConst(scEn);
+            b.endBlock();
+            return b.addHelperFunc(bBody, retTy, 0u, 0u, 0u);
+        };
+
+        const uint16_t fFloat = makeFoldedHelper(TYPE_FLOAT, CONST_F1, true);
+        const uint16_t fEmpty = makeFoldedHelper(TYPE_FLOAT, CONST_F1, false);
+        const uint16_t fStruct = makeFoldedHelper(stTy, cNullSt, true);
+        const uint16_t fVec4Arr = makeFoldedHelper(arrV4, cNullV4A, true);
+        const uint16_t fDirectDisc = b.addHelperFunc(bDisc, TYPE_FLOAT, 0u, 0u, 0u);
+        const uint16_t fArr2D = makeFoldedHelper(arrF2x3, cNull2D, true);
+
+        const uint32_t bRoot = b.beginBlock();
+        b.stmtCall(fFloat, {}, 0u);
+        b.stmtCall(fEmpty, {}, 0u);
+        b.stmtCall(fStruct, {}, 0u);
+        b.stmtCall(fVec4Arr, {}, 0u);
+        b.stmtCall(fDirectDisc, {}, 0u);
+        b.stmtCall(fArr2D, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint32_t e0 = b.addEntry(1u, 1u, 0u, b.addFunc(bRoot),
+                b.addIfaceSlice({ outC }), 1u);
+        b.setEntrySpecConsts(e0, { scEn });
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+
+        const std::string stRet = "    return _S" + std::to_string(stTy) + "(0.0);\n}\n";
+        for (const bool desktop : { false, true }) {
+            for (const bool modern : { false, true }) {
+                RehydrateOptions opts{};
+                opts.forceDesktopGlsl = desktop;
+                opts.es310 = modern;
+                std::string glsl;
+                ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+                const std::string pfx = desktop ? "" : "highp ";
+                EXPECT_NE(glsl.find(pfx + "float _fn0() {\n    discard;\n    return 0.0;\n}\n"),
+                        std::string::npos) << glsl;
+                EXPECT_NE(glsl.find(pfx + "float _fn1() {\n    return 0.0;\n}\n"),
+                        std::string::npos) << glsl;
+                EXPECT_NE(glsl.find(stRet), std::string::npos) << glsl;
+                EXPECT_NE(glsl.find("    return vec4[2](vec4(0.0), vec4(0.0));\n}\n"),
+                        std::string::npos) << glsl;
+                EXPECT_NE(glsl.find(pfx + "float _fn4() {\n    discard;\n    return 0.0;\n}\n"),
+                        std::string::npos) << glsl;
+                EXPECT_NE(glsl.find(
+                        "    return float[2][3](float[3](0.0, 0.0, 0.0), "
+                        "float[3](0.0, 0.0, 0.0));\n}\n"),
+                        std::string::npos) << glsl;
+            }
+        }
+
+        // When SPEC_BOOL folds to true, return 1.0 is emitted and NO fallback return 0.0 is added.
+        {
+            const SpecConstOverride ov{ 1u, true };
+            RehydrateOptions opts{};
+            opts.specOverrides = &ov;
+            opts.specOverrideCount = 1u;
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+            EXPECT_NE(glsl.find("highp float _fn0() {\n    return 1.0;\n}\n"),
+                    std::string::npos) << glsl;
+            EXPECT_NE(glsl.find("highp float _fn1() {\n    return 1.0;\n}\n"),
+                    std::string::npos) << glsl;
+            // Direct-discard helper still receives fallback return 0.0.
+            EXPECT_NE(glsl.find("highp float _fn4() {\n    discard;\n    return 0.0;\n}\n"),
+                    std::string::npos) << glsl;
+        }
+    }
+
+    // 2. Intrinsic SPEC_ID_EMULATE_TEXTURE_GATHER folds even in SpecConstMode::NATIVE.
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t scGather = b.addSpecBool(SPEC_ID_EMULATE_TEXTURE_GATHER, false);
+        const uint32_t bDisc = b.beginBlock(); b.stmtDiscard(); b.endBlock();
+        const uint32_t bRet = b.beginBlock();
+        b.stmtReturnVal(); b.exprConst(CONST_F1);
+        b.endBlock();
+        const uint32_t bBody = b.beginBlock();
+        b.stmtIfElse(bDisc + 1u, bRet + 1u);
+        b.exprConst(scGather);
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bBody, TYPE_FLOAT, 0u, 0u, 0u);
+        const uint32_t bRoot = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprConstruct(TYPE_VEC4, 4u);
+        b.exprCall(fH, {}, 0u);
+        b.exprConst(CONST_F1); b.exprConst(CONST_F1); b.exprConst(CONST_F1);
+        b.endBlock();
+        const uint32_t e0 = b.addEntry(1u, 1u, 0u, b.addFunc(bRoot),
+                b.addIfaceSlice({ outC }), 1u);
+        b.setEntrySpecConsts(e0, { scGather });
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+
+        // es300 NATIVE -> emulated gather = true -> discard + fallback return 0.0.
+        {
+            RehydrateOptions opts{};
+            opts.specMode = SpecConstMode::NATIVE;
+            opts.es310 = false;
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+            EXPECT_NE(glsl.find("highp float _fn0() {\n    discard;\n    return 0.0;\n}\n"),
+                    std::string::npos) << glsl;
+        }
+        // es310 + workaroundPowerVr=true NATIVE -> discard + fallback return 0.0.
+        {
+            RehydrateOptions opts{};
+            opts.specMode = SpecConstMode::NATIVE;
+            opts.es310 = true;
+            opts.workaroundPowerVr = true;
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+            EXPECT_NE(glsl.find("highp float _fn0() {\n    discard;\n    return 0.0;\n}\n"),
+                    std::string::npos) << glsl;
+        }
+        // es310 + workaroundPowerVr=false NATIVE -> return 1.0, NO fallback return 0.0.
+        {
+            RehydrateOptions opts{};
+            opts.specMode = SpecConstMode::NATIVE;
+            opts.es310 = true;
+            opts.workaroundPowerVr = false;
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+            EXPECT_NE(glsl.find("highp float _fn0() {\n    return 1.0;\n}\n"),
+                    std::string::npos) << glsl;
+            EXPECT_EQ(glsl.find("return 0.0;"), std::string::npos) << glsl;
+        }
+    }
+
+    // 3. ExprImageQuery & ExprTexOp validate imgTyRaw matches LVF_PARAM_UC underlying Image.
+    for (int mode = 0; mode < 7; ++mode) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant,
+                TYPE_SIMG_2D, 0u, 0u, "t");
+        const uint16_t f0 = b.addField(TYPE_FLOAT, 0u);
+        const uint16_t stStd430 = b.addStructType(TF_STD430, f0, 1u);
+        const uint16_t stMsBit = b.addStructType(TF_IMAGE_MS, f0, 1u);
+        const uint16_t imgSubF0 = b.addImageType(spv::Dim::SubpassData, 0u, 0u);
+        const uint16_t imgBufF0 = b.addImageType(spv::Dim::Buffer, 0u, 0u);
+
+        uint16_t imgTy = TYPE_IMG_2D;
+        if (mode == 0) imgTy = stStd430;
+        else if (mode == 1) imgTy = stMsBit;
+        else if (mode == 2) imgTy = imgSubF0;
+        else if (mode == 3) imgTy = imgBufF0;
+        else if (mode == 4 || mode == 5) imgTy = TYPE_IMG_2D_MS;
+
+        const uint32_t lv = b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC);
+        const uint32_t bH = b.beginBlock();
+        b.stmtLet();
+        if (mode == 5) {
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u,
+                    kSamplerParamFlag | 0u, imgTy, 0u);
+            b.exprConst(CONST_VEC2_0);
+        } else {
+            b.exprImageQuery(TYPE_IVEC2, spv::Op::OpImageQuerySizeLod,
+                    kSamplerParamFlag | 0u, imgTy, 1u);
+            b.exprConst(CONST_I0);
+        }
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lv, 1u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, { UirTestBuilder::ucGlobalArg(gTex) }, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gTex }), 2u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg)) << "mode=" << mode;
+
+        std::string glsl = "dirty";
+        if (mode < 6) {
+            EXPECT_FALSE(rehydrateGlsl(pkg, 0u, {}, glsl)) << "mode=" << mode << "\n" << glsl;
+            EXPECT_TRUE(glsl.empty()) << "mode=" << mode;
+        } else {
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glsl));
+            EXPECT_NE(glsl.find("textureSize(_l0, int(0))"), std::string::npos) << glsl;
+        }
+    }
+}
+#endif
+
+#if defined(FILAIR_ENABLE_MSL)
+TEST(FilairTest, MultiFunc_MslArrayPrecBuiltinAndDynSidebandValidation) {
+    // 1. Cross-precision TypeKind::Array rejection on LVF_PARAM_VAL & StmtReturnVal, plus
+    // positive controls (High32<->RelaxedKeep32OnMsl, Array(Struct), Array(bool), Array(f16)).
+    auto checkArrValParam = [](uint16_t elemKind, PrecisionClass srcPc, PrecisionClass dstPc,
+            bool useNull, bool useNestedCall, bool expectOk, const char* label) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        uint16_t arrTy = 0u;
+        if (elemKind == 0u) {
+            arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U3, 4u);
+        } else if (elemKind == 1u) {
+            arrTy = b.addArrayTypeInline(TYPE_INT, CONST_U3, 4u);
+        } else if (elemKind == 2u) {
+            arrTy = b.addArrayTypeInline(TYPE_UINT, CONST_U3, 4u);
+        } else if (elemKind == 3u) {
+            const uint16_t inner = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+            arrTy = b.addArrayTypeInline(inner, CONST_U2, 8u);
+        } else if (elemKind == 4u) {
+            const uint16_t f0 = b.addField(TYPE_FLOAT, 0u);
+            const uint16_t stTy = b.addStructType(TF_NONE, f0, 1u);
+            arrTy = b.addArrayTypeInline(stTy, CONST_U2, 4u);
+        } else if (elemKind == 5u) {
+            arrTy = b.addArrayTypeInline(TYPE_BOOL, CONST_U2, 4u);
+        } else {
+            TypeRecord f16Tr{};
+            f16Tr.kind = uint8_t(TypeKind::Float);
+            f16Tr.widthOrDim = 16u;
+            const uint16_t f16Ty = b.addType(f16Tr);
+            arrTy = b.addArrayTypeInline(f16Ty, CONST_U3, 0u);
+        }
+        const uint16_t cNull = b.addConstNull(arrTy);
+
+        const uint32_t lvDst = b.addLocalVarEx(arrTy, LVF_PARAM_VAL, dstPc);
+        const uint32_t bDst = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fDst = b.addHelperFunc(bDst, TYPE_VOID, 1u, lvDst, 1u);
+
+        uint16_t fProd = 0u;
+        if (useNestedCall) {
+            const uint32_t lvP = b.addLocalVarEx(arrTy, LVF_LOCAL, srcPc);
+            const uint32_t bProd = b.beginBlock();
+            b.stmtReturnVal(); b.exprLoadLocal(0u, srcPc);
+            b.endBlock();
+            fProd = b.addHelperFunc(bProd, arrTy, 0u, lvP, 1u, FUNC_NONE, srcPc);
+        }
+
+        const uint32_t lvRoot = b.addLocalVarEx(arrTy, LVF_LOCAL, srcPc);
+        const uint32_t bRoot = b.beginBlock();
+        b.stmtCall(fDst, {}, 1u);
+        if (useNull) {
+            b.exprConst(cNull, false);
+        } else if (useNestedCall) {
+            b.exprCall(fProd, {}, 0u);
+        } else {
+            b.exprLoadLocal(0u, srcPc);
+        }
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bRoot, uint16_t(lvRoot), 1u),
+                b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg)) << label;
+
+        std::string msl = "dirty";
+        if (expectOk) {
+            EXPECT_TRUE(rehydrateMsl(pkg, 0u, {}, msl)) << label;
+        } else {
+            EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl)) << label << "\n" << msl;
+            EXPECT_TRUE(msl.empty()) << label;
+        }
+    };
+
+    checkArrValParam(0u, PrecisionClass::High32, PrecisionClass::RelaxedHalf16,
+            false, false, false, "f32_to_half");
+    checkArrValParam(0u, PrecisionClass::RelaxedHalf16, PrecisionClass::High32,
+            false, false, false, "half_to_f32");
+    checkArrValParam(0u, PrecisionClass::High32, PrecisionClass::RelaxedHalf16,
+            true, false, false, "null_f32_to_half");
+    checkArrValParam(0u, PrecisionClass::High32, PrecisionClass::RelaxedHalf16,
+            false, true, false, "exprcall_f32_to_half");
+    checkArrValParam(1u, PrecisionClass::High32, PrecisionClass::RelaxedHalf16,
+            false, false, false, "i32_to_short");
+    checkArrValParam(2u, PrecisionClass::High32, PrecisionClass::RelaxedHalf16,
+            false, false, false, "u32_to_ushort");
+    checkArrValParam(3u, PrecisionClass::High32, PrecisionClass::RelaxedHalf16,
+            false, false, false, "f32_2d_to_half");
+
+    // Positive controls
+    checkArrValParam(0u, PrecisionClass::High32, PrecisionClass::RelaxedKeep32OnMsl,
+            false, false, true, "f32_to_keep32");
+    checkArrValParam(0u, PrecisionClass::RelaxedKeep32OnMsl, PrecisionClass::High32,
+            false, false, true, "keep32_to_f32");
+    checkArrValParam(4u, PrecisionClass::High32, PrecisionClass::RelaxedHalf16,
+            false, false, true, "struct_arr_f32_to_half");
+    checkArrValParam(4u, PrecisionClass::RelaxedHalf16, PrecisionClass::High32,
+            false, false, true, "struct_arr_half_to_f32");
+    checkArrValParam(5u, PrecisionClass::High32, PrecisionClass::RelaxedHalf16,
+            false, false, true, "bool_arr_f32_to_half");
+    checkArrValParam(5u, PrecisionClass::RelaxedHalf16, PrecisionClass::High32,
+            false, false, true, "bool_arr_half_to_f32");
+    checkArrValParam(6u, PrecisionClass::High32, PrecisionClass::Explicit16,
+            true, false, true, "null_f16_arr_to_explicit16");
+
+    // StmtReturnVal cross-precision Array(float, 3): High32 local -> RelaxedHalf16 return.
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U3, 4u);
+        const uint32_t lv = b.addLocalVarEx(arrTy, LVF_LOCAL, PrecisionClass::High32);
+        const uint32_t bH = b.beginBlock();
+        b.stmtReturnVal(); b.exprLoadLocal(0u, PrecisionClass::High32);
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, arrTy, 0u, lv, 1u, FUNC_NONE,
+                PrecisionClass::RelaxedHalf16);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC }), 1u,
+                FEAT_USES_UNSAFE_ARRAY);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl = "dirty";
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl)) << msl;
+        EXPECT_TRUE(msl.empty());
+    }
+
+    // 1b. Emitted MSL array precision enforcement (F-A1): all 13 bypasses + StmtLet / CopyObject /
+    // ExprConstruct / ExprInsert rejected, plus positive controls (padded std140 UBO, non-spec
+    // composite array, const-folded ExprSelect).
+    auto checkMslCase = [](const BuiltPackage& bp, const RehydrateOptions& opts, bool expectOk,
+            const char* label, const char* expectSubstr = nullptr) {
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg)) << label;
+        std::string msl = "dirty";
+        if (expectOk) {
+            ASSERT_TRUE(rehydrateMsl(pkg, 0u, opts, msl)) << label;
+            if (expectSubstr != nullptr) {
+                EXPECT_NE(msl.find(expectSubstr), std::string::npos) << label << "\n" << msl;
+            }
+        } else {
+            EXPECT_FALSE(rehydrateMsl(pkg, 0u, opts, msl)) << label << "\n" << msl;
+            EXPECT_TRUE(msl.empty()) << label;
+        }
+    };
+
+    // P1a (local High32 tagged RelaxedHalf16 -> half[3]) &
+    // P1b (local RelaxedHalf16 tagged High32 -> float[3]).
+    for (int dir = 0; dir < 2; ++dir) {
+        UirTestBuilder b;
+        const PrecisionClass varPc = (dir == 0)
+                ? PrecisionClass::High32 : PrecisionClass::RelaxedHalf16;
+        const PrecisionClass dstPc = (dir == 0)
+                ? PrecisionClass::RelaxedHalf16 : PrecisionClass::High32;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U3, 4u);
+        const uint32_t lvP = b.addLocalVarEx(arrTy, LVF_PARAM_VAL, dstPc);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+        const uint32_t lvR = b.addLocalVarEx(arrTy, LVF_LOCAL, varPc);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 1u); b.exprLoadLocal(0u, dstPc);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(lvR), 1u),
+                b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+        checkMslCase(b.finalize(), {}, false,
+                (dir == 0) ? "P1a_local_hi_to_half" : "P1b_local_half_to_hi");
+    }
+
+    // P1c: Private float[3] (High32) loaded with RelaxedHalf16 tag -> half[3] param.
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U3, 4u);
+        GlobalRecord priv{};
+        priv.storageClass = uint8_t(spv::StorageClass::Private);
+        priv.precClass = uint8_t(PrecisionClass::High32);
+        priv.valueTypeId = arrTy;
+        priv.ptrTypeId = b.addPtrType(spv::StorageClass::Private, arrTy);
+        const uint16_t gPriv = b.addGlobal(priv);
+        const uint32_t lvP = b.addLocalVarEx(arrTy, LVF_PARAM_VAL, PrecisionClass::RelaxedHalf16);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 1u); b.exprLoadGlobal(gPriv, PrecisionClass::RelaxedHalf16);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gPriv }), 2u,
+                FEAT_USES_UNSAFE_ARRAY);
+        checkMslCase(b.finalize(), {}, false, "P1c_priv_hi_to_half");
+    }
+
+    // P1d_struct_field_arr_to_half & P1h_extract_arr_to_half (value struct float[3] -> half[3]).
+    for (int useExtract = 0; useExtract < 2; ++useExtract) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U3, 4u);
+        const uint16_t f0 = b.addField(arrTy, 0xFFFFu, 0u, FF_RELAXED_PREC);
+        const uint16_t stTy = b.addStructType(TF_NONE, f0, 1u);
+        const uint32_t lvP = b.addLocalVarEx(arrTy, LVF_PARAM_VAL, PrecisionClass::RelaxedHalf16);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+        const uint32_t lvR = b.addLocalVarEx(stTy, LVF_LOCAL, PrecisionClass::High32);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 1u);
+        if (useExtract) {
+            b.exprExtract({ 0u }, PrecisionClass::RelaxedHalf16);
+            b.exprLoadLocal(0u, PrecisionClass::High32);
+        } else {
+            b.exprLoadChainLocal(0u, 1u, PrecisionClass::RelaxedHalf16);
+            b.exprConst(CONST_I0);
+        }
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(lvR), 1u),
+                b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+        checkMslCase(b.finalize(), {}, false,
+                useExtract ? "P1h_extract_arr_to_half" : "P1d_struct_field_arr_to_half");
+    }
+
+    // P1d_ubo_vec4_arr (unpadded, FAIL), P1d_ssbo_float_arr (std430 unpadded, FAIL),
+    // and P1d_ubo_padded_ctrl (padded std140 float[3] stride 16, PASS).
+    for (int mode = 0; mode < 3; ++mode) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t elemTy = (mode == 0) ? TYPE_VEC4 : TYPE_FLOAT;
+        const uint32_t stride = (mode == 1) ? 4u : 16u;
+        const uint16_t arrTy = b.addArrayTypeInline(elemTy, CONST_U3, stride);
+        const uint16_t tyNm = b.addString("BufArr");
+        const uint16_t f0 = b.addField(arrTy, 0u, uint16_t(stride), FF_RELAXED_PREC);
+        const uint8_t stFlags = (mode == 1) ? uint8_t(TF_IS_BLOCK | TF_STD430)
+                : uint8_t(TF_IS_BLOCK);
+        const uint16_t blkTy = b.addStructType(stFlags, f0, 1u, tyNm);
+        const spv::StorageClass sc = (mode == 1)
+                ? spv::StorageClass::StorageBuffer : spv::StorageClass::Uniform;
+        const uint16_t gBuf = b.addSetBndGlobal(sc, blkTy, 0u, 0u, "b0");
+        const uint16_t varNm = b.rawMatGlobals()[gBuf - kMaterialGlobalBase].abiNameStrId;
+        const uint32_t lvP = b.addLocalVarEx(arrTy, LVF_PARAM_VAL, PrecisionClass::RelaxedHalf16);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 1u);
+        b.exprLoadChainGlobal(gBuf, 1u, PrecisionClass::RelaxedHalf16);
+        b.exprConst(CONST_I0);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint8_t prof = b.addMslProfile({
+            { 0u, 0u, 0x02u, uint8_t((mode == 1) ? 1u : 0u), varNm, tyNm }
+        });
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gBuf }), 2u,
+                FEAT_USES_UNSAFE_ARRAY, 0xFFFFu, prof);
+        checkMslCase(b.finalize(), {}, mode == 2,
+                (mode == 0) ? "P1d_ubo_vec4_arr"
+                : (mode == 1) ? "P1d_ssbo_float_arr" : "P1d_ubo_padded_ctrl",
+                (mode == 2) ? "spvUnpackStd140Array<half>(" : nullptr);
+    }
+
+    // P1e: StmtReturnVal of High32 local loaded with RelaxedHalf16 tag -> half[3] return.
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U3, 4u);
+        const uint32_t lv = b.addLocalVarEx(arrTy, LVF_LOCAL, PrecisionClass::High32);
+        const uint32_t bH = b.beginBlock();
+        b.stmtReturnVal(); b.exprLoadLocal(0u, PrecisionClass::RelaxedHalf16);
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, arrTy, 0u, lv, 1u, FUNC_NONE,
+                PrecisionClass::RelaxedHalf16);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC }), 1u,
+                FEAT_USES_UNSAFE_ARRAY);
+        checkMslCase(b.finalize(), {}, false, "P1e_retval_arr_hi_tag_half");
+    }
+
+    // P1f (NATIVE spec-const composite array -> half[2], FAIL) &
+    // P1n (non-spec composite array with isHalf=true -> half[2], PASS).
+    for (int isSpec = 0; isSpec < 2; ++isSpec) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+        const uint16_t elem0 = isSpec ? b.addSpecFloat(1u, 1.0f) : CONST_F1;
+        const uint16_t cArr = b.addComposite(arrTy, { elem0, CONST_F2 });
+        const uint32_t lvP = b.addLocalVarEx(arrTy, LVF_PARAM_VAL, PrecisionClass::RelaxedHalf16);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 1u); b.exprConst(cArr, /*isHalf=*/true);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint32_t e0 = b.addEntry(2u, 1u, 0u, b.addFunc(bR),
+                b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+        if (isSpec) {
+            b.setEntrySpecConsts(e0, { elem0, cArr });
+        }
+        RehydrateOptions opts{};
+        opts.specMode = isSpec ? SpecConstMode::NATIVE : SpecConstMode::FOLD_AND_PRUNE;
+        checkMslCase(b.finalize(), opts, !isSpec,
+                isSpec ? "P1f_native_spec_arr_to_half" : "P1n_nonspec_composite_arr_half",
+                isSpec ? nullptr : "spvUnsafeArray<half, 2>{ 1.0h, 2.0h }");
+    }
+
+    // P1g: ExprSelect (NATIVE hi/hi -> half FAIL; NATIVE half/hi -> float FAIL;
+    // FOLD_AND_PRUNE const-true half/hi -> half PASS).
+    for (int mode = 0; mode < 3; ++mode) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+        const uint16_t scB = b.addSpecBool(2u, true);
+        const PrecisionClass dstPc = (mode == 1)
+                ? PrecisionClass::High32 : PrecisionClass::RelaxedHalf16;
+        const uint32_t lvP = b.addLocalVarEx(arrTy, LVF_PARAM_VAL, dstPc);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+        const uint32_t lv0 = b.addLocalVarEx(arrTy, LVF_LOCAL,
+                (mode == 0) ? PrecisionClass::High32 : PrecisionClass::RelaxedHalf16);
+        b.addLocalVarEx(arrTy, LVF_LOCAL, PrecisionClass::High32);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 1u);
+        b.exprSelect(arrTy, dstPc);
+        b.exprConst(scB);
+        b.exprLoadLocal(0u, (mode == 0) ? PrecisionClass::High32 : PrecisionClass::RelaxedHalf16);
+        b.exprLoadLocal(1u, PrecisionClass::High32);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint32_t e0 = b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(lv0), 2u),
+                b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+        b.setEntrySpecConsts(e0, { scB });
+        RehydrateOptions opts{};
+        opts.specMode = (mode == 2) ? SpecConstMode::FOLD_AND_PRUNE : SpecConstMode::NATIVE;
+        checkMslCase(b.finalize(), opts, mode == 2,
+                (mode == 0) ? "P1g_select_arr_to_half"
+                : (mode == 1) ? "P1g_select_mixed_branches" : "P1g_select_folded_live_half");
+    }
+
+    // P1k: ExprWidthCast on TypeKind::Array -> rejected.
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+        const uint32_t lvP = b.addLocalVarEx(arrTy, LVF_PARAM_VAL, PrecisionClass::RelaxedHalf16);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+        const uint32_t lvR = b.addLocalVarEx(arrTy, LVF_LOCAL, PrecisionClass::High32);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 1u);
+        b.exprWidthCast(arrTy, PrecisionClass::RelaxedHalf16);
+        b.exprLoadLocal(0u, PrecisionClass::High32);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(lvR), 1u),
+                b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+        checkMslCase(b.finalize(), {}, false, "P1k_widthcast_arr");
+    }
+
+    // P1i (StmtStoreLocal) & P1m (StmtStoreChainLocal) storing half[2] ExprCall into float[2].
+    for (int isChain = 0; isChain < 2; ++isChain) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+        const uint16_t f0 = b.addField(arrTy);
+        const uint16_t stTy = b.addStructType(TF_NONE, f0, 1u);
+        const uint32_t lvProd = b.addLocalVarEx(arrTy, LVF_LOCAL, PrecisionClass::RelaxedHalf16);
+        const uint32_t bProd = b.beginBlock();
+        b.stmtReturnVal(); b.exprLoadLocal(0u, PrecisionClass::RelaxedHalf16);
+        b.endBlock();
+        const uint16_t fProd = b.addHelperFunc(bProd, arrTy, 0u, lvProd, 1u, FUNC_NONE,
+                PrecisionClass::RelaxedHalf16);
+        const uint32_t lvR = b.addLocalVarEx(isChain ? stTy : arrTy, LVF_LOCAL,
+                PrecisionClass::High32);
+        const uint32_t bR = b.beginBlock();
+        if (isChain) {
+            b.stmtStoreChainLocal(0u, 1u); b.exprConst(CONST_I0);
+        } else {
+            b.stmtStoreLocal(0u);
+        }
+        b.exprCall(fProd, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(lvR), 1u),
+                b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+        checkMslCase(b.finalize(), {}, false,
+                isChain ? "P1m_store_chain_struct_arr_half" : "P1i_store_call_half_to_hi_arr");
+    }
+
+    // StmtLet, UOP_COPY_OBJECT, 2D ExprConstruct, and Struct ExprInsert cross-precision bypasses.
+    for (int mode = 0; mode < 4; ++mode) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+        const uint16_t arr2D = b.addArrayTypeInline(arrTy, CONST_U2, 8u);
+        const uint16_t f0 = b.addField(arrTy);
+        const uint16_t stTy = b.addStructType(TF_NONE, f0, 1u);
+        const uint32_t lvP = b.addLocalVarEx(arrTy, LVF_PARAM_VAL, PrecisionClass::RelaxedHalf16);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+        const uint32_t lv0 = b.addLocalVarEx(arrTy, LVF_LOCAL, PrecisionClass::High32);
+        b.addLocalVarEx(arrTy, LVF_LOCAL, PrecisionClass::RelaxedHalf16);
+        b.addLocalVarEx(stTy, LVF_LOCAL, PrecisionClass::High32);
+        const uint32_t bR = b.beginBlock();
+        if (mode == 0) {
+            b.stmtLet(); b.exprLoadLocal(0u, PrecisionClass::RelaxedHalf16);
+            b.stmtCall(fH, {}, 1u); b.exprLocalLet(0u);
+        } else if (mode == 1) {
+            b.stmtCall(fH, {}, 1u);
+            b.exprUnary(UOP_COPY_OBJECT, PrecisionClass::RelaxedHalf16);
+            b.exprLoadLocal(0u, PrecisionClass::RelaxedHalf16);
+        } else if (mode == 2) {
+            b.stmtLet();
+            b.exprConstruct(arr2D, 2u, PrecisionClass::RelaxedHalf16);
+            b.exprLoadLocal(0u, PrecisionClass::RelaxedHalf16);
+            b.exprLoadLocal(0u, PrecisionClass::RelaxedHalf16);
+        } else {
+            b.stmtLet();
+            b.exprInsert(stTy, { 0u }, PrecisionClass::High32);
+            b.exprLoadLocal(1u, PrecisionClass::RelaxedHalf16);
+            b.exprLoadLocal(2u, PrecisionClass::High32);
+        }
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(lv0), 3u),
+                b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+        checkMslCase(b.finalize(), {}, false,
+                (mode == 0) ? "stmt_let_arr_mismatch"
+                : (mode == 1) ? "copy_object_arr_mismatch"
+                : (mode == 2) ? "construct_2d_arr_mismatch" : "insert_struct_arr_mismatch");
+    }
+
+    // 1c. R2-F1: ExprInsert preserved-element precision check uses curTy (not tr.subTypeId).
+    // Rejects 1D arrays (vec4 hi->half & half->hi, float, int, mat2x2), UBO vec4[3], std430 SSBO
+    // float[3], outer-len-1 2D Array(Array(vec4, 2), 1) {0, 0}, 1D Array(vec4, 2) {0, 1}, all 4
+    // consumer forms (LVF_PARAM_VAL, StmtReturnVal, StmtStoreLocal, StmtLet), and unknown
+    // compHalf == 2u (UOP_BITCAST), while accepting matching / len-1 / Struct / bool / f16 arrays.
+    for (int mode = 0; mode < 18; ++mode) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t stF0 = b.addField(TYPE_FLOAT);
+        const uint16_t stTy = b.addStructType(TF_NONE, stF0, 1u);
+
+        const uint16_t elemTy = (mode == 0 || mode == 1 || mode == 5 || mode == 7 ||
+                mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 14) ? TYPE_VEC4
+                : (mode == 3) ? TYPE_INT
+                : (mode == 4) ? TYPE_MAT2X2
+                : (mode == 16) ? stTy
+                : (mode == 17) ? TYPE_BOOL
+                : TYPE_FLOAT;
+        const uint16_t lenCid = (mode == 5 || mode == 6) ? CONST_U3
+                : (mode == 15) ? CONST_U1 : CONST_U2;
+        const uint32_t stride = (elemTy == TYPE_VEC4) ? 16u
+                : (elemTy == TYPE_MAT2X2) ? 32u : 4u;
+        const uint16_t arr1D = b.addArrayTypeInline(elemTy, lenCid, stride);
+        const uint16_t arr2D1x2 = b.addArrayTypeInline(arr1D, CONST_U1, 32u);
+        const uint16_t arrTy = (mode == 7) ? arr2D1x2 : arr1D;
+
+        const PrecisionClass srcPc = (mode == 1 || mode == 13)
+                ? PrecisionClass::RelaxedHalf16 : PrecisionClass::High32;
+        const PrecisionClass dstPc = (mode == 1 || mode == 12 || mode == 14)
+                ? PrecisionClass::High32 : PrecisionClass::RelaxedHalf16;
+        const bool isHalfDst = (dstPc == PrecisionClass::RelaxedHalf16);
+        const uint16_t valTy = (mode == 8) ? TYPE_FLOAT : elemTy;
+        const uint16_t valNull = b.addConstNull(valTy);
+        const uint16_t vec2Null = b.addConstNull(TYPE_VEC2);
+
+        const bool useBuf = (mode == 5 || mode == 6);
+        uint16_t gBuf = 0u;
+        uint8_t prof = 0xFFu;
+        if (useBuf) {
+            const uint16_t tyNm = b.addString("InsBuf");
+            const uint16_t bf0 = b.addField(arr1D, 0u, uint16_t(stride), FF_RELAXED_PREC);
+            const uint8_t sFlags = (mode == 6)
+                    ? uint8_t(TF_IS_BLOCK | TF_STD430) : uint8_t(TF_IS_BLOCK);
+            const uint16_t blkTy = b.addStructType(sFlags, bf0, 1u, tyNm);
+            gBuf = b.addSetBndGlobal((mode == 6)
+                    ? spv::StorageClass::StorageBuffer : spv::StorageClass::Uniform,
+                    blkTy, 0u, 0u, "b0");
+            const uint16_t varNm = b.rawMatGlobals()[gBuf - kMaterialGlobalBase].abiNameStrId;
+            prof = b.addMslProfile({
+                { 0u, 0u, 0x02u, uint8_t((mode == 6) ? 1u : 0u), varNm, tyNm }
+            });
+        }
+
+        auto emitInsertExpr = [&](uint32_t compLv, uint32_t valLv) {
+            if (mode == 7) {
+                b.exprInsert(arrTy, { 0u, 0u }, dstPc);
+            } else if (mode == 8) {
+                b.exprInsert(arrTy, { 0u, 1u }, dstPc);
+            } else {
+                b.exprInsert(arrTy, { 0u }, dstPc);
+            }
+            if (mode == 4) {
+                b.exprLoadLocal(valLv, dstPc);
+            } else {
+                b.exprConst(valNull, isHalfDst && valTy != TYPE_BOOL && valTy != stTy);
+            }
+            if (useBuf) {
+                b.exprLoadChainGlobal(gBuf, 1u, dstPc);
+                b.exprConst(CONST_I0);
+            } else if (mode == 12) {
+                b.exprUnary(UOP_BITCAST, dstPc, arrTy);
+                b.exprConst(vec2Null);
+            } else {
+                b.exprLoadLocal(compLv, dstPc);
+            }
+        };
+
+        if (mode == 9) {
+            // StmtReturnVal consumer.
+            const uint32_t lvH = b.addLocalVarEx(arrTy, LVF_LOCAL, srcPc);
+            const uint32_t bH = b.beginBlock();
+            b.stmtReturnVal(); emitInsertExpr(0u, 0u);
+            b.endBlock();
+            const uint16_t fH = b.addHelperFunc(bH, arrTy, 0u, lvH, 1u, FUNC_NONE, dstPc);
+            const uint32_t bR = b.beginBlock();
+            b.stmtCall(fH, {}, 0u);
+            b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+            b.endBlock();
+            b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC }), 1u,
+                    FEAT_USES_UNSAFE_ARRAY);
+        } else {
+            const uint32_t lvP = b.addLocalVarEx(arrTy, LVF_PARAM_VAL, dstPc);
+            const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+            const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+            const uint32_t lv0 = b.addLocalVarEx(arrTy, LVF_LOCAL, srcPc);
+            b.addLocalVarEx(arrTy, LVF_LOCAL, dstPc);
+            b.addLocalVarEx(valTy, LVF_LOCAL, dstPc);
+            const uint32_t bR = b.beginBlock();
+            if (mode == 10) {
+                b.stmtStoreLocal(1u); emitInsertExpr(0u, 2u);
+            } else if (mode == 11) {
+                b.stmtLet(); emitInsertExpr(0u, 2u);
+            } else {
+                b.stmtCall(fH, {}, 1u); emitInsertExpr(0u, 2u);
+            }
+            b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+            b.endBlock();
+            if (useBuf) {
+                b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(lv0), 3u),
+                        b.addIfaceSlice({ outC, gBuf }), 2u, FEAT_USES_UNSAFE_ARRAY,
+                        0xFFFFu, prof);
+            } else {
+                b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(lv0), 3u),
+                        b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+            }
+        }
+        static const char* const kInsLabels[18] = {
+            "R2F1_vec4_hi_to_half", "R2F1_vec4_half_to_hi", "R2F1_float_hi_to_half",
+            "R2F1_int_hi_to_short", "R2F1_mat2_hi_to_half", "R2F1_ubo_vec4_to_half",
+            "R2F1_ssbo_float_to_half", "R2F1_2d_1x2_vec4_numlit2", "R2F1_1d_vec4_numlit2",
+            "R2F1_via_retval", "R2F1_via_storelocal", "R2F1_via_stmtlet",
+            "R2F1_unknown_bitcast_comp", "R2F1_pos_matching_half", "R2F1_pos_matching_vec4",
+            "R2F1_pos_len1_float", "R2F1_pos_arr_struct", "R2F1_pos_arr_bool",
+        };
+        checkMslCase(b.finalize(), {}, mode >= 13, kInsLabels[mode]);
+    }
+
+    // R2-F1 positive control: native Explicit16 Array(f16, 2) ExprInsert passes.
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        TypeRecord f16Tr{};
+        f16Tr.kind = uint8_t(TypeKind::Float);
+        f16Tr.widthOrDim = 16u;
+        const uint16_t f16Ty = b.addType(f16Tr);
+        const uint16_t arrF16 = b.addArrayTypeInline(f16Ty, CONST_U2, 4u);
+        const uint32_t lvP = b.addLocalVarEx(arrF16, LVF_PARAM_VAL, PrecisionClass::Explicit16);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+        const uint32_t lv0 = b.addLocalVarEx(arrF16, LVF_LOCAL, PrecisionClass::High32);
+        b.addLocalVarEx(f16Ty, LVF_LOCAL, PrecisionClass::Explicit16);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 1u);
+        b.exprInsert(arrF16, { 0u }, PrecisionClass::Explicit16);
+        b.exprLoadLocal(1u, PrecisionClass::Explicit16);
+        b.exprLoadLocal(0u, PrecisionClass::Explicit16);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR, uint16_t(lv0), 2u),
+                b.addIfaceSlice({ outC }), 1u, FEAT_USES_UNSAFE_ARRAY);
+        checkMslCase(b.finalize(), {}, true, "R2F1_pos_arr_f16");
+    }
+
+    // 1d. R2-F2: emitStd140Unpack rejects 2D padded half arrays when leaf width changes with
+    // isHalfPrec() (std430 SSBO float[3][2] s16, UBO float[3][2] s32, UBO float[3][2] via
+    // ExprExtract, UBO vec4[2][3] s64), while accepting High32 / bool / Struct 2D padded arrays.
+    for (int mode = 0; mode < 7; ++mode) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t stF0 = b.addField(TYPE_FLOAT);
+        const uint16_t stTy = b.addStructType(TF_NONE, stF0, 1u);
+        const bool isVec4 = (mode == 3);
+        const uint16_t leafTy = isVec4 ? TYPE_VEC4
+                : (mode == 5) ? TYPE_BOOL
+                : (mode == 6) ? stTy : TYPE_FLOAT;
+        const uint32_t innerStride = isVec4 ? 16u : (mode == 5 ? 0u : 4u);
+        const uint32_t outerStride = isVec4 ? 64u : (mode == 1 ? 32u : 16u);
+        const uint16_t innerArr = b.addArrayTypeInline(leafTy,
+                isVec4 ? CONST_U3 : CONST_U2, innerStride);
+        const uint16_t outerArr = b.addArrayTypeInline(innerArr,
+                isVec4 ? CONST_U2 : CONST_U3, outerStride);
+        const uint16_t tyNm = b.addString("Pad2DBuf");
+        const uint16_t bf0 = b.addField(outerArr, 0u, uint16_t(outerStride), FF_RELAXED_PREC);
+        const bool isSsbo = (mode == 0);
+        const uint16_t blkTy = b.addStructType(
+                isSsbo ? uint8_t(TF_IS_BLOCK | TF_STD430) : uint8_t(TF_IS_BLOCK),
+                bf0, 1u, tyNm);
+        const uint16_t gBuf = b.addSetBndGlobal(
+                isSsbo ? spv::StorageClass::StorageBuffer : spv::StorageClass::Uniform,
+                blkTy, 0u, 0u, "b0");
+        const uint16_t varNm = b.rawMatGlobals()[gBuf - kMaterialGlobalBase].abiNameStrId;
+        const PrecisionClass pc = (mode == 4)
+                ? PrecisionClass::High32 : PrecisionClass::RelaxedHalf16;
+        const uint32_t lvP = b.addLocalVarEx(outerArr, LVF_PARAM_VAL, pc);
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lvP, 1u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 1u);
+        if (mode == 2) {
+            b.exprExtract({ 0u }, pc);
+            b.exprLoadGlobal(gBuf, PrecisionClass::High32);
+        } else {
+            b.exprLoadChainGlobal(gBuf, 1u, pc);
+            b.exprConst(CONST_I0);
+        }
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint8_t prof = b.addMslProfile({
+            { 0u, 0u, 0x02u, uint8_t(isSsbo ? 1u : 0u), varNm, tyNm }
+        });
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gBuf }), 2u,
+                FEAT_USES_UNSAFE_ARRAY, 0xFFFFu, prof);
+        static const char* const kPad2DLabels[7] = {
+            "R2F2_ssbo_f32_3x2_s16_half", "R2F2_ubo_f32_3x2_s32_half",
+            "R2F2_ubo_f32_3x2_s16_extract_half", "R2F2_ubo_v4_2x3_s64_half",
+            "R2F2_pos_ubo_f32_3x2_s16_hi", "R2F2_pos_ubo_bool_3x2_s16_half",
+            "R2F2_pos_ubo_struct_3x2_s16_half",
+        };
+        checkMslCase(b.finalize(), {}, mode >= 4, kPad2DLabels[mode],
+                (mode >= 4) ? "spvUnpackStd140Array<spvUnsafeArray<" : nullptr);
+    }
+
+    // 1e. R2-F3: StmtStoreChainGlobal(..., numIdx=0) forces High32 on GF_HAS_BUILTIN and
+    // PushConstant TypeKind::Array globals (matching StmtStoreGlobal).
+    for (int mode = 0; mode < 4; ++mode) {
+        UirTestBuilder b;
+        const bool isClip = (mode < 2);
+        const bool isHalf = ((mode & 1) == 0);
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+        uint16_t gTarget = 0u;
+        uint16_t gExtra = 0u;
+        if (isClip) {
+            gExtra = b.addBuiltInGlobal(SGLOB_POSITION, spv::StorageClass::Output, TYPE_VEC4,
+                    spv::BuiltIn::Position);
+            GlobalRecord gr{};
+            gr.storageClass = uint8_t(spv::StorageClass::Output);
+            gr.setBuiltIn(uint16_t(spv::BuiltIn::ClipDistance));
+            gr.precClass = uint8_t(PrecisionClass::RelaxedHalf16);
+            gr.valueTypeId = arrTy;
+            gr.ptrTypeId = b.addPtrType(spv::StorageClass::Output, arrTy);
+            gr.flags = uint16_t(GF_HAS_BUILTIN);
+            gTarget = b.addSharedGlobal(SGLOB_CLIP_DISTANCE, gr);
+        } else {
+            gExtra = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+            GlobalRecord gr{};
+            gr.storageClass = uint8_t(spv::StorageClass::PushConstant);
+            gr.precClass = uint8_t(PrecisionClass::RelaxedHalf16);
+            gr.valueTypeId = arrTy;
+            gr.ptrTypeId = b.addPtrType(spv::StorageClass::PushConstant, arrTy);
+            gTarget = b.addGlobal(gr);
+        }
+        const PrecisionClass valPc = isHalf ? PrecisionClass::RelaxedHalf16
+                : PrecisionClass::High32;
+        const uint32_t lv = b.addLocalVarEx(arrTy, LVF_LOCAL, valPc);
+        const uint32_t bR = b.beginBlock();
+        b.stmtStoreChainGlobal(gTarget, 0u);
+        b.exprLoadLocal(0u, valPc);
+        b.stmtStoreGlobal(gExtra); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, isClip ? 0u : 1u, 0u, b.addFunc(bR, uint16_t(lv), 1u),
+                b.addIfaceSlice({ gExtra, gTarget }), 2u, FEAT_USES_UNSAFE_ARRAY);
+        static const char* const kStoreLabels[4] = {
+            "R2F3_clipdist_chain0_half_reject", "R2F3_clipdist_chain0_hi_ctrl",
+            "R2F3_pushconst_chain0_half_reject", "R2F3_pushconst_chain0_hi_ctrl",
+        };
+        checkMslCase(b.finalize(), {}, !isHalf, kStoreLabels[mode]);
+    }
+
+    // 2. GF_HAS_BUILTIN precedence-skew (PushConstant/Uniform/StorageBuffer in VS & FS) and
+    // vertex-only output built-ins (Position/PointSize/ClipDistance) in FS.
+    const spv::StorageClass badScs[3] = {
+        spv::StorageClass::PushConstant,
+        spv::StorageClass::Uniform,
+        spv::StorageClass::StorageBuffer,
+    };
+    for (const uint8_t stage : { uint8_t(0u), uint8_t(1u) }) {
+        for (const spv::StorageClass sc : badScs) {
+            UirTestBuilder b;
+            const uint16_t outG = (stage == 0u)
+                    ? b.addBuiltInGlobal(SGLOB_POSITION, spv::StorageClass::Output,
+                            TYPE_VEC4, spv::BuiltIn::Position)
+                    : b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+            GlobalRecord bad{};
+            bad.storageClass = uint8_t(sc);
+            bad.setBuiltIn(uint16_t(spv::BuiltIn::Position));
+            bad.precClass = uint8_t(PrecisionClass::High32);
+            bad.valueTypeId = TYPE_VEC4;
+            bad.ptrTypeId = b.addPtrType(sc, TYPE_VEC4);
+            bad.flags = GF_HAS_BUILTIN;
+            const uint16_t gBad = b.addGlobal(bad);
+
+            // Empty helper body still triggers Pass 1 / emitMslThreadedParams.
+            const uint32_t bH = b.beginBlock(); b.endBlock();
+            const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 0u, 0u, 0u, FUNC_NONE,
+                    PrecisionClass::High32, b.addIfaceSlice({ gBad }), 1u);
+            const uint32_t bR = b.beginBlock();
+            b.stmtCall(fH, {}, 0u);
+            b.stmtStoreGlobal(outG); b.exprConst(CONST_VEC4_1);
+            b.endBlock();
+            b.addEntry(2u, stage, 0u, b.addFunc(bR), b.addIfaceSlice({ outG, gBad }), 2u);
+            const BuiltPackage bp = b.finalize();
+            UirPackageView pkg;
+            ASSERT_TRUE(bp.parseInto(pkg));
+            std::string msl = "dirty";
+            EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl))
+                    << "stage=" << int(stage) << " sc=" << int(sc) << "\n" << msl;
+            EXPECT_TRUE(msl.empty());
+        }
+    }
+
+    const spv::BuiltIn vsOnlyBis[3] = {
+        spv::BuiltIn::Position,
+        spv::BuiltIn::PointSize,
+        spv::BuiltIn::ClipDistance,
+    };
+    for (const spv::BuiltIn bi : vsOnlyBis) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t valTy = (bi == spv::BuiltIn::Position) ? TYPE_VEC4
+                : (bi == spv::BuiltIn::PointSize) ? TYPE_FLOAT
+                : b.addArrayTypeInline(TYPE_FLOAT, CONST_U2, 4u);
+        GlobalRecord bad{};
+        bad.storageClass = uint8_t(spv::StorageClass::Output);
+        bad.setBuiltIn(uint16_t(bi));
+        bad.precClass = uint8_t(PrecisionClass::High32);
+        bad.valueTypeId = valTy;
+        bad.ptrTypeId = b.addPtrType(spv::StorageClass::Output, valTy);
+        bad.flags = GF_HAS_BUILTIN;
+        const uint16_t gBad = b.addGlobal(bad);
+
+        const uint32_t bH = b.beginBlock(); b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 0u, 0u, 0u, FUNC_NONE,
+                PrecisionClass::High32, b.addIfaceSlice({ gBad }), 1u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gBad }), 2u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl = "dirty";
+        EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl)) << "bi=" << int(bi) << "\n" << msl;
+        EXPECT_TRUE(msl.empty());
+    }
+
+    // 3. Dynamic-offset UBO/SSBO address-space cross-check against MAT_UIRS kindAndFlags.
+    auto checkDynSideband = [](spv::StorageClass sc, const std::vector<uint8_t>& kinds,
+            bool expectOk, const char* expectSubstr) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t tyNm = b.addString("DynBuf");
+        const uint16_t f0 = b.addField(TYPE_VEC4, 0u);
+        const uint16_t blkTy = b.addStructType(TF_IS_BLOCK, f0, 1u, tyNm);
+        const uint16_t gBuf = b.addSetBndGlobal(sc, blkTy, 0u, 0u, "buf0");
+        const uint16_t varNm = b.rawMatGlobals()[gBuf - kMaterialGlobalBase].abiNameStrId;
+
+        const uint32_t bH = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprLoadChainGlobal(gBuf, 1u); b.exprConst(CONST_I0);
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 0u, 0u, 0u, FUNC_NONE,
+                PrecisionClass::High32, b.addIfaceSlice({ outC, gBuf }), 2u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, {}, 0u);
+        b.endBlock();
+
+        std::vector<MslSidebandDesc> descs;
+        for (const uint8_t k : kinds) {
+            descs.push_back({ 0u, 0u, uint8_t(0x03u | (1u << 2u)), k, varNm, tyNm });
+        }
+        const uint8_t prof = b.addMslProfile(descs);
+        b.addEntry(2u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gBuf }), 2u,
+                FEAT_NONE, 0xFFFFu, prof);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string msl = "dirty";
+        if (expectOk) {
+            ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, msl));
+            EXPECT_NE(msl.find(expectSubstr), std::string::npos) << msl;
+        } else {
+            EXPECT_FALSE(rehydrateMsl(pkg, 0u, {}, msl)) << msl;
+            EXPECT_TRUE(msl.empty());
+        }
+    };
+
+    checkDynSideband(spv::StorageClass::StorageBuffer, { 0x80u | 0u }, false, nullptr);
+    checkDynSideband(spv::StorageClass::Uniform, { 0x80u | 1u }, false, nullptr);
+    checkDynSideband(spv::StorageClass::Uniform, { 0x80u | 2u }, false, nullptr);
+    checkDynSideband(spv::StorageClass::StorageBuffer, { 0x80u | 2u }, false, nullptr);
+    checkDynSideband(spv::StorageClass::Uniform, { 0x80u | 0u, 0x80u | 1u }, false, nullptr);
+    checkDynSideband(spv::StorageClass::Uniform, { 0x80u | 0u }, true,
+            "constant DynBuf& buf0");
+    checkDynSideband(spv::StorageClass::StorageBuffer, { 0x80u | 1u }, true,
+            "device DynBuf& buf0");
+}
+#endif
+
+TEST(FilairTest, MultiFunc_ParamImageTypeValidationAllBackends) {
+    // F-A2: All enabled backends must validate that ExprTexOp / ExprImageQuery rawImgTy matches
+    // an LVF_PARAM_UC* parameter's underlying non-subpass, non-storage Image type.
+    for (int mode = 0; mode < 8; ++mode) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t imgStorage = b.addImageType(spv::Dim::Dim2D, TF_IMAGE_STORAGE, 0u);
+        const uint16_t cIv2Zero = b.addComposite(TYPE_IVEC2, { CONST_I0, CONST_I0 });
+
+        const bool is3dParam = (mode == 0);
+        const bool isBareImgCtrl = (mode == 7);
+        const uint16_t paramTy = is3dParam ? TYPE_SIMG_3D
+                : (isBareImgCtrl ? TYPE_IMG_2D : TYPE_SIMG_2D);
+        const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant,
+                paramTy, 0u, 0u, "t0");
+        const uint16_t varNm = b.rawMatGlobals()[gTex - kMaterialGlobalBase].abiNameStrId;
+
+        uint16_t rawImgTy = TYPE_IMG_2D;
+        if (mode == 0) rawImgTy = TYPE_IMG_2D;       // SampledImage(3D) w/ IMG_2D
+        else if (mode == 1) rawImgTy = TYPE_IMG_2D_ARR; // SampledImage(2D) sample w/ IMG_2D_ARR
+        else if (mode == 2) rawImgTy = TYPE_IMG_2D_ARR; // SampledImage(2D) query w/ IMG_2D_ARR
+        else if (mode == 3) rawImgTy = TYPE_IMG_3D;     // SampledImage(2D) sample w/ IMG_3D
+        else if (mode == 4) rawImgTy = TYPE_IMG_SUBPASS; // SampledImage(2D) query w/ SUBPASS
+        else if (mode == 5) rawImgTy = TYPE_FLOAT;      // SampledImage(2D) query w/ FLOAT
+        else if (mode == 6) rawImgTy = imgStorage;      // SampledImage(2D) sample w/ STORAGE
+
+        const uint32_t lv = b.addLocalVarEx(paramTy, LVF_PARAM_UC);
+        const uint32_t bH = b.beginBlock();
+        if (isBareImgCtrl) {
+            b.stmtLet();
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageFetch, 0x02u,
+                    kSamplerParamFlag | 0u, TYPE_IMG_2D, 1u);
+            b.exprConst(cIv2Zero);
+            b.exprConst(CONST_I0);
+            b.stmtLet();
+            b.exprImageQuery(TYPE_IVEC2, spv::Op::OpImageQuerySizeLod,
+                    kSamplerParamFlag | 0u, TYPE_IMG_2D, 1u);
+            b.exprConst(CONST_I0);
+        } else if (mode == 2 || mode == 4 || mode == 5) {
+            b.stmtLet();
+            b.exprImageQuery((mode == 2) ? TYPE_IVEC3 : TYPE_IVEC2,
+                    spv::Op::OpImageQuerySizeLod, kSamplerParamFlag | 0u, rawImgTy, 1u);
+            b.exprConst(CONST_I0);
+        } else {
+            b.stmtLet();
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u,
+                    kSamplerParamFlag | 0u, rawImgTy, 0u);
+            b.exprConst((mode == 1 || mode == 3) ? CONST_VEC3_0 : CONST_VEC2_0);
+        }
+        b.endBlock();
+        const uint16_t fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lv, 1u);
+        const uint32_t bR = b.beginBlock();
+        b.stmtCall(fH, { UirTestBuilder::ucGlobalArg(gTex) }, 0u);
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint8_t prof = b.addMslProfile({
+            { 0u, 0u, 0x02u, uint8_t(is3dParam ? 5u : 2u), varNm, 0u }
+        });
+        b.addEntry(1u, 1u, 0u, b.addFunc(bR), b.addIfaceSlice({ outC, gTex }), 2u,
+                FEAT_NONE, 0xFFFFu, prof);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg)) << "mode=" << mode;
+
+        const bool expectOk = isBareImgCtrl;
+#if defined(FILAIR_ENABLE_GLSL)
+        {
+            std::string glsl = "dirty";
+            EXPECT_EQ(rehydrateGlsl(pkg, 0u, {}, glsl), expectOk)
+                    << "glsl mode=" << mode << "\n" << glsl;
+            if (!expectOk) {
+                EXPECT_TRUE(glsl.empty()) << "glsl mode=" << mode;
+            }
+        }
+#endif
+#if defined(FILAIR_ENABLE_MSL)
+        {
+            std::string msl = "dirty";
+            EXPECT_EQ(rehydrateMsl(pkg, 0u, {}, msl), expectOk)
+                    << "msl mode=" << mode << "\n" << msl;
+            if (!expectOk) {
+                EXPECT_TRUE(msl.empty()) << "msl mode=" << mode;
+            }
+        }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+        {
+            std::vector<uint32_t> spv = { 0xDEADBEEFu };
+            EXPECT_EQ(rehydrateSpirv(pkg, 0u, {}, spv), expectOk) << "spv mode=" << mode;
+            if (!expectOk) {
+                EXPECT_TRUE(spv.empty()) << "spv mode=" << mode;
+            }
+        }
+#endif
+    }
+}
+
+TEST(FilairTest, MultiFunc_RejectOutOfRangeParamPrecClass) {
+    // F-A3: LocalVarDecl::precClass > Explicit16 (3) on any helper parameter is rejected in
+    // UirPackageView::parse() across all parameter kinds (LVF_PARAM_UC, LVF_PARAM_UC_EXT,
+    // LVF_PARAM_VAL), while valid precClass <= 3 continues to parse.
+    for (int mode = 0; mode < 4; ++mode) {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "o");
+        const uint16_t gTexArr = b.addSetBndGlobal(spv::StorageClass::UniformConstant,
+                TYPE_SIMG_2D_ARR, 0u, 0u, "ta");
+        const uint16_t gTexExt = b.addSetBndGlobal(spv::StorageClass::UniformConstant,
+                TYPE_SIMG_2D, 0u, 1u, "te", GF_EXTERNAL_2D);
+
+        uint32_t lv = 0u;
+        uint16_t fH = 0u;
+        if (mode == 0) {
+            lv = b.addLocalVarEx(TYPE_SIMG_2D_ARR, LVF_PARAM_UC, PrecisionClass::High32);
+        } else if (mode == 1) {
+            lv = b.addLocalVarEx(TYPE_SIMG_2D, LVF_PARAM_UC_EXT, PrecisionClass::High32);
+        } else {
+            lv = b.addLocalVarEx(TYPE_FLOAT, LVF_PARAM_VAL, PrecisionClass::Explicit16);
+        }
+        if (mode < 3) {
+            b.rawLocalVars()[lv].precClass = 4u;
+        }
+        const uint32_t bH = b.beginBlock(); b.stmtReturn(); b.endBlock();
+        fH = b.addHelperFunc(bH, TYPE_VOID, 1u, lv, 1u);
+        const uint32_t bR = b.beginBlock();
+        if (mode == 0) {
+            b.stmtCall(fH, { UirTestBuilder::ucGlobalArg(gTexArr) }, 0u);
+        } else if (mode == 1) {
+            b.stmtCall(fH, { UirTestBuilder::ucGlobalArg(gTexExt) }, 0u);
+        } else {
+            b.stmtCall(fH, {}, 1u); b.exprConst(CONST_F1);
+        }
+        b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(bR),
+                b.addIfaceSlice({ outC, gTexArr, gTexExt }), 3u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        EXPECT_EQ(bp.parseInto(pkg), mode == 3) << "mode=" << mode;
+    }
+}
+
+TEST(FilairTest, ExplicitFloat16ScalarConstants) {
+    // Explicit OpTypeFloat 16 constants store IEEE binary16 bits in the low 16 bits and must be
+    // widened to binary32 before literal formatting and negative-sign precedence wrapping.
+    UirTestBuilder b;
+    TypeRecord f16Tr{};
+    f16Tr.kind = uint8_t(TypeKind::Float);
+    f16Tr.widthOrDim = 16u;
+    const uint16_t f16Ty = b.addType(f16Tr);
+
+    const uint16_t cPos1  = b.addConstScalar32(f16Ty, 0x3C00u); // +1.0h
+    const uint16_t cNeg1  = b.addConstScalar32(f16Ty, 0xBC00u); // -1.0h
+    const uint16_t cNeg0  = b.addConstScalar32(f16Ty, 0x8000u); // -0.0h
+    const uint16_t cSub   = b.addConstScalar32(f16Ty, 0x0001u); // min positive subnormal 2^-24
+    const uint16_t cMax   = b.addConstScalar32(f16Ty, 0x7BFFu); // 65504.0h
+    const uint16_t cPInf  = b.addConstScalar32(f16Ty, 0x7C00u); // +inf
+    const uint16_t cNInf  = b.addConstScalar32(f16Ty, 0xFC00u); // -inf
+    const uint16_t cNan   = b.addConstScalar32(f16Ty, 0x7E00u); // NaN
+    const uint16_t scHalf = b.addSpecScalar(f16Ty, 1u, 0x3800u); // spec const default 0.5h
+
+    const uint16_t lv = b.addLocalVar(f16Ty, PrecisionClass::Explicit16);
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+
+    const uint32_t rootB = b.beginBlock();
+    // Test both isHalf=false (halfP=false, relies on tr.widthOrDim==16) and isHalf=true.
+    b.stmtStoreLocal(lv); b.exprConst(cPos1, false);
+    b.stmtStoreLocal(lv); b.exprConst(cPos1, true);
+    // Unary negate of -1.0h must parenthesize (-1.0h) instead of emitting invalid --1.0h.
+    b.stmtStoreLocal(lv); b.exprUnary(UOP_FNEGATE, PrecisionClass::Explicit16);
+    b.exprConst(cNeg1, true);
+    b.stmtStoreLocal(lv); b.exprConst(cNeg0, true);
+    b.stmtStoreLocal(lv); b.exprConst(cSub, true);
+    b.stmtStoreLocal(lv); b.exprConst(cMax, true);
+    b.stmtStoreLocal(lv); b.exprConst(cPInf, true);
+    b.stmtStoreLocal(lv); b.exprConst(cNInf, true);
+    b.stmtStoreLocal(lv); b.exprConst(cNan, true);
+    b.stmtStoreLocal(lv); b.exprConst(scHalf, true);
+    b.stmtStoreGlobal(outC); b.exprConst(CONST_VEC4_1);
+    b.endBlock();
+
+    const uint32_t e = b.addEntry(2u, 1u, 0u, b.addFunc(rootB, 0u, 1u),
+            b.addIfaceSlice({ outC }), 1u);
+    b.setEntrySpecConsts(e, { scHalf });
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+    (void)pkg;
+
+    RehydrateOptions nativeOpts{};
+    nativeOpts.specMode = SpecConstMode::NATIVE;
+    (void)nativeOpts;
+
+#if defined(FILAIR_ENABLE_MSL)
+    {
+        std::string msl;
+        ASSERT_TRUE(rehydrateMsl(pkg, 0u, nativeOpts, msl));
+        EXPECT_NE(msl.find("= 1.0h;"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("-(-1.0h)"), std::string::npos) << msl;
+        EXPECT_EQ(msl.find("--1.0h"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("= -0.0h;"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("5.96046448e-08h"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("= 65504.0h;"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("half(INFINITY)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("half(-INFINITY)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("half(NAN)"), std::string::npos) << msl;
+        EXPECT_NE(msl.find("0.5h"), std::string::npos) << msl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_GLSL)
+    {
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, nativeOpts, glsl));
+        EXPECT_NE(glsl.find("= 1.0;"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("-(-1.0)"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("--1.0"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("= -0.0;"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("5.96046448e-08"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("= 65504.0;"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("(1.0 / 0.0)"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("(-1.0 / 0.0)"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("(0.0 / 0.0)"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("0.5\n"), std::string::npos) << glsl;
+    }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    {
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, nativeOpts, spv));
+        std::string diag;
+        EXPECT_TRUE(validateSpirv13(spv, diag)) << diag;
     }
 #endif
 }

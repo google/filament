@@ -65,6 +65,8 @@ struct MslScratch {
     std::vector<uint8_t>        usedConsts;
     std::vector<uint8_t>        arraySizeConsts;
     std::vector<uint8_t>        bodyUsedGlobals;
+    std::vector<uint8_t>        entryIfaceMask;
+    std::vector<uint8_t>        calleeAllowedGlobals;
     std::vector<uint8_t>        usedStructTypes;
     std::vector<uint8_t>        emittedStructTypes;
     std::vector<uint8_t>        structInUbo; // bit0: UBO, bit1: expanded, bit2: visiting
@@ -81,9 +83,14 @@ struct MslScratch {
     std::vector<uint32_t>       dynBufParams;     // (descIdx << 2) | dynSlot
     std::vector<uint32_t>       setDescs;         // descIdx into profDescs
     std::vector<uint32_t>       switchCases;      // pairs: [uint32_t(val), blockIdPlus1]
+    std::vector<uint32_t>       threadedGlobals;  // dyn UBO/SSBO: gId; Private: gId | 0x80000000u
     uint64_t                    dynDescBits[64] = {}; // 4096 bits: (set < 16, binding < 256)
+    // 2 bits per (set < kMslMaxDescriptorSets, binding < 256): 1=UBO, 2=SSBO, 3=other/conflict.
+    uint64_t                    dynDescKinds[kMslMaxDescriptorSets * 8u] = {};
     TextBuffer                 bodyBuf;
     TextBuffer                 structBuf;
+    TextBuffer                 helpersBuf;
+    CallGraphScratch           callGraph;
     TextBuffer                 tmp[64];
     TextBuffer                 overflowTmp;
     TextBuffer*                extraTmp[kMaxTmpDepth - 64u] = {};
@@ -114,6 +121,8 @@ struct MslScratch {
         usedConsts.assign(pkg.constCount(), 0u);
         arraySizeConsts.assign(pkg.constCount(), 0u);
         bodyUsedGlobals.assign(pkg.globalCount(), 0u);
+        entryIfaceMask.clear();
+        calleeAllowedGlobals.clear();
         usedStructTypes.assign(pkg.typeCount(), 0u);
         emittedStructTypes.assign(pkg.typeCount(), 0u);
         structInUbo.assign(pkg.typeCount(), 0u);
@@ -131,7 +140,11 @@ struct MslScratch {
         dynBufParams.clear();
         setDescs.clear();
         switchCases.clear();
+        threadedGlobals.clear();
         std::memset(dynDescBits, 0, sizeof(dynDescBits));
+        if (pkg.hasFuncExt()) {
+            std::memset(dynDescKinds, 0, sizeof(dynDescKinds));
+        }
         bodyBuf.clear();
         if (bodyBuf.capacity() < 16384u) {
             bodyBuf.reserve(16384u);
@@ -140,6 +153,9 @@ struct MslScratch {
         if (structBuf.capacity() < 8192u) {
             structBuf.reserve(8192u);
         }
+        helpersBuf.clear();
+        callGraph.topoOrder.clear();
+        callGraph.callPtrArgs.clear();
         overflowTmp.clear();
         tmpDepth = 0u;
         lastOutPtr = nullptr;
@@ -238,8 +254,14 @@ struct MslScratch {
         totalTmpWritten = 0u;
         trimStr(bodyBuf, 32768u);
         trimStr(structBuf, 16384u);
+        helpersBuf.clear();
+        trimStr(helpersBuf, 0u); // keepCap=0u so bail path never allocates
+        callGraph.trim();
+        entryIfaceMask.clear();       // capacity bounded <= 65535 (globalCount cap)
+        calleeAllowedGlobals.clear(); // capacity bounded <= 65535 (globalCount cap)
         overflowTmp.reset();
         trimU32Vec(switchCases, 4096u, 64u);
+        trimU32Vec(threadedGlobals, 4096u);
         trimU32Vec(nameTable, 65536u, 512u);
         trimU32Vec(nameTableTmp, 65536u, 512u);
         trimU32Vec(blockTypeMap, 65536u, 512u);
@@ -316,9 +338,15 @@ enum MslHelperBit : uint32_t {
 struct MslEmitCtx {
     const UirPackageView&   pkg;
     const EntryRecord&      entry;
-    const FuncRecord&       fn;
+    const FuncRecord*       fn;
     const RehydrateOptions& opts;
     MslScratch&             scratch;
+    uint32_t                fnLvStart = 0u;
+    uint16_t                fnId = 0u;
+    bool                    isEntry = true;
+    uint8_t                 stageSetMask = 0u;
+    uint32_t                mainParamMask = 0u;
+    bool                    needglSampleMaskOut = false;
     const MslSidebandDesc*  profDescs = nullptr;
     uint32_t                profDescCount = 0;
     uint32_t                blockCount = 0;
@@ -340,7 +368,17 @@ struct MslEmitCtx {
     bool                    emittedClipDistance = false;
     uint16_t                subpassGlobals[16] = {};
     uint16_t                subpassAttachMask = 0u;
+    uint8_t                 lastExprHalf = 2u; // 0=32-bit, 1=16-bit half, 2=unknown/mismatch
     bool                    failed = false;
+};
+
+struct ScopedHalfOut {
+    uint8_t& dst;
+    uint8_t  val = 2u;
+
+    ~ScopedHalfOut() noexcept {
+        dst = val;
+    }
 };
 
 struct ScopedDepth {
@@ -400,19 +438,19 @@ struct ScopedTmpGroup {
     ScopedTmpGroup& operator=(const ScopedTmpGroup&) = delete;
 };
 
-inline bool isHalfPrec(PrecisionClass pc) noexcept {
-    return pc == PrecisionClass::RelaxedHalf16 || pc == PrecisionClass::Explicit16;
-}
-
-bool combinedExceedsCap(size_t a, size_t b, size_t c = 0u) noexcept {
+bool combinedExceedsCap(size_t a, size_t b, size_t c = 0u, size_t d = 0u) noexcept {
     if (FILAIR_UNLIKELY(a > MAX_REHYDRATED_SHADER_SIZE)) {
         return true;
     }
-    const size_t rem = MAX_REHYDRATED_SHADER_SIZE - a;
+    size_t rem = MAX_REHYDRATED_SHADER_SIZE - a;
     if (FILAIR_UNLIKELY(b > rem)) {
         return true;
     }
-    return c > (rem - b);
+    rem -= b;
+    if (FILAIR_UNLIKELY(c > rem)) {
+        return true;
+    }
+    return d > (rem - c);
 }
 
 bool addFitsBudget(size_t& total, size_t add) noexcept {
@@ -476,7 +514,7 @@ bool checkSize(MslEmitCtx& ctx, const TextBuffer& curOut) noexcept {
     MslScratch& sc = ctx.scratch;
     if (FILAIR_UNLIKELY(ctx.failed || sc.totalTmpWritten > kMaxTotalTmpBytes ||
             curOut.size() > MAX_REHYDRATED_SHADER_SIZE ||
-            combinedExceedsCap(sc.bodyBuf.size(), sc.structBuf.size()))) {
+            combinedExceedsCap(sc.bodyBuf.size(), sc.structBuf.size(), sc.helpersBuf.size()))) {
         ctx.failed = true;
         return false;
     }
@@ -484,7 +522,8 @@ bool checkSize(MslEmitCtx& ctx, const TextBuffer& curOut) noexcept {
         if (sc.lastOutPtr != &curOut) {
             const uint32_t n = (sc.tmpDepth < kMaxTmpDepth) ? sc.tmpDepth : kMaxTmpDepth;
             const uint32_t wStart = (n > 4u) ? (n - 4u) : 0u;
-            const bool maybeTmp = (&curOut != &sc.bodyBuf && &curOut != &sc.structBuf);
+            const bool maybeTmp = (&curOut != &sc.bodyBuf && &curOut != &sc.structBuf &&
+                    &curOut != &sc.helpersBuf);
             uint32_t hitPlus1 = 0u;
             for (uint32_t i = n; i-- > 0u; ) {
                 const TextBuffer* p = sc.tmpSlot(i);
@@ -719,7 +758,9 @@ void emitSpecDefaultLit(const TypeRecord& tr, uint32_t defVal, bool wrap16, Text
         appendU32(out, defVal);
         out += h16 ? "u)" : "u";
     } else {
-        appendFloatLit(out, defVal, true, tr.widthOrDim == 16u);
+        const bool isF16 = (tr.widthOrDim == 16u);
+        const uint32_t f32Bits = isF16 ? fp16ToFp32Bits(uint16_t(defVal)) : defVal;
+        appendFloatLit(out, f32Bits, true, isF16);
     }
 }
 
@@ -783,6 +824,38 @@ void sortGlobalsByLoc(const UirPackageView& pkg, std::vector<uint32_t>& globals,
         globals[i] = scratch[i];
     }
     scratch.clear();
+}
+
+void sortU32Asc(std::vector<uint32_t>& v) noexcept {
+    const size_t n = v.size();
+    if (n <= 1u) {
+        return;
+    }
+    auto siftDown = [&](size_t start, size_t end) noexcept {
+        size_t root = start;
+        while (root * 2u + 1u < end) {
+            size_t child = root * 2u + 1u;
+            if (child + 1u < end && v[child] < v[child + 1u]) {
+                ++child;
+            }
+            if (!(v[root] < v[child])) {
+                return;
+            }
+            const uint32_t tmp = v[root];
+            v[root] = v[child];
+            v[child] = tmp;
+            root = child;
+        }
+    };
+    for (size_t i = n / 2u; i-- > 0u;) {
+        siftDown(i, n);
+    }
+    for (size_t end = n; --end > 0u;) {
+        const uint32_t tmp = v[0];
+        v[0] = v[end];
+        v[end] = tmp;
+        siftDown(0u, end);
+    }
 }
 
 void appendStructField(const MslEmitCtx& ctx, char prefixChar, uint16_t structTyId,
@@ -1287,6 +1360,43 @@ void emitMslTextureTypeFromDesc(MslEmitCtx& ctx, uint8_t kindAndFlags, bool isDe
     out.push_back('>');
 }
 
+void emitMslImageTypeFromTypeRec(MslEmitCtx& ctx, const TypeRecord& imgTr, TextBuffer& out) {
+    constexpr uint8_t kAllowedImgFlags =
+            uint8_t(TF_IMAGE_DEPTH | TF_IMAGE_ARRAYED | TF_IMAGE_MS);
+    if (FILAIR_UNLIKELY(TypeKind(imgTr.kind) != TypeKind::Image || imgTr.rowsOrFmt > 2u ||
+            (imgTr.flags & ~kAllowedImgFlags) != 0u)) {
+        ctx.failed = true;
+        return;
+    }
+    const bool isArrayed = (imgTr.flags & TF_IMAGE_ARRAYED) != 0u;
+    const bool isMs = (imgTr.flags & TF_IMAGE_MS) != 0u;
+    uint8_t descKind = 0u;
+    switch (spv::Dim(imgTr.widthOrDim)) {
+        case spv::Dim::Dim2D:
+            descKind = isMs ? (isArrayed ? 9u : 8u) : (isArrayed ? 3u : 2u);
+            break;
+        case spv::Dim::Cube:
+            if (FILAIR_UNLIKELY(isMs)) {
+                ctx.failed = true;
+                return;
+            }
+            descKind = isArrayed ? 7u : 4u;
+            break;
+        case spv::Dim::Dim3D:
+            if (FILAIR_UNLIKELY(isMs || isArrayed)) {
+                ctx.failed = true;
+                return;
+            }
+            descKind = 5u;
+            break;
+        default:
+            ctx.failed = true;
+            return;
+    }
+    emitMslTextureTypeFromDesc(ctx, uint8_t(descKind | uint8_t(imgTr.rowsOrFmt << 5u)),
+            /*isDepthUsed=*/false, out);
+}
+
 void emitCastOpen(MslEmitCtx& ctx, uint16_t tyId, PrecisionClass dstPc, TextBuffer& out) {
     if (FILAIR_UNLIKELY(!ctx.pkg.isTypePresent(tyId))) {
         ctx.failed = true;
@@ -1432,13 +1542,15 @@ void emitConstExpr(MslEmitCtx& ctx, uint16_t constId, PrecisionClass pc, uint8_t
             }
             return;
         case TypeKind::Float: {
-            const bool scalarHalf = halfP || (tr.widthOrDim == 16u);
-            const bool neg = (w & 0x80000000u) != 0u;
+            const bool isF16 = (tr.widthOrDim == 16u);
+            const uint32_t f32Bits = isF16 ? fp16ToFp32Bits(uint16_t(w)) : w;
+            const bool scalarHalf = halfP || isF16;
+            const bool neg = (f32Bits & 0x80000000u) != 0u;
             const bool wrap = neg && parentPrec > 12u;
             if (wrap) {
                 out.push_back('(');
             }
-            appendFloatLit(out, w, /*isMsl=*/true, /*asHalf=*/scalarHalf);
+            appendFloatLit(out, f32Bits, /*isMsl=*/true, /*asHalf=*/scalarHalf);
             if (wrap) {
                 out.push_back(')');
             }
@@ -1460,6 +1572,19 @@ void emitVarIdentifier(const UirPackageView& pkg, uint32_t gIdx, TextBuffer& out
     }
 }
 
+bool checkCalleeGlobalAllowed(MslEmitCtx& ctx, uint32_t gIdx) noexcept {
+    if (FILAIR_UNLIKELY(!ctx.isEntry &&
+            (gIdx >= ctx.scratch.calleeAllowedGlobals.size() ||
+             ctx.scratch.calleeAllowedGlobals[gIdx] == 0u))) {
+        ctx.failed = true;
+        return false;
+    }
+    if (gIdx < ctx.scratch.bodyUsedGlobals.size()) {
+        ctx.scratch.bodyUsedGlobals[gIdx] = 1u;
+    }
+    return true;
+}
+
 void emitGlobalAccess(MslEmitCtx& ctx, uint32_t gIdx, TextBuffer& out,
         bool forSamplerObj = false) {
     if (FILAIR_UNLIKELY(gIdx >= ctx.pkg.globalCount() ||
@@ -1467,8 +1592,8 @@ void emitGlobalAccess(MslEmitCtx& ctx, uint32_t gIdx, TextBuffer& out,
         ctx.failed = true;
         return;
     }
-    if (gIdx < ctx.scratch.bodyUsedGlobals.size()) {
-        ctx.scratch.bodyUsedGlobals[gIdx] = 1u;
+    if (FILAIR_UNLIKELY(!checkCalleeGlobalAllowed(ctx, gIdx))) {
+        return;
     }
     const GlobalRecord& gr = ctx.pkg.global(uint16_t(gIdx));
     if (gr.flags & GF_HAS_BUILTIN) {
@@ -1554,6 +1679,318 @@ void emitGlobalAccess(MslEmitCtx& ctx, uint32_t gIdx, TextBuffer& out,
     emitVarIdentifier(ctx.pkg, gIdx, out);
 }
 
+void emitSamplerRefAccess(MslEmitCtx& ctx, const ResolvedSamplerRef& sref, TextBuffer& out,
+        bool forSamplerObj) {
+    if (!sref.isParam) {
+        emitGlobalAccess(ctx, sref.idx, out, forSamplerObj);
+        return;
+    }
+    if (FILAIR_UNLIKELY(forSamplerObj &&
+            TypeKind(ctx.pkg.type(sref.valueTypeId).kind) != TypeKind::SampledImage)) {
+        ctx.failed = true;
+        return;
+    }
+    appendPrefixedU32(out, "_l", sref.idx);
+    if (forSamplerObj) {
+        out += "Smplr";
+    }
+}
+
+void emitMslThreadedParams(MslEmitCtx& ctx, uint16_t calleeId, bool isDecl, bool& firstArg,
+        TextBuffer& out) {
+    const FuncExtMeta* const ext = ctx.pkg.funcExt(calleeId);
+    if (FILAIR_UNLIKELY(ext == nullptr)) {
+        ctx.failed = true;
+        return;
+    }
+    if (ext->ifaceCount == 0u) {
+        return;
+    }
+    if (FILAIR_UNLIKELY(!consumeWork(ctx, ext->ifaceCount))) {
+        return;
+    }
+    bool needIn = false;
+    bool needOut = false;
+    bool needPush = false;
+    uint8_t setMask = 0u;
+    uint32_t biMask = 0u;
+    uint16_t subpassMask = 0u;
+    uint16_t subpassGids[16] = {};
+    auto& tglobs = ctx.scratch.threadedGlobals;
+    tglobs.clear();
+
+    for (uint32_t i = 0u; i < ext->ifaceCount; ++i) {
+        const uint16_t gId = ctx.pkg.ifaceGlobalId(ext->ifaceStart + i);
+        if (!isDecl && FILAIR_UNLIKELY(!checkCalleeGlobalAllowed(ctx, gId))) {
+            return;
+        }
+        if (FILAIR_UNLIKELY(gId >= ctx.scratch.entryIfaceMask.size() ||
+                ctx.scratch.entryIfaceMask[gId] == 0u)) {
+            ctx.failed = true;
+            return;
+        }
+        const GlobalRecord& gr = ctx.pkg.global(gId);
+        const auto sc = spv::StorageClass(gr.storageClass);
+        const TypeRecord& vt = ctx.pkg.type(gr.valueTypeId);
+        // Check GF_HAS_BUILTIN first to match emitGlobalAccess() precedence.
+        if ((gr.flags & GF_HAS_BUILTIN) != 0u) {
+            if (FILAIR_UNLIKELY(sc == spv::StorageClass::PushConstant ||
+                    sc == spv::StorageClass::Uniform ||
+                    sc == spv::StorageClass::StorageBuffer)) {
+                ctx.failed = true;
+                return;
+            }
+            switch (spv::BuiltIn(gr.builtIn())) {
+                case spv::BuiltIn::Position:
+                case spv::BuiltIn::PointSize:
+                case spv::BuiltIn::ClipDistance:
+                    if (FILAIR_UNLIKELY(ctx.entry.stage != 0u || !ctx.hasMainOut)) {
+                        ctx.failed = true;
+                        return;
+                    }
+                    needOut = true;
+                    break;
+                case spv::BuiltIn::FragDepth:
+                    if (FILAIR_UNLIKELY(ctx.entry.stage != 1u || !ctx.hasFragDepthOut)) {
+                        ctx.failed = true;
+                        return;
+                    }
+                    needOut = true;
+                    break;
+                case spv::BuiltIn::VertexId:
+                case spv::BuiltIn::VertexIndex:   biMask |= (1u << 1u); break;
+                case spv::BuiltIn::InstanceId:
+                case spv::BuiltIn::InstanceIndex: biMask |= (1u << 2u); break;
+                case spv::BuiltIn::FragCoord:     biMask |= (1u << 3u); break;
+                case spv::BuiltIn::FrontFacing:   biMask |= (1u << 4u); break;
+                case spv::BuiltIn::PointCoord:    biMask |= (1u << 5u); break;
+                case spv::BuiltIn::ViewIndex:     biMask |= (1u << 6u); break;
+                case spv::BuiltIn::SampleId:      biMask |= (1u << 7u); break;
+                case spv::BuiltIn::SampleMask:
+                    if (sc == spv::StorageClass::Input) {
+                        biMask |= (1u << 8u);
+                    } else {
+                        if (FILAIR_UNLIKELY(!ctx.needglSampleMaskOut)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        needOut = true;
+                    }
+                    break;
+                default:
+                    ctx.failed = true;
+                    return;
+            }
+        } else if (sc == spv::StorageClass::PushConstant) {
+            if (FILAIR_UNLIKELY(uint32_t(gId) != ctx.pushConstGlobalIdx)) {
+                ctx.failed = true;
+                return;
+            }
+            needPush = true;
+        } else if (sc == spv::StorageClass::Input) {
+            if (TypeKind(vt.kind) == TypeKind::Struct && (vt.flags & TF_IS_BLOCK) != 0u) {
+                needOut = true;
+            } else {
+                needIn = true;
+            }
+        } else if (sc == spv::StorageClass::Output) {
+            needOut = true;
+        } else if (sc == spv::StorageClass::Uniform || sc == spv::StorageClass::StorageBuffer) {
+            const uint8_t setIdx = gr.setOrBuiltIn & 0xFu;
+            if (FILAIR_UNLIKELY((gr.flags & GF_HAS_SET_BND) == 0u ||
+                    setIdx >= kMslMaxDescriptorSets)) {
+                ctx.failed = true;
+                return;
+            }
+            const uint32_t bitIdx = (uint32_t(setIdx) << 8u) | uint32_t(gr.bindingOrLoc);
+            if ((ctx.scratch.dynDescBits[bitIdx >> 6u] &
+                    (uint64_t(1u) << (bitIdx & 63u))) != 0u) {
+                const uint32_t wantKind =
+                        (sc == spv::StorageClass::Uniform) ? 1u : 2u;
+                const uint32_t gotKind = uint32_t(
+                        (ctx.scratch.dynDescKinds[bitIdx >> 5u] >> ((bitIdx & 31u) * 2u)) & 3u);
+                if (FILAIR_UNLIKELY(TypeKind(vt.kind) == TypeKind::Void ||
+                        gotKind != wantKind)) {
+                    ctx.failed = true;
+                    return;
+                }
+                pushU32(tglobs, uint32_t(gId));
+            } else {
+                if (FILAIR_UNLIKELY((ctx.stageSetMask & uint8_t(1u << setIdx)) == 0u)) {
+                    ctx.failed = true;
+                    return;
+                }
+                setMask |= uint8_t(1u << setIdx);
+            }
+        } else if (sc == spv::StorageClass::UniformConstant) {
+            if (isSubpassImageType(vt)) {
+                if (FILAIR_UNLIKELY(ctx.entry.stage != 1u)) {
+                    ctx.failed = true;
+                    return;
+                }
+                const uint32_t attachIdx = (gr.flags & GF_HAS_INPUT_ATT)
+                        ? uint32_t(gr.setOrBuiltIn >> 4u) : 0u;
+                const uint16_t bit = uint16_t(1u << attachIdx);
+                if ((subpassMask & bit) == 0u) {
+                    subpassMask |= bit;
+                    subpassGids[attachIdx] = gId;
+                } else if (FILAIR_UNLIKELY(subpassGids[attachIdx] != gId)) {
+                    ctx.failed = true;
+                    return;
+                }
+            } else {
+                const uint8_t setIdx = gr.setOrBuiltIn & 0xFu;
+                if (FILAIR_UNLIKELY((gr.flags & GF_HAS_SET_BND) == 0u ||
+                        setIdx >= kMslMaxDescriptorSets ||
+                        (ctx.stageSetMask & uint8_t(1u << setIdx)) == 0u)) {
+                    ctx.failed = true;
+                    return;
+                }
+                setMask |= uint8_t(1u << setIdx);
+            }
+        } else if (sc == spv::StorageClass::Private) {
+            if (FILAIR_UNLIKELY(TypeKind(vt.kind) == TypeKind::Void ||
+                    (TypeKind(vt.kind) == TypeKind::Struct &&
+                     (vt.flags & TF_IS_BLOCK) != 0u))) {
+                ctx.failed = true;
+                return;
+            }
+            pushU32(tglobs, uint32_t(gId) | 0x80000000u);
+        } else {
+            ctx.failed = true;
+            return;
+        }
+    }
+
+    if (FILAIR_UNLIKELY((needIn && !ctx.hasMainIn) || (needOut && !ctx.hasMainOut) ||
+            (ctx.mainParamMask & biMask) != biMask)) {
+        ctx.failed = true;
+        return;
+    }
+
+    auto comma = [&]() {
+        if (!firstArg) {
+            out += ", ";
+        }
+        firstArg = false;
+    };
+
+    // 1. Non-builtin non-block Input
+    if (needIn) {
+        comma();
+        out += isDecl ? "thread const main0_in& in" : "in";
+    }
+    // 2. Output (incl. block Input/Output and output BuiltIns)
+    if (needOut) {
+        comma();
+        out += isDecl ? "thread main0_out& out" : "out";
+    }
+    // 3. PushConstant
+    if (needPush) {
+        comma();
+        out += isDecl ? "constant PushConstants& pushConstants" : "pushConstants";
+    }
+    // 4. Descriptor sets 0..3
+    for (uint8_t setIdx = 0u; setIdx < kMslMaxDescriptorSets; ++setIdx) {
+        if ((setMask & uint8_t(1u << setIdx)) == 0u) {
+            continue;
+        }
+        comma();
+        if (isDecl) {
+            appendPrefixedU32(out, "constant spvDescriptorSetBuffer", setIdx);
+            appendPrefixedU32(out, "& spvDescriptorSet", setIdx);
+        } else {
+            appendPrefixedU32(out, "spvDescriptorSet", setIdx);
+        }
+    }
+    // 5. Dynamic-offset Uniform / StorageBuffer globals (sorted, deduped, ascending GlobalId)
+    sortU32Asc(tglobs);
+    size_t idx = 0u;
+    const size_t nTglobs = tglobs.size();
+    while (idx < nTglobs && (tglobs[idx] & 0x80000000u) == 0u) {
+        if (idx > 0u && tglobs[idx] == tglobs[idx - 1u]) {
+            ++idx;
+            continue;
+        }
+        if (FILAIR_UNLIKELY(!checkSize(ctx, out))) {
+            return;
+        }
+        const uint16_t gId = uint16_t(tglobs[idx++]);
+        comma();
+        if (isDecl) {
+            const GlobalRecord& gr = ctx.pkg.global(gId);
+            out += (spv::StorageClass(gr.storageClass) == spv::StorageClass::Uniform)
+                    ? "constant " : "device ";
+            emitMslType(ctx, gr.valueTypeId, PrecisionClass::High32, out);
+            if (FILAIR_UNLIKELY(ctx.failed)) {
+                return;
+            }
+            out += "& ";
+        }
+        emitVarIdentifier(ctx.pkg, gId, out);
+    }
+    // 6. Input BuiltIns (matching kMainParamDecls[1..8])
+    static constexpr const char* kBiDecls[8] = {
+        "uint gl_VertexIndex",
+        "uint gl_InstanceIndex",
+        "float4 gl_FragCoord",
+        "bool gl_FrontFacing",
+        "float2 gl_PointCoord",
+        "uint gl_ViewIndex",
+        "uint gl_SampleID",
+        "uint gl_SampleMaskIn",
+    };
+    for (uint32_t bit = 1u; bit <= 8u; ++bit) {
+        if ((biMask & (1u << bit)) == 0u) {
+            continue;
+        }
+        comma();
+        const char* const decl = kBiDecls[bit - 1u];
+        if (isDecl) {
+            out += decl;
+        } else {
+            const char* const sp = std::strchr(decl, ' ');
+            out += sp ? (sp + 1) : decl;
+        }
+    }
+    // 7. Subpass attachments 0..15
+    for (uint32_t a = 0u; a < 16u; ++a) {
+        if ((subpassMask & uint16_t(1u << a)) == 0u) {
+            continue;
+        }
+        const uint16_t gId = subpassGids[a];
+        comma();
+        if (isDecl) {
+            const TypeRecord& vt = ctx.pkg.type(ctx.pkg.global(gId).valueTypeId);
+            out += (vt.rowsOrFmt == 1u) ? "int4 "
+                    : (vt.rowsOrFmt == 2u) ? "uint4 " : "float4 ";
+        }
+        emitVarIdentifier(ctx.pkg, gId, out);
+    }
+    // 8. Private globals (sorted, deduped, ascending GlobalId)
+    while (idx < nTglobs) {
+        if (idx > 0u && tglobs[idx] == tglobs[idx - 1u]) {
+            ++idx;
+            continue;
+        }
+        if (FILAIR_UNLIKELY(!checkSize(ctx, out))) {
+            return;
+        }
+        const uint16_t gId = uint16_t(tglobs[idx++] & 0x7FFFFFFFu);
+        comma();
+        if (isDecl) {
+            const GlobalRecord& gr = ctx.pkg.global(gId);
+            out += "thread ";
+            emitMslType(ctx, gr.valueTypeId, PrecisionClass(gr.precClass), out);
+            if (FILAIR_UNLIKELY(ctx.failed)) {
+                return;
+            }
+            out += "& ";
+        }
+        emitVarIdentifier(ctx.pkg, gId, out);
+    }
+}
+
 ExprTypePrec inferNext(MslEmitCtx& ctx, const MslCursor& cur) noexcept {
     constexpr ExprTypePrec kFail = { TYPE_VOID, PrecisionClass::High32 };
     if (FILAIR_UNLIKELY(ctx.failed)) {
@@ -1566,12 +2003,12 @@ ExprTypePrec inferNext(MslEmitCtx& ctx, const MslCursor& cur) noexcept {
         ctx.scratch.isSpecConst.data(),
     };
     const ExprTypePrec tp = inferExprTypeAndPrec(
-            ctx.pkg, ctx.fn,
+            ctx.pkg, *ctx.fn,
             ctx.scratch.letTypePrecs.data(),
             ctx.scratch.letTypePrecs.size(),
             ctx.scratch.evalWords.data(),
             cur.opP, cur.opEnd, cur.tagP, cur.tagEnd, cur.opndP, cur.opndEnd,
-            &ctx.failed, &budget);
+            &ctx.failed, &budget, ctx.fnLvStart);
     if (FILAIR_UNLIKELY(ctx.failed || !ctx.pkg.isTypePresent(tp.typeId))) {
         ctx.failed = true;
         return kFail;
@@ -1584,6 +2021,8 @@ bool tryEvalConstBool(MslEmitCtx& ctx, MslCursor& cur, bool& outVal) noexcept {
             ctx.scratch.isSpecConst.data(), cur.opP, cur.opEnd, cur.opndP, cur.opndEnd,
             ctx.failed, outVal);
 }
+
+bool arrayPrecisionAffectsMslType(const UirPackageView& pkg, uint16_t typeId) noexcept;
 
 bool emitStd140Unpack(MslEmitCtx& ctx, uint16_t curType, PrecisionClass finalPc,
         bool wasPacked3, bool wasStd140MatCx2, bool pendingPaddedArrElem,
@@ -1607,30 +2046,31 @@ bool emitStd140Unpack(MslEmitCtx& ctx, uint16_t curType, PrecisionClass finalPc,
         out += halfCast ? "))" : ")";
         return true;
     }
-    if (pendingPaddedArrElem) {
+    if (pendingPaddedArrElem || pendingStd140MatArr > 0u) {
         if (FILAIR_UNLIKELY(!ctx.pkg.isTypePresent(curType))) {
             ctx.failed = true;
             return false;
         }
-        ctx.helperMask |= MH_UNSAFE_ARRAY | MH_UNPACK_ARR;
         const TypeRecord& arrTr = ctx.pkg.type(curType);
-        out += "spvUnpackStd140Array<";
-        emitMslType(ctx, arrTr.subTypeId, finalPc, out);
-        out += ">(";
-        out += chain;
-        out.push_back(')');
-        return true;
-    }
-    if (pendingStd140MatArr > 0u) {
-        if (FILAIR_UNLIKELY(!ctx.pkg.isTypePresent(curType))) {
+        // _filair_elem_cast lacks a nested spvUnsafeArray specialization; reject narrowing
+        // 2D+ padded arrays when the leaf scalar's MSL width changes with isHalfPrec().
+        if (FILAIR_UNLIKELY(isHalfPrec(finalPc) && ctx.pkg.isTypePresent(arrTr.subTypeId) &&
+                TypeKind(ctx.pkg.type(arrTr.subTypeId).kind) == TypeKind::Array &&
+                arrayPrecisionAffectsMslType(ctx.pkg, arrTr.subTypeId))) {
             ctx.failed = true;
             return false;
         }
-        ctx.helperMask |= MH_UNSAFE_ARRAY | MH_UNPACK_MAT | MH_UNPACK_MAT_ARR | MH_MAT_CAST;
-        const TypeRecord& arrTr = ctx.pkg.type(curType);
-        out += "spvUnpackStd140MatArray<";
-        emitMslType(ctx, arrTr.subTypeId, finalPc, out);
-        out += isHalfPrec(finalPc) ? ", half>(" : ", float>(";
+        if (pendingPaddedArrElem) {
+            ctx.helperMask |= MH_UNSAFE_ARRAY | MH_UNPACK_ARR;
+            out += "spvUnpackStd140Array<";
+            emitMslType(ctx, arrTr.subTypeId, finalPc, out);
+            out += ">(";
+        } else {
+            ctx.helperMask |= MH_UNSAFE_ARRAY | MH_UNPACK_MAT | MH_UNPACK_MAT_ARR | MH_MAT_CAST;
+            out += "spvUnpackStd140MatArray<";
+            emitMslType(ctx, arrTr.subTypeId, finalPc, out);
+            out += isHalfPrec(finalPc) ? ", half>(" : ", float>(";
+        }
         out += chain;
         out.push_back(')');
         return true;
@@ -1648,25 +2088,169 @@ bool emitStd140Unpack(MslEmitCtx& ctx, uint16_t curType, PrecisionClass finalPc,
 
 void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& out);
 
-void emitStoreRhs(MslEmitCtx& ctx, MslCursor& cur, uint16_t dstTypeId, PrecisionClass dstPrec,
-        TextBuffer& out) {
+// Returns true if isHalfPrec() changes emitMslType() for an Array (or if the type is malformed).
+bool arrayPrecisionAffectsMslType(const UirPackageView& pkg, uint16_t typeId) noexcept {
+    uint16_t cur = typeId;
+    uint32_t depth = 0u;
+    const TypeRecord* tr = tryGetType(pkg, cur);
+    while (tr != nullptr && TypeKind(tr->kind) == TypeKind::Array) {
+        if (FILAIR_UNLIKELY(++depth > kMaxTypeRecursionDepth)) {
+            return true;
+        }
+        cur = tr->subTypeId;
+        tr = tryGetType(pkg, cur);
+    }
+    if (FILAIR_UNLIKELY(tr == nullptr)) {
+        return true;
+    }
+    if (TypeKind(tr->kind) == TypeKind::Matrix) {
+        bool elem16 = false;
+        return !getValidMatrixElem16(pkg, *tr, elem16) || !elem16;
+    }
+    if (TypeKind(tr->kind) == TypeKind::Vector) {
+        tr = tryGetType(pkg, tr->subTypeId);
+        if (FILAIR_UNLIKELY(tr == nullptr)) {
+            return true;
+        }
+    }
+    const TypeKind k = TypeKind(tr->kind);
+    return (k == TypeKind::Float || k == TypeKind::Int || k == TypeKind::UInt) &&
+            tr->widthOrDim != 16u;
+}
+
+bool checkEmittedArrayPrec(MslEmitCtx& ctx, uint16_t typeId, PrecisionClass dstPrec,
+        uint8_t emittedHalf) noexcept {
+    if (FILAIR_UNLIKELY(!ctx.failed && ctx.pkg.isTypePresent(typeId) &&
+            TypeKind(ctx.pkg.type(typeId).kind) == TypeKind::Array &&
+            emittedHalf != uint8_t(isHalfPrec(dstPrec)) &&
+            arrayPrecisionAffectsMslType(ctx.pkg, typeId))) {
+        ctx.failed = true;
+        return false;
+    }
+    return !ctx.failed;
+}
+
+void emitRhsExpr(MslEmitCtx& ctx, MslCursor& cur, uint16_t dstTypeId, PrecisionClass dstPrec,
+        TextBuffer& out, bool requireExactType = false) {
     const TypeKind dk = TypeKind(ctx.pkg.type(dstTypeId).kind);
-    if (dk != TypeKind::Struct && dk != TypeKind::Array) {
+    const bool isAgg = (dk == TypeKind::Struct || dk == TypeKind::Array);
+    if (requireExactType || !isAgg) {
         const ExprTypePrec rhsTp = inferNext(ctx, cur);
-        if (FILAIR_UNLIKELY(ctx.failed)) {
+        if (FILAIR_UNLIKELY(ctx.failed || (requireExactType && rhsTp.typeId != dstTypeId))) {
+            ctx.failed = true;
             return;
         }
-        const bool needCast = (rhsTp.typeId != dstTypeId) ||
-                (isHalfPrec(rhsTp.prec) != isHalfPrec(dstPrec));
-        if (needCast) {
+        if (!isAgg && ((rhsTp.typeId != dstTypeId) ||
+                (isHalfPrec(rhsTp.prec) != isHalfPrec(dstPrec)))) {
             emitCastOpen(ctx, dstTypeId, dstPrec, out);
             emitExpr(ctx, cur, 0u, out);
-            out += ");\n";
+            out.push_back(')');
             return;
         }
     }
     emitExpr(ctx, cur, 0u, out);
+    checkEmittedArrayPrec(ctx, dstTypeId, dstPrec, ctx.lastExprHalf);
+}
+
+void emitStoreRhs(MslEmitCtx& ctx, MslCursor& cur, uint16_t dstTypeId, PrecisionClass dstPrec,
+        TextBuffer& out) {
+    emitRhsExpr(ctx, cur, dstTypeId, dstPrec, out);
     out += ";\n";
+}
+
+void emitCall(MslEmitCtx& ctx, MslCursor& cur, bool isExpr, TextBuffer& out) {
+    CallHeader hdr{};
+    auto& ptrArgs = ctx.scratch.callGraph.callPtrArgs;
+    if (FILAIR_UNLIKELY(ctx.failed || !readAndValidateCallHeader(
+            ctx.pkg, *ctx.fn, ctx.fnLvStart, isExpr, ctx.scratch.callGraph,
+            cur.opndP, cur.opndEnd, ptrArgs, hdr))) {
+        ctx.failed = true;
+        return;
+    }
+    struct PtrArgsGuard {
+        std::vector<uint32_t>& buf;
+        size_t base;
+        ~PtrArgsGuard() {
+            while (buf.size() > base) {
+                buf.pop_back(); // avoids pulling vector::resize in -Oz; keeps capacity
+            }
+        }
+    } ptrGuard{ ptrArgs, hdr.ptrArgsBase };
+
+    if (FILAIR_UNLIKELY(!consumeWork(ctx, uint32_t(hdr.ptrCnt) + uint32_t(hdr.valCnt) + 1u))) {
+        return;
+    }
+    const FuncRecord& callee = ctx.pkg.func(hdr.calleeId);
+    const uint32_t calleeLvStart = ctx.pkg.funcLocalVarStart(hdr.calleeId);
+    appendPrefixedU32(out, "_fn", hdr.calleeId);
+    out.push_back('(');
+
+    bool firstArg = true;
+    uint32_t pi = 0u;
+    for (uint32_t p = 0u; p < callee.paramCount && checkSize(ctx, out); ++p) {
+        if (!firstArg) {
+            out += ", ";
+        }
+        firstArg = false;
+        const LocalVarDecl& param = ctx.pkg.localVar(calleeLvStart + p);
+        if (param.flags == uint8_t(LVF_PARAM_VAL)) {
+            if (FILAIR_UNLIKELY(param.precClass > uint8_t(PrecisionClass::Explicit16))) {
+                ctx.failed = true;
+                return;
+            }
+            emitRhsExpr(ctx, cur, param.valueTypeId, PrecisionClass(param.precClass), out,
+                    /*requireExactType=*/true);
+            if (FILAIR_UNLIKELY(ctx.failed)) {
+                return;
+            }
+        } else if (param.flags >= uint8_t(LVF_PARAM_IN) &&
+                param.flags <= uint8_t(LVF_PARAM_INOUT)) {
+            // Always index fresh: nested ExprCall inside LVF_PARAM_VAL may reallocate ptrArgs.
+            appendPrefixedU32(out, "_l", ptrArgs[hdr.ptrArgsBase + pi++]);
+        } else {
+            // LVF_PARAM_UC / LVF_PARAM_UC_EXT (validated by readAndValidateCallHeader).
+            const uint32_t raw = ptrArgs[hdr.ptrArgsBase + pi++];
+            const bool isParam = (raw & 1u) != 0u;
+            const uint32_t id = raw >> 1u;
+            const TypeKind vk = TypeKind(ctx.pkg.type(param.valueTypeId).kind);
+            if (isParam) {
+                appendPrefixedU32(out, "_l", id);
+                if (vk == TypeKind::SampledImage) {
+                    appendPrefixedU32(out, ", _l", id);
+                    out += "Smplr";
+                }
+            } else {
+                const GlobalRecord& gr = ctx.pkg.global(uint16_t(id));
+                const uint8_t setIdx = gr.setOrBuiltIn & 0xFu;
+                if (FILAIR_UNLIKELY(id >= ctx.scratch.entryIfaceMask.size() ||
+                        ctx.scratch.entryIfaceMask[id] == 0u ||
+                        (gr.flags & GF_HAS_BUILTIN) != 0u ||
+                        (gr.flags & GF_HAS_SET_BND) == 0u ||
+                        setIdx >= kMslMaxDescriptorSets ||
+                        (ctx.stageSetMask & uint8_t(1u << setIdx)) == 0u)) {
+                    ctx.failed = true;
+                    return;
+                }
+                if (vk == TypeKind::SampledImage) {
+                    emitGlobalAccess(ctx, id, out, false);
+                    out += ", ";
+                    emitGlobalAccess(ctx, id, out, true);
+                } else {
+                    // Bare Image -> texture field (false); bare Sampler -> Smplr field (true).
+                    emitGlobalAccess(ctx, id, out, vk == TypeKind::Sampler);
+                }
+                if (FILAIR_UNLIKELY(ctx.failed)) {
+                    return;
+                }
+            }
+        }
+    }
+    if (FILAIR_UNLIKELY(ctx.failed)) {
+        return;
+    }
+    emitMslThreadedParams(ctx, hdr.calleeId, /*isDecl=*/false, firstArg, out);
+    out.push_back(')');
+    ctx.lastExprHalf = uint8_t(isHalfPrec(callee.retPrec()));
 }
 
 bool isExpr16Bit(const UirPackageView& pkg, uint16_t tyId, PrecisionClass pc) noexcept {
@@ -1891,6 +2475,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
         return;
     }
     ScopedDepth depthGuard(ctx.exprDepth);
+    ScopedHalfOut outHalf{ ctx.lastExprHalf };
     const IrOp op = IrOp(*cur.opP++);
     switch (op) {
         case IrOp::ExprLocalLet: {
@@ -1899,8 +2484,10 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 ctx.failed = true;
                 return;
             }
-            const uint32_t id = ctx.scratch.letIds[ctx.scratch.letIds.size() - 1u - dist];
+            const size_t slot = ctx.scratch.letIds.size() - 1u - dist;
+            const uint32_t id = ctx.scratch.letIds[slot];
             appendPrefixedU32(out, "_t", id);
+            outHalf.val = uint8_t(isHalfPrec(PrecisionClass(ctx.scratch.letTypePrecs[slot] & 3u)));
             return;
         }
         case IrOp::ExprConst: {
@@ -1914,6 +2501,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             const PrecisionClass pc =
                     (raw & 1u) ? PrecisionClass::RelaxedHalf16 : PrecisionClass::High32;
             emitConstExpr(ctx, uint16_t(cIdx), pc, parentPrec, out);
+            outHalf.val = ctx.scratch.isSpecConst[cIdx] ? 0u : uint8_t(isHalfPrec(pc));
             return;
         }
         case IrOp::ExprLoadLocal:
@@ -1924,12 +2512,17 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             const PrecisionClass resPc = PrecisionClass(raw & 3u);
             uint16_t resTy = TYPE_VOID;
             PrecisionClass varPc = PrecisionClass::High32;
+            bool globAlways32 = false;
             if (isLocal) {
-                if (FILAIR_UNLIKELY(idx >= ctx.fn.localVarCount)) {
+                if (FILAIR_UNLIKELY(idx >= ctx.fn->localVarCount)) {
                     ctx.failed = true;
                     return;
                 }
-                const LocalVarDecl& lvd = ctx.pkg.localVar(ctx.fn.localVarStart + idx);
+                const LocalVarDecl& lvd = ctx.pkg.localVar(ctx.fnLvStart + idx);
+                if (FILAIR_UNLIKELY(!isReadableLocalFlag(lvd.flags))) {
+                    ctx.failed = true;
+                    return;
+                }
                 resTy = lvd.valueTypeId;
                 varPc = PrecisionClass(lvd.precClass);
             } else {
@@ -1945,13 +2538,22 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                     ctx.failed = true;
                     return;
                 }
+                const auto sc = spv::StorageClass(gr.storageClass);
                 if ((gr.flags & GF_HAS_BUILTIN) != 0u &&
                         spv::BuiltIn(gr.builtIn()) == spv::BuiltIn::SampleMask &&
-                        spv::StorageClass(gr.storageClass) == spv::StorageClass::Input) {
+                        sc == spv::StorageClass::Input) {
+                    if (FILAIR_UNLIKELY(!checkCalleeGlobalAllowed(ctx, idx))) {
+                        return;
+                    }
                     emitMslType(ctx, resTy, resPc, out);
                     out += "{ int(gl_SampleMaskIn) }";
+                    outHalf.val = uint8_t(isHalfPrec(resPc));
                     return;
                 }
+                globAlways32 = (gr.flags & GF_HAS_BUILTIN) != 0u ||
+                        sc == spv::StorageClass::Uniform ||
+                        sc == spv::StorageClass::StorageBuffer ||
+                        sc == spv::StorageClass::PushConstant;
             }
             const TypeKind rk = TypeKind(ctx.pkg.type(resTy).kind);
             const bool needCast = (isHalfPrec(resPc) != isHalfPrec(varPc)) &&
@@ -1967,6 +2569,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             if (needCast) {
                 out.push_back(')');
             }
+            outHalf.val = globAlways32 ? 0u : uint8_t(isHalfPrec(varPc));
             return;
         }
         case IrOp::ExprLoadChainLocal:
@@ -1983,11 +2586,15 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             ScopedTmp chainTmp(ctx);
             TextBuffer& chain = chainTmp.buf;
             if (isLocal) {
-                if (FILAIR_UNLIKELY(idx >= ctx.fn.localVarCount)) {
+                if (FILAIR_UNLIKELY(idx >= ctx.fn->localVarCount)) {
                     ctx.failed = true;
                     return;
                 }
-                const LocalVarDecl& lvd = ctx.pkg.localVar(ctx.fn.localVarStart + idx);
+                const LocalVarDecl& lvd = ctx.pkg.localVar(ctx.fnLvStart + idx);
+                if (FILAIR_UNLIKELY(!isChainLoadableLocalFlag(lvd.flags))) {
+                    ctx.failed = true;
+                    return;
+                }
                 baseTy = lvd.valueTypeId;
                 varPc = PrecisionClass(lvd.precClass);
                 appendPrefixedU32(chain, "_l", idx);
@@ -2001,6 +2608,9 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 if ((gr.flags & GF_HAS_BUILTIN) != 0u &&
                         spv::BuiltIn(gr.builtIn()) == spv::BuiltIn::SampleMask &&
                         spv::StorageClass(gr.storageClass) == spv::StorageClass::Input) {
+                    if (FILAIR_UNLIKELY(!checkCalleeGlobalAllowed(ctx, idx))) {
+                        return;
+                    }
                     for (uint32_t k = 0u; k < numIdx; ++k) {
                         if (FILAIR_UNLIKELY(!skipExprChecked(ctx, cur))) {
                             return;
@@ -2027,12 +2637,18 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             const PrecisionClass srcPc = (fromStruct || storageAlways32)
                     ? PrecisionClass::High32 : varPc;
             emitMaybeCastChain(ctx, resTy, srcPc, resPc, alreadyCast, chain, out);
+            const bool chainAlways32 = fromStruct || storageAlways32 ||
+                    (!isLocal && (ctx.pkg.global(uint16_t(idx)).flags & GF_HAS_BUILTIN) != 0u);
+            outHalf.val = uint8_t(isHalfPrec(alreadyCast ? resPc
+                    : (chainAlways32 ? PrecisionClass::High32 : varPc)));
             return;
         }
         case IrOp::ExprWidthCast: {
             uint16_t resTy = 0u;
             PrecisionClass dstPc = PrecisionClass::High32;
-            if (FILAIR_UNLIKELY(!readTypeTag(ctx, cur, resTy, dstPc))) {
+            if (FILAIR_UNLIKELY(!readTypeTag(ctx, cur, resTy, dstPc) ||
+                    TypeKind(ctx.pkg.type(resTy).kind) == TypeKind::Array)) {
+                ctx.failed = true;
                 return;
             }
             emitCastOpen(ctx, resTy, dstPc, out);
@@ -2060,8 +2676,15 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                     out += ", ";
                 }
                 emitExpr(ctx, cur, 0u, out);
+                if (TypeKind(tr.kind) == TypeKind::Array) {
+                    checkEmittedArrayPrec(ctx, tr.subTypeId, resPc, ctx.lastExprHalf);
+                } else if (TypeKind(tr.kind) == TypeKind::Struct && i < tr.rowsOrFmt) {
+                    checkEmittedArrayPrec(ctx, ctx.pkg.field(tr.subTypeId + i).fieldTypeId,
+                            PrecisionClass::High32, ctx.lastExprHalf);
+                }
             }
             out += braceInit ? " }" : ")";
+            outHalf.val = uint8_t(isHalfPrec(resPc));
             return;
         }
         case IrOp::ExprExtract: {
@@ -2084,6 +2707,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             ScopedTmp chainTmp(ctx);
             TextBuffer& chain = chainTmp.buf;
             emitExpr(ctx, cur, 14u, chain);
+            uint8_t baseHalf = ctx.lastExprHalf;
             if (FILAIR_UNLIKELY(ctx.failed)) {
                 return;
             }
@@ -2110,6 +2734,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                     wasStd140MatCx2 = false;
                     pendingStd140MatArr = 0u;
                     pendingPaddedArrElem = false;
+                    baseHalf = 0u;
                     fromExplicitStruct = isExplicitLayoutStruct(ctx.pkg, curTy);
                     const uint32_t fIdx = lits[i];
                     const StructFieldRecord& fr = ctx.pkg.field(ct.subTypeId + fIdx);
@@ -2158,8 +2783,9 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 ctx.failed = true;
                 return;
             }
-            emitStd140Unpack(ctx, curTy, resPc, wasPacked3, wasStd140MatCx2,
+            const bool unpacked = emitStd140Unpack(ctx, curTy, resPc, wasPacked3, wasStd140MatCx2,
                     pendingPaddedArrElem, pendingStd140MatArr, fromExplicitStruct, chain, out);
+            outHalf.val = unpacked ? uint8_t(isHalfPrec(resPc)) : baseHalf;
             return;
         }
         case IrOp::ExprInsert: {
@@ -2186,7 +2812,9 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             TextBuffer& valS = valTmp.buf;
             TextBuffer& compS = compTmp.buf;
             emitExpr(ctx, cur, 0u, valS);
+            const uint8_t valHalf = ctx.lastExprHalf;
             emitExpr(ctx, cur, 14u, compS);
+            const uint8_t compHalf = ctx.lastExprHalf;
             if (FILAIR_UNLIKELY(ctx.failed || valS.size() > MAX_REHYDRATED_SHADER_SIZE ||
                     compS.size() > MAX_REHYDRATED_SHADER_SIZE)) {
                 ctx.failed = true;
@@ -2194,7 +2822,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             }
 
             auto emitInsertRec = [&](auto& self, uint16_t curTy, PrecisionClass curPc,
-                    const TextBuffer& prefix, uint32_t depth) -> void {
+                    uint8_t curCompHalf, const TextBuffer& prefix, uint32_t depth) -> void {
                 if (FILAIR_UNLIKELY(!checkSize(ctx, out) || !ctx.pkg.isTypePresent(curTy))) {
                     ctx.failed = true;
                     return;
@@ -2202,6 +2830,9 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 if (depth == numLit) {
                     if (FILAIR_UNLIKELY(combinedExceedsCap(out.size(), valS.size()))) {
                         ctx.failed = true;
+                        return;
+                    }
+                    if (!checkEmittedArrayPrec(ctx, curTy, curPc, valHalf)) {
                         return;
                     }
                     const TypeRecord& ltr = ctx.pkg.type(curTy);
@@ -2283,15 +2914,20 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                                 ? ctx.pkg.field(tr.subTypeId + c).fieldTypeId : tr.subTypeId;
                         const PrecisionClass subPc =
                                 (tk == TypeKind::Struct) ? PrecisionClass::High32 : curPc;
+                        const uint8_t subCompHalf = (tk == TypeKind::Struct) ? 0u : curCompHalf;
                         if (FILAIR_UNLIKELY(!checkSize(ctx, dst))) {
                             return;
                         }
-                        self(self, subTy, subPc, dst, depth + 1u);
+                        self(self, subTy, subPc, subCompHalf, dst, depth + 1u);
+                    } else if (tk == TypeKind::Array &&
+                            !checkEmittedArrayPrec(ctx, curTy, curPc, curCompHalf)) {
+                        return;
                     }
                 }
                 out += braceInit ? " }" : ")";
             };
-            emitInsertRec(emitInsertRec, resTy, resPc, compS, 0u);
+            emitInsertRec(emitInsertRec, resTy, resPc, compHalf, compS, 0u);
+            outHalf.val = uint8_t(isHalfPrec(resPc));
             return;
         }
         case IrOp::ExprSwizzle: {
@@ -2548,6 +3184,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                         return;
                     }
                     emitExpr(ctx, cur, parentPrec, out);
+                    outHalf.val = ctx.lastExprHalf;
                     return;
                 case UOP_CONV_F_TO_U:
                 case UOP_CONV_F_TO_S:
@@ -2889,12 +3526,14 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             if (tryEvalConstBool(ctx, cur, constCond)) {
                 if (constCond) {
                     emitExpr(ctx, cur, parentPrec, out);
+                    outHalf.val = ctx.lastExprHalf;
                     (void)skipExprChecked(ctx, cur);
                 } else {
                     if (FILAIR_UNLIKELY(!skipExprChecked(ctx, cur))) {
                         return;
                     }
                     emitExpr(ctx, cur, parentPrec, out);
+                    outHalf.val = ctx.lastExprHalf;
                 }
                 return;
             }
@@ -2941,11 +3580,20 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 emitExpr(ctx, cur, 2u, out);
                 out += " ? ";
                 emitExpr(ctx, cur, 2u, out);
+                const uint8_t tHalf = ctx.lastExprHalf;
                 out += " : ";
                 emitExpr(ctx, cur, 2u, out);
+                const uint8_t fHalf = ctx.lastExprHalf;
                 if (wrap) {
                     out.push_back(')');
                 }
+                if (FILAIR_UNLIKELY(!ctx.failed && TypeKind(tr.kind) == TypeKind::Array &&
+                        (tHalf != fHalf || tHalf > 1u) &&
+                        arrayPrecisionAffectsMslType(ctx.pkg, resTy))) {
+                    ctx.failed = true;
+                    return;
+                }
+                outHalf.val = (tHalf == fHalf) ? tHalf : 2u;
             }
             return;
         }
@@ -3055,10 +3703,11 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             const uint32_t rawImgTy = readOpnd(ctx, cur);
             const uint32_t extraCount = readOpnd(ctx, cur);
 
+            ResolvedSamplerRef sref{};
             if (FILAIR_UNLIKELY(ctx.failed || rawImgTy >= ctx.pkg.typeCount() ||
                     !ctx.pkg.isTypePresent(uint16_t(rawImgTy)) ||
-                    sampGlob >= ctx.pkg.globalCount() ||
-                    !ctx.pkg.isGlobalPresent(uint16_t(sampGlob)))) {
+                    !resolveSamplerRef(ctx.pkg, *ctx.fn, ctx.fnLvStart, sampGlob, sref) ||
+                    (sref.isParam && !isValidParamImageType(ctx.pkg, sref, rawImgTy)))) {
                 ctx.failed = true;
                 return;
             }
@@ -3070,12 +3719,17 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             const bool isMs = (imgTr.flags & TF_IMAGE_MS) != 0u;
 
             if (spvOp == spv::Op::OpImageRead || isSubpassImageType(imgTr)) {
-                const GlobalRecord& sgr = ctx.pkg.global(uint16_t(sampGlob));
+                if (FILAIR_UNLIKELY(sref.isParam)) {
+                    ctx.failed = true;
+                    return;
+                }
+                const GlobalRecord& sgr = ctx.pkg.global(sref.idx);
                 if (FILAIR_UNLIKELY(spvOp != spv::Op::OpImageRead ||
                         !isSubpassImageType(imgTr) ||
                         ctx.entry.stage != 1u ||
                         !isSubpassGlobal(ctx.pkg, sgr) ||
                         ctx.pkg.type(sgr.valueTypeId).rowsOrFmt != imgTr.rowsOrFmt ||
+                        !checkCalleeGlobalAllowed(ctx, sref.idx) ||
                         !skipExprChecked(ctx, cur))) {
                     ctx.failed = true;
                     return;
@@ -3093,8 +3747,8 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 const uint16_t attachBit = uint16_t(1u << attachIdx);
                 if ((ctx.subpassAttachMask & attachBit) == 0u) {
                     ctx.subpassAttachMask |= attachBit;
-                    ctx.subpassGlobals[attachIdx] = uint16_t(sampGlob);
-                } else if (FILAIR_UNLIKELY(ctx.subpassGlobals[attachIdx] != uint16_t(sampGlob))) {
+                    ctx.subpassGlobals[attachIdx] = sref.idx;
+                } else if (FILAIR_UNLIKELY(ctx.subpassGlobals[attachIdx] != sref.idx)) {
                     ctx.failed = true;
                     return;
                 }
@@ -3102,7 +3756,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                     emitMslType(ctx, resTy, resPc, out);
                     out.push_back('(');
                 }
-                emitGlobalAccess(ctx, sampGlob, out, false);
+                emitGlobalAccess(ctx, sref.idx, out, false);
                 if (isHalfPrec(resPc)) {
                     out.push_back(')');
                 }
@@ -3205,10 +3859,10 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             if (isDref) {
                 ctx.helperMask |= MH_DEPTH_CAST;
                 out += "spvDepthCast(";
-                emitGlobalAccess(ctx, sampGlob, out, false);
+                emitSamplerRefAccess(ctx, sref, out, false);
                 out.push_back(')');
             } else {
-                emitGlobalAccess(ctx, sampGlob, out, false);
+                emitSamplerRefAccess(ctx, sref, out, false);
             }
 
             if (isFetch) {
@@ -3245,7 +3899,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 } else {
                     out += isDref ? ".sample_compare(" : ".sample(";
                 }
-                emitGlobalAccess(ctx, sampGlob, out, true);
+                emitSamplerRefAccess(ctx, sref, out, true);
                 out += ", ";
 
                 const bool dim3 = (dim == spv::Dim::Cube || dim == spv::Dim::Dim3D);
@@ -3350,10 +4004,11 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             const uint32_t rawImgTy = readOpnd(ctx, cur);
             const uint32_t hasLod = readOpnd(ctx, cur);
 
-            if (FILAIR_UNLIKELY(ctx.failed || rawImgTy >= ctx.pkg.typeCount() ||
+            ResolvedSamplerRef sref{};
+            if (FILAIR_UNLIKELY(ctx.failed || hasLod > 1u || rawImgTy >= ctx.pkg.typeCount() ||
                     !ctx.pkg.isTypePresent(uint16_t(rawImgTy)) ||
-                    sampGlob >= ctx.pkg.globalCount() ||
-                    !ctx.pkg.isGlobalPresent(uint16_t(sampGlob)))) {
+                    !resolveSamplerRef(ctx.pkg, *ctx.fn, ctx.fnLvStart, sampGlob, sref) ||
+                    (sref.isParam && !isValidParamImageType(ctx.pkg, sref, rawImgTy)))) {
                 ctx.failed = true;
                 return;
             }
@@ -3381,7 +4036,7 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             }
 
             ScopedTmp texTmp(ctx);
-            emitGlobalAccess(ctx, sampGlob, texTmp.buf, false);
+            emitSamplerRefAccess(ctx, sref, texTmp.buf, false);
             if (FILAIR_UNLIKELY(!checkSize(ctx, texTmp.buf))) {
                 return;
             }
@@ -3423,7 +4078,10 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
                 out += ".get_num_samples()";
             } else if (qOp == spv::Op::OpImageQueryLod) {
                 ScopedTmp sampTmp(ctx);
-                emitGlobalAccess(ctx, sampGlob, sampTmp.buf, true);
+                emitSamplerRefAccess(ctx, sref, sampTmp.buf, true);
+                if (FILAIR_UNLIKELY(ctx.failed)) {
+                    return;
+                }
                 const char* cArg = argTmp.buf.empty() ? "float2(0.0)" : argTmp.buf.c_str();
                 out += texTmp.buf;
                 out += ".calculate_clamped_lod(";
@@ -3476,13 +4134,17 @@ void emitExpr(MslEmitCtx& ctx, MslCursor& cur, uint8_t parentPrec, TextBuffer& o
             emitExpr(ctx, cur, parentPrec, out);
             return;
         }
+        case IrOp::ExprCall:
+            emitCall(ctx, cur, /*isExpr=*/true, out);
+            outHalf.val = ctx.lastExprHalf;
+            return;
         default:
             ctx.failed = true;
             return;
     }
 }
 
-void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& out);
+bool emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& out);
 
 void emitBlockWithBreak(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, uint32_t lpId,
         TextBuffer& out) {
@@ -3496,11 +4158,11 @@ void emitBlockWithBreak(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, uint
     }
 }
 
-void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& out) {
+bool emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& out) {
     if (FILAIR_UNLIKELY(!checkSize(ctx, out) || !consumeWork(ctx, 16u) ||
             ctx.blockDepth >= kMaxBlockDepth || blockId >= ctx.blockCount)) {
         ctx.failed = true;
-        return;
+        return false;
     }
     ScopedDepth depthGuard(ctx.blockDepth);
     const UirPackageView::BlockView bv = ctx.pkg.block(blockId);
@@ -3511,18 +4173,21 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& o
     };
 
     const size_t savedLetDepth = ctx.scratch.letIds.size();
+    bool endedWithRetVal = false;
 
     while (cur.opP < cur.opEnd && checkSize(ctx, out) && consumeWork(ctx, 1u)) {
+        endedWithRetVal = false;
         const IrOp op = IrOp(*cur.opP++);
         switch (op) {
             case IrOp::StmtStoreLocal: {
                 const uint32_t lv = readOpnd(ctx, cur);
-                if (FILAIR_UNLIKELY(lv >= ctx.fn.localVarCount)) {
+                if (FILAIR_UNLIKELY(lv >= ctx.fn->localVarCount)) {
                     ctx.failed = true;
                     break;
                 }
-                const LocalVarDecl& lvd = ctx.pkg.localVar(ctx.fn.localVarStart + lv);
-                if (FILAIR_UNLIKELY(!ctx.pkg.isTypePresent(lvd.valueTypeId))) {
+                const LocalVarDecl& lvd = ctx.pkg.localVar(ctx.fnLvStart + lv);
+                if (FILAIR_UNLIKELY(!isWritableLocalFlag(lvd.flags) ||
+                        !ctx.pkg.isTypePresent(lvd.valueTypeId))) {
                     ctx.failed = true;
                     break;
                 }
@@ -3549,13 +4214,25 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& o
                         spv::StorageClass(gr.storageClass) == spv::StorageClass::Output;
                 appendIndent(out, indent);
                 if (isSampleMaskOut) {
+                    if (FILAIR_UNLIKELY(!checkCalleeGlobalAllowed(ctx, gIdx))) {
+                        break;
+                    }
                     out += "out.gl_SampleMask = uint(";
                     emitExpr(ctx, cur, 14u, out);
                     out += "[0]);\n";
                 } else {
                     emitGlobalAccess(ctx, gIdx, out);
                     out += " = ";
-                    emitStoreRhs(ctx, cur, gr.valueTypeId, PrecisionClass(gr.precClass), out);
+                    const auto sc = spv::StorageClass(gr.storageClass);
+                    const bool forceArrHigh32 =
+                            TypeKind(ctx.pkg.type(gr.valueTypeId).kind) == TypeKind::Array &&
+                            ((gr.flags & GF_HAS_BUILTIN) != 0u ||
+                             sc == spv::StorageClass::Uniform ||
+                             sc == spv::StorageClass::StorageBuffer ||
+                             sc == spv::StorageClass::PushConstant);
+                    emitStoreRhs(ctx, cur, gr.valueTypeId,
+                            forceArrHigh32 ? PrecisionClass::High32 : PrecisionClass(gr.precClass),
+                            out);
                 }
                 break;
             }
@@ -3567,12 +4244,17 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& o
                 uint16_t baseTy = TYPE_VOID;
                 PrecisionClass varPc = PrecisionClass::High32;
                 bool forceHigh32 = false;
+                bool arrHigh32Global = false;
                 if (isLocal) {
-                    if (FILAIR_UNLIKELY(idx >= ctx.fn.localVarCount)) {
+                    if (FILAIR_UNLIKELY(idx >= ctx.fn->localVarCount)) {
                         ctx.failed = true;
                         break;
                     }
-                    const LocalVarDecl& lvd = ctx.pkg.localVar(ctx.fn.localVarStart + idx);
+                    const LocalVarDecl& lvd = ctx.pkg.localVar(ctx.fnLvStart + idx);
+                    if (FILAIR_UNLIKELY(!isWritableLocalFlag(lvd.flags))) {
+                        ctx.failed = true;
+                        break;
+                    }
                     baseTy = lvd.valueTypeId;
                     varPc = PrecisionClass(lvd.precClass);
                 } else {
@@ -3588,6 +4270,9 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& o
                     if ((gr.flags & GF_HAS_BUILTIN) != 0u &&
                             spv::BuiltIn(gr.builtIn()) == spv::BuiltIn::SampleMask &&
                             sc == spv::StorageClass::Output) {
+                        if (FILAIR_UNLIKELY(!checkCalleeGlobalAllowed(ctx, idx))) {
+                            break;
+                        }
                         appendIndent(out, indent);
                         for (uint32_t k = 0u; k < numIdx; ++k) {
                             if (FILAIR_UNLIKELY(!skipExprChecked(ctx, cur))) {
@@ -3604,6 +4289,8 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& o
                     }
                     forceHigh32 = (sc == spv::StorageClass::StorageBuffer ||
                             sc == spv::StorageClass::Uniform);
+                    arrHigh32Global = ((gr.flags & GF_HAS_BUILTIN) != 0u ||
+                            sc == spv::StorageClass::PushConstant);
                 }
                 uint16_t finalTy = baseTy;
                 bool fromStruct = false;
@@ -3625,7 +4312,9 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& o
                     out += lhsTmp.buf;
                 }
                 out += " = ";
-                const PrecisionClass dstPc = (fromStruct || forceHigh32)
+                const bool forceArrHigh32 = arrHigh32Global && ctx.pkg.isTypePresent(finalTy) &&
+                        TypeKind(ctx.pkg.type(finalTy).kind) == TypeKind::Array;
+                const PrecisionClass dstPc = (fromStruct || forceHigh32 || forceArrHigh32)
                         ? PrecisionClass::High32 : varPc;
                 emitStoreRhs(ctx, cur, finalTy, dstPc, out);
                 break;
@@ -3642,6 +4331,10 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& o
                 appendPrefixedU32(out, " _t", id);
                 out += " = ";
                 emitExpr(ctx, cur, 0u, out);
+                if (FILAIR_UNLIKELY(!checkEmittedArrayPrec(
+                        ctx, tp.typeId, tp.prec, ctx.lastExprHalf))) {
+                    break;
+                }
                 out += ";\n";
                 pushU32(ctx.scratch.letIds, id);
                 pushU32(ctx.scratch.letTypePrecs,
@@ -3655,11 +4348,11 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& o
                 if (tryEvalConstBool(ctx, cur, constCond)) {
                     if (constCond) {
                         if (thenBPlus1) {
-                            emitBlock(ctx, thenBPlus1 - 1u, indent, out);
+                            endedWithRetVal = emitBlock(ctx, thenBPlus1 - 1u, indent, out);
                         }
                     } else {
                         if (elseBPlus1) {
-                            emitBlock(ctx, elseBPlus1 - 1u, indent, out);
+                            endedWithRetVal = emitBlock(ctx, elseBPlus1 - 1u, indent, out);
                         }
                     }
                     break;
@@ -3836,18 +4529,37 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& o
                 out += "continue;\n";
                 break;
             case IrOp::StmtReturn:
+                if (FILAIR_UNLIKELY(ctx.fn->retTypeId != TYPE_VOID)) {
+                    ctx.failed = true;
+                    break;
+                }
                 appendIndent(out, indent);
-                out += ctx.hasMainOut ? "return out;\n" : "return;\n";
+                out += (ctx.isEntry && ctx.hasMainOut) ? "return out;\n" : "return;\n";
                 break;
             case IrOp::StmtReturnVal:
+                if (FILAIR_UNLIKELY(ctx.isEntry || ctx.fn->retTypeId == TYPE_VOID)) {
+                    ctx.failed = true;
+                    break;
+                }
                 appendIndent(out, indent);
                 out += "return ";
-                emitExpr(ctx, cur, 0u, out);
+                emitRhsExpr(ctx, cur, ctx.fn->retTypeId, ctx.fn->retPrec(), out,
+                        /*requireExactType=*/true);
                 out += ";\n";
+                endedWithRetVal = true;
                 break;
             case IrOp::StmtDiscard:
+                if (FILAIR_UNLIKELY(ctx.entry.stage != 1u)) {
+                    ctx.failed = true;
+                    break;
+                }
                 appendIndent(out, indent);
                 out += "discard_fragment();\n";
+                break;
+            case IrOp::StmtCall:
+                appendIndent(out, indent);
+                emitCall(ctx, cur, /*isExpr=*/false, out);
+                out += ";\n";
                 break;
             default:
                 ctx.failed = true;
@@ -3859,6 +4571,7 @@ void emitBlock(MslEmitCtx& ctx, uint32_t blockId, uint32_t indent, TextBuffer& o
         ctx.scratch.letIds.pop_back();
         ctx.scratch.letTypePrecs.pop_back();
     }
+    return endedWithRetVal;
 }
 
 void emitStructFieldDecl(MslEmitCtx& ctx, uint16_t structTyId, uint32_t fIdx, TextBuffer& out) {
@@ -4033,7 +4746,8 @@ void emitNativeSpecConsts(MslEmitCtx& ctx, bool wantStructs, size_t extraSz, Tex
     bool emittedAnySpec = false;
     for (uint32_t c = kBuiltinConstCount; c < pkg.constCount(); ++c) {
         if (FILAIR_UNLIKELY(ctx.failed ||
-                combinedExceedsCap(outMsl.size(), extraSz, ctx.scratch.bodyBuf.size()))) {
+                combinedExceedsCap(outMsl.size(), extraSz, ctx.scratch.helpersBuf.size(),
+                        ctx.scratch.bodyBuf.size()))) {
             ctx.failed = true;
             return;
         }
@@ -4084,7 +4798,8 @@ void emitNativeSpecConsts(MslEmitCtx& ctx, bool wantStructs, size_t extraSz, Tex
             const uint16_t arity = pkg.constArity(cr);
             for (uint16_t k = 0u; k < arity; ++k) {
                 if (FILAIR_UNLIKELY(ctx.failed ||
-                        combinedExceedsCap(outMsl.size(), extraSz, ctx.scratch.bodyBuf.size()))) {
+                        combinedExceedsCap(outMsl.size(), extraSz, ctx.scratch.helpersBuf.size(),
+                                ctx.scratch.bodyBuf.size()))) {
                     ctx.failed = true;
                     return;
                 }
@@ -4132,11 +4847,20 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         outMsl.clear();
         return false;
     }
+    const FuncRecord& fn = pkg.func(entry.rootFuncId);
+    if (FILAIR_UNLIKELY((fn.funcFlags & FUNC_EXTERNAL_IMPORT) != 0u ||
+            fn.retTypeId != TYPE_VOID || fn.paramCount != 0u)) {
+        outMsl.clear();
+        return false;
+    }
 
     static thread_local MslScratch tlsScratch;
     tlsScratch.reset(pkg);
-    const FuncRecord& fn = pkg.func(entry.rootFuncId);
-    MslEmitCtx ctx{ pkg, entry, fn, opts, tlsScratch };
+    const uint32_t entryLvStart = pkg.funcLocalVarStart(entry.rootFuncId);
+    MslEmitCtx ctx{ pkg, entry, &fn, opts, tlsScratch };
+    ctx.fnLvStart = entryLvStart;
+    ctx.fnId = entry.rootFuncId;
+    ctx.isEntry = true;
     const uint64_t ptrMix =
             uint64_t(reinterpret_cast<std::uintptr_t>(&ctx)) ^
             (uint64_t(reinterpret_cast<std::uintptr_t>(&pkg)) >> 3u) ^
@@ -4152,20 +4876,24 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         tlsScratch.releaseOversized();
         return false;
     };
-    ctx.blockCount = pkg.header()->sections[SEC_BLOCKS].countOrByteLen / sizeof(RawBlockRecord);
+    ctx.blockCount = pkg.blockCount();
     pkg.evaluateConstants(opts, /*flipRenderTargetY=*/true,
             ctx.scratch.evalWords.data(), ctx.scratch.isSpecConst.data(), false);
 
-    uint32_t mainParamMask = 0u;
-    bool needglSampleMaskOut = false;
+    const bool hasFuncExt = pkg.hasFuncExt();
+    if (hasFuncExt && FILAIR_UNLIKELY(!collectReachableFuncs(pkg, entry.rootFuncId,
+            ctx.scratch.evalWords.data(), ctx.scratch.isSpecConst.data(),
+            ctx.scratch.callGraph))) {
+        return failExit();
+    }
+    const bool hasHelpers = hasFuncExt && !ctx.scratch.callGraph.topoOrder.empty();
 
     auto& inGlobals = ctx.scratch.inGlobals;
     auto& outGlobals = ctx.scratch.outGlobals;
     for (uint32_t i = 0u; i < entry.ifaceCount; ++i) {
         const uint16_t gId = pkg.ifaceGlobalId(entry.ifaceStart + i);
         if (FILAIR_UNLIKELY(!pkg.isGlobalPresent(gId))) {
-            outMsl.clear();
-            return false;
+            return failExit();
         }
         if (ctx.scratch.bodyUsedGlobals[gId]) {
             continue;
@@ -4173,8 +4901,7 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         ctx.scratch.bodyUsedGlobals[gId] = 1u;
         const GlobalRecord& gr = pkg.global(gId);
         if (FILAIR_UNLIKELY(!pkg.isTypePresent(gr.valueTypeId))) {
-            outMsl.clear();
-            return false;
+            return failExit();
         }
         const auto sc = spv::StorageClass(gr.storageClass);
         const TypeRecord& vt = pkg.type(gr.valueTypeId);
@@ -4198,19 +4925,19 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
                     ctx.hasFragDepthOut = true;
                     break;
                 case spv::BuiltIn::VertexId:
-                case spv::BuiltIn::VertexIndex:   mainParamMask |= (1u << 1u); break;
+                case spv::BuiltIn::VertexIndex:   ctx.mainParamMask |= (1u << 1u); break;
                 case spv::BuiltIn::InstanceId:
-                case spv::BuiltIn::InstanceIndex: mainParamMask |= (1u << 2u); break;
-                case spv::BuiltIn::FragCoord:     mainParamMask |= (1u << 3u); break;
-                case spv::BuiltIn::FrontFacing:   mainParamMask |= (1u << 4u); break;
-                case spv::BuiltIn::PointCoord:    mainParamMask |= (1u << 5u); break;
-                case spv::BuiltIn::ViewIndex:     mainParamMask |= (1u << 6u); break;
-                case spv::BuiltIn::SampleId:      mainParamMask |= (1u << 7u); break;
+                case spv::BuiltIn::InstanceIndex: ctx.mainParamMask |= (1u << 2u); break;
+                case spv::BuiltIn::FragCoord:     ctx.mainParamMask |= (1u << 3u); break;
+                case spv::BuiltIn::FrontFacing:   ctx.mainParamMask |= (1u << 4u); break;
+                case spv::BuiltIn::PointCoord:    ctx.mainParamMask |= (1u << 5u); break;
+                case spv::BuiltIn::ViewIndex:     ctx.mainParamMask |= (1u << 6u); break;
+                case spv::BuiltIn::SampleId:      ctx.mainParamMask |= (1u << 7u); break;
                 case spv::BuiltIn::SampleMask:
                     if (sc == spv::StorageClass::Input) {
-                        mainParamMask |= (1u << 8u);
+                        ctx.mainParamMask |= (1u << 8u);
                     } else {
-                        needglSampleMaskOut = true;
+                        ctx.needglSampleMaskOut = true;
                         ctx.hasMainOut = true;
                     }
                     break;
@@ -4230,6 +4957,13 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
                 pushU32(outGlobals, gId);
                 ctx.hasMainOut = true;
             }
+        }
+    }
+    if (hasHelpers) {
+        ctx.scratch.entryIfaceMask.assign(pkg.globalCount(), 0u);
+        if (pkg.globalCount() > 0u) {
+            std::memcpy(ctx.scratch.entryIfaceMask.data(),
+                    ctx.scratch.bodyUsedGlobals.data(), pkg.globalCount());
         }
     }
     ctx.scratch.bodyUsedGlobals.assign(pkg.globalCount(), 0u);
@@ -4253,12 +4987,23 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
     if (profDescCount > 0u) {
         for (uint32_t d = 0u; d < profDescCount; ++d) {
             const MslSidebandDesc& sd = profDescs[d];
-            if ((sd.stageMask & myStageBit) != 0u && (sd.kindAndFlags & 0x80u) != 0u) {
-                stageHasAnyDynamicDesc = true;
-                if (sd.set < 16u) {
-                    const uint32_t bitIdx = (uint32_t(sd.set) << 8u) | uint32_t(sd.binding);
-                    ctx.scratch.dynDescBits[bitIdx >> 6u] |=
-                            (uint64_t(1u) << (bitIdx & 63u));
+            if ((sd.stageMask & myStageBit) != 0u) {
+                if (sd.set < kMslMaxDescriptorSets) {
+                    ctx.stageSetMask |= uint8_t(1u << sd.set);
+                }
+                if ((sd.kindAndFlags & 0x80u) != 0u) {
+                    stageHasAnyDynamicDesc = true;
+                    if (sd.set < 16u) {
+                        const uint32_t bitIdx = (uint32_t(sd.set) << 8u) | uint32_t(sd.binding);
+                        ctx.scratch.dynDescBits[bitIdx >> 6u] |=
+                                (uint64_t(1u) << (bitIdx & 63u));
+                        if (hasHelpers && sd.set < kMslMaxDescriptorSets) {
+                            const uint8_t kind = sd.kindAndFlags & 0x1Fu;
+                            const uint64_t mask = (kind == 0u) ? 1u : (kind == 1u ? 2u : 3u);
+                            ctx.scratch.dynDescKinds[bitIdx >> 5u] |=
+                                    mask << ((bitIdx & 31u) * 2u);
+                        }
+                    }
                 }
             }
         }
@@ -4358,8 +5103,168 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
     if (hasPrivGlobals) {
         ctx.scratch.bodyUsedGlobals.assign(pkg.globalCount(), 0u);
     }
+    if (FILAIR_UNLIKELY(ctx.failed)) {
+        return failExit();
+    }
+    if (hasHelpers) {
+        // Pass 1: verify every helper's FuncExtMeta globals belong to entry.ifaceGlobals and mark
+        // them used so main0 declares every threaded arg even if a branch inside the helper folds.
+        for (const uint16_t fid : ctx.scratch.callGraph.topoOrder) {
+            const FuncExtMeta* const ext = pkg.funcExt(fid);
+            if (FILAIR_UNLIKELY(ext == nullptr || !consumeWork(ctx, ext->ifaceCount))) {
+                return failExit();
+            }
+            for (uint32_t i = 0u; i < ext->ifaceCount; ++i) {
+                const uint16_t gId = pkg.ifaceGlobalId(ext->ifaceStart + i);
+                if (FILAIR_UNLIKELY(gId >= ctx.scratch.entryIfaceMask.size() ||
+                        ctx.scratch.entryIfaceMask[gId] == 0u)) {
+                    return failExit();
+                }
+                ctx.scratch.bodyUsedGlobals[gId] = 1u;
+                const GlobalRecord& gr = pkg.global(gId);
+                if ((gr.flags & GF_HAS_BUILTIN) != 0u) {
+                    const spv::BuiltIn bi = spv::BuiltIn(gr.builtIn());
+                    if (bi == spv::BuiltIn::PointSize) {
+                        ctx.emittedPointSize = true;
+                    } else if (bi == spv::BuiltIn::ClipDistance) {
+                        ctx.emittedClipDistance = true;
+                    }
+                } else if (isSubpassGlobal(pkg, gr)) {
+                    if (FILAIR_UNLIKELY(entry.stage != 1u)) {
+                        return failExit();
+                    }
+                    const uint32_t attachIdx = (gr.flags & GF_HAS_INPUT_ATT)
+                            ? uint32_t(gr.setOrBuiltIn >> 4u) : 0u;
+                    const uint16_t attachBit = uint16_t(1u << attachIdx);
+                    if ((ctx.subpassAttachMask & attachBit) == 0u) {
+                        ctx.subpassAttachMask |= attachBit;
+                        ctx.subpassGlobals[attachIdx] = gId;
+                    } else if (FILAIR_UNLIKELY(ctx.subpassGlobals[attachIdx] != gId)) {
+                        return failExit();
+                    }
+                }
+            }
+        }
+        // Pass 2: emit plain static helpers in strict post-order; mark/clear only each helper's
+        // slice in calleeAllowedGlobals to avoid O(F * G) zeroing.
+        ctx.scratch.calleeAllowedGlobals.assign(pkg.globalCount(), 0u);
+        TextBuffer& hbuf = ctx.scratch.helpersBuf;
+        for (const uint16_t fid : ctx.scratch.callGraph.topoOrder) {
+            if (FILAIR_UNLIKELY(!checkSize(ctx, hbuf))) {
+                return failExit();
+            }
+            const FuncRecord& hf = pkg.func(fid);
+            const uint32_t hLvStart = pkg.funcLocalVarStart(fid);
+            const FuncExtMeta* const ext = pkg.funcExt(fid);
+            for (uint32_t i = 0u; i < ext->ifaceCount; ++i) {
+                ctx.scratch.calleeAllowedGlobals[pkg.ifaceGlobalId(ext->ifaceStart + i)] = 1u;
+            }
+            ctx.fn = &hf;
+            ctx.fnId = fid;
+            ctx.fnLvStart = hLvStart;
+            ctx.isEntry = false;
+            ctx.nextLetId = 0u;
+            ctx.nextLpId = 0u;
+
+            hbuf += "static ";
+            emitMslType(ctx, hf.retTypeId, hf.retPrec(), hbuf);
+            appendPrefixedU32(hbuf, " _fn", fid);
+            hbuf.push_back('(');
+
+            bool firstParam = true;
+            for (uint32_t p = 0u; p < hf.paramCount && checkSize(ctx, hbuf); ++p) {
+                if (!firstParam) {
+                    hbuf += ", ";
+                }
+                firstParam = false;
+                const LocalVarDecl& lvd = pkg.localVar(hLvStart + p);
+                if (FILAIR_UNLIKELY(lvd.precClass > uint8_t(PrecisionClass::Explicit16))) {
+                    ctx.failed = true;
+                    break;
+                }
+                const uint8_t pf = lvd.flags;
+                const PrecisionClass ppc = PrecisionClass(lvd.precClass);
+                if (pf == uint8_t(LVF_PARAM_VAL)) {
+                    emitMslType(ctx, lvd.valueTypeId, ppc, hbuf);
+                    appendPrefixedU32(hbuf, " _l", p);
+                } else if (pf == uint8_t(LVF_PARAM_IN)) {
+                    hbuf += "thread const ";
+                    emitMslType(ctx, lvd.valueTypeId, ppc, hbuf);
+                    appendPrefixedU32(hbuf, "& _l", p);
+                } else if (pf == uint8_t(LVF_PARAM_OUT) || pf == uint8_t(LVF_PARAM_INOUT)) {
+                    hbuf += "thread ";
+                    emitMslType(ctx, lvd.valueTypeId, ppc, hbuf);
+                    appendPrefixedU32(hbuf, "& _l", p);
+                } else if (pf == uint8_t(LVF_PARAM_UC) || pf == uint8_t(LVF_PARAM_UC_EXT)) {
+                    const TypeRecord& vtr = pkg.type(lvd.valueTypeId);
+                    const TypeKind vk = TypeKind(vtr.kind);
+                    if (vk == TypeKind::SampledImage) {
+                        if (FILAIR_UNLIKELY(!pkg.isTypePresent(vtr.subTypeId))) {
+                            ctx.failed = true;
+                            break;
+                        }
+                        emitMslImageTypeFromTypeRec(ctx, pkg.type(vtr.subTypeId), hbuf);
+                        appendPrefixedU32(hbuf, " _l", p);
+                        appendPrefixedU32(hbuf, ", sampler _l", p);
+                        hbuf += "Smplr";
+                    } else if (vk == TypeKind::Image) {
+                        emitMslImageTypeFromTypeRec(ctx, vtr, hbuf);
+                        appendPrefixedU32(hbuf, " _l", p);
+                    } else if (vk == TypeKind::Sampler) {
+                        appendPrefixedU32(hbuf, "sampler _l", p);
+                    } else {
+                        ctx.failed = true;
+                        break;
+                    }
+                } else {
+                    ctx.failed = true;
+                    break;
+                }
+            }
+            if (!ctx.failed) {
+                emitMslThreadedParams(ctx, fid, /*isDecl=*/true, firstParam, hbuf);
+            }
+            hbuf += ") {\n";
+            for (uint32_t lv = hf.paramCount;
+                    lv < hf.localVarCount && checkSize(ctx, hbuf); ++lv) {
+                const LocalVarDecl& lvd = pkg.localVar(hLvStart + lv);
+                if (FILAIR_UNLIKELY(lvd.flags != uint8_t(LVF_LOCAL))) {
+                    ctx.failed = true;
+                    break;
+                }
+                hbuf += "    ";
+                emitMslType(ctx, lvd.valueTypeId, PrecisionClass(lvd.precClass), hbuf);
+                appendPrefixedU32(hbuf, " _l", lv);
+                hbuf += " = {};\n";
+            }
+            const bool endedWithRetVal =
+                    ctx.failed ? false : emitBlock(ctx, hf.rootBlockId, 1u, hbuf);
+            if (hf.retTypeId != TYPE_VOID && !endedWithRetVal) {
+                hbuf += "    return {};\n";
+            }
+            hbuf += "}\n\n";
+            for (uint32_t i = 0u; i < ext->ifaceCount; ++i) {
+                ctx.scratch.calleeAllowedGlobals[pkg.ifaceGlobalId(ext->ifaceStart + i)] = 0u;
+            }
+            if (FILAIR_UNLIKELY(ctx.failed || tlsScratch.totalTmpWritten > kMaxTotalTmpBytes)) {
+                return failExit();
+            }
+            FILAIR_ASSERT(ctx.scratch.letIds.empty() && ctx.scratch.letTypePrecs.empty() &&
+                    ctx.breakDepth == 0u && ctx.scratch.callGraph.callPtrArgs.empty());
+        }
+        ctx.fn = &fn;
+        ctx.fnId = entry.rootFuncId;
+        ctx.fnLvStart = entryLvStart;
+        ctx.isEntry = true;
+        ctx.nextLetId = 0u;
+        ctx.nextLpId = 0u;
+    }
     for (uint32_t lv = 0u; lv < fn.localVarCount && checkSize(ctx, ctx.scratch.bodyBuf); ++lv) {
-        const LocalVarDecl& lvd = pkg.localVar(fn.localVarStart + lv);
+        const LocalVarDecl& lvd = pkg.localVar(entryLvStart + lv);
+        if (FILAIR_UNLIKELY(lvd.flags != uint8_t(LVF_LOCAL))) {
+            ctx.failed = true;
+            break;
+        }
         ctx.scratch.bodyBuf += "    ";
         emitMslType(ctx, lvd.valueTypeId, PrecisionClass(lvd.precClass), ctx.scratch.bodyBuf);
         appendPrefixedU32(ctx.scratch.bodyBuf, " _l", lv);
@@ -4586,7 +5491,8 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
                     size_t slot = 0u;
                     if (!findSbufNameSlot(ctx, sbuf, wantNm, wlen32, slot)) {
                         if (FILAIR_UNLIKELY(ctx.failed ||
-                                combinedExceedsCap(sbuf.size(), wlen, 9u))) {
+                                combinedExceedsCap(sbuf.size(), ctx.scratch.helpersBuf.size(),
+                                        wlen, 9u))) {
                             ctx.failed = true;
                             break;
                         }
@@ -4702,7 +5608,7 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         if (entry.stage == 1u && ctx.hasFragDepthOut) {
             sbuf += "    float gl_FragDepth [[depth(any)]];\n";
         }
-        if (needglSampleMaskOut) {
+        if (ctx.needglSampleMaskOut) {
             sbuf += "    uint gl_SampleMask [[sample_mask]];\n";
         }
         sbuf += "};\n\n";
@@ -4715,12 +5621,14 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
     }
 
     if (FILAIR_UNLIKELY(ctx.failed ||
-            combinedExceedsCap(sbuf.size(), ctx.scratch.bodyBuf.size()))) {
+            combinedExceedsCap(sbuf.size(), ctx.scratch.helpersBuf.size(),
+                    ctx.scratch.bodyBuf.size()))) {
         return failExit();
     }
 
     outMsl.clear();
-    const size_t est = sbuf.size() + ctx.scratch.bodyBuf.size() + 4096u;
+    const size_t est = sbuf.size() + ctx.scratch.helpersBuf.size() +
+            ctx.scratch.bodyBuf.size() + 4096u;
     const size_t reserveTarget =
             est < MAX_REHYDRATED_SHADER_SIZE ? est : MAX_REHYDRATED_SHADER_SIZE;
     if (outMsl.capacity() < reserveTarget) {
@@ -4913,7 +5821,8 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
     }
 
     if (FILAIR_UNLIKELY(ctx.failed || tlsScratch.totalTmpWritten > kMaxTotalTmpBytes ||
-            combinedExceedsCap(outMsl.size(), sbuf.size(), ctx.scratch.bodyBuf.size()))) {
+            combinedExceedsCap(outMsl.size(), sbuf.size(), ctx.scratch.helpersBuf.size(),
+                    ctx.scratch.bodyBuf.size()))) {
         return failExit();
     }
 
@@ -4922,9 +5831,18 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
     if (opts.specMode == SpecConstMode::NATIVE) {
         emitNativeSpecConsts(ctx, true, 0u, outMsl);
         if (FILAIR_UNLIKELY(ctx.failed || tlsScratch.totalTmpWritten > kMaxTotalTmpBytes ||
-                combinedExceedsCap(outMsl.size(), ctx.scratch.bodyBuf.size()))) {
+                combinedExceedsCap(outMsl.size(), ctx.scratch.helpersBuf.size(),
+                        ctx.scratch.bodyBuf.size()))) {
             return failExit();
         }
+    }
+
+    if (!ctx.scratch.helpersBuf.empty()) {
+        if (FILAIR_UNLIKELY(combinedExceedsCap(outMsl.size(), ctx.scratch.helpersBuf.size(),
+                ctx.scratch.bodyBuf.size()))) {
+            return failExit();
+        }
+        outMsl += ctx.scratch.helpersBuf;
     }
 
     outMsl += (entry.stage == 0u) ? "vertex " : "fragment ";
@@ -4969,10 +5887,10 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
         "uint gl_SampleMaskIn [[sample_mask]]",
     };
     if (stageHasAnyDynamicDesc || !dynBufParams.empty()) {
-        mainParamMask |= (1u << 0u);
+        ctx.mainParamMask |= (1u << 0u);
     }
     for (uint32_t i = 0u; i < 9u; ++i) {
-        if ((mainParamMask & (1u << i)) != 0u) {
+        if ((ctx.mainParamMask & (1u << i)) != 0u) {
             comma();
             outMsl += kMainParamDecls[i];
         }
@@ -5034,9 +5952,14 @@ bool rehydrateMsl(const UirPackageView& pkg, uint32_t entryIdx, const RehydrateO
             outMsl.size() > MAX_REHYDRATED_SHADER_SIZE)) {
         return failExit();
     }
+    FILAIR_ASSERT(tlsScratch.tmpDepth == 0u && ctx.exprDepth == 0u && ctx.blockDepth == 0u &&
+            tlsScratch.callGraph.callPtrArgs.empty());
     MslScratch::trimU32Vec(tlsScratch.switchCases, 4096u, 64u);
+    MslScratch::trimU32Vec(tlsScratch.threadedGlobals, 4096u);
+    if (hasFuncExt) {
+        tlsScratch.callGraph.trim();
+    }
     tlsScratch.reReserveTrimmedTmps();
-    FILAIR_ASSERT(tlsScratch.tmpDepth == 0u && ctx.exprDepth == 0u && ctx.blockDepth == 0u);
     return true;
 }
 

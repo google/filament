@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace filair {
 
@@ -734,6 +735,20 @@ bool isImplicitLodTexOp(uint32_t spvOp) noexcept {
     }
 }
 
+bool texOpHasDrefOrGather(uint32_t spvOp) noexcept {
+    switch (spv::Op(spvOp)) {
+        case spv::Op::OpImageSampleDrefImplicitLod:
+        case spv::Op::OpImageSampleDrefExplicitLod:
+        case spv::Op::OpImageSampleProjDrefImplicitLod:
+        case spv::Op::OpImageSampleProjDrefExplicitLod:
+        case spv::Op::OpImageGather:
+        case spv::Op::OpImageDrefGather:
+            return true;
+        default:
+            return false;
+    }
+}
+
 uint32_t readLebChecked(const uint8_t*& p, const uint8_t* end, bool& failed,
         bool isSigned) noexcept {
     uint32_t res = 0u;
@@ -975,7 +990,8 @@ ExprTypePrec inferExprTypeAndPrec(
         const uint8_t* tagP, const uint8_t* tagEnd,
         const uint8_t* opndP, const uint8_t* opndEnd,
         bool* outFailed,
-        const InferBudget* budget) noexcept {
+        const InferBudget* budget,
+        uint32_t fnLocalVarStart) noexcept {
     static constexpr uint32_t kMaxInferDepth = 256u;
     enum PostKind : uint8_t {
         POST_PASS_PREC = 0,
@@ -1050,10 +1066,18 @@ ExprTypePrec inferExprTypeAndPrec(
                     goto fail;
                 }
                 if (isLoc) {
-                    if (FILAIR_UNLIKELY(idx >= fn.localVarCount)) {
+                    const uint32_t lvStart = (fnLocalVarStart != 0xFFFFFFFFu)
+                            ? fnLocalVarStart : uint32_t(fn.localVarStart);
+                    if (FILAIR_UNLIKELY(idx >= fn.localVarCount ||
+                            uint64_t(lvStart) + idx >= pkg.localVarCount())) {
                         goto fail;
                     }
-                    curTy = pkg.localVar(fn.localVarStart + idx).valueTypeId;
+                    const LocalVarDecl& lvd = pkg.localVar(lvStart + idx);
+                    if (FILAIR_UNLIKELY(isChain ? !isChainLoadableLocalFlag(lvd.flags)
+                                                : !isReadableLocalFlag(lvd.flags))) {
+                        goto fail;
+                    }
+                    curTy = lvd.valueTypeId;
                 } else {
                     if (FILAIR_UNLIKELY(idx >= pkg.globalCount() ||
                             !pkg.isGlobalPresent(uint16_t(idx)))) {
@@ -1190,6 +1214,35 @@ ExprTypePrec inferExprTypeAndPrec(
                 curPrec = PrecisionClass::High32;
                 haveLeaf = true;
                 break;
+            case IrOp::ExprCall: {
+                const uint8_t* const callOpndStart = opndP;
+                const uint32_t funcId = readUlebChecked(opndP, opndEnd, localFail);
+                const uint32_t ptrCnt = readUlebChecked(opndP, opndEnd, localFail);
+                const uint32_t valCnt = readUlebChecked(opndP, opndEnd, localFail);
+                if (FILAIR_UNLIKELY(localFail || !pkg.hasFuncExt() ||
+                        funcId >= pkg.uniqueFuncCount() || ptrCnt > 255u || valCnt > 255u)) {
+                    goto fail;
+                }
+                const FuncRecord& callee = pkg.func(uint16_t(funcId));
+                if (FILAIR_UNLIKELY(
+                        (callee.funcFlags & (FUNC_ENTRY | FUNC_EXTERNAL_IMPORT)) != 0u ||
+                        callee.retTypeId == TYPE_VOID ||
+                        ptrCnt + valCnt != uint32_t(callee.paramCount) ||
+                        !chargeInferWork(budget, ptrCnt))) {
+                    goto fail;
+                }
+                for (uint32_t i = 0u; i < ptrCnt && !localFail; ++i) {
+                    (void)readUlebChecked(opndP, opndEnd, localFail);
+                }
+                if (FILAIR_UNLIKELY(localFail ||
+                        !chargeInferBytes(budget, uint64_t(opndP - callOpndStart)))) {
+                    goto fail;
+                }
+                curTy = callee.retTypeId;
+                curPrec = callee.retPrec();
+                haveLeaf = true;
+                break;
+            }
             default:
                 goto fail;
         }
@@ -1322,6 +1375,27 @@ void appendI32(TextBuffer& out, int32_t v, bool safeMin) {
 void appendPrefixedU32(TextBuffer& out, const char* pfx, uint32_t v) {
     out += pfx;
     appendU32(out, v);
+}
+
+uint32_t fp16ToFp32Bits(uint16_t h) noexcept {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16u;
+    const uint32_t exp = (uint32_t(h) >> 10u) & 0x1Fu;
+    uint32_t mant = uint32_t(h) & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return sign;
+        }
+        uint32_t e = 127u - 14u;
+        while ((mant & 0x0400u) == 0u) {
+            mant <<= 1u;
+            --e;
+        }
+        return sign | (e << 23u) | ((mant & 0x03FFu) << 13u);
+    }
+    if (exp == 31u) {
+        return sign | 0x7F800000u | (mant != 0u ? (0x00400000u | (mant << 13u)) : 0u);
+    }
+    return sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
 }
 
 void appendFloatLit(TextBuffer& out, uint32_t bits, bool isMsl, bool asHalf) {
@@ -1493,6 +1567,878 @@ void emitSpecConstOpExpr(uint16_t spvOp, const TextBuffer& aS,
         appendSpecWrap(out, argCtor, bS);
     }
     out += ");\n";
+}
+
+// ============================================================================
+// Multi-Function Call-Graph Traversal & Call-Site Validation Helpers
+// ============================================================================
+
+static void pushU8(std::vector<uint8_t>& v, uint8_t w) {
+    v.push_back(w);
+}
+
+static void pushU16(std::vector<uint16_t>& v, uint16_t w) {
+    v.push_back(w);
+}
+
+template <typename T>
+static void trimVec(std::vector<T>& v, size_t maxCap) noexcept {
+    if (FILAIR_UNLIKELY(v.capacity() > maxCap)) {
+        std::vector<T>().swap(v);
+    } else {
+        v.clear();
+    }
+}
+
+void CallGraphScratch::reset(uint32_t funcCount) noexcept {
+    funcState.assign(funcCount, uint8_t(0u));
+    subtreeHeight.assign(funcCount, uint8_t(0u));
+    topoOrder.clear();
+    calleeEdges.clear();
+    dfsFrames.clear();
+    blockStack.clear();
+    exprStack.clear();
+    callPtrArgs.clear();
+}
+
+void CallGraphScratch::trim() noexcept {
+    trimVec(funcState, 4096u);
+    trimVec(subtreeHeight, 4096u);
+    trimVec(topoOrder, 4096u);
+    trimVec(calleeEdges, 8192u);
+    trimVec(dfsFrames, 512u);
+    trimVec(blockStack, 4096u);
+    trimVec(exprStack, 4096u);
+    trimVec(callPtrArgs, 1024u);
+}
+
+bool collectReachableFuncs(const UirPackageView& pkg, uint16_t entryRootFuncId,
+        const uint32_t* evalWords, const uint8_t* isSpecConst,
+        CallGraphScratch& scratch, uint32_t maxBlockVisits) noexcept {
+    static constexpr uint32_t kMaxBlockDepth    = 64u;
+    static constexpr uint32_t kMaxSwitchCases   = 65536u;
+    static constexpr uint32_t kMaxScanOps       = 2u * 1024u * 1024u;
+    static constexpr size_t   kMaxBlockStackU32 = 262144u;
+    static constexpr uint32_t kBlockResumedBit  = 0x80000000u;
+    static_assert(sizeof(RawBlockRecord::opCount) == 2u, "opOff must fit in 16 bits");
+
+    auto fail = [&]() noexcept -> bool {
+        scratch.topoOrder.clear();
+        scratch.calleeEdges.clear();
+        scratch.dfsFrames.clear();
+        scratch.blockStack.clear();
+        scratch.exprStack.clear();
+        if (!scratch.funcState.empty()) {
+            std::memset(scratch.funcState.data(), 0, scratch.funcState.size());
+        }
+        return false;
+    };
+
+    const uint32_t funcCount = pkg.uniqueFuncCount();
+    if (FILAIR_UNLIKELY(!pkg.hasFuncExt() || funcCount == 0u || funcCount > 0xFFFFu ||
+            entryRootFuncId >= funcCount)) {
+        return fail();
+    }
+    if (FILAIR_UNLIKELY((pkg.func(entryRootFuncId).funcFlags & FUNC_EXTERNAL_IMPORT) != 0u)) {
+        return fail();
+    }
+
+    const uint32_t blockCount = pkg.blockCount();
+    const bool canFoldConst = (evalWords != nullptr && isSpecConst != nullptr);
+    scratch.reset(funcCount);
+
+    uint32_t scheduledBlocks = 0u;
+    uint32_t opVisits = 0u;
+
+    auto chargeOps = [&](uint32_t n) noexcept -> bool {
+        if (FILAIR_UNLIKELY(n > kMaxScanOps - opVisits)) {
+            return false;
+        }
+        opVisits += n;
+        return true;
+    };
+
+    auto readSkipUlebs = [](const uint8_t*& p, const uint8_t* end, uint32_t count,
+            bool& lebFail) noexcept -> uint32_t {
+        uint32_t last = 0u;
+        for (uint32_t i = 0u; i < count && !lebFail; ++i) {
+            last = readUlebChecked(p, end, lebFail);
+        }
+        return last;
+    };
+
+    auto foldChildHeight = [&](uint32_t parentId, uint32_t parentDepth,
+            uint32_t childId) noexcept -> bool {
+        const uint8_t ch = scratch.subtreeHeight[childId];
+        // Check before adding 1 so uint8_t never wraps (parentDepth <= kMaxCallDepth always).
+        if (FILAIR_UNLIKELY(ch >= kMaxCallDepth - parentDepth)) {
+            return false;
+        }
+        const uint8_t cand = uint8_t(ch + 1u);
+        if (cand > scratch.subtreeHeight[parentId]) {
+            scratch.subtreeHeight[parentId] = cand;
+        }
+        return true;
+    };
+
+    auto pushFreshBlock = [&](uint32_t bid, uint32_t depth) noexcept -> bool {
+        if (FILAIR_UNLIKELY(bid >= blockCount || depth >= kMaxBlockDepth ||
+                scheduledBlocks >= maxBlockVisits ||
+                scratch.blockStack.size() + 2u > kMaxBlockStackU32)) {
+            return false;
+        }
+        ++scheduledBlocks;
+        pushU32(scratch.blockStack, bid);
+        pushU32(scratch.blockStack, depth);
+        return true;
+    };
+
+    auto scanFunction = [&](uint32_t fnId, uint32_t curDepth, size_t edgeBase) noexcept -> bool {
+        auto recordCallee = [&](uint32_t rawCalleeId) noexcept -> bool {
+            if (FILAIR_UNLIKELY(rawCalleeId >= funcCount)) {
+                return false;
+            }
+            const uint16_t cid = uint16_t(rawCalleeId);
+            const FuncRecord& cfn = pkg.func(cid);
+            if (FILAIR_UNLIKELY((cfn.funcFlags & (FUNC_ENTRY | FUNC_EXTERNAL_IMPORT)) != 0u)) {
+                return false;
+            }
+            const uint8_t st = scratch.funcState[cid];
+            if (st == 1u) {
+                return false; // cycle (incl. call back to entryRootFuncId even without FUNC_ENTRY)
+            }
+            if (st == 2u) {
+                return foldChildHeight(fnId, curDepth, cid);
+            }
+            if (st == 3u) {
+                return true; // already queued for this frame
+            }
+            const size_t minNonEntry = scratch.topoOrder.size() + curDepth +
+                    (scratch.calleeEdges.size() - edgeBase);
+            if (FILAIR_UNLIKELY(minNonEntry >= kMaxReachableFuncs)) {
+                return false;
+            }
+            scratch.funcState[cid] = 3u;
+            pushU16(scratch.calleeEdges, cid);
+            return true;
+        };
+
+        auto readCallOpnds = [&](const uint8_t*& opndP, const uint8_t* opndEnd,
+                bool skip, uint32_t& outValCnt, bool& lebFail) noexcept -> bool {
+            const uint32_t cid = readUlebChecked(opndP, opndEnd, lebFail);
+            const uint32_t ptrCnt = readUlebChecked(opndP, opndEnd, lebFail);
+            const uint32_t valCnt = readUlebChecked(opndP, opndEnd, lebFail);
+            if (FILAIR_UNLIKELY(lebFail || ptrCnt > 255u || valCnt > 255u ||
+                    !chargeOps(ptrCnt))) {
+                return false;
+            }
+            (void)readSkipUlebs(opndP, opndEnd, ptrCnt, lebFail);
+            if (FILAIR_UNLIKELY(lebFail)) {
+                return false;
+            }
+            if (!skip && !recordCallee(cid)) {
+                return false;
+            }
+            outValCnt = valCnt;
+            return true;
+        };
+
+        auto scanExprCount = [&](const uint8_t*& opP, const uint8_t* opEnd,
+                const uint8_t*& tagP, const uint8_t* tagEnd,
+                const uint8_t*& opndP, const uint8_t* opndEnd,
+                uint64_t rootCount) noexcept -> bool {
+            const uint64_t initAvail = uint64_t(opEnd - opP);
+            if (FILAIR_UNLIKELY(rootCount > initAvail)) {
+                return false;
+            }
+            for (uint64_t k = 0u; k < rootCount; ++k) {
+                pushU8(scratch.exprStack, 0u);
+            }
+            while (!scratch.exprStack.empty()) {
+                const uint8_t mode = scratch.exprStack.back();
+                scratch.exprStack.pop_back();
+                const bool skip = (mode != 0u);
+                if (FILAIR_UNLIKELY(opP >= opEnd || !chargeOps(1u))) {
+                    return false;
+                }
+                const IrOp op = IrOp(*opP++);
+                bool lebFail = false;
+                uint64_t add = 0u;
+                switch (op) {
+                    case IrOp::ExprLocalLet:
+                    case IrOp::ExprConst:
+                    case IrOp::ExprLoadLocal:
+                    case IrOp::ExprLoadGlobal:
+                        (void)readUlebChecked(opndP, opndEnd, lebFail);
+                        break;
+                    case IrOp::ExprLoadChainLocal:
+                    case IrOp::ExprLoadChainGlobal:
+                        add = readSkipUlebs(opndP, opndEnd, 2u, lebFail) >> 2u;
+                        break;
+                    case IrOp::ExprWidthCast:
+                        (void)readUlebChecked(tagP, tagEnd, lebFail);
+                        add = 1u;
+                        break;
+                    case IrOp::ExprConstruct:
+                        (void)readUlebChecked(tagP, tagEnd, lebFail);
+                        add = readUlebChecked(opndP, opndEnd, lebFail);
+                        break;
+                    case IrOp::ExprExtract:
+                    case IrOp::ExprInsert: {
+                        const bool isIns = (op == IrOp::ExprInsert);
+                        if (isIns) {
+                            (void)readUlebChecked(tagP, tagEnd, lebFail);
+                        }
+                        const uint32_t w = readUlebChecked(opndP, opndEnd, lebFail);
+                        const uint32_t n = isIns ? w : (w >> 2u);
+                        if (FILAIR_UNLIKELY(lebFail || n > 8u || (!skip && n == 0u))) {
+                            return false;
+                        }
+                        (void)readSkipUlebs(opndP, opndEnd, n, lebFail);
+                        add = isIns ? 2u : 1u;
+                        break;
+                    }
+                    case IrOp::ExprSwizzle: {
+                        const uint32_t lf = readUlebChecked(opndP, opndEnd, lebFail);
+                        const uint32_t maskLen = lf & 0x07u;
+                        const bool sameVec = (lf & 0x20u) != 0u;
+                        if (FILAIR_UNLIKELY(lebFail ||
+                                (!skip && (maskLen < 1u || maskLen > 4u)))) {
+                            return false;
+                        }
+                        (void)readSkipUlebs(opndP, opndEnd, sameVec ? 1u : maskLen, lebFail);
+                        add = sameVec ? 1u : 2u;
+                        break;
+                    }
+                    case IrOp::ExprVecDynExtract:
+                    case IrOp::ExprVecDynInsert:
+                        (void)readUlebChecked(opndP, opndEnd, lebFail);
+                        add = (op == IrOp::ExprVecDynExtract) ? 2u : 3u;
+                        break;
+                    case IrOp::ExprSelect: {
+                        (void)readUlebChecked(tagP, tagEnd, lebFail);
+                        if (FILAIR_UNLIKELY(lebFail)) {
+                            return false;
+                        }
+                        bool constCond = false;
+                        if (!skip && canFoldConst && tryEvalConstBool(pkg, evalWords, isSpecConst,
+                                opP, opEnd, opndP, opndEnd, lebFail, constCond)) {
+                            const uint64_t avail = uint64_t(opEnd - opP);
+                            if (FILAIR_UNLIKELY(avail < 2u ||
+                                    scratch.exprStack.size() > avail - 2u)) {
+                                return false;
+                            }
+                            // LIFO: push falseExpr first, trueExpr second so trueExpr pops first.
+                            pushU8(scratch.exprStack, constCond ? uint8_t(1u) : uint8_t(0u));
+                            pushU8(scratch.exprStack, constCond ? uint8_t(0u) : uint8_t(1u));
+                            continue;
+                        }
+                        if (FILAIR_UNLIKELY(lebFail)) {
+                            return false;
+                        }
+                        add = 3u;
+                        break;
+                    }
+                    case IrOp::ExprSpvUnary:
+                    case IrOp::ExprSpvBinary:
+                    case IrOp::ExprExtInst: {
+                        const uint32_t subOp = readUlebChecked(opndP, opndEnd, lebFail) >> 2u;
+                        if (op == IrOp::ExprExtInst) {
+                            if (FILAIR_UNLIKELY(lebFail || subOp >= EOP_COUNT)) {
+                                return false;
+                            }
+                            add = kExtOpTable[subOp].arity;
+                        } else {
+                            const uint32_t lim = (op == IrOp::ExprSpvUnary)
+                                    ? uint32_t(UOP_COUNT) : uint32_t(BOP_COUNT);
+                            if (FILAIR_UNLIKELY(lebFail || (!skip && subOp >= lim))) {
+                                return false;
+                            }
+                            add = (op == IrOp::ExprSpvUnary) ? 1u : 2u;
+                        }
+                        if (opNeedsExplicitTag(op, subOp)) {
+                            (void)readUlebChecked(tagP, tagEnd, lebFail);
+                        }
+                        break;
+                    }
+                    case IrOp::ExprTexOp: {
+                        (void)readUlebChecked(tagP, tagEnd, lebFail);
+                        const uint32_t spvImgOp = readUlebChecked(opndP, opndEnd, lebFail);
+                        (void)readSkipUlebs(opndP, opndEnd, 2u, lebFail); // mask, samplerRef
+                        const uint32_t imgTyRaw = readUlebChecked(opndP, opndEnd, lebFail);
+                        const uint32_t extraCnt = readUlebChecked(opndP, opndEnd, lebFail);
+                        const bool hasDref = texOpHasDrefOrGather(spvImgOp);
+                        // Prevent stream desync with UirToGlsl subpass fast-path on dref/gather.
+                        if (FILAIR_UNLIKELY(lebFail || (!skip && hasDref &&
+                                imgTyRaw < pkg.typeCount() &&
+                                pkg.isTypePresent(uint16_t(imgTyRaw)) &&
+                                (pkg.type(uint16_t(imgTyRaw)).flags & TF_IMAGE_SUBPASS) != 0u))) {
+                            return false;
+                        }
+                        add = 1ull + (hasDref ? 1ull : 0ull) + uint64_t(extraCnt);
+                        break;
+                    }
+                    case IrOp::ExprImageQuery: {
+                        (void)readUlebChecked(tagP, tagEnd, lebFail);
+                        const uint32_t hasLod = readSkipUlebs(opndP, opndEnd, 4u, lebFail);
+                        // SPEC mandates hasLod in {0, 1}; prevent bool vs uint32_t desync.
+                        if (FILAIR_UNLIKELY(lebFail || hasLod > 1u)) {
+                            return false;
+                        }
+                        add = hasLod;
+                        break;
+                    }
+                    case IrOp::ExprClipSpaceFixup:
+                    case IrOp::ExprArrayLength:
+                        (void)readSkipUlebs(opndP, opndEnd, 2u, lebFail);
+                        add = (op == IrOp::ExprClipSpaceFixup) ? 1u : 0u;
+                        break;
+                    case IrOp::ExprAtomicChainGlobal: {
+                        (void)readUlebChecked(tagP, tagEnd, lebFail);
+                        const uint32_t nChain = readSkipUlebs(opndP, opndEnd, 5u, lebFail);
+                        const uint32_t nVals = readUlebChecked(opndP, opndEnd, lebFail);
+                        add = uint64_t(nChain) + uint64_t(nVals);
+                        break;
+                    }
+                    case IrOp::ExprAtomicImage:
+                        (void)readUlebChecked(tagP, tagEnd, lebFail);
+                        add = 2ull + uint64_t(readSkipUlebs(opndP, opndEnd, 5u, lebFail));
+                        break;
+                    case IrOp::ExprSubgroupOp:
+                        (void)readUlebChecked(tagP, tagEnd, lebFail);
+                        add = readSkipUlebs(opndP, opndEnd, 4u, lebFail);
+                        break;
+                    case IrOp::ExprCall: {
+                        uint32_t valCnt = 0u;
+                        if (!readCallOpnds(opndP, opndEnd, skip, valCnt, lebFail)) {
+                            return false;
+                        }
+                        add = valCnt;
+                        break;
+                    }
+                    default:
+                        return false; // 0, statements 1..13/34..36/41, and >= 43
+                }
+                if (FILAIR_UNLIKELY(lebFail)) {
+                    return false;
+                }
+                if (add > 0u) {
+                    const uint64_t avail = uint64_t(opEnd - opP);
+                    if (FILAIR_UNLIKELY(add > avail || scratch.exprStack.size() > avail - add)) {
+                        return false;
+                    }
+                    for (uint64_t k = 0u; k < add; ++k) {
+                        pushU8(scratch.exprStack, mode);
+                    }
+                }
+            }
+            return true;
+        };
+
+        scratch.blockStack.clear();
+        scratch.exprStack.clear();
+        if (!pushFreshBlock(pkg.func(uint16_t(fnId)).rootBlockId, 0u)) {
+            return false;
+        }
+
+        while (!scratch.blockStack.empty()) {
+            const uint32_t tagWord = scratch.blockStack.back();
+            scratch.blockStack.pop_back();
+            const uint32_t depth = tagWord & 0xFFu;
+            uint32_t blockId = 0u;
+            uint32_t opOff = 0u;
+            uint32_t tagOff = 0u;
+            uint32_t opndOff = 0u;
+            if ((tagWord & kBlockResumedBit) != 0u) {
+                opOff = (tagWord >> 8u) & 0xFFFFu;
+                opndOff = scratch.blockStack.back();
+                scratch.blockStack.pop_back();
+                tagOff = scratch.blockStack.back();
+                scratch.blockStack.pop_back();
+                blockId = scratch.blockStack.back();
+                scratch.blockStack.pop_back();
+            } else {
+                blockId = scratch.blockStack.back();
+                scratch.blockStack.pop_back();
+            }
+
+            const UirPackageView::BlockView bv = pkg.block(blockId);
+            const uint8_t* opP = bv.opPtr + opOff;
+            const uint8_t* const opEnd = bv.opPtr + bv.opCount;
+            const uint8_t* tagP = bv.tagPtr + tagOff;
+            const uint8_t* const tagEnd = bv.tagEnd;
+            const uint8_t* opndP = bv.opndPtr + opndOff;
+            const uint8_t* const opndEnd = bv.opndEnd;
+
+            auto suspendAndPush = [&](bool has1, uint32_t id1, bool has2,
+                    uint32_t id2) noexcept -> bool {
+                if (!has1 && !has2) {
+                    return true;
+                }
+                if (opP < opEnd) {
+                    if (FILAIR_UNLIKELY(scratch.blockStack.size() + 4u > kMaxBlockStackU32)) {
+                        return false;
+                    }
+                    pushU32(scratch.blockStack, blockId);
+                    pushU32(scratch.blockStack, uint32_t(tagP - bv.tagPtr));
+                    pushU32(scratch.blockStack, uint32_t(opndP - bv.opndPtr));
+                    pushU32(scratch.blockStack,
+                            kBlockResumedBit | (uint32_t(opP - bv.opPtr) << 8u) | depth);
+                }
+                // LIFO: push second first so first is visited first.
+                if (has2 && !pushFreshBlock(id2, depth + 1u)) {
+                    return false;
+                }
+                if (has1 && !pushFreshBlock(id1, depth + 1u)) {
+                    return false;
+                }
+                return true;
+            };
+
+            bool suspended = false;
+            // Scan past terminators to opEnd (matching UirToGlsl & UirToMsl emitBlock()).
+            while (opP < opEnd && !suspended) {
+                if (FILAIR_UNLIKELY(!chargeOps(1u))) {
+                    return false;
+                }
+                const IrOp op = IrOp(*opP++);
+                bool lebFail = false;
+                switch (op) {
+                    case IrOp::StmtStoreLocal:
+                    case IrOp::StmtStoreGlobal:
+                        (void)readUlebChecked(opndP, opndEnd, lebFail);
+                        if (FILAIR_UNLIKELY(lebFail) ||
+                                !scanExprCount(opP, opEnd, tagP, tagEnd, opndP, opndEnd, 1u)) {
+                            return false;
+                        }
+                        break;
+                    case IrOp::StmtStoreChainLocal:
+                    case IrOp::StmtStoreChainGlobal: {
+                        const uint32_t numIdx = readSkipUlebs(opndP, opndEnd, 2u, lebFail);
+                        if (FILAIR_UNLIKELY(lebFail) || !scanExprCount(opP, opEnd, tagP, tagEnd,
+                                opndP, opndEnd, uint64_t(numIdx) + 1ull)) {
+                            return false;
+                        }
+                        break;
+                    }
+                    case IrOp::StmtIfElse: {
+                        const uint32_t thenBPlus1 = readUlebChecked(opndP, opndEnd, lebFail);
+                        const uint32_t elseBPlus1 = readUlebChecked(opndP, opndEnd, lebFail);
+                        if (FILAIR_UNLIKELY(lebFail)) {
+                            return false;
+                        }
+                        bool constCond = false;
+                        if (canFoldConst && tryEvalConstBool(pkg, evalWords, isSpecConst,
+                                opP, opEnd, opndP, opndEnd, lebFail, constCond)) {
+                            const uint32_t chosen = constCond ? thenBPlus1 : elseBPlus1;
+                            if (chosen != 0u) {
+                                if (!suspendAndPush(true, chosen - 1u, false, 0u)) {
+                                    return false;
+                                }
+                                suspended = true;
+                            }
+                            break;
+                        }
+                        if (FILAIR_UNLIKELY(lebFail) ||
+                                !scanExprCount(opP, opEnd, tagP, tagEnd, opndP, opndEnd, 1u)) {
+                            return false;
+                        }
+                        if (thenBPlus1 != 0u || elseBPlus1 != 0u) {
+                            if (!suspendAndPush(
+                                    thenBPlus1 != 0u, thenBPlus1 ? thenBPlus1 - 1u : 0u,
+                                    elseBPlus1 != 0u, elseBPlus1 ? elseBPlus1 - 1u : 0u)) {
+                                return false;
+                            }
+                            suspended = true;
+                        }
+                        break;
+                    }
+                    case IrOp::StmtLoop: {
+                        const uint32_t bodyB = readUlebChecked(opndP, opndEnd, lebFail);
+                        const uint32_t contBPlus1 = readUlebChecked(opndP, opndEnd, lebFail);
+                        (void)readUlebChecked(opndP, opndEnd, lebFail); // loopFlags
+                        if (FILAIR_UNLIKELY(lebFail) || !suspendAndPush(
+                                true, bodyB,
+                                contBPlus1 != 0u, contBPlus1 ? contBPlus1 - 1u : 0u)) {
+                            return false;
+                        }
+                        suspended = true;
+                        break;
+                    }
+                    case IrOp::StmtSwitch: {
+                        const uint32_t defBPlus1 = readUlebChecked(opndP, opndEnd, lebFail);
+                        const uint32_t caseCount = readUlebChecked(opndP, opndEnd, lebFail);
+                        if (FILAIR_UNLIKELY(lebFail || caseCount > kMaxSwitchCases ||
+                                caseCount > size_t(opndEnd - opndP) / 2u ||
+                                !chargeOps(caseCount) ||
+                                scratch.blockStack.size() + 4u > kMaxBlockStackU32)) {
+                            return false;
+                        }
+                        const size_t parentSlot = scratch.blockStack.size();
+                        for (uint32_t k = 0u; k < 4u; ++k) {
+                            pushU32(scratch.blockStack, 0u);
+                        }
+                        const uint32_t childDepth = depth + 1u;
+                        if (defBPlus1 != 0u && !pushFreshBlock(defBPlus1 - 1u, childDepth)) {
+                            return false;
+                        }
+                        const size_t casesStart = scratch.blockStack.size();
+                        for (uint32_t i = 0u; i < caseCount; ++i) {
+                            (void)readLebChecked(opndP, opndEnd, lebFail, /*isSigned=*/true);
+                            const uint32_t cbPlus1 = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (FILAIR_UNLIKELY(lebFail)) {
+                                return false;
+                            }
+                            if (cbPlus1 != 0u && !pushFreshBlock(cbPlus1 - 1u, childDepth)) {
+                                return false;
+                            }
+                        }
+                        for (size_t lo = casesStart, hi = scratch.blockStack.size();
+                                lo + 2u < hi; lo += 2u, hi -= 2u) {
+                            const uint32_t tmp = scratch.blockStack[lo];
+                            scratch.blockStack[lo] = scratch.blockStack[hi - 2u];
+                            scratch.blockStack[hi - 2u] = tmp;
+                        }
+                        if (!scanExprCount(opP, opEnd, tagP, tagEnd, opndP, opndEnd, 1u)) {
+                            return false;
+                        }
+                        if (scratch.blockStack.size() == parentSlot + 4u) {
+                            for (uint32_t k = 0u; k < 4u; ++k) {
+                                scratch.blockStack.pop_back();
+                            }
+                            break;
+                        }
+                        scratch.blockStack[parentSlot + 0u] = blockId;
+                        scratch.blockStack[parentSlot + 1u] = uint32_t(tagP - bv.tagPtr);
+                        scratch.blockStack[parentSlot + 2u] = uint32_t(opndP - bv.opndPtr);
+                        scratch.blockStack[parentSlot + 3u] =
+                                kBlockResumedBit | (uint32_t(opP - bv.opPtr) << 8u) | depth;
+                        suspended = true;
+                        break;
+                    }
+                    case IrOp::StmtBreak:
+                    case IrOp::StmtContinue:
+                    case IrOp::StmtReturn:
+                    case IrOp::StmtDiscard:
+                        break;
+                    case IrOp::StmtReturnVal:
+                    case IrOp::StmtLet:
+                        if (!scanExprCount(opP, opEnd, tagP, tagEnd, opndP, opndEnd, 1u)) {
+                            return false;
+                        }
+                        break;
+                    case IrOp::StmtImageStore: {
+                        const uint32_t extraCnt = readSkipUlebs(opndP, opndEnd, 3u, lebFail);
+                        if (FILAIR_UNLIKELY(lebFail) || !scanExprCount(opP, opEnd, tagP, tagEnd,
+                                opndP, opndEnd, 2ull + uint64_t(extraCnt))) {
+                            return false;
+                        }
+                        break;
+                    }
+                    case IrOp::StmtControlBarrier:
+                        (void)readSkipUlebs(opndP, opndEnd, 3u, lebFail);
+                        if (FILAIR_UNLIKELY(lebFail)) {
+                            return false;
+                        }
+                        break;
+                    case IrOp::StmtMemoryBarrier:
+                        (void)readSkipUlebs(opndP, opndEnd, 2u, lebFail);
+                        if (FILAIR_UNLIKELY(lebFail)) {
+                            return false;
+                        }
+                        break;
+                    case IrOp::StmtCall: {
+                        uint32_t valCnt = 0u;
+                        if (!readCallOpnds(opndP, opndEnd, /*skip=*/false, valCnt, lebFail)) {
+                            return false;
+                        }
+                        if (valCnt > 0u && !scanExprCount(opP, opEnd, tagP, tagEnd, opndP, opndEnd,
+                                valCnt)) {
+                            return false;
+                        }
+                        break;
+                    }
+                    default:
+                        return false; // 0, expr ops 14..33/37..40/42, and >= 43
+                }
+            }
+        }
+
+        // Reset transient per-frame dedup marks (3u -> 0u) before descending into any child.
+        for (size_t i = edgeBase; i < scratch.calleeEdges.size(); ++i) {
+            scratch.funcState[scratch.calleeEdges[i]] = 0u;
+        }
+        return true;
+    };
+
+    // Seed entryRootFuncId as visiting (1u) upfront so calls back to entry fail even without
+    // FUNC_ENTRY.
+    scratch.funcState[entryRootFuncId] = 1u;
+    pushU32(scratch.dfsFrames, entryRootFuncId);
+    pushU32(scratch.dfsFrames, 0u); // edgeBase
+    pushU32(scratch.dfsFrames, 0u); // edgeCursor
+    if (!scanFunction(entryRootFuncId, 0u, 0u)) {
+        return fail();
+    }
+
+    while (!scratch.dfsFrames.empty()) {
+        const size_t fBase = scratch.dfsFrames.size() - 3u;
+        const uint32_t curFn = scratch.dfsFrames[fBase + 0u];
+        const uint32_t edgeBase = scratch.dfsFrames[fBase + 1u];
+        const uint32_t edgeCursor = scratch.dfsFrames[fBase + 2u];
+        const uint32_t curDepth = uint32_t(fBase / 3u);
+
+        if (edgeCursor < scratch.calleeEdges.size()) {
+            const uint16_t childId = scratch.calleeEdges[edgeCursor];
+            scratch.dfsFrames[fBase + 2u] = edgeCursor + 1u;
+            const uint8_t st = scratch.funcState[childId];
+            if (st == 1u) {
+                return fail();
+            }
+            if (st == 2u) {
+                if (!foldChildHeight(curFn, curDepth, childId)) {
+                    return fail();
+                }
+                continue;
+            }
+            // st == 0u: descend into unvisited callee.
+            if (FILAIR_UNLIKELY(curDepth >= kMaxCallDepth)) {
+                return fail();
+            }
+            scratch.funcState[childId] = 1u;
+            const uint32_t childEdgeBase = uint32_t(scratch.calleeEdges.size());
+            pushU32(scratch.dfsFrames, childId);
+            pushU32(scratch.dfsFrames, childEdgeBase);
+            pushU32(scratch.dfsFrames, childEdgeBase);
+            if (!scanFunction(childId, curDepth + 1u, childEdgeBase)) {
+                return fail();
+            }
+            continue;
+        }
+
+        // All direct callees finished: pop frame and truncate calleeEdges back to edgeBase.
+        while (scratch.calleeEdges.size() > edgeBase) {
+            scratch.calleeEdges.pop_back();
+        }
+        scratch.dfsFrames.pop_back();
+        scratch.dfsFrames.pop_back();
+        scratch.dfsFrames.pop_back();
+
+        scratch.funcState[curFn] = 2u;
+        if (curFn != entryRootFuncId) {
+            if (FILAIR_UNLIKELY(scratch.topoOrder.size() >= kMaxReachableFuncs)) {
+                return fail();
+            }
+            pushU16(scratch.topoOrder, uint16_t(curFn));
+        }
+        if (!scratch.dfsFrames.empty()) {
+            const size_t pBase = scratch.dfsFrames.size() - 3u;
+            const uint32_t parentId = scratch.dfsFrames[pBase + 0u];
+            const uint32_t parentDepth = uint32_t(pBase / 3u);
+            if (!foldChildHeight(parentId, parentDepth, curFn)) {
+                return fail();
+            }
+        }
+    }
+
+    return true;
+}
+
+bool readAndValidateCallHeader(const UirPackageView& pkg, const FuncRecord& callerFn,
+        uint32_t callerLvStart, bool isExpr, const CallGraphScratch& scratch,
+        const uint8_t*& opndP, const uint8_t* opndEnd,
+        std::vector<uint32_t>& ptrArgsBuf, CallHeader& out) noexcept {
+    static constexpr size_t kMaxCallPtrArgs = 65536u;
+    const size_t base = ptrArgsBuf.size();
+    out = {};
+
+    bool lebFail = false;
+    const uint32_t funcId = readUlebChecked(opndP, opndEnd, lebFail);
+    const uint32_t ptrCnt = readUlebChecked(opndP, opndEnd, lebFail);
+    const uint32_t valCnt = readUlebChecked(opndP, opndEnd, lebFail);
+    if (FILAIR_UNLIKELY(lebFail || !pkg.hasFuncExt() ||
+            funcId >= pkg.uniqueFuncCount() ||
+            funcId >= scratch.funcState.size() ||
+            scratch.funcState[funcId] != 2u ||
+            ptrCnt > 255u || valCnt > 255u ||
+            base > kMaxCallPtrArgs || ptrCnt > kMaxCallPtrArgs - base)) {
+        return false;
+    }
+
+    const FuncRecord& callee = pkg.func(uint16_t(funcId));
+    const uint32_t calleeLvStart = pkg.funcLocalVarStart(uint16_t(funcId));
+    if (FILAIR_UNLIKELY((callee.funcFlags & (FUNC_ENTRY | FUNC_EXTERNAL_IMPORT)) != 0u ||
+            (isExpr && callee.retTypeId == TYPE_VOID) ||
+            ptrCnt + valCnt != uint32_t(callee.paramCount) ||
+            callerFn.paramCount > callerFn.localVarCount ||
+            uint64_t(callerLvStart) + callerFn.localVarCount > pkg.localVarCount() ||
+            callee.paramCount > callee.localVarCount ||
+            uint64_t(calleeLvStart) + callee.localVarCount > pkg.localVarCount())) {
+        return false;
+    }
+
+    for (uint32_t i = 0u; i < ptrCnt; ++i) {
+        const uint32_t raw = readUlebChecked(opndP, opndEnd, lebFail);
+        if (FILAIR_UNLIKELY(lebFail)) {
+            goto fail;
+        }
+        pushU32(ptrArgsBuf, raw);
+    }
+
+    {
+        uint32_t ptrSeen = 0u;
+        for (uint32_t p = 0u; p < callee.paramCount; ++p) {
+            const LocalVarDecl& calleeParam = pkg.localVar(calleeLvStart + p);
+            const uint8_t pf = calleeParam.flags;
+            if (pf == uint8_t(LVF_PARAM_VAL)) {
+                continue;
+            }
+            if (FILAIR_UNLIKELY(ptrSeen >= ptrCnt)) {
+                goto fail;
+            }
+            const uint32_t raw = ptrArgsBuf[base + ptrSeen++];
+            if (pf >= uint8_t(LVF_PARAM_IN) && pf <= uint8_t(LVF_PARAM_INOUT)) {
+                if (FILAIR_UNLIKELY(raw >= callerFn.localVarCount)) {
+                    goto fail;
+                }
+                const LocalVarDecl& callerLv = pkg.localVar(callerLvStart + raw);
+                const bool needWrite = (pf != uint8_t(LVF_PARAM_IN));
+                if (FILAIR_UNLIKELY(!isChainLoadableLocalFlag(callerLv.flags) ||
+                        (needWrite && !isWritableLocalFlag(callerLv.flags)) ||
+                        callerLv.valueTypeId != calleeParam.valueTypeId ||
+                        (callerLv.precClass | calleeParam.precClass) >
+                                uint8_t(PrecisionClass::Explicit16) ||
+                        isHalfPrec(PrecisionClass(callerLv.precClass)) !=
+                                isHalfPrec(PrecisionClass(calleeParam.precClass)))) {
+                    goto fail;
+                }
+            } else if (pf == uint8_t(LVF_PARAM_UC) || pf == uint8_t(LVF_PARAM_UC_EXT)) {
+                const bool isExt = (pf == uint8_t(LVF_PARAM_UC_EXT));
+                const bool isParam = (raw & 1u) != 0u;
+                const uint32_t id = raw >> 1u;
+                if (!isParam) {
+                    if (FILAIR_UNLIKELY(id >= pkg.globalCount() ||
+                            !pkg.isGlobalPresent(uint16_t(id)))) {
+                        goto fail;
+                    }
+                    const GlobalRecord& gr = pkg.global(uint16_t(id));
+                    if (FILAIR_UNLIKELY(
+                            spv::StorageClass(gr.storageClass) !=
+                                    spv::StorageClass::UniformConstant ||
+                            gr.valueTypeId != calleeParam.valueTypeId ||
+                            ((gr.flags & GF_EXTERNAL_2D) != 0u) != isExt)) {
+                        goto fail;
+                    }
+                    const TypeRecord* const vtr = tryGetType(pkg, gr.valueTypeId);
+                    if (FILAIR_UNLIKELY(vtr == nullptr)) {
+                        goto fail;
+                    }
+                    const TypeKind vk = TypeKind(vtr->kind);
+                    if (vk == TypeKind::SampledImage || vk == TypeKind::Image) {
+                        const TypeRecord* const imgTr = (vk == TypeKind::SampledImage)
+                                ? tryGetType(pkg, vtr->subTypeId) : vtr;
+                        if (FILAIR_UNLIKELY(imgTr == nullptr ||
+                                TypeKind(imgTr->kind) != TypeKind::Image ||
+                                (imgTr->flags & (TF_IMAGE_SUBPASS | TF_IMAGE_STORAGE)) != 0u ||
+                                spv::Dim(imgTr->widthOrDim) == spv::Dim::SubpassData)) {
+                            goto fail;
+                        }
+                    } else if (FILAIR_UNLIKELY(vk != TypeKind::Sampler || isExt)) {
+                        goto fail;
+                    }
+                } else {
+                    if (FILAIR_UNLIKELY(id >= callerFn.paramCount)) {
+                        goto fail;
+                    }
+                    const LocalVarDecl& callerLv = pkg.localVar(callerLvStart + id);
+                    if (FILAIR_UNLIKELY(callerLv.flags != pf ||
+                            callerLv.valueTypeId != calleeParam.valueTypeId)) {
+                        goto fail;
+                    }
+                }
+            } else {
+                goto fail;
+            }
+        }
+        if (FILAIR_UNLIKELY(ptrSeen != ptrCnt)) {
+            goto fail;
+        }
+    }
+
+    out = { uint16_t(funcId), uint8_t(ptrCnt), uint8_t(valCnt), uint32_t(base) };
+    return true;
+
+fail:
+    // Avoid std::vector::resize() so -Oz does not pull in __append; capacity is preserved.
+    while (ptrArgsBuf.size() > base) {
+        ptrArgsBuf.pop_back();
+    }
+    return false;
+}
+
+bool resolveSamplerRef(const UirPackageView& pkg, const FuncRecord& fn,
+        uint32_t fnLvStart, uint32_t rawRef, ResolvedSamplerRef& out) noexcept {
+    out = {};
+    if (rawRef < kSamplerParamFlag) {
+        if (FILAIR_UNLIKELY(rawRef >= pkg.globalCount() ||
+                !pkg.isGlobalPresent(uint16_t(rawRef)))) {
+            return false;
+        }
+        const GlobalRecord& gr = pkg.global(uint16_t(rawRef));
+        if (FILAIR_UNLIKELY(
+                spv::StorageClass(gr.storageClass) != spv::StorageClass::UniformConstant)) {
+            return false;
+        }
+        out.valueTypeId = gr.valueTypeId;
+        out.idx = uint16_t(rawRef);
+        out.isParam = false;
+        out.isExternal = (gr.flags & GF_EXTERNAL_2D) != 0u;
+        out.isRelaxed = (gr.flags & GF_RELAXED) != 0u;
+    } else {
+        const uint32_t pIdx = rawRef & 0xFFu;
+        if (FILAIR_UNLIKELY(!pkg.hasFuncExt() ||
+                (rawRef & 0xFFFFFF00u) != kSamplerParamFlag ||
+                pIdx >= fn.paramCount ||
+                uint64_t(fnLvStart) + pIdx >= pkg.localVarCount())) {
+            return false;
+        }
+        const LocalVarDecl& lvd = pkg.localVar(fnLvStart + pIdx);
+        if (FILAIR_UNLIKELY(lvd.flags != uint8_t(LVF_PARAM_UC) &&
+                lvd.flags != uint8_t(LVF_PARAM_UC_EXT))) {
+            return false;
+        }
+        out.valueTypeId = lvd.valueTypeId;
+        out.idx = uint16_t(pIdx);
+        out.isParam = true;
+        out.isExternal = (lvd.flags == uint8_t(LVF_PARAM_UC_EXT));
+        out.isRelaxed = (PrecisionClass(lvd.precClass) != PrecisionClass::High32);
+    }
+    const TypeRecord* const tr = tryGetType(pkg, out.valueTypeId);
+    if (FILAIR_UNLIKELY(tr == nullptr ||
+            (TypeKind(tr->kind) != TypeKind::SampledImage &&
+             TypeKind(tr->kind) != TypeKind::Image))) {
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+bool isValidParamImageType(const UirPackageView& pkg, const ResolvedSamplerRef& sref,
+        uint32_t rawImgTy) noexcept {
+    if (FILAIR_UNLIKELY(rawImgTy >= pkg.typeCount())) {
+        return false;
+    }
+    const TypeRecord* const imgTr = tryGetType(pkg, uint16_t(rawImgTy));
+    if (FILAIR_UNLIKELY(imgTr == nullptr ||
+            TypeKind(imgTr->kind) != TypeKind::Image ||
+            (imgTr->flags & (TF_IMAGE_SUBPASS | TF_IMAGE_STORAGE)) != 0u ||
+            spv::Dim(imgTr->widthOrDim) == spv::Dim::SubpassData)) {
+        return false;
+    }
+    const TypeRecord& vtr = pkg.type(sref.valueTypeId);
+    const uint16_t expectedImgTy =
+            (TypeKind(vtr.kind) == TypeKind::SampledImage) ? vtr.subTypeId : sref.valueTypeId;
+    return uint16_t(rawImgTy) == expectedImgTy;
 }
 
 } // namespace filair

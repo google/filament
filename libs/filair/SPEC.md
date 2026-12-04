@@ -27,7 +27,8 @@ A `MAT_UIR ` payload is a 112-byte header followed by 10 sections. The IR model 
 - **Entries.** One entry per `(shaderModel, variant, stage)`. An entry names a root function and
   the interface globals it uses.
 - **Functions and blocks.** A function body is a tree of *blocks*. Control flow is already
-  structured (if / loop / switch); there is no CFG and no phi.
+  structured (if / loop / switch); there is no CFG and no phi. When `HDR_HAS_FUNC_EXT` is set,
+  functions MAY call non-entry helper functions forming an acyclic DAG.
 - **Expression trees.** A block is a sequence of statements. Statements and their expression
   operands are encoded in prefix order across three parallel streams (structure of arrays):
   opcodes, type tags, and operands. Blocks are deduplicated across all variants.
@@ -75,11 +76,11 @@ are defined in `libs/filabridge/include/filament/MaterialChunkType.h`:
 struct alignas(8) UirHeader {           // 112 bytes
     uint32_t magic;                     // UIR_MAGIC = 0x52495546 ('FUIR')
     uint16_t irVersion;                 // UIR_VERSION = 1
-    uint16_t flags;                     // reserved, 0
+    uint16_t flags;                     // HeaderFlags (HDR_NONE = 0, HDR_HAS_FUNC_EXT = 1 << 0)
     uint16_t supportedApiMask;          // ApiMask bits
     uint16_t shaderModelMask;
     uint32_t entryCount;
-    uint32_t uniqueFuncCount;
+    uint32_t uniqueFuncCount;           // 0..65535
     uint32_t typeCount;                 // TypeId upper bound, 96..65535
     uint32_t constCount;                // ConstId upper bound, 32..65535
     uint32_t globalCount;               // GlobalId upper bound, 64..65535
@@ -88,8 +89,12 @@ struct alignas(8) UirHeader {           // 112 bytes
 ```
 
 `ApiMask`: `API_OPENGL = 1`, `API_VULKAN = 2`, `API_METAL = 4`, `API_WEBGPU = 8`.
-`flags`, `supportedApiMask`, and `shaderModelMask` are informative; `irVersion = 1` readers do not
-interpret them.
+`HeaderFlags`: `HDR_NONE = 0`, `HDR_HAS_FUNC_EXT = 1 << 0`. Setting `HDR_HAS_FUNC_EXT` enables the
+extended `SEC_FUNCS` layout (5.6), per-function `FuncExtMeta`, non-entry helper functions,
+parameter `LocalVarFlags`, `kSamplerParamFlag` (`0x10000`) in `ExprTexOp` / `ExprImageQuery`,
+`StmtCall` (41), `ExprCall` (42), and `StmtReturnVal` (11). Readers MUST reject payloads with
+unknown flag bits (`(flags & ~HDR_HAS_FUNC_EXT) != 0`). Only `supportedApiMask` and
+`shaderModelMask` are informative; `irVersion = 1` readers do not interpret them.
 
 Every section is described by a byte offset and a byte length. Section offsets MUST satisfy the
 following alignment, and `byteOffset + countOrByteLen` MUST NOT exceed the payload size:
@@ -101,7 +106,7 @@ following alignment, and `byteOffset + countOrByteLen` MUST NOT exceed the paylo
 | 2  | `SEC_CONSTS`   | 4 | Constant pool |
 | 3  | `SEC_GLOBALS`  | 4 | Global pool and interface lists |
 | 4  | `SEC_ENTRIES`  | 8 | Entries and compute metadata |
-| 5  | `SEC_FUNCS`    | 4 | Functions and local variables |
+| 5  | `SEC_FUNCS`    | 4 | Functions, local variables, and optional `FuncExtMeta` (when `HDR_HAS_FUNC_EXT` is set) |
 | 6  | `SEC_BLOCKS`   | 4 | Block records |
 | 7  | `SEC_OPCODES`  | 1 | Opcode stream |
 | 8  | `SEC_TYPETAGS` | 1 | Type-tag stream |
@@ -292,8 +297,12 @@ the constant pool is topologically ordered and acyclic.
 uint64_t     sharedGlobalMask;         // bit i set => shared GlobalId i is present
 uint32_t     storedGlobalCount;        // == popcount(sharedGlobalMask) + (globalCount - 64)
 GlobalRecord globals[storedGlobalCount]; // present shared globals (ascending), then GlobalId 64..
-uint16_t     ifaceGlobals[];           // remainder of the section: interface lists of all entries
+uint16_t     ifaceGlobals[];           // remainder of the section: entry and FuncExtMeta slices
 ```
+
+When `HDR_HAS_FUNC_EXT` is set, `ifaceGlobals[]` also holds the per-function transitive global
+slices referenced by `FuncExtMeta` (5.6), supporting the full 16-bit `GlobalId` range `0..65535`.
+Slices MAY be deduplicated and shared across functions or entries.
 
 The header is 12 bytes with no padding (the section is only 4-byte aligned, so the mask may be at
 an offset that is not a multiple of 8); `globals[]` starts at byte 12.
@@ -368,22 +377,74 @@ without it, no workgroup size is emitted.
 
 ### 5.6 `SEC_FUNCS`
 
-```
-FuncRecord   funcs[uniqueFuncCount];
-LocalVarDecl locals[];                 // remainder of the section
-```
+`SEC_FUNCS` has a dual 4-byte-aligned layout selected by `UirHeader::flags & HDR_HAS_FUNC_EXT`:
 
-`FuncRecord` (16 bytes): `retTypeId` (u16), `paramCount` (u8, reserved), `funcFlags` (u8:
-`FUNC_ENTRY`, `FUNC_NOINLINE`, `FUNC_EXTERNAL_IMPORT`), `localVarStart` (u16), `localVarCount`
-(u16), `rootBlockId` (u32), `contentHash32` (u32, opaque).
+- When `HDR_HAS_FUNC_EXT` is **clear** (single-function fast path):
+  ```
+  FuncRecord   funcs[uniqueFuncCount];
+  LocalVarDecl locals[];                 // remainder of the section
+  ```
+  Every function MUST have `paramCount == 0`, `(funcFlags & (FUNC_NOINLINE |
+  FUNC_EXTERNAL_IMPORT | FUNC_RET_PREC_MASK)) == 0`, and every `LocalVarDecl::flags == LVF_LOCAL`.
 
-There is no call instruction in `irVersion = 1`: every entry is a single, fully inlined `void`
-function. `retTypeId`, `paramCount`, and `funcFlags` are reserved for future non-entry functions
-and are not interpreted by `irVersion = 1` emitters.
+- When `HDR_HAS_FUNC_EXT` is **set** (multi-function / extended layout):
+  ```
+  uint32_t     localVarCount;
+  FuncRecord   funcs[uniqueFuncCount];
+  LocalVarDecl locals[localVarCount];
+  FuncExtMeta  funcExt[uniqueFuncCount]; // parallel to funcs[]
+  ```
+  The total byte size `4 + uniqueFuncCount * (16 + 8) + localVarCount * 8` MUST NOT overflow or
+  exceed `SEC_FUNCS`'s byte length.
 
-`LocalVarDecl` (8 bytes): `valueTypeId` (u16, not `void`), `ptrTypeId` (u16, MUST be a
-`Function` storage-class pointer to `valueTypeId`), `precClass` (u8). Local variable indices in
-instructions are relative to `localVarStart` of the function being emitted.
+`FuncRecord` (16 bytes, `alignof <= 4`): `retTypeId` (u16), `paramCount` (u8, `0..255`),
+`funcFlags` (u8), `localVarStart` (u16, low 16 bits of local slice offset), `localVarCount` (u16),
+`rootBlockId` (u32), `contentHash32` (u32, opaque).
+
+- **`funcFlags` bits:**
+  - Bit 0: `FUNC_ENTRY` (`1 << 0`) — marks an entry root function. Requires `retTypeId ==
+    TYPE_VOID`, `paramCount == 0`, `retPrec() == PrecisionClass::High32`, and neither
+    `FUNC_NOINLINE` nor `FUNC_EXTERNAL_IMPORT`.
+  - Bit 1: `FUNC_NOINLINE` (`1 << 1`) — marks a non-inlined helper function.
+  - Bit 2: `FUNC_EXTERNAL_IMPORT` (`1 << 2`) — structural reservation for external library imports.
+    Requires `localVarCount == paramCount` and `!(funcFlags & FUNC_ENTRY)`. Its `rootBlockId` is an
+    opaque import/library identifier and is NOT range-checked against `SEC_BLOCKS` by `parse()`.
+    Emitters MUST fail if an `FUNC_EXTERNAL_IMPORT` function is used as `entry.rootFuncId` or
+    reached by a call.
+  - Bits 3..4: 2-bit return `PrecisionClass` (`FUNC_RET_PREC_SHIFT = 3`, `FUNC_RET_PREC_MASK = 3 <<
+    3`, accessed via `FuncRecord::retPrec()` / `setRetPrec()`).
+  - Bits 5..7: reserved, MUST be 0 (rejected by `parse()` if non-zero).
+- **`retTypeId`:** MUST be `TYPE_VOID` or a present non-`Void` returnable type. Duplicate stored
+  `TypeKind::Void`, `Pointer`, `Image`, `Sampler`, `SampledImage`, and `RuntimeArray` are rejected.
+- **Blocks & local slice:** non-import functions MUST have `rootBlockId < blockCount` and
+  `paramCount <= localVarCount`. The 32-bit local slice start is `funcLocalVarStart(fid)`
+  (`localVarStart | (uint32_t(funcExt[fid].localVarStartHi) << 16)` when `HDR_HAS_FUNC_EXT` is set,
+  else `localVarStart`), and `funcLocalVarStart(fid) + localVarCount <= localVarCount_total`.
+
+`LocalVarDecl` (8 bytes, `alignof <= 2`): `valueTypeId` (u16, not `void`), `ptrTypeId` (u16),
+`precClass` (u8; MUST be `<= 3` when `flags != LVF_LOCAL`), `flags` (u8, `LocalVarFlags`),
+`pad[2]` (u8[2], reserved 0). Local indices in
+instructions are relative to `funcLocalVarStart(fid)`. Each function's parameters occupy leading
+slots `[0, paramCount)` with `flags >= LVF_PARAM_VAL`, and its body locals occupy
+`[paramCount, localVarCount)` with `flags == LVF_LOCAL`.
+
+| Value | Name | `ptrTypeId` requirement | Meaning & access rules |
+|-------|------|-------------------------|------------------------|
+| 0 | `LVF_LOCAL` | `Function` pointer to `valueTypeId` | Regular function-scope local (`lv >= paramCount`). Readable, chain-loadable, writable. |
+| 1 | `LVF_PARAM_VAL` | MUST be `0` | By-value SSA parameter (rejects opaque kinds `Pointer`, `Image`, `Sampler`, `SampledImage`, `RuntimeArray`). Direct `ExprLoadLocal` only; chain-load and store are rejected. |
+| 2 | `LVF_PARAM_IN` | `Function` pointer to `valueTypeId` | Read-only `Function`-pointer parameter. Readable and chain-loadable; stores and forwarding to `LVF_PARAM_OUT` / `LVF_PARAM_INOUT` are rejected. |
+| 3 | `LVF_PARAM_OUT` | `Function` pointer to `valueTypeId` | Write-only `Function`-pointer parameter. Encoders SHOULD emit `LVF_PARAM_INOUT` instead when a callee writes conditionally or to only part of a struct/array to avoid uninitialized-entry UB in GLSL. |
+| 4 | `LVF_PARAM_INOUT` | `Function` pointer to `valueTypeId` | Read-write `Function`-pointer parameter. Readable, chain-loadable, writable. |
+| 5 | `LVF_PARAM_UC` | `UniformConstant` pointer to `valueTypeId` | Non-external sampler/image parameter (`SampledImage`, `Image`, or `Sampler`). Rejects `Dim::SubpassData`, `TF_IMAGE_SUBPASS`, and `TF_IMAGE_STORAGE`. Usable only via `kSamplerParamFlag` in `ExprTexOp` / `ExprImageQuery` (non-`Sampler`, non-`OpImageRead`) and call-argument forwarding; load/store/chain ops are rejected. |
+| 6 | `LVF_PARAM_UC_EXT` | `UniformConstant` pointer to `valueTypeId` | External 2D float sampler/image parameter (`SampledImage` or `Image`; bare `Sampler` rejected). Underlying `Image` MUST have `Dim::Dim2D`, `rowsOrFmt == 0`, and `flags == TF_NONE`. Same access restrictions as `LVF_PARAM_UC`. |
+
+`FuncExtMeta` (8 bytes, `alignof <= 4`, present only when `HDR_HAS_FUNC_EXT` is set):
+
+| Field | Width | Meaning |
+|-------|-------|---------|
+| `ifaceStart` | u32 | First index in `SEC_GLOBALS::ifaceGlobals[]` of this function's transitive global slice (`ifaceStart + ifaceCount <= ifaceGlobalCount`). |
+| `ifaceCount` | u16 | Number of transitive globals referenced by this function (`0` for `FUNC_ENTRY`). |
+| `localVarStartHi` | u16 | High 16 bits of `FuncRecord::localVarStart` (`0` when `< 65,536`). |
 
 ### 5.7 `SEC_BLOCKS`
 
@@ -436,6 +497,7 @@ plus one, where 0 means "no block".
 | 11 | `StmtReturnVal` | — | value |
 | 12 | `StmtDiscard` | — | — |
 | 13 | `StmtLet` | — | value |
+| 41 | `StmtCall` | `funcId`, `ptrCnt`, `valCnt`, `ptrArg[0..ptrCnt-1]` | `valArg[0..valCnt-1]` |
 
 - **Access chains** (`Stmt*Chain*`, `ExprLoadChain*`): each index walks one level of the
   variable's type. A struct step MUST use an `ExprConst` of a non-specialization `int` or `uint`
@@ -451,10 +513,34 @@ plus one, where 0 means "no block".
   reinterpreted as 32-bit unsigned bit patterns. Encoders MUST NOT exceed 32,766 cases per switch
   (the SPIR-V limit). GLSL and MSL additionally limit the total number of cases across nested
   switches to 65,536.
-- **`StmtReturnVal`** is reserved for future non-entry functions and MUST NOT appear in
-  `irVersion = 1` packages. Entries return with `StmtReturn` or by reaching the end of their root
-  block.
-- **`StmtDiscard`** is only valid in fragment entries.
+- **`StmtReturn` / `StmtReturnVal`**: `StmtReturn` is valid only in `void` functions (entries and
+  `void` helpers). `StmtReturnVal` is valid only in non-entry, non-`void` functions (when
+  `HDR_HAS_FUNC_EXT` is set), and its child expression's `typeId` MUST equal `fn.retTypeId`. If a
+  non-`void` helper's root block does not end in a top-level `StmtReturnVal`, SPIR-V emits
+  `OpUnreachable` and MSL appends `return {};`. In GLSL, if a non-`void` helper's emitted body
+  contains zero `StmtReturnVal` statements (e.g., `discard`, empty body, or after spec-const
+  branch pruning), the emitter appends a zero-initialized fallback `return <zero>;` statement to
+  satisfy GLSL §6.1.
+- **`StmtDiscard`** is only valid in fragment entries and helpers reachable from fragment entries;
+  all emitters reject it when `entry.stage != 1`.
+- **`StmtCall`** (opcode 41, tag-free): invokes a reachable non-entry, non-import helper function
+  and discards any non-`void` return value. Requires `HDR_HAS_FUNC_EXT`. Operands are `funcId`,
+  `ptrCnt` (`0..255`), `valCnt` (`0..255`), followed by `ptrCnt` pointer arguments; children are
+  `valCnt` value-argument expression subtrees. `ptrCnt + valCnt` MUST equal `callee.paramCount`,
+  and `ptrCnt` MUST match the callee's non-`LVF_PARAM_VAL` parameter count. On emission, pointer
+  and value arguments are interleaved in ascending callee parameter order `0..paramCount-1`:
+  - `LVF_PARAM_IN` / `OUT` / `INOUT`: `ptrArg` is the caller's local index (`0..localVarCount-1`,
+    including forwarded `Function`-pointer params; `LVF_PARAM_VAL` and `LVF_PARAM_UC*` are
+    rejected). Forwarding `LVF_PARAM_IN` to `LVF_PARAM_OUT` / `LVF_PARAM_INOUT` is rejected.
+    `valueTypeId` MUST match, `precClass <= 3`, and MSL half-width (`isHalfPrec`) MUST match.
+  - `LVF_PARAM_UC` / `LVF_PARAM_UC_EXT`: `ptrArg` encodes `(id << 1) | isParam`. If `isParam == 0`,
+    `id` is a present `UniformConstant` global (non-subpass, non-storage, non-`SubpassData`; bare
+    `Sampler` rejected for `LVF_PARAM_UC_EXT`) with matching `valueTypeId` and exact
+    `GF_EXTERNAL_2D` parity (`((flags & GF_EXTERNAL_2D) != 0) == (param.flags ==
+    LVF_PARAM_UC_EXT)`). If `isParam == 1`, `id` is a caller parameter index `< caller.paramCount`
+    with identical `flags` (`UC` vs `UC_EXT`) and `valueTypeId`. Precision mismatch between a
+    `UniformConstant` argument and parameter is allowed.
+  - `LVF_PARAM_VAL`: consumed from `valArg[]`; its inferred `typeId` MUST equal `param.valueTypeId`.
 
 ### 6.3 Expressions
 
@@ -477,8 +563,8 @@ plus one, where 0 means "no block".
 | 28 | `ExprSpvBinary` | 6.4 | `(UirBinaryOp << 2) \| prec` | 2 operands |
 | 29 | `ExprSelect` | yes | — | condition, true value, false value |
 | 30 | `ExprExtInst` | 6.4 | `(UirExtOp << 2) \| prec` | arity from the `UirExtOp` table |
-| 31 | `ExprTexOp` | yes | `spv::Op`, image-operands mask, sampler global ID, image type ID, extra count *E* | coordinate, [Dref or gather component], *E* extra operands |
-| 32 | `ExprImageQuery` | yes | query `spv::Op`, sampler global ID, image type ID, has-argument (0 or 1) | [argument] |
+| 31 | `ExprTexOp` | yes | `spv::Op`, image-operands mask, sampler ref (global ID or `kSamplerParamFlag \| p`), image type ID, extra count *E* | coordinate, [Dref or gather component], *E* extra operands |
+| 32 | `ExprImageQuery` | yes | query `spv::Op`, sampler ref (global ID or `kSamplerParamFlag \| p`), image type ID, has-argument (0 or 1) | [argument] |
 | 33 | `ExprClipSpaceFixup` | — | uniform-block global ID `PlusOne`, field index | position (float `vec4`) |
 
 Details:
@@ -505,15 +591,28 @@ Details:
     Grad dx and dy, ConstOffset / Offset, Sample, ...). *E* MUST equal the operand count implied by
     the mask, the mask MUST fit in 8 bits, and *E* is at most 8.
   - Explicit-LOD sample ops MUST have Lod or Grad.
-  - The sampler global MUST be of a sampled-image type (or an image type for `OpImageFetch` and
-    `OpImageRead`), and the image type ID MUST be that sampled image's image type.
+  - The sampler operand is either a `UniformConstant` `GlobalId` (`0..65535`) or, when
+    `HDR_HAS_FUNC_EXT` is set, `kSamplerParamFlag | p` (`0x10000 | p`, `p < fn.paramCount`, upper
+    bits `(raw & 0xFFFFFF00) == 0x10000`) naming the current function's `LVF_PARAM_UC` or
+    `LVF_PARAM_UC_EXT` parameter. Bare `Sampler` types are rejected. For `SampledImage`, the image
+    type ID MUST match its underlying image type (for `LVF_PARAM_UC*` parameters, all three
+    emitters validate that the image type ID matches the parameter's underlying non-subpass,
+    non-storage `Image` type). Bare `Image` parameters are accepted only for
+    `OpImageFetch` (all three emitters reject bare `Image` parameters on `OpImageSample*` /
+    `OpImageGather*` and reject `OpImageRead` / subpass / storage on any `LVF_PARAM_UC*`
+    parameter).
   - For subpass inputs (`OpImageRead` on `TF_IMAGE_SUBPASS`), GLSL treats the coordinate as an
     offset added to `gl_FragCoord.xy`, SPIR-V preserves `OpImageRead`, and MSL uses framebuffer
     fetch (`[[color(N)]]` fragment parameters indexed by `GF_HAS_INPUT_ATT`) and ignores the
-    coordinate.
+    coordinate. Dref and gather opcodes MUST NOT target subpass inputs.
 - **`ExprImageQuery`**: the query op MUST be in `OpImageQuerySizeLod`..`OpImageQuerySamples`. The
-  has-argument operand MUST be 1 exactly for `OpImageQuerySizeLod`
-  (argument: LOD) and `OpImageQueryLod` (argument: sampling coordinate), and 0 otherwise.
+  sampler operand uses the same `GlobalId` or `kSamplerParamFlag | p` encoding as `ExprTexOp` (bare
+  `Sampler` is rejected; bare `Image` parameters are rejected for `OpImageQueryLod`; for
+  `LVF_PARAM_UC*` parameters, all three emitters validate that the image type ID matches the
+  parameter's underlying non-subpass, non-storage `Image` type). The has-argument operand MUST be
+  0 or 1: 1
+  exactly for `OpImageQuerySizeLod` (argument: LOD) and `OpImageQueryLod` (argument: sampling
+  coordinate), and 0 otherwise.
 - **`ExprClipSpaceFixup`** always produces a `highp` `vec4`. It marks the end of the vertex
   position computation, where each backend applies its clip-space convention:
   - GLSL remaps depth as `vec4(p.xy, p.z * c.x + p.w * c.y, p.w)`, where `c` is the given field
@@ -539,7 +638,17 @@ Reserved compute opcodes:
 The encoding of opcodes 34..40 is defined above, and readers can skip and type them, but no
 `irVersion = 1` emitter generates code for them yet: rehydration fails if they are reached.
 
-Opcode values 0 and 41..255 are invalid.
+Multi-function call opcodes (require `HDR_HAS_FUNC_EXT`):
+
+| Op | Name | Tag | Operands | Children |
+|----|------|-----|----------|----------|
+| 41 | `StmtCall` | — | `funcId`, `ptrCnt`, `valCnt`, `ptrArg[0..ptrCnt-1]` | `valArg[0..valCnt-1]` |
+| 42 | `ExprCall` | — | `funcId`, `ptrCnt`, `valCnt`, `ptrArg[0..ptrCnt-1]` | `valArg[0..valCnt-1]` |
+
+`ExprCall` uses the same operand encoding and validation rules as `StmtCall` (6.2), and
+additionally requires `callee.retTypeId != TYPE_VOID`.
+
+Opcode values 0 and 43..255 are invalid.
 
 ### 6.4 Type tags and type inference
 
@@ -565,6 +674,12 @@ For untagged ops, the inferred result type is:
   matrix for `UOP_TRANSPOSE`.
 - `float`, `uint`, `vec2`, or `vec4` for extended ops whose return rule is `ER_FLOAT`, `ER_UINT`,
   `ER_VEC2`, or `ER_VEC4` (lengths, distances, determinants, and pack / unpack ops).
+- For tag-free `ExprCall`: `inferExprTypeAndPrec()` verifies `HDR_HAS_FUNC_EXT`, a valid non-entry,
+  non-import, non-`void` `funcId`, `ptrCnt <= 255`, `valCnt <= 255`, and `ptrCnt + valCnt ==
+  callee.paramCount`, returning `(callee.retTypeId, callee.retPrec())` in O(1) without descending
+  into `valArg` children. Local lookups use the 32-bit `funcLocalVarStart(funcId)` offset and
+  enforce `LocalVarFlags` read/chain-load predicates (`LVF_PARAM_VAL` rejects chain-load;
+  `LVF_PARAM_UC*` rejects both).
 
 The precision of an untagged op is the low 2 bits of its sub-op operand, except that an
 `Explicit16` operand keeps `Explicit16` through all non-boolean results (pass-through ops,
@@ -700,14 +815,20 @@ descriptors, so MSL entries that use UBOs or textures currently require `MAT_UIR
 
 ### 10.1 Reader
 
-`UirPackageView::parse()` MUST reject a payload, without reading out of bounds and without
-allocating, if any of the following holds:
+`UirPackageView::parse()` is strictly **metadata-only** (zero bytecode scans and zero heap
+allocations; call-graph acyclicity is verified by emitters in 10.2). It MUST reject a payload,
+without reading out of bounds and without allocating, if any of the following holds:
 
-- The magic or `irVersion` does not match, or `typeCount`, `constCount`, or `globalCount` is below
-  its material base (96, 32, 64) or above 65,535.
+- The magic or `irVersion` does not match, `hdr.flags` has unknown bits outside `HDR_HAS_FUNC_EXT`,
+  `uniqueFuncCount > 65,535`, or `typeCount`, `constCount`, or `globalCount` is below its material
+  base (96, 32, 64) or above 65,535.
 - A section is misaligned or extends past the payload, or the string pool is not NUL-terminated.
 - A pool's stored count does not match its header and presence mask, or its records overflow the
-  section.
+  section. When `HDR_HAS_FUNC_EXT` is set, `SEC_FUNCS` is shorter than 4 bytes or
+  `4 + uniqueFuncCount * 24 + localVarCount * 8` overflows or exceeds the section size.
+- When `HDR_HAS_FUNC_EXT` is clear: any function has `paramCount != 0` or any of
+  `FUNC_NOINLINE`, `FUNC_EXTERNAL_IMPORT`, or non-zero `retPrec` set, or any `LocalVarDecl` has
+  `flags != LVF_LOCAL`.
 - A type has an invalid kind; a wrapper type (vector, matrix, array, runtime array, sampled image,
   pointer) references a missing type; an array, struct field, or local variable is
   `void`; or a type has an invalid vector, matrix, image, or scalar shape, or an invalid escaped
@@ -724,23 +845,48 @@ allocating, if any of the following holds:
   unsupported opcode or arity; the total number of constant child references exceeds 262,144.
 - A global or local variable has an inconsistent pointer type, or a global references a string
   outside the pool.
+- A `LocalVarDecl` has `flags > LVF_PARAM_UC_EXT` (6), violates the per-flag `ptrTypeId` /
+  value-kind requirements of 5.6 (`LVF_PARAM_VAL` requires `ptrTypeId == 0` and non-opaque value;
+  `LVF_PARAM_UC` / `UC_EXT` reject `Dim::SubpassData`, `TF_IMAGE_SUBPASS`, and `TF_IMAGE_STORAGE`;
+  `LVF_PARAM_UC_EXT` additionally rejects bare `Sampler` and requires a 2D float image with
+  `rowsOrFmt == 0` and `flags == TF_NONE`).
 - An interface list references a missing global.
 - An entry references a missing function, an interface slice outside the list, or invalid compute
   metadata. (The entry's spec-constant list is validated on read instead; see 5.5.)
-- A function references a missing return type, block, or local-variable slice.
+- A function has reserved `funcFlags` bits (`0xE0`) set; a missing, duplicate stored `Void`, or
+  non-returnable `retTypeId` (`Pointer`, `Image`, `Sampler`, `SampledImage`, `RuntimeArray`);
+  violates `FUNC_ENTRY` or `FUNC_EXTERNAL_IMPORT` invariants (5.6); has `rootBlockId >= blockCount`
+  (when not `FUNC_EXTERNAL_IMPORT`) or `paramCount > localVarCount`; has a 32-bit
+  `funcLocalVarStart(i) + localVarCount` or `FuncExtMeta` slice (`ifaceStart + ifaceCount`) out of
+  range; exceeds `kMaxTotalFuncParamRefs` (131,072) summed parameter references; or has a leading
+  parameter slot `[0, paramCount)` with `flags < LVF_PARAM_VAL`.
 - A block extends past `SEC_OPCODES`, or block tag or operand offsets are out of range or
   decreasing.
 - The `MAT_UIRS` sideband is truncated, a profile slice exceeds the descriptor array, or a
   descriptor references a string outside the pool.
 
 Some encoder requirements in this document are not checked by the reader, notably entry ordering,
-reserved fields, the intrinsic spec-ID range, and loop flags. (References to built-in `TypeId` 54..63
-and `ConstId` 28..31 are rejected wherever the reader checks a reference.)
+`EntryRecord::reserved0` / `reserved1`, `LocalVarDecl::pad[2]`, trailing `[paramCount,
+localVarCount)` `LVF_LOCAL` flags (checked by emitters), the intrinsic spec-ID range, and loop
+flags. (`UirHeader::flags` and `FuncRecord::funcFlags` bits 5..7 *are* checked, and references to
+built-in `TypeId` 54..63 and `ConstId` 28..31 are rejected wherever the reader checks a reference.)
 
 ### 10.2 Emitters
 
 Instruction streams are validated during rehydration: emitters check operands, IDs, block
-references, and types against the pools as they decode, and enforce fixed work budgets:
+references, and types against the pools as they decode. Every emitter validates the entry root
+function (`!(funcFlags & FUNC_EXTERNAL_IMPORT)`, `retTypeId == TYPE_VOID`, `paramCount == 0`),
+enforces `lvd.flags == LVF_LOCAL` on `[paramCount, localVarCount)` for both helpers and entries,
+enforces `LocalVarFlags` access rules, and rejects `StmtDiscard` outside fragment entries
+(`entry.stage != 1`).
+
+When `HDR_HAS_FUNC_EXT` is set, all emitters run a shared spec-const-pruning-aware iterative
+3-color DFS (`collectReachableFuncs()` in `src/UirEmitCommon.cpp`; skipped when `HDR_HAS_FUNC_EXT`
+is clear) starting from `entry.rootFuncId`. It accepts any acyclic DAG `funcId` ordering, prunes
+constant-folded dead branches of `StmtIfElse` and `ExprSelect` via `tryEvalConstBool()`, scans past
+block terminators, rejects cycles, out-of-range callees, calls to `FUNC_ENTRY` / `entry.rootFuncId`,
+and calls to `FUNC_EXTERNAL_IMPORT`, and emits reachable non-entry helpers in strict post-order
+(callees before callers). Emitters enforce fixed work budgets:
 
 | Limit | Value |
 |-------|-------|
@@ -753,6 +899,10 @@ references, and types against the pools as they decode, and enforce fixed work b
 | Statement visits per entry (GLSL / SPIR-V) | 262,144 / 524,288 |
 | Expression visits per entry (GLSL / SPIR-V) | 1,048,576 / 2,097,152 |
 | Work operations per entry (MSL) | 8,388,608 |
+| Call depth (`kMaxCallDepth`, longest DAG path) | 64 |
+| Reachable non-entry functions per entry (`kMaxReachableFuncs`) | 4,096 |
+| Parameters per function | 255 |
+| Call-graph scan block visits / scan ops / active nested `ptrArg`s | 65,536 / 2,097,152 / 65,536 |
 
 When a budget is exceeded or any check fails, the emitter returns `false` and clears its output.
 
@@ -760,13 +910,13 @@ When a budget is exceeded or any check fails, the emitter returns `false` and cl
 
 | Target | Function | Output |
 |--------|----------|--------|
-| GLSL | `rehydrateGlsl()` | `#version 300 es` / `310 es` for mobile entries, `#version 410` / `430` for desktop entries or with `forceDesktopGlsl`. Fragment ESSL shaders declare `precision mediump float` and `int`. |
-| SPIR-V | `rehydrateSpirv()` | SPIR-V 1.3 module (generator magic `0x46554952`). Fragment entries use `OriginUpperLeft`; compute entries emit `LocalSize` from `getComputeGroupSize()`. |
-| MSL | `rehydrateMsl()` | Vertex and fragment entries named `main0`. Push constants at `[[buffer(20)]]`, descriptor sets 0..3 as argument buffers at `[[buffer(21..24)]]`, dynamic offsets at `[[buffer(25)]]` (matching Filament's Metal backend). Subpass inputs bind as fragment `[[color(N)]]` framebuffer-fetch parameters. Rehydration fails if a resource used by the entry is in descriptor set 4 or higher; sideband descriptors in those sets are ignored. |
+| GLSL | `rehydrateGlsl()` | `#version 300 es` / `310 es` for mobile entries, `#version 410` / `430` for desktop entries or with `forceDesktopGlsl`. Fragment ESSL shaders declare `precision mediump float` and `int`. Multi-function helpers emit as plain `_fn<id>` definitions in post-order before `main()`, with no `const` on `LVF_PARAM_VAL`, `in` / `out` / `inout` for `Function`-pointer params, single array dimensions on array returns and params, and `samplerExternalOES` (ESSL) / `sampler2D` (desktop) for `LVF_PARAM_UC_EXT` (enabling `GL_OES_EGL_image_external_essl3` in ESSL). Both `ExprTexOp` and `ExprImageQuery` validate that `LVF_PARAM_UC*` image type IDs match the parameter's underlying non-subpass, non-storage `Image` type. Non-`void` helpers whose emitted body contains zero `StmtReturnVal` statements append a zero-initialized fallback `return <zero>;`. |
+| SPIR-V | `rehydrateSpirv()` | SPIR-V 1.3 module (generator magic `0x46554952`). Fragment entries use `OriginUpperLeft`; compute entries emit `LocalSize` from `getComputeGroupSize()`. Multi-function helpers emit in post-order before `main` with interned `OpTypeFunction` (reusing `voidFnTypeId`), canonicalized `OpTypePointer` IDs when `HDR_HAS_FUNC_EXT` is set, `FunctionControlMask::DontInline` for `FUNC_NOINLINE`, `RelaxedPrecision` on 32-bit numeric scalars/vectors/matrices (plus `LVF_PARAM_UC*` `SampledImage` / `Image` parameters and loads; omitted on `void`, `bool`, `bvec`, `Sampler`, aggregates, and native 16-bit types), and `OpUnreachable` tails for non-`void` helpers not ending in `StmtReturnVal`. `OpEntryPoint` interface lists remain strictly `Input` / `Output` globals. |
+| MSL | `rehydrateMsl()` | Vertex and fragment entries named `main0`. Push constants at `[[buffer(20)]]`, descriptor sets 0..3 as argument buffers at `[[buffer(21..24)]]`, dynamic offsets at `[[buffer(25)]]` (matching Filament's Metal backend). Subpass inputs bind as fragment `[[color(N)]]` framebuffer-fetch parameters. Rehydration fails if a resource used by the entry is in descriptor set 4 or higher; sideband descriptors in those sets are ignored. Multi-function helpers emit as plain `static _fn<id>` definitions (no `__attribute__((noinline))`) in post-order before `main0`, with split non-depth `(texture*<T> _l<p>, sampler _l<p>Smplr)` params for `SampledImage` `LVF_PARAM_UC*` (so `spvDepthCast` works unchanged; bare `Image` emits `texture*<T>`, bare `Sampler` emits `sampler`), followed by 8 canonical `FuncExtMeta`-driven threaded resource parameters (`in`, `out`, `pushConstants`, `spvDescriptorSet0..3`, sorted/deduped dynamic UBO/SSBO refs, input built-ins, subpass `[[color(N)]]`, sorted/deduped `thread T&` `Private` globals). MSL enforces that every global accessed or forwarded by a helper (including `SampleMask`) is listed in its `FuncExtMeta` slice, every helper global is in `entry.ifaceGlobals`, and every referenced descriptor set has a matching `MAT_UIRS` stage descriptor. MSL rejects `TypeKind::Array` in `ExprWidthCast`, and validates actual emitted element precision (rejecting cross-precision `TypeKind::Array` values on `LVF_PARAM_VAL`, `StmtReturnVal`, `StmtStore*`, `StmtLet`, `ExprSelect`, `ExprConstruct`, and `ExprInsert` when the leaf scalar's MSL width changes with `isHalfPrec()`; `Array(Struct, N)`, `bool`, and native 16-bit elements remain accepted), and in `FuncExtMeta` rejects `PushConstant` / `Uniform` / `StorageBuffer` combined with `GF_HAS_BUILTIN`, vertex-only output built-ins (`Position` / `PointSize` / `ClipDistance`) in non-vertex stages, and dynamic-offset UBO / SSBO `MAT_UIRS` `kind` mismatches. Non-`void` helpers not ending in `StmtReturnVal` append `return {};`. |
 
 Compute entries can only be rehydrated to SPIR-V in `irVersion = 1`, and only if they use opcodes
-1..33. The MSL emitter rejects compute entries, and the GLSL emitter does not emit workgroup
-layouts.
+1..33, 41, and 42 (opcodes 34..40 remain unimplemented). The MSL emitter rejects compute entries,
+and the GLSL emitter does not emit workgroup layouts.
 
 Rehydration is deterministic: the same payload and options produce the same output. Float literals
 are formatted independently of the C locale.
@@ -774,6 +924,8 @@ are formatted independently of the C locale.
 ## 12. Compatibility
 
 - Readers MUST reject payloads with `irVersion != 1`.
+- Single-function payloads with `HDR_HAS_FUNC_EXT` clear (`UirHeader::flags == 0`) remain
+  byte-for-byte compatible and take the single-function fast path in all three emitters.
 - `irVersion = 1` is **not yet frozen**: the offline encoder (`libs/filamat/src/uir/`, gated
   behind the opt-in `matc --universal-ir` flag) is pre-release and experimental, and the runtime
   does not consume `MAT_UIR ` yet. Until `irVersion = 1` is frozen for release, the format may

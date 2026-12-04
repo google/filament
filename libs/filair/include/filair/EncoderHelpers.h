@@ -104,6 +104,9 @@ struct InferBudget {
     const uint8_t* isSpecConst = nullptr;
 };
 
+// `fnLocalVarStart == 0xFFFFFFFFu` selects `uint32_t(fn.localVarStart)` (valid indices are always
+// <= 0x1FFFFFFEu because SEC_FUNCS is 32-bit byte-sized and sizeof(LocalVarDecl) == 8). Callers
+// supporting HDR_HAS_FUNC_EXT with localVarStartHi != 0 pass `pkg.funcLocalVarStart(funcId)`.
 ExprTypePrec inferExprTypeAndPrec(
         const UirPackageView& pkg,
         const FuncRecord& fn,
@@ -114,7 +117,8 @@ ExprTypePrec inferExprTypeAndPrec(
         const uint8_t* tagP, const uint8_t* tagEnd,
         const uint8_t* opndP, const uint8_t* opndEnd,
         bool* outFailed = nullptr,
-        const InferBudget* budget = nullptr) noexcept;
+        const InferBudget* budget = nullptr,
+        uint32_t fnLocalVarStart = 0xFFFFFFFFu) noexcept;
 
 #if !defined(FILAIR_RUNTIME_ONLY)
 // Encoder-only mapping & pool ID discovery helpers

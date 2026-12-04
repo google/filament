@@ -101,7 +101,7 @@ struct EncodedUirPackage {
 };
 
 // Runs Stage A -> Stage B -> Stage C -> Stage D (+ optional round-trip self-check) across all
-// entries of a material, targeting single-function filair irVersion = 1.
+// entries of a material, targeting filair irVersion = 1 (single- or multi-function).
 // Rejects empty `entries` and duplicate (model, variant, stage) keys. Resets `out` and `outError`
 // on entry. On failure, resets `out`, writes a diagnostic naming the offending entry (model,
 // variant, stage), SPIR-V opcode, and ID into `outError`, and returns false without asserting or

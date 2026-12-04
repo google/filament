@@ -47,6 +47,27 @@ bool isSignedIntOrVec(const UirPackageView& pkg, uint16_t tyId) noexcept;
 // Adreno workaround (b) predicate: strictly non-explicit-LOD texture sampling ops
 bool isImplicitLodTexOp(uint32_t spvOp) noexcept;
 
+// True for the 6 SPIR-V texture opcodes carrying an extra dref or gather component child.
+bool texOpHasDrefOrGather(uint32_t spvOp) noexcept;
+
+inline constexpr bool isHalfPrec(PrecisionClass pc) noexcept {
+    return pc == PrecisionClass::RelaxedHalf16 || pc == PrecisionClass::Explicit16;
+}
+
+// LocalVarDecl::flags access predicates (reject LVF_PARAM_UC*, invalid flags >= 7, etc.)
+inline constexpr bool isReadableLocalFlag(uint8_t flags) noexcept {
+    return flags <= uint8_t(LVF_PARAM_INOUT);
+}
+inline constexpr bool isChainLoadableLocalFlag(uint8_t flags) noexcept {
+    return flags == uint8_t(LVF_LOCAL) ||
+            (flags >= uint8_t(LVF_PARAM_IN) && flags <= uint8_t(LVF_PARAM_INOUT));
+}
+inline constexpr bool isWritableLocalFlag(uint8_t flags) noexcept {
+    return flags == uint8_t(LVF_LOCAL) ||
+            flags == uint8_t(LVF_PARAM_OUT) ||
+            flags == uint8_t(LVF_PARAM_INOUT);
+}
+
 // Single lvalue push_back wrapper avoids duplicate rvalue/lvalue vector slow-paths in -Oz.
 void pushU32(std::vector<uint32_t>& v, uint32_t w);
 
@@ -83,6 +104,7 @@ bool readValidatedStructFieldIdx(const UirPackageView& pkg, const uint32_t* eval
 void appendU32(TextBuffer& out, uint32_t v);
 void appendI32(TextBuffer& out, int32_t v, bool safeMin = true);
 void appendPrefixedU32(TextBuffer& out, const char* pfx, uint32_t v);
+uint32_t fp16ToFp32Bits(uint16_t h) noexcept;
 void appendFloatLit(TextBuffer& out, uint32_t bits, bool isMsl, bool asHalf = false);
 void appendIndent(TextBuffer& out, uint32_t indent);
 
@@ -113,6 +135,64 @@ inline void appendStructFieldName(const RehydrateOptions& opts, uint16_t structT
 void emitSpecConstOpExpr(uint16_t spvOp, const TextBuffer& aS,
         const TextBuffer& bS, const TextBuffer& cS,
         TextBuffer& out, TypeKind resKind = TypeKind::Int);
+
+// Multi-function call-graph & call-site validation helpers (header stays <spirv/...>-free)
+inline constexpr uint32_t kMaxCallDepth      = 64u;
+inline constexpr uint32_t kMaxReachableFuncs = 4096u;
+
+// All fields strictly default/zero-initialized to keep filair-owned __emutls_t at 0 B.
+struct CallGraphScratch {
+    std::vector<uint8_t>  funcState;     // 0=unvisited, 1=visiting, 2=done (3=temp frame dedup)
+    std::vector<uint8_t>  subtreeHeight; // longest call-edge path from fn (leaf=0, max 64)
+    std::vector<uint16_t> topoOrder;     // reachable non-entry callees in strict post-order
+    std::vector<uint16_t> calleeEdges;   // contiguous per-active-frame deduped callee IDs
+    std::vector<uint32_t> dfsFrames;     // packed triples: [funcId, edgeBase, edgeCursor]
+    std::vector<uint32_t> blockStack;    // tagged frames: 2 u32 fresh, 4 u32 resumed parent
+    std::vector<uint8_t>  exprStack;     // pending expr modes: 0=scan, 1=skip
+    std::vector<uint32_t> callPtrArgs;   // backing store for 17-bit ptrArg[] across nested calls
+
+    CallGraphScratch() = default;
+    ~CallGraphScratch() = default;
+    CallGraphScratch(const CallGraphScratch&) = delete;
+    CallGraphScratch& operator=(const CallGraphScratch&) = delete;
+    CallGraphScratch(CallGraphScratch&&) = delete;
+    CallGraphScratch& operator=(CallGraphScratch&&) = delete;
+
+    void reset(uint32_t funcCount) noexcept;
+    void trim() noexcept;
+};
+
+bool collectReachableFuncs(const UirPackageView& pkg, uint16_t entryRootFuncId,
+        const uint32_t* evalWords, const uint8_t* isSpecConst,
+        CallGraphScratch& scratch, uint32_t maxBlockVisits = 65536u) noexcept;
+
+struct CallHeader {
+    uint16_t calleeId;
+    uint8_t  ptrCnt;
+    uint8_t  valCnt;
+    uint32_t ptrArgsBase;
+};
+
+bool readAndValidateCallHeader(const UirPackageView& pkg, const FuncRecord& callerFn,
+        uint32_t callerLvStart, bool isExpr, const CallGraphScratch& scratch,
+        const uint8_t*& opndP, const uint8_t* opndEnd,
+        std::vector<uint32_t>& ptrArgsBuf, CallHeader& out) noexcept;
+
+struct ResolvedSamplerRef {
+    uint16_t valueTypeId;
+    uint16_t idx;
+    bool     isParam;
+    bool     isExternal;
+    bool     isRelaxed;
+};
+
+bool resolveSamplerRef(const UirPackageView& pkg, const FuncRecord& fn,
+        uint32_t fnLvStart, uint32_t rawRef, ResolvedSamplerRef& out) noexcept;
+
+// Validate that rawImgTy matches an LVF_PARAM_UC* parameter's underlying non-subpass,
+// non-storage Image type (shared across GLSL, MSL, and SPIR-V emitters).
+bool isValidParamImageType(const UirPackageView& pkg, const ResolvedSamplerRef& sref,
+        uint32_t rawImgTy) noexcept;
 
 } // namespace filair
 

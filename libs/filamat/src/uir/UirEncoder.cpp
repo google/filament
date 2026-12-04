@@ -18,6 +18,7 @@
 
 #include "CalleeMergeReturnPass.h"
 #include "DualPrecisionPass.h"
+#include "ExternalSamplerCloner.h"
 #include "SharedIdDictionary.h"
 
 #include "../GLSLPostProcessor.h"
@@ -133,6 +134,12 @@ constexpr uint32_t kMaxTypeNesting = 32u;
 constexpr uint32_t kMaxConstDepth = 32u;
 constexpr uint32_t kMaxTotalStructFieldRefs = 131072u;
 constexpr uint32_t kMaxTotalConstChildRefs = 262144u;
+constexpr uint32_t kMaxTotalFuncParamRefs = 131072u;
+constexpr size_t kMaxTotalLocalVars = 0x1FFFFFFEu;
+constexpr uint32_t kMaxCallDepth = 64u;
+constexpr uint32_t kMaxReachableFuncs = 4096u;
+constexpr uint32_t kMaxFuncParams = 255u;
+constexpr uint32_t kMaxVerifyExprOps = 2u * 1024u * 1024u;
 constexpr uint32_t kMaxFoldDepth = 64u;
 constexpr uint32_t kMaxFoldIterations = 64u;
 constexpr uint32_t kMaxPointerUnwrapDepth = 128u;
@@ -176,9 +183,38 @@ constexpr uint32_t kCompositeKindMask =
         (1u << uint32_t(TypeKind::Array)) |
         (1u << uint32_t(TypeKind::Struct));
 constexpr uint32_t kNullValidKindMask = kScalarElemKindMask | kCompositeKindMask;
+constexpr uint32_t kNonValueTypeKindMask =
+        (1u << uint32_t(TypeKind::Pointer)) |
+        (1u << uint32_t(TypeKind::Image)) |
+        (1u << uint32_t(TypeKind::Sampler)) |
+        (1u << uint32_t(TypeKind::SampledImage)) |
+        (1u << uint32_t(TypeKind::RuntimeArray));
+constexpr uint32_t kNonValueOrVoidTypeKindMask =
+        kNonValueTypeKindMask | (1u << uint32_t(TypeKind::Void));
 
 inline bool isHalfPrec(PrecisionClass pc) noexcept {
     return pc == PrecisionClass::RelaxedHalf16 || pc == PrecisionClass::Explicit16;
+}
+
+inline constexpr bool isReadableLocalFlag(uint8_t flags) noexcept {
+    return flags <= uint8_t(LVF_PARAM_INOUT);
+}
+
+inline constexpr bool isChainLoadableLocalFlag(uint8_t flags) noexcept {
+    return flags == uint8_t(LVF_LOCAL) ||
+            (flags >= uint8_t(LVF_PARAM_IN) && flags <= uint8_t(LVF_PARAM_INOUT));
+}
+
+inline constexpr bool isWritableLocalFlag(uint8_t flags) noexcept {
+    return flags == uint8_t(LVF_LOCAL) ||
+            flags == uint8_t(LVF_PARAM_OUT) ||
+            flags == uint8_t(LVF_PARAM_INOUT);
+}
+
+inline constexpr bool isAnonymousGlobalStorageClass(spv::StorageClass sc) noexcept {
+    return sc == spv::StorageClass::Private ||
+            sc == spv::StorageClass::Workgroup ||
+            sc == spv::StorageClass::CrossWorkgroup;
 }
 
 inline uint32_t saturatingAddU32(uint32_t a, uint32_t b) noexcept {
@@ -1885,6 +1921,8 @@ struct PreparedEntry {
     uint32_t sentinelFuncId = 0u;
     std::unordered_set<uint32_t> killHelperFuncIds;
     std::unordered_map<const Function*, std::string> preStripFuncNames;
+    std::vector<uint32_t> reachableFuncs; // Post-order (callees before callers, entryFnId last).
+    std::set<std::pair<const Function*, uint32_t>> externalSamplerParams; // (fn, 0-based paramIdx).
     EntryAbiNames abiNames;
 
     std::unordered_map<uint32_t, uint32_t> specIdMap;
@@ -2090,140 +2128,189 @@ bool runStageAOnEntry(const InputEntry& entry, const EncodeOptions& opts, bool i
         return false;
     }
 
-    // Pre-inline structuring (both -O and -g).
-    {
-        PassManager pm;
-        pm.SetTargetEnv(SPV_ENV_UNIVERSAL_1_3);
-        pm.SetMessageConsumer(makeDiagnosticConsumer(diag));
-        pm.AddPass<spvtools::opt::WrapOpKill>();
-        pm.AddPass<spvtools::opt::DeadBranchElimPass>();
-        if (!runPassManagerChecked(pe.ctx.get(), pm, prefix, "WrapOpKill/DeadBranchElim",
-                diag, outError)) {
-            return false;
-        }
-    }
-
-    bool cmrChanged = false;
-    bool hasLoopMultiReturnCallee = false;
-    std::string cmrErr;
-    if (!runCalleeMergeReturnPass(pe.ctx.get(), cmrChanged, hasLoopMultiReturnCallee, cmrErr)) {
-        outError = "UirEncoder: " + prefix + ": CalleeMergeReturnPass failed: " + cmrErr;
-        return false;
-    }
-    (void)cmrChanged;
-    if (pe.ctx->id_overflow()) {
-        outError = "UirEncoder: " + prefix + ": SPIR-V ID bound overflow in CalleeMergeReturnPass";
-        return false;
-    }
-
-    if (hasLoopMultiReturnCallee) {
-        std::unordered_set<uint32_t> preMergeFnVars;
-        for (Function& fn : *pe.ctx->module()) {
-            if (fn.IsDeclaration() || !fn.entry()) {
-                continue;
-            }
-            for (const Instruction& ins : *fn.entry()) {
-                if (ins.opcode() == spv::Op::OpVariable && ins.result_id() != 0u) {
-                    preMergeFnVars.insert(ins.result_id());
-                }
-            }
-        }
-
-        PassManager pm;
-        pm.SetTargetEnv(SPV_ENV_UNIVERSAL_1_3);
-        pm.SetMessageConsumer(makeDiagnosticConsumer(diag));
-        pm.AddPass<spvtools::opt::CFGCleanupPass>();
-        pm.AddPass<spvtools::opt::DeadBranchElimPass>();
-        pm.AddPass<spvtools::opt::MergeReturnPass>();
-        if (!runPassManagerChecked(pe.ctx.get(), pm, prefix, "MergeReturnFallback",
-                diag, outError)) {
-            return false;
-        }
-
-        // Desugar Function-scope OpVariable initializers newly synthesized by MergeReturnPass
-        // (e.g. %returnFlag = OpVariable %ptr_bool Function %false) into leading OpStore
-        // instructions, keeping pre-existing user-supplied initializers untouched for A21.
-        bool desugaredAny = false;
-        for (Function& fn : *pe.ctx->module()) {
-            if (fn.IsDeclaration() || !fn.entry()) {
-                continue;
-            }
-            BasicBlock* entryBb = fn.entry().get();
-            std::vector<std::pair<uint32_t, uint32_t>> pendingStores;
-            for (Instruction& ins : *entryBb) {
-                if (ins.opcode() != spv::Op::OpVariable) {
-                    continue;
-                }
-                if (ins.NumInOperands() == 2u && preMergeFnVars.count(ins.result_id()) == 0u) {
-                    const uint32_t varId = ins.result_id();
-                    if (varId == 0u || !hasSingleWordOperand(ins, 0u) ||
-                            !hasSingleWordOperand(ins, 1u) ||
-                            spv::StorageClass(ins.GetSingleWordInOperand(0u)) !=
-                                    spv::StorageClass::Function) {
-                        outError = formatEntryOpId(prefix, spv::Op::OpVariable, varId,
-                                "malformed MergeReturnPass synthesized OpVariable initializer");
-                        return false;
-                    }
-                    const uint32_t initId = ins.GetSingleWordInOperand(1u);
-                    if (initId == 0u) {
-                        outError = formatEntryOpId(prefix, spv::Op::OpVariable, varId,
-                                "invalid MergeReturnPass synthesized OpVariable initializer ID");
-                        return false;
-                    }
-                    pe.ctx->ForgetUses(&ins);
-                    ins.RemoveInOperand(1u);
-                    pe.ctx->AnalyzeUses(&ins);
-                    pendingStores.emplace_back(varId, initId);
-                }
-            }
-            if (!pendingStores.empty()) {
-                auto insertIt = entryBb->begin();
-                while (insertIt != entryBb->end() &&
-                        (insertIt->opcode() == spv::Op::OpVariable ||
-                                insertIt->opcode() == spv::Op::OpNop)) {
-                    ++insertIt;
-                }
-                for (const auto& [varId, initId] : pendingStores) {
-                    insertIt.InsertBefore(std::make_unique<Instruction>(
-                            pe.ctx.get(), spv::Op::OpStore, 0u, 0u,
-                            Instruction::OperandList{
-                                    { SPV_OPERAND_TYPE_ID, { varId } },
-                                    { SPV_OPERAND_TYPE_ID, { initId } },
-                            }));
-                }
-                desugaredAny = true;
-            }
-        }
-        if (desugaredAny) {
-            pe.ctx->InvalidateAnalysesExceptFor(IRContext::kAnalysisNone);
-            if (pe.ctx->id_overflow()) {
-                outError = "UirEncoder: " + prefix +
-                        ": SPIR-V ID bound overflow desugaring MergeReturnPass variables";
-                return false;
-            }
-        }
-    }
-
     if (!isOptimized) {
+        // Un-inlined debug mode (NONE / PREPROCESSOR): keep helper functions and Private globals
+        // intact while pruning statically dead branches and unreachable functions.
         PassManager pm;
         pm.SetTargetEnv(SPV_ENV_UNIVERSAL_1_3);
         pm.SetMessageConsumer(makeDiagnosticConsumer(diag));
-        pm.AddPass<spvtools::opt::InlineExhaustivePass>();
+        pm.AddPass<spvtools::opt::DeadBranchElimPass>();
         pm.AddPass<spvtools::opt::EliminateDeadFunctionsPass>();
-        pm.AddPass<spvtools::opt::PrivateToLocalPass>();
         pm.AddPass<spvtools::opt::CompactIdsPass>();
         if (!runPassManagerChecked(pe.ctx.get(), pm, prefix, "StageA-Debug", diag, outError)) {
             return false;
         }
     } else {
+        // Pre-inline structuring (PERFORMANCE / SIZE).
+        {
+            PassManager pm;
+            pm.SetTargetEnv(SPV_ENV_UNIVERSAL_1_3);
+            pm.SetMessageConsumer(makeDiagnosticConsumer(diag));
+            pm.AddPass<spvtools::opt::WrapOpKill>();
+            pm.AddPass<spvtools::opt::DeadBranchElimPass>();
+            if (!runPassManagerChecked(pe.ctx.get(), pm, prefix, "WrapOpKill/DeadBranchElim",
+                    diag, outError)) {
+                return false;
+            }
+        }
+
+        bool cmrChanged = false;
+        bool hasLoopMultiReturnCallee = false;
+        std::string cmrErr;
+        if (!runCalleeMergeReturnPass(pe.ctx.get(), cmrChanged, hasLoopMultiReturnCallee, cmrErr)) {
+            outError = "UirEncoder: " + prefix + ": CalleeMergeReturnPass failed: " + cmrErr;
+            return false;
+        }
+        (void)cmrChanged;
+        if (pe.ctx->id_overflow()) {
+            outError = "UirEncoder: " + prefix +
+                    ": SPIR-V ID bound overflow in CalleeMergeReturnPass";
+            return false;
+        }
+
+        if (hasLoopMultiReturnCallee) {
+            std::unordered_set<uint32_t> preMergeFnVars;
+            for (Function& fn : *pe.ctx->module()) {
+                if (fn.IsDeclaration() || !fn.entry()) {
+                    continue;
+                }
+                for (const Instruction& ins : *fn.entry()) {
+                    if (ins.opcode() == spv::Op::OpVariable && ins.result_id() != 0u) {
+                        preMergeFnVars.insert(ins.result_id());
+                    }
+                }
+            }
+
+            PassManager pm;
+            pm.SetTargetEnv(SPV_ENV_UNIVERSAL_1_3);
+            pm.SetMessageConsumer(makeDiagnosticConsumer(diag));
+            pm.AddPass<spvtools::opt::CFGCleanupPass>();
+            pm.AddPass<spvtools::opt::DeadBranchElimPass>();
+            pm.AddPass<spvtools::opt::MergeReturnPass>();
+            if (!runPassManagerChecked(pe.ctx.get(), pm, prefix, "MergeReturnFallback",
+                    diag, outError)) {
+                return false;
+            }
+
+            // Desugar Function-scope OpVariable initializers newly synthesized by MergeReturnPass
+            // (e.g. %returnFlag = OpVariable %ptr_bool Function %false) into leading OpStore
+            // instructions, keeping pre-existing user-supplied initializers untouched for A21.
+            bool desugaredAny = false;
+            for (Function& fn : *pe.ctx->module()) {
+                if (fn.IsDeclaration() || !fn.entry()) {
+                    continue;
+                }
+                BasicBlock* entryBb = fn.entry().get();
+                std::vector<std::pair<uint32_t, uint32_t>> pendingStores;
+                for (Instruction& ins : *entryBb) {
+                    if (ins.opcode() != spv::Op::OpVariable) {
+                        continue;
+                    }
+                    if (ins.NumInOperands() == 2u && preMergeFnVars.count(ins.result_id()) == 0u) {
+                        const uint32_t varId = ins.result_id();
+                        if (varId == 0u || !hasSingleWordOperand(ins, 0u) ||
+                                !hasSingleWordOperand(ins, 1u) ||
+                                spv::StorageClass(ins.GetSingleWordInOperand(0u)) !=
+                                        spv::StorageClass::Function) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpVariable, varId,
+                                    "malformed MergeReturnPass synthesized OpVariable initializer");
+                            return false;
+                        }
+                        const uint32_t initId = ins.GetSingleWordInOperand(1u);
+                        if (initId == 0u) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpVariable, varId,
+                                    "invalid MergeReturnPass synthesized OpVariable initializer "
+                                    "ID");
+                            return false;
+                        }
+                        pe.ctx->ForgetUses(&ins);
+                        ins.RemoveInOperand(1u);
+                        pe.ctx->AnalyzeUses(&ins);
+                        pendingStores.emplace_back(varId, initId);
+                    }
+                }
+                if (!pendingStores.empty()) {
+                    auto insertIt = entryBb->begin();
+                    while (insertIt != entryBb->end() &&
+                            (insertIt->opcode() == spv::Op::OpVariable ||
+                                    insertIt->opcode() == spv::Op::OpNop)) {
+                        ++insertIt;
+                    }
+                    for (const auto& [varId, initId] : pendingStores) {
+                        insertIt.InsertBefore(std::make_unique<Instruction>(
+                                pe.ctx.get(), spv::Op::OpStore, 0u, 0u,
+                                Instruction::OperandList{
+                                        { SPV_OPERAND_TYPE_ID, { varId } },
+                                        { SPV_OPERAND_TYPE_ID, { initId } },
+                                }));
+                    }
+                    desugaredAny = true;
+                }
+            }
+            if (desugaredAny) {
+                pe.ctx->InvalidateAnalysesExceptFor(IRContext::kAnalysisNone);
+                if (pe.ctx->id_overflow()) {
+                    outError = "UirEncoder: " + prefix +
+                            ": SPIR-V ID bound overflow desugaring MergeReturnPass variables";
+                    return false;
+                }
+            }
+        }
+
+        {
+            PassManager inlinePm;
+            inlinePm.SetTargetEnv(SPV_ENV_UNIVERSAL_1_3);
+            inlinePm.SetMessageConsumer(makeDiagnosticConsumer(diag));
+            inlinePm.AddPass<spvtools::opt::InlineExhaustivePass>();
+            inlinePm.AddPass<spvtools::opt::CompactIdsPass>();
+            inlinePm.AddPass<spvtools::opt::EliminateDeadFunctionsPass>();
+            inlinePm.AddPass<spvtools::opt::AggressiveDCEPass>(false, false);
+            if (!runPassManagerChecked(pe.ctx.get(), inlinePm, prefix, "StageA-Inline",
+                    diag, outError)) {
+                return false;
+            }
+        }
+
+        // Skip PrivateToLocalPass when any defined non-entry function other than the clip-space
+        // fixup sentinel or a trivial { OpKill } / { OpTerminateInvocation } helper survives
+        // inlining: SPIRV-Tools' pass demotes Private globals referenced solely inside one callee
+        // into per-call Function locals, silently breaking cross-call state (e.g. DontInline
+        // helpers). The sentinel is marked DontInline solely to preserve its call site for later
+        // lowering and its body is never emitted as a runtime callee.
+        std::unordered_set<uint32_t> ignoredFnIds;
+        for (const Instruction& ep : pe.ctx->module()->entry_points()) {
+            if (hasSingleWordOperand(ep, 1u)) {
+                ignoredFnIds.insert(ep.GetSingleWordInOperand(1u));
+            }
+        }
+        if (preStripSentinelId != 0u) {
+            std::string nm;
+            for (const Instruction& d : pe.ctx->module()->debugs2()) {
+                if (d.opcode() == spv::Op::OpName && hasSingleWordOperand(d, 0u) &&
+                        extractLiteralString(d, 1u, nm) && nm == kClipSpaceSentinelName) {
+                    ignoredFnIds.insert(d.GetSingleWordInOperand(0u));
+                }
+            }
+        }
+        DefUseManager* postInlineDefUse = pe.ctx->get_def_use_mgr();
+        bool hasSurvivingNonEntryCallee = false;
+        for (const Function& fn : *pe.ctx->module()) {
+            if (fn.cbegin() == fn.cend() || ignoredFnIds.count(fn.result_id()) != 0u) {
+                continue;
+            }
+            if (!isTrivialKillHelper(postInlineDefUse, fn, /*entryFnId=*/0u,
+                    /*sentinelFnId=*/0u)) {
+                hasSurvivingNonEntryCallee = true;
+                break;
+            }
+        }
+
         PassManager pm;
         pm.SetTargetEnv(SPV_ENV_UNIVERSAL_1_3);
         pm.SetMessageConsumer(makeDiagnosticConsumer(diag));
-        pm.AddPass<spvtools::opt::InlineExhaustivePass>();
-        pm.AddPass<spvtools::opt::CompactIdsPass>();
-        pm.AddPass<spvtools::opt::EliminateDeadFunctionsPass>();
-        pm.AddPass<spvtools::opt::AggressiveDCEPass>(false, false);
-        pm.AddPass<spvtools::opt::PrivateToLocalPass>();
+        if (!hasSurvivingNonEntryCallee) {
+            pm.AddPass<spvtools::opt::PrivateToLocalPass>();
+        }
         // Pass scalarReplacementLimit verbatim: 0 means unlimited in ScalarReplacementPass.
         pm.AddPass<spvtools::opt::ScalarReplacementPass>(opts.scalarReplacementLimit);
         pm.AddPass<spvtools::opt::CompactIdsPass>();
@@ -2298,10 +2385,13 @@ bool runStageAOnEntry(const InputEntry& entry, const EncodeOptions& opts, bool i
         pe.ctx->KillInst(ni);
     }
 
-    DefUseManager* defUse = pe.ctx->get_def_use_mgr();
-    for (const Function& fn : *pe.ctx->module()) {
-        if (isTrivialKillHelper(defUse, fn, pe.entryFnId, pe.sentinelFuncId)) {
-            pe.killHelperFuncIds.insert(fn.result_id());
+    pe.killHelperFuncIds.clear();
+    if (isOptimized) {
+        DefUseManager* defUse = pe.ctx->get_def_use_mgr();
+        for (const Function& fn : *pe.ctx->module()) {
+            if (isTrivialKillHelper(defUse, fn, pe.entryFnId, pe.sentinelFuncId)) {
+                pe.killHelperFuncIds.insert(fn.result_id());
+            }
         }
     }
     return true;
@@ -2626,7 +2716,12 @@ struct ModuleBuilder {
     std::vector<ComputeEntryMeta> computeMetas;
     std::vector<FuncRecord> funcs;
     std::vector<LocalVarDecl> localVars;
+    std::vector<FuncExtMeta> funcExtMeta; // Parallel 1:1 with funcs (pushed in lockstep).
+    uint32_t totalFuncParamRefs = 0u;     // Enforces kMaxTotalFuncParamRefs (131072).
+    bool needsFuncExt = false;            // Emits HDR_HAS_FUNC_EXT iff true.
     std::unordered_map<std::string, uint16_t> funcDedupMap;
+    // Non-entry FuncExtMeta slice dedup: raw sorted uint16_t[] bytes -> ifaceGlobalPool start.
+    std::unordered_map<std::string, uint32_t> ifaceSliceDedupMap;
 
     std::vector<RawBlockRecord> blocks;
     std::vector<uint8_t> opcodes;
@@ -2900,10 +2995,23 @@ struct ModuleBuilder {
         return true;
     }
 
-    bool internGlobal(const GlobalRecord& gr, uint16_t& outId, std::string& outError) {
+    bool internGlobal(const GlobalRecord& gr, uint16_t& outId, std::string& outError,
+            uint32_t anonOrdinal = 0u) {
         static_assert(std::has_unique_object_representations_v<GlobalRecord>,
                 "GlobalRecord must have no implicit padding bytes");
-        std::string key(reinterpret_cast<const char*>(&gr), sizeof(gr));
+        // Keep the exact 12-byte key and shared-slot lookup for anonOrdinal == 0 (preserves
+        // single-function -O bit-identity); append the 4-byte per-entry ordinal for subsequent
+        // anonymous globals (Private/Workgroup/CrossWorkgroup) so distinct same-type variables
+        // within an entry never alias while matching ordinals still deduplicate across entries.
+        std::string key;
+        if (anonOrdinal == 0u) {
+            key.assign(reinterpret_cast<const char*>(&gr), sizeof(gr));
+        } else {
+            char keyBuf[sizeof(gr) + sizeof(anonOrdinal)];
+            std::memcpy(keyBuf, &gr, sizeof(gr));
+            std::memcpy(keyBuf + sizeof(gr), &anonOrdinal, sizeof(anonOrdinal));
+            key.assign(keyBuf, sizeof(keyBuf));
+        }
         auto it = globalMap.find(key);
         if (it != globalMap.end()) {
             outId = it->second;
@@ -2937,17 +3045,19 @@ struct ModuleBuilder {
             isDepthImg = (vt->flags & TF_IMAGE_DEPTH) != 0u;
         }
 
-        // Exact 12-byte GlobalRecord match ran above; if the shared slot is already occupied by a
-        // different GlobalRecord (e.g. same-binding multi-type collision), fall back to >= 64.
-        const int cslot = findSharedGlobalSlot(sharedDict, gr, isPerVertex, isDepthImg);
-        if (cslot >= 0 && uint32_t(cslot) < kSharedGlobalCount &&
-                (sharedGlobalMask & (uint64_t(1u) << uint32_t(cslot))) == 0u) {
-            sharedGlobalMask |= (uint64_t(1u) << uint32_t(cslot));
-            sharedGlobals[cslot] = gr;
-            const uint16_t gid = uint16_t(cslot);
-            globalMap.emplace(std::move(key), gid);
-            outId = gid;
-            return true;
+        if (anonOrdinal == 0u) {
+            // Exact 12-byte GlobalRecord match ran above; if the shared slot is already occupied
+            // by a different GlobalRecord (same-binding multi-type collision), fall back to >= 64.
+            const int cslot = findSharedGlobalSlot(sharedDict, gr, isPerVertex, isDepthImg);
+            if (cslot >= 0 && uint32_t(cslot) < kSharedGlobalCount &&
+                    (sharedGlobalMask & (uint64_t(1u) << uint32_t(cslot))) == 0u) {
+                sharedGlobalMask |= (uint64_t(1u) << uint32_t(cslot));
+                sharedGlobals[cslot] = gr;
+                const uint16_t gid = uint16_t(cslot);
+                globalMap.emplace(std::move(key), gid);
+                outId = gid;
+                return true;
+            }
         }
 
         // Strict < 0xFFFFu: globalCount <= 0xFFFFu in UirReader.
@@ -3150,6 +3260,350 @@ bool insertUniqueU32Map(std::unordered_map<uint32_t, uint32_t>& map, uint32_t ke
                 std::string("conflicting duplicate ") + decName + " decoration (" +
                 std::to_string(it->second) + " vs " + std::to_string(val) + ")");
         return false;
+    }
+    return true;
+}
+
+bool isSupportedUcImageShape(const TypeRecord& img) noexcept {
+    constexpr uint8_t kAllowedImgFlags =
+            uint8_t(TF_IMAGE_DEPTH | TF_IMAGE_ARRAYED | TF_IMAGE_MS);
+    if (img.rowsOrFmt > 2u || (img.flags & ~kAllowedImgFlags) != 0u) {
+        return false;
+    }
+    switch (spv::Dim(img.widthOrDim)) {
+        case spv::Dim::Dim2D:
+            return true;
+        case spv::Dim::Dim3D:
+            return (img.flags & (TF_IMAGE_ARRAYED | TF_IMAGE_MS)) == 0u;
+        case spv::Dim::Cube:
+            return (img.flags & TF_IMAGE_MS) == 0u;
+        default:
+            return false;
+    }
+}
+
+bool validateUcParamPointeeType(const ModuleBuilder& mb, uint16_t valTid, bool isExt,
+        std::string& outReason) {
+    const TypeRecord* vtr = mb.tryGetType(valTid);
+    if (!vtr) {
+        outReason = "missing UniformConstant parameter pointee type";
+        return false;
+    }
+    const auto vk = TypeKind(vtr->kind);
+    if (vk == TypeKind::Sampler) {
+        outReason = isExt
+                ? "external sampler parameter cannot be a bare OpTypeSampler"
+                : "bare OpTypeSampler UniformConstant parameters are not supported "
+                  "(separate OpSampledImage is unsupported)";
+        return false;
+    }
+    if (vk == TypeKind::SampledImage || vk == TypeKind::Image) {
+        const TypeRecord* img = (vk == TypeKind::SampledImage)
+                ? mb.tryGetType(vtr->subTypeId) : vtr;
+        if (!img || TypeKind(img->kind) != TypeKind::Image) {
+            outReason = "UniformConstant sampler/image parameter does not wrap an Image type";
+            return false;
+        }
+        if ((img->flags & (TF_IMAGE_SUBPASS | TF_IMAGE_STORAGE)) != 0u ||
+                spv::Dim(img->widthOrDim) == spv::Dim::SubpassData) {
+            outReason = "SubpassData and storage-image UniformConstant parameters are not "
+                    "supported";
+            return false;
+        }
+        if (isExt && (spv::Dim(img->widthOrDim) != spv::Dim::Dim2D ||
+                img->rowsOrFmt != 0u || img->flags != TF_NONE)) {
+            outReason = "external sampler parameter must be a non-depth, non-arrayed, non-MS "
+                    "float 2D image/sampler";
+            return false;
+        }
+        if (!isSupportedUcImageShape(*img)) {
+            outReason = "unsupported image dimension or flags on UniformConstant parameter "
+                    "(only 2D, non-arrayed non-MS 3D, and non-MS Cube are supported)";
+            return false;
+        }
+        return true;
+    }
+    outReason = "UniformConstant parameter must point to SampledImage or Image";
+    return false;
+}
+
+void pruneStaleFuncNameEntries(const Module* mod,
+        std::unordered_map<const Function*, std::string>& preStripFuncNames) {
+    if (preStripFuncNames.empty() || !mod) {
+        return;
+    }
+    std::unordered_set<const Function*> liveFns;
+    for (const Function& fn : *mod) {
+        liveFns.insert(&fn);
+    }
+    for (auto it = preStripFuncNames.begin(); it != preStripFuncNames.end(); ) {
+        if (liveFns.count(it->first) == 0u) {
+            it = preStripFuncNames.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool discoverAndValidateCallGraph(IRContext* ctx, const PreparedEntry& pe,
+        std::vector<uint32_t>& outReachableFuncs, std::string& outError) {
+    outReachableFuncs.clear();
+    const Module* mod = ctx ? ctx->module() : nullptr;
+    if (!mod) {
+        outError = "UirEncoder: " + pe.prefix + ": null module in call-graph discovery";
+        return false;
+    }
+
+    std::unordered_map<uint32_t, const Function*> fnById;
+    for (const Function& fn : *mod) {
+        const uint32_t fid = fn.result_id();
+        if (fid == 0u) {
+            outError = formatEntryOpId(pe.prefix, spv::Op::OpFunction, 0u,
+                    "encountered function with result ID 0");
+            return false;
+        }
+        if (!fnById.emplace(fid, &fn).second) {
+            outError = formatEntryOpId(pe.prefix, spv::Op::OpFunction, fid,
+                    "duplicate function result ID");
+            return false;
+        }
+    }
+
+    auto calleeNameOf = [&](const Function* fn) -> std::string {
+        if (fn) {
+            auto nit = pe.preStripFuncNames.find(fn);
+            if (nit != pe.preStripFuncNames.end() && !nit->second.empty()) {
+                return nit->second;
+            }
+        }
+        return "<unnamed>";
+    };
+
+    auto entryIt = fnById.find(pe.entryFnId);
+    if (entryIt == fnById.end() || entryIt->second->cbegin() == entryIt->second->cend()) {
+        outError = formatEntryOpId(pe.prefix, spv::Op::OpEntryPoint, pe.entryFnId,
+                "entry point function missing or declaration-only");
+        return false;
+    }
+    const Function* const entryFn = entryIt->second;
+
+    auto collectDirectCallees = [&](const Function* fn, std::vector<uint32_t>& outCallees) -> bool {
+        outCallees.clear();
+        const uint32_t fid = fn->result_id();
+        uint32_t paramCount = 0u;
+        fn->ForEachParam([&](const Instruction*) { ++paramCount; },
+                /*run_on_debug_line_insts=*/false);
+        if (fid == pe.entryFnId && paramCount != 0u) {
+            outError = formatEntryOpId(pe.prefix, spv::Op::OpEntryPoint, fid,
+                    "entry point function must have 0 parameters");
+            return false;
+        }
+        if (paramCount > kMaxFuncParams) {
+            outError = formatEntryOpId(pe.prefix, spv::Op::OpFunction, fid,
+                    "function %" + std::to_string(fid) + " ('" + calleeNameOf(fn) +
+                    "') parameter count (" + std::to_string(paramCount) +
+                    ") exceeds limit (255)");
+            return false;
+        }
+
+        std::unordered_set<uint32_t> seenInFn;
+        for (const BasicBlock& bb : *fn) {
+            for (const Instruction& ins : bb) {
+                if (ins.opcode() != spv::Op::OpFunctionCall) {
+                    continue;
+                }
+                if (ins.NumInOperands() < 1u || !hasSingleWordOperand(ins, 0u)) {
+                    outError = formatEntryOpId(pe.prefix, spv::Op::OpFunctionCall,
+                            ins.result_id(), "malformed OpFunctionCall callee operand");
+                    return false;
+                }
+                const uint32_t cid = ins.GetSingleWordInOperand(0u);
+                if ((pe.sentinelFuncId != 0u && cid == pe.sentinelFuncId) ||
+                        pe.killHelperFuncIds.count(cid) != 0u) {
+                    continue;
+                }
+                if (cid == pe.entryFnId) {
+                    outError = formatEntryOpId(pe.prefix, spv::Op::OpFunctionCall, cid,
+                            "recursive call to entry point function %" + std::to_string(cid) +
+                            " ('" + calleeNameOf(entryFn) + "')");
+                    return false;
+                }
+                auto cit = fnById.find(cid);
+                if (cit == fnById.end()) {
+                    outError = formatEntryOpId(pe.prefix, spv::Op::OpFunctionCall, cid,
+                            "call to unknown callee function %" + std::to_string(cid));
+                    return false;
+                }
+                const Function* cfn = cit->second;
+                if (cfn->cbegin() == cfn->cend()) {
+                    outError = formatEntryOpId(pe.prefix, spv::Op::OpFunctionCall, cid,
+                            "call to declaration-only callee function %" + std::to_string(cid) +
+                            " ('" + calleeNameOf(cfn) + "')");
+                    return false;
+                }
+                if (seenInFn.insert(cid).second) {
+                    outCallees.push_back(cid);
+                }
+            }
+        }
+        return true;
+    };
+
+    struct DfsFrame {
+        uint32_t fnId = 0u;
+        std::vector<uint32_t> callees;
+        size_t nextIdx = 0u;
+    };
+
+    std::unordered_map<uint32_t, uint8_t> color;
+    std::unordered_map<uint32_t, uint32_t> subtreeHeight;
+    std::vector<DfsFrame> stack;
+    uint32_t nonEntryCount = 0u;
+
+    auto foldChildHeight = [&](uint32_t parentId, uint32_t parentDepth,
+            uint32_t childId) -> bool {
+        const uint32_t ch = subtreeHeight[childId];
+        if (ch >= kMaxCallDepth - parentDepth) {
+            outError = formatEntryOpId(pe.prefix, spv::Op::OpFunctionCall, childId,
+                    "call graph depth exceeds maximum (" + std::to_string(kMaxCallDepth) + ")");
+            return false;
+        }
+        const uint32_t cand = ch + 1u;
+        uint32_t& ph = subtreeHeight[parentId];
+        if (cand > ph) {
+            ph = cand;
+        }
+        return true;
+    };
+
+    DfsFrame rootFrame;
+    rootFrame.fnId = pe.entryFnId;
+    if (!collectDirectCallees(entryFn, rootFrame.callees)) {
+        return false;
+    }
+    color[pe.entryFnId] = 1u;
+    subtreeHeight[pe.entryFnId] = 0u;
+    stack.push_back(std::move(rootFrame));
+
+    while (!stack.empty()) {
+        const uint32_t curDepth = uint32_t(stack.size() - 1u);
+        DfsFrame& top = stack.back();
+        if (top.nextIdx < top.callees.size()) {
+            const uint32_t parentId = top.fnId;
+            const uint32_t cid = top.callees[top.nextIdx++];
+            const uint8_t st = color[cid];
+            if (st == 1u) {
+                const Function* cfn = fnById.at(cid);
+                outError = formatEntryOpId(pe.prefix, spv::Op::OpFunctionCall, cid,
+                        "recursive call cycle involving callee function %" + std::to_string(cid) +
+                        " ('" + calleeNameOf(cfn) + "')");
+                return false;
+            }
+            if (st == 2u) {
+                if (!foldChildHeight(parentId, curDepth, cid)) {
+                    return false;
+                }
+                continue;
+            }
+            if (curDepth >= kMaxCallDepth) {
+                outError = formatEntryOpId(pe.prefix, spv::Op::OpFunctionCall, cid,
+                        "call graph depth exceeds maximum (" + std::to_string(kMaxCallDepth) + ")");
+                return false;
+            }
+            if (++nonEntryCount > kMaxReachableFuncs) {
+                outError = formatEntryOpId(pe.prefix, spv::Op::OpFunctionCall, cid,
+                        "reachable non-entry function count exceeds maximum (" +
+                        std::to_string(kMaxReachableFuncs) + ")");
+                return false;
+            }
+            DfsFrame childFrame;
+            childFrame.fnId = cid;
+            if (!collectDirectCallees(fnById.at(cid), childFrame.callees)) {
+                return false;
+            }
+            color[cid] = 1u;
+            subtreeHeight[cid] = 0u;
+            stack.push_back(std::move(childFrame));
+        } else {
+            const uint32_t finishedId = top.fnId;
+            color[finishedId] = 2u;
+            outReachableFuncs.push_back(finishedId);
+            stack.pop_back();
+            if (!stack.empty()) {
+                const uint32_t parentDepth = uint32_t(stack.size() - 1u);
+                if (!foldChildHeight(stack.back().fnId, parentDepth, finishedId)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool collectExternalSamplerGlobalIds(const Module* mod, const AbiSymbolTable& abiSyms,
+        const std::string& prefix, std::unordered_set<uint32_t>& outExtIds,
+        std::string& outError) {
+    outExtIds.clear();
+    if (abiSyms.externalSamplerDescs.empty() || !mod) {
+        return true;
+    }
+
+    std::unordered_map<uint32_t, uint32_t> setMap;
+    std::unordered_map<uint32_t, uint32_t> bndMap;
+    std::unordered_set<uint32_t> inputAttSet;
+    std::unordered_set<uint32_t> builtInSet;
+    std::unordered_set<uint32_t> locSet;
+
+    for (const Instruction& ann : mod->annotations()) {
+        if (ann.opcode() != spv::Op::OpDecorate || ann.NumInOperands() < 2u ||
+                !hasSingleWordOperand(ann, 0u) || !hasSingleWordOperand(ann, 1u)) {
+            continue;
+        }
+        const uint32_t id = ann.GetSingleWordInOperand(0u);
+        const auto dec = spv::Decoration(ann.GetSingleWordInOperand(1u));
+        if (dec == spv::Decoration::DescriptorSet) {
+            if (ann.NumInOperands() == 3u && hasSingleWordOperand(ann, 2u)) {
+                if (!insertUniqueU32Map(setMap, id, ann.GetSingleWordInOperand(2u), prefix,
+                        ann.opcode(), "DescriptorSet", outError)) {
+                    return false;
+                }
+            }
+        } else if (dec == spv::Decoration::Binding) {
+            if (ann.NumInOperands() == 3u && hasSingleWordOperand(ann, 2u)) {
+                if (!insertUniqueU32Map(bndMap, id, ann.GetSingleWordInOperand(2u), prefix,
+                        ann.opcode(), "Binding", outError)) {
+                    return false;
+                }
+            }
+        } else if (dec == spv::Decoration::InputAttachmentIndex) {
+            inputAttSet.insert(id);
+        } else if (dec == spv::Decoration::BuiltIn) {
+            builtInSet.insert(id);
+        } else if (dec == spv::Decoration::Location) {
+            locSet.insert(id);
+        }
+    }
+
+    for (const Instruction& tv : mod->types_values()) {
+        if (tv.opcode() != spv::Op::OpVariable || tv.result_id() == 0u ||
+                !hasSingleWordOperand(tv, 0u)) {
+            continue;
+        }
+        if (spv::StorageClass(tv.GetSingleWordInOperand(0u)) !=
+                spv::StorageClass::UniformConstant) {
+            continue;
+        }
+        const uint32_t vid = tv.result_id();
+        if (builtInSet.count(vid) != 0u || locSet.count(vid) != 0u ||
+                inputAttSet.count(vid) != 0u) {
+            continue;
+        }
+        auto sit = setMap.find(vid);
+        auto bit = bndMap.find(vid);
+        if (sit != setMap.end() && bit != bndMap.end() &&
+                abiSyms.externalSamplerDescs.count({ sit->second, bit->second }) != 0u) {
+            outExtIds.insert(vid);
+        }
     }
     return true;
 }
@@ -5026,6 +5480,12 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                     ok = false;
                     break;
                 }
+                if (depthFlag == 1u && sk != TypeKind::Float) {
+                    outError = formatEntryOpId(prefix, op, spvTyId,
+                            "depth OpTypeImage must have float sampled type");
+                    ok = false;
+                    break;
+                }
                 tr.kind = uint8_t(TypeKind::Image);
                 tr.widthOrDim = uint8_t(dim);
                 tr.rowsOrFmt = (sk == TypeKind::Int) ? 1u : (sk == TypeKind::UInt) ? 2u : 0u;
@@ -5455,18 +5915,26 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
         }
     }
 
-    Function* entryFn = ctx->GetFunction(pe.entryFnId);
-    if (!entryFn) {
+    if (pe.reachableFuncs.empty() || pe.reachableFuncs.back() != pe.entryFnId) {
         outError = formatEntryOpId(prefix, spv::Op::OpEntryPoint, pe.entryFnId,
-                "entry point function missing during pool build");
+                "internal error: reachableFuncs missing or does not end with entry point");
         return false;
     }
-    for (const BasicBlock& bb : *entryFn) {
-        for (const Instruction& ins : bb) {
-            if (ins.opcode() == spv::Op::OpUndef) {
-                uint16_t ignored = 0u;
-                if (!mapConst(ins.result_id(), 0u, ignored)) {
-                    return false;
+    for (uint32_t fid : pe.reachableFuncs) {
+        Function* rfn = ctx->GetFunction(fid);
+        if (!rfn || rfn->cbegin() == rfn->cend()) {
+            outError = formatEntryOpId(prefix,
+                    (fid == pe.entryFnId) ? spv::Op::OpEntryPoint : spv::Op::OpFunction, fid,
+                    "reachable function missing or declaration-only during pool build");
+            return false;
+        }
+        for (const BasicBlock& bb : *rfn) {
+            for (const Instruction& ins : bb) {
+                if (ins.opcode() == spv::Op::OpUndef) {
+                    uint16_t ignored = 0u;
+                    if (!mapConst(ins.result_id(), 0u, ignored)) {
+                        return false;
+                    }
                 }
             }
         }
@@ -5666,60 +6134,213 @@ bool buildEntryPools(const InputEntry& entry, const EncodeOptions& opts,
                 return a.vid < b.vid;
             });
 
+    std::unordered_map<std::string, uint32_t> anonOrdinalByRec;
+    std::unordered_set<uint16_t> entryAnonGlobalIds;
     for (const PendingGlob& pg : pendingGlobs) {
         uint16_t gid = 0u;
-        if (!mb.internGlobal(pg.gr, gid, outError)) {
-            return false;
+        if (isAnonymousGlobalStorageClass(spv::StorageClass(pg.gr.storageClass))) {
+            static_assert(std::has_unique_object_representations_v<GlobalRecord>,
+                    "GlobalRecord must have no implicit padding bytes");
+            const std::string recKey(reinterpret_cast<const char*>(&pg.gr), sizeof(pg.gr));
+            const uint32_t anonOrdinal = anonOrdinalByRec[recKey]++;
+            if (!mb.internGlobal(pg.gr, gid, outError, anonOrdinal)) {
+                return false;
+            }
+            if (!entryAnonGlobalIds.insert(gid).second) {
+                outError = formatEntryOpId(prefix, spv::Op::OpVariable, pg.vid,
+                        "internal error: distinct anonymous global aliased to GlobalId " +
+                        std::to_string(gid));
+                return false;
+            }
+        } else {
+            if (!mb.internGlobal(pg.gr, gid, outError)) {
+                return false;
+            }
         }
         pe.spvToGlobalId[pg.vid] = gid;
     }
 
-    // Intern value types, local variable pointee types, and constants reachable from entryFn.
-    for (const BasicBlock& bb : *entryFn) {
-        for (const Instruction& ins : bb) {
-            const spv::Op op = ins.opcode();
-            if (op == spv::Op::OpNop || op == spv::Op::OpLifetimeStart ||
-                    op == spv::Op::OpLifetimeStop || op == spv::Op::OpLine ||
-                    op == spv::Op::OpNoLine || op == spv::Op::OpUndef) {
-                continue;
+    // Intern value types, parameter/return types (non-entry), local variable pointee types, and
+    // constants reachable across all functions in pe.reachableFuncs.
+    for (uint32_t fid : pe.reachableFuncs) {
+        Function* rfn = ctx->GetFunction(fid);
+        if (!rfn || rfn->cbegin() == rfn->cend()) {
+            outError = formatEntryOpId(prefix,
+                    (fid == pe.entryFnId) ? spv::Op::OpEntryPoint : spv::Op::OpFunction, fid,
+                    "reachable function missing or declaration-only during pool build");
+            return false;
+        }
+        if (fid == pe.entryFnId) {
+            // Skip mapType(rfn->type_id()) on entry to preserve exact -O single-function parity.
+            Instruction* retDef = defUse->GetDef(rfn->type_id());
+            if (!retDef || retDef->opcode() != spv::Op::OpTypeVoid) {
+                outError = formatEntryOpId(prefix, spv::Op::OpEntryPoint, fid,
+                        "entry point function must return void");
+                return false;
             }
-            if (op == spv::Op::OpVariable) {
-                Instruction* pDef = defUse->GetDef(ins.type_id());
-                if (pDef && pDef->opcode() == spv::Op::OpTypePointer &&
-                        hasSingleWordOperand(*pDef, 1u)) {
-                    uint16_t ignored = 0u;
-                    if (!mapType(pDef->GetSingleWordInOperand(1u), 0u, ignored)) {
-                        return false;
-                    }
-                }
-                continue;
+            uint32_t epParams = 0u;
+            rfn->ForEachParam([&](const Instruction*) { ++epParams; },
+                    /*run_on_debug_line_insts=*/false);
+            if (epParams != 0u) {
+                outError = formatEntryOpId(prefix, spv::Op::OpEntryPoint, fid,
+                        "entry point function must have 0 parameters");
+                return false;
             }
-            if (op != spv::Op::OpAccessChain && op != spv::Op::OpInBoundsAccessChain &&
-                    ins.type_id() != 0u) {
-                Instruction* tyDef = defUse->GetDef(ins.type_id());
-                if (tyDef && tyDef->opcode() != spv::Op::OpTypePointer) {
-                    uint16_t ignored = 0u;
-                    if (!mapType(ins.type_id(), 0u, ignored)) {
-                        return false;
-                    }
-                }
+        } else {
+            uint16_t retTid = 0u;
+            if (!mapType(rfn->type_id(), 0u, retTid)) {
+                return false;
             }
-            bool constOk = true;
-            ins.ForEachInId([&](const uint32_t* idp) {
-                if (!constOk) {
+            const TypeRecord* retTr = mb.tryGetType(retTid);
+            if (!retTr || (retTid != TYPE_VOID &&
+                    ((1u << uint32_t(retTr->kind)) & kNonValueOrVoidTypeKindMask) != 0u)) {
+                outError = formatEntryOpId(prefix, spv::Op::OpFunction, fid,
+                        "callee function has unsupported non-value return type");
+                return false;
+            }
+            uint32_t pCount = 0u;
+            bool paramOk = true;
+            rfn->ForEachParam([&](const Instruction* param) {
+                if (!paramOk) {
                     return;
                 }
-                const uint32_t refId = *idp;
-                Instruction* refDef = defUse->GetDef(refId);
-                if (refDef && isWhitelistedConstOpcode(refDef->opcode())) {
-                    uint16_t ignored = 0u;
-                    if (!mapConst(refId, 0u, ignored)) {
-                        constOk = false;
+                const uint32_t pIdx = pCount++;
+                if (pCount > kMaxFuncParams) {
+                    outError = formatEntryOpId(prefix, spv::Op::OpFunction, fid,
+                            "callee function parameter count exceeds limit (255)");
+                    paramOk = false;
+                    return;
+                }
+                const uint32_t pid = param ? param->result_id() : 0u;
+                if (pid == 0u) {
+                    outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, 0u,
+                            "callee function parameter has result ID 0");
+                    paramOk = false;
+                    return;
+                }
+                Instruction* pTyDef = defUse->GetDef(param->type_id());
+                if (!pTyDef) {
+                    outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                            "callee function parameter has missing type definition");
+                    paramOk = false;
+                    return;
+                }
+                if (pTyDef->opcode() == spv::Op::OpTypePointer) {
+                    if (pTyDef->NumInOperands() != 2u || !hasSingleWordOperand(*pTyDef, 0u) ||
+                            !hasSingleWordOperand(*pTyDef, 1u)) {
+                        outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                                "malformed OpTypePointer on function parameter");
+                        paramOk = false;
+                        return;
+                    }
+                    const auto sc = spv::StorageClass(pTyDef->GetSingleWordInOperand(0u));
+                    if (sc != spv::StorageClass::Function &&
+                            sc != spv::StorageClass::UniformConstant) {
+                        outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                                "unsupported pointer parameter storage class (" +
+                                std::to_string(uint32_t(sc)) +
+                                "); only Function and UniformConstant are supported");
+                        paramOk = false;
+                        return;
+                    }
+                    uint16_t ptrTid = 0u;
+                    if (!mapType(param->type_id(), 0u, ptrTid)) {
+                        paramOk = false;
+                        return;
+                    }
+                    const TypeRecord* ptrTr = mb.tryGetType(ptrTid);
+                    const TypeRecord* vtr = ptrTr ? mb.tryGetType(ptrTr->subTypeId) : nullptr;
+                    if (!ptrTr || !vtr) {
+                        outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                                "missing mapped pointee type on function parameter");
+                        paramOk = false;
+                        return;
+                    }
+                    if (sc == spv::StorageClass::Function) {
+                        if (((1u << uint32_t(vtr->kind)) & kNonValueOrVoidTypeKindMask) != 0u) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                                    "Function-pointer parameter cannot point to void or opaque "
+                                    "type");
+                            paramOk = false;
+                            return;
+                        }
+                    } else {
+                        const bool isExt = (pe.externalSamplerParams.count({ rfn, pIdx }) != 0u);
+                        std::string reason;
+                        if (!validateUcParamPointeeType(mb, ptrTr->subTypeId, isExt, reason)) {
+                            outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                                    reason);
+                            paramOk = false;
+                            return;
+                        }
+                    }
+                } else {
+                    uint16_t valTid = 0u;
+                    if (!mapType(param->type_id(), 0u, valTid)) {
+                        paramOk = false;
+                        return;
+                    }
+                    const TypeRecord* vtr = mb.tryGetType(valTid);
+                    if (!vtr ||
+                            ((1u << uint32_t(vtr->kind)) & kNonValueOrVoidTypeKindMask) != 0u) {
+                        outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                                "by-value function parameter cannot have void or opaque type");
+                        paramOk = false;
+                        return;
                     }
                 }
-            });
-            if (!constOk) {
+            }, /*run_on_debug_line_insts=*/false);
+            if (!paramOk) {
                 return false;
+            }
+        }
+
+        for (const BasicBlock& bb : *rfn) {
+            for (const Instruction& ins : bb) {
+                const spv::Op op = ins.opcode();
+                if (op == spv::Op::OpNop || op == spv::Op::OpLifetimeStart ||
+                        op == spv::Op::OpLifetimeStop || op == spv::Op::OpLine ||
+                        op == spv::Op::OpNoLine || op == spv::Op::OpUndef) {
+                    continue;
+                }
+                if (op == spv::Op::OpVariable) {
+                    Instruction* pDef = defUse->GetDef(ins.type_id());
+                    if (pDef && pDef->opcode() == spv::Op::OpTypePointer &&
+                            hasSingleWordOperand(*pDef, 1u)) {
+                        uint16_t ignored = 0u;
+                        if (!mapType(pDef->GetSingleWordInOperand(1u), 0u, ignored)) {
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                if (op != spv::Op::OpAccessChain && op != spv::Op::OpInBoundsAccessChain &&
+                        ins.type_id() != 0u) {
+                    Instruction* tyDef = defUse->GetDef(ins.type_id());
+                    if (tyDef && tyDef->opcode() != spv::Op::OpTypePointer) {
+                        uint16_t ignored = 0u;
+                        if (!mapType(ins.type_id(), 0u, ignored)) {
+                            return false;
+                        }
+                    }
+                }
+                bool constOk = true;
+                ins.ForEachInId([&](const uint32_t* idp) {
+                    if (!constOk) {
+                        return;
+                    }
+                    const uint32_t refId = *idp;
+                    Instruction* refDef = defUse->GetDef(refId);
+                    if (refDef && isWhitelistedConstOpcode(refDef->opcode())) {
+                        uint16_t ignored = 0u;
+                        if (!mapConst(refId, 0u, ignored)) {
+                            constOk = false;
+                        }
+                    }
+                });
+                if (!constOk) {
+                    return false;
+                }
             }
         }
     }
@@ -5893,6 +6514,11 @@ bool isTexOpWithDref(spv::Op op) noexcept {
             op == spv::Op::OpImageDrefGather;
 }
 
+inline bool texOpHasDrefOrGather(uint32_t spvOp) noexcept {
+    const auto op = spv::Op(spvOp);
+    return isTexOpWithDref(op) || op == spv::Op::OpImageGather;
+}
+
 bool isImageQueryOpcode(spv::Op op) noexcept {
     const uint32_t raw = uint32_t(op);
     return raw >= uint32_t(spv::Op::OpImageQuerySizeLod) &&
@@ -5991,8 +6617,18 @@ bool extractNonSpecConstIntIndex(DefUseManager* defUse, uint32_t idxSpvId,
     return false;
 }
 
-bool resolveImageGlobalOperand(DefUseManager* defUse, const PreparedEntry& pe,
-        uint32_t imgOrSiSpvId, uint16_t& outGlobId) noexcept {
+struct ResolvedImageOperand {
+    bool isParam = false;
+    bool sawOpImage = false;
+    uint16_t idx = 0u;         // GlobalId if !isParam; paramIdx (0..254) if isParam.
+    uint16_t valueTypeId = 0u; // GlobalRecord::valueTypeId or param valueTypeId.
+};
+
+// spvUcParamMap maps UniformConstant OpFunctionParameter spvId -> { paramIdx, valueTypeId }.
+bool resolveImageOperand(DefUseManager* defUse, const PreparedEntry& pe, const ModuleBuilder& mb,
+        const std::unordered_map<uint32_t, std::pair<uint16_t, uint16_t>>& spvUcParamMap,
+        uint32_t imgOrSiSpvId, ResolvedImageOperand& out) noexcept {
+    out = {};
     bool overflow = false;
     uint32_t cur = unwrapCopyObject(defUse, imgOrSiSpvId, overflow);
     if (overflow) {
@@ -6002,10 +6638,12 @@ bool resolveImageGlobalOperand(DefUseManager* defUse, const PreparedEntry& pe,
     if (!d0) {
         return false;
     }
+    bool sawOpImage = false;
     if (d0->opcode() == spv::Op::OpImage) {
         if (!hasSingleWordOperand(*d0, 0u)) {
             return false;
         }
+        sawOpImage = true;
         cur = unwrapCopyObject(defUse, d0->GetSingleWordInOperand(0u), overflow);
         if (overflow) {
             return false;
@@ -6019,12 +6657,19 @@ bool resolveImageGlobalOperand(DefUseManager* defUse, const PreparedEntry& pe,
     if (overflow) {
         return false;
     }
-    auto git = pe.spvToGlobalId.find(ptrSpv);
-    if (git == pe.spvToGlobalId.end()) {
-        return false;
+    if (auto git = pe.spvToGlobalId.find(ptrSpv); git != pe.spvToGlobalId.end()) {
+        const GlobalRecord* gr = mb.tryGetGlobal(git->second);
+        if (!gr) {
+            return false;
+        }
+        out = { false, sawOpImage, git->second, gr->valueTypeId };
+        return true;
     }
-    outGlobId = git->second;
-    return true;
+    if (auto pit = spvUcParamMap.find(ptrSpv); pit != spvUcParamMap.end()) {
+        out = { true, sawOpImage, pit->second.first, pit->second.second };
+        return true;
+    }
+    return false;
 }
 
 bool typeContainsCullDistanceMemberImpl(DefUseManager* defUse, const PreparedEntry& pe,
@@ -6075,6 +6720,62 @@ bool typeContainsCullDistanceMember(DefUseManager* defUse, const PreparedEntry& 
         uint32_t spvTyId, std::unordered_map<uint32_t, bool>& memo, uint32_t depth) {
     bool hitDepthCutoff = false;
     return typeContainsCullDistanceMemberImpl(defUse, pe, spvTyId, memo, depth, hitDepthCutoff);
+}
+
+bool typeContainsBlockStructImpl(DefUseManager* defUse, const PreparedEntry& pe,
+        uint32_t spvTyId, std::unordered_map<uint32_t, bool>& memo, uint32_t depth,
+        bool& hitDepthCutoff) {
+    if (pe.blockStructSet.empty() || spvTyId == 0u) {
+        return false;
+    }
+    if (depth >= 64u) {
+        hitDepthCutoff = true;
+        return true;
+    }
+    if (pe.blockStructSet.count(spvTyId) != 0u) {
+        return true;
+    }
+    if (auto mit = memo.find(spvTyId); mit != memo.end()) {
+        return mit->second;
+    }
+    // Insert tentative true before recursing so malformed cyclic types fail closed, and erase
+    // on depth cutoff so truncated probes are not cached.
+    memo.emplace(spvTyId, true);
+    bool found = false;
+    bool subHitCutoff = false;
+    if (Instruction* def = defUse->GetDef(spvTyId)) {
+        const spv::Op top = def->opcode();
+        if (top == spv::Op::OpTypeArray || top == spv::Op::OpTypeRuntimeArray) {
+            found = hasSingleWordOperand(*def, 0u) &&
+                    typeContainsBlockStructImpl(defUse, pe, def->GetSingleWordInOperand(0u),
+                            memo, depth + 1u, subHitCutoff);
+        } else if (top == spv::Op::OpTypeStruct) {
+            for (uint32_t m = 0u; m < def->NumInOperands(); ++m) {
+                if (hasSingleWordOperand(*def, m) &&
+                        typeContainsBlockStructImpl(defUse, pe, def->GetSingleWordInOperand(m),
+                                memo, depth + 1u, subHitCutoff)) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (subHitCutoff) {
+        hitDepthCutoff = true;
+        memo.erase(spvTyId);
+    } else {
+        memo[spvTyId] = found;
+    }
+    return found;
+}
+
+bool typeContainsBlockStruct(DefUseManager* defUse, const PreparedEntry& pe, uint32_t spvTyId) {
+    if (pe.blockStructSet.empty() || spvTyId == 0u) {
+        return false;
+    }
+    std::unordered_map<uint32_t, bool> memo;
+    bool hitDepthCutoff = false;
+    return typeContainsBlockStructImpl(defUse, pe, spvTyId, memo, 0u, hitDepthCutoff);
 }
 
 bool checkAccessDoesNotTouchCullDistance(DefUseManager* defUse, const PreparedEntry& pe,
@@ -6148,16 +6849,14 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
         return true;
     };
 
-    Function* fnPtr = ctx->GetFunction(pe.entryFnId);
-    if (!fnPtr || fnPtr->cbegin() == fnPtr->cend()) {
+    if (pe.reachableFuncs.empty() || pe.reachableFuncs.back() != pe.entryFnId) {
         outError = formatEntryOpId(prefix, spv::Op::OpEntryPoint, pe.entryFnId,
-                "entry point function missing or empty");
+                "internal error: reachableFuncs missing or does not end with entry point");
         return false;
     }
-    Function& fn = *fnPtr;
 
     // Collect OpEntryPoint interface variables (all must exist in spvToGlobalId).
-    std::set<uint16_t> activeGlobalSet;
+    std::set<uint16_t> entryIfaceSeed;
     {
         const Instruction& ep = *ctx->module()->entry_points().begin();
         for (uint32_t k = 3u; k < ep.NumInOperands(); ++k) {
@@ -6173,14 +6872,292 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         "OpEntryPoint references unknown interface global ID");
                 return false;
             }
-            activeGlobalSet.insert(git->second);
+            entryIfaceSeed.insert(git->second);
         }
     }
 
-    // 1. Upfront strict instruction whitelist across EVERY instruction in entryFn (including
-    //    rid == 0, useCount == 0, and instructions after kill-helper calls).
+    struct EncodedParamInfo {
+        uint32_t spvTypeId = 0u;    // OpFunctionParameter type_id().
+        uint32_t spvValTypeId = 0u; // Pointee type_id (or spvTypeId for LVF_PARAM_VAL).
+        uint16_t valueTypeId = 0u;  // UIR TypeId.
+        uint8_t flags = 0u;         // Finalized: LVF_PARAM_VAL / IN / INOUT / UC / UC_EXT.
+        PrecisionClass prec = PrecisionClass::High32;
+    };
+    struct EncodedFuncInfo {
+        uint16_t uirFnId = 0u;
+        uint32_t retSpvTypeId = 0u;
+        uint16_t retTypeId = TYPE_VOID;
+        PrecisionClass retPrec = PrecisionClass::High32;
+        uint8_t paramCount = 0u;
+        uint8_t ptrParamCount = 0u;
+        uint8_t valParamCount = 0u;
+        std::vector<EncodedParamInfo> params;
+        std::vector<uint16_t> transGlobals; // Sorted, deduplicated GlobalIds.
+    };
+    struct PreParsedParam {
+        uint32_t spvId = 0u;
+        uint32_t spvTypeId = 0u;
+        uint32_t spvValTypeId = 0u;
+        uint16_t valueTypeId = 0u;
+        uint16_t ptrTypeId = 0u;
+        uint8_t flags = 0u;
+        PrecisionClass prec = PrecisionClass::High32;
+    };
+
     std::unordered_map<uint32_t, bool> cullTypeMemo;
-    for (const BasicBlock& bb : fn) {
+    std::unordered_set<uint16_t> entryUsedConstIds;
+    std::unordered_set<uint16_t> entryUsedTypeIds;
+    std::unordered_map<uint32_t, EncodedFuncInfo> encodedFuncs;
+
+    auto encodeFunctionBody = [&](uint32_t curSpvFnId, bool isEntry) -> bool {
+        Function* fnPtr = ctx->GetFunction(curSpvFnId);
+        if (!fnPtr || fnPtr->IsDeclaration() || fnPtr->cbegin() == fnPtr->cend()) {
+            outError = formatEntryOpId(prefix,
+                    isEntry ? spv::Op::OpEntryPoint : spv::Op::OpFunction, curSpvFnId,
+                    isEntry ? "entry point function missing or empty"
+                            : "callee function missing or empty");
+            return false;
+        }
+        Function& fn = *fnPtr;
+
+        // 0. Pre-parse and validate function signature and parameters.
+        const uint32_t fnRetSpvTypeId = fn.type_id();
+        uint16_t fnRetTypeId = TYPE_VOID;
+        PrecisionClass fnRetPrec = PrecisionClass::High32;
+        if (isEntry) {
+            // Verify OpTypeVoid directly without calling lookupType() (Phase 2 skips mapping
+            // entryFn->type_id() to preserve exact -O single-function parity).
+            Instruction* retDef = defUse->GetDef(fnRetSpvTypeId);
+            if (!retDef || retDef->opcode() != spv::Op::OpTypeVoid) {
+                outError = formatEntryOpId(prefix, spv::Op::OpEntryPoint, curSpvFnId,
+                        "entry point function must return void");
+                return false;
+            }
+        } else {
+            if (!lookupType(fnRetSpvTypeId, spv::Op::OpFunction, curSpvFnId, fnRetTypeId)) {
+                return false;
+            }
+            const TypeRecord* retTr = mb.tryGetType(fnRetTypeId);
+            if (!retTr || (fnRetTypeId != TYPE_VOID &&
+                    ((1u << uint32_t(retTr->kind)) & kNonValueOrVoidTypeKindMask) != 0u)) {
+                outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                        "callee function has unsupported non-value return type");
+                return false;
+            }
+            if (typeContainsCullDistanceMember(defUse, pe, fnRetSpvTypeId, cullTypeMemo)) {
+                outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                        "callee return type contains unsupported BuiltIn CullDistance member");
+                return false;
+            }
+            if (typeContainsBlockStruct(defUse, pe, fnRetSpvTypeId)) {
+                outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                        "callee return type cannot be a Block-decorated struct");
+                return false;
+            }
+            fnRetPrec = (fnRetTypeId == TYPE_VOID)
+                    ? PrecisionClass::High32
+                    : (isFloat16Based(ctx, fnRetSpvTypeId)
+                            ? PrecisionClass::Explicit16
+                            : ((pe.relaxedSet.count(curSpvFnId) != 0u)
+                                    ? PrecisionClass::RelaxedKeep32OnMsl
+                                    : PrecisionClass::High32));
+            if (fnRetTypeId != TYPE_VOID && TypeKind(retTr->kind) == TypeKind::Array) {
+                featureFlags |= FEAT_USES_UNSAFE_ARRAY;
+            }
+        }
+
+        std::vector<PreParsedParam> parsedParams;
+        std::unordered_map<uint32_t, uint16_t> spvValParamToLocalIdx;
+        std::unordered_map<uint32_t, uint16_t> spvFuncPtrParamToIdx;
+        std::unordered_map<uint32_t, std::pair<uint16_t, uint16_t>> spvUcParamMap;
+        uint8_t fnPtrParamCount = 0u;
+        uint8_t fnValParamCount = 0u;
+        bool paramOk = true;
+        fn.ForEachParam([&](const Instruction* param) {
+            if (!paramOk) {
+                return;
+            }
+            if (isEntry) {
+                outError = formatEntryOpId(prefix, spv::Op::OpEntryPoint, curSpvFnId,
+                        "entry point function must have 0 parameters");
+                paramOk = false;
+                return;
+            }
+            if (parsedParams.size() >= kMaxFuncParams) {
+                outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                        "callee function parameter count exceeds limit (255)");
+                paramOk = false;
+                return;
+            }
+            const uint32_t pid = param ? param->result_id() : 0u;
+            if (pid == 0u || spvValParamToLocalIdx.count(pid) != 0u ||
+                    spvFuncPtrParamToIdx.count(pid) != 0u || spvUcParamMap.count(pid) != 0u) {
+                outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                        "invalid or duplicate function parameter ID");
+                paramOk = false;
+                return;
+            }
+            const uint16_t pIdx = uint16_t(parsedParams.size());
+            const uint32_t pSpvTy = param->type_id();
+            Instruction* pTyDef = defUse->GetDef(pSpvTy);
+            if (!pTyDef) {
+                outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                        "function parameter references missing type definition");
+                paramOk = false;
+                return;
+            }
+            PreParsedParam pp{};
+            pp.spvId = pid;
+            pp.spvTypeId = pSpvTy;
+            if (pTyDef->opcode() == spv::Op::OpTypePointer) {
+                if (pTyDef->NumInOperands() != 2u || !hasSingleWordOperand(*pTyDef, 0u) ||
+                        !hasSingleWordOperand(*pTyDef, 1u)) {
+                    outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                            "malformed OpTypePointer on function parameter");
+                    paramOk = false;
+                    return;
+                }
+                const auto sc = spv::StorageClass(pTyDef->GetSingleWordInOperand(0u));
+                const uint32_t ptSpv = pTyDef->GetSingleWordInOperand(1u);
+                if (sc == spv::StorageClass::Function) {
+                    if (!lookupType(pSpvTy, spv::Op::OpFunctionParameter, pid, pp.ptrTypeId) ||
+                            !lookupType(ptSpv, spv::Op::OpFunctionParameter, pid, pp.valueTypeId)) {
+                        paramOk = false;
+                        return;
+                    }
+                    const TypeRecord* vtr = mb.tryGetType(pp.valueTypeId);
+                    if (!vtr ||
+                            ((1u << uint32_t(vtr->kind)) & kNonValueOrVoidTypeKindMask) != 0u) {
+                        outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                                "Function-pointer parameter cannot point to void or opaque type");
+                        paramOk = false;
+                        return;
+                    }
+                    if (typeContainsCullDistanceMember(defUse, pe, ptSpv, cullTypeMemo)) {
+                        outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                                "Function-pointer parameter contains unsupported BuiltIn "
+                                "CullDistance member");
+                        paramOk = false;
+                        return;
+                    }
+                    if (typeContainsBlockStruct(defUse, pe, ptSpv)) {
+                        outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                                "Function-pointer parameter cannot point to a Block-decorated "
+                                "struct");
+                        paramOk = false;
+                        return;
+                    }
+                    pp.spvValTypeId = ptSpv;
+                    pp.prec = isFloat16Based(ctx, ptSpv)
+                            ? PrecisionClass::Explicit16
+                            : ((pe.relaxedSet.count(pid) != 0u)
+                                    ? PrecisionClass::RelaxedKeep32OnMsl
+                                    : PrecisionClass::High32);
+                    pp.flags = uint8_t(LVF_PARAM_IN);
+                    spvFuncPtrParamToIdx[pid] = pIdx;
+                    ++fnPtrParamCount;
+                } else if (sc == spv::StorageClass::UniformConstant) {
+                    if (!lookupType(pSpvTy, spv::Op::OpFunctionParameter, pid, pp.ptrTypeId) ||
+                            !lookupType(ptSpv, spv::Op::OpFunctionParameter, pid, pp.valueTypeId)) {
+                        paramOk = false;
+                        return;
+                    }
+                    const bool isExt =
+                            (pe.externalSamplerParams.count({ &fn, uint32_t(pIdx) }) != 0u);
+                    std::string reason;
+                    if (!validateUcParamPointeeType(mb, pp.valueTypeId, isExt, reason)) {
+                        outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                                reason);
+                        paramOk = false;
+                        return;
+                    }
+                    pp.spvValTypeId = ptSpv;
+                    pp.prec = (pe.relaxedSet.count(pid) != 0u)
+                            ? PrecisionClass::RelaxedKeep32OnMsl : PrecisionClass::High32;
+                    pp.flags = uint8_t(isExt ? LVF_PARAM_UC_EXT : LVF_PARAM_UC);
+                    spvUcParamMap[pid] = { pIdx, pp.valueTypeId };
+                    ++fnPtrParamCount;
+                } else {
+                    outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                            "unsupported pointer parameter storage class (" +
+                            std::to_string(uint32_t(sc)) +
+                            "); only Function and UniformConstant are supported");
+                    paramOk = false;
+                    return;
+                }
+            } else {
+                if (!lookupType(pSpvTy, spv::Op::OpFunctionParameter, pid, pp.valueTypeId)) {
+                    paramOk = false;
+                    return;
+                }
+                const TypeRecord* vtr = mb.tryGetType(pp.valueTypeId);
+                if (!vtr || ((1u << uint32_t(vtr->kind)) & kNonValueOrVoidTypeKindMask) != 0u) {
+                    outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                            "by-value function parameter cannot have void or opaque type");
+                    paramOk = false;
+                    return;
+                }
+                if (typeContainsCullDistanceMember(defUse, pe, pSpvTy, cullTypeMemo)) {
+                    outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                            "by-value function parameter contains unsupported BuiltIn "
+                            "CullDistance member");
+                    paramOk = false;
+                    return;
+                }
+                if (typeContainsBlockStruct(defUse, pe, pSpvTy)) {
+                    outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, pid,
+                            "by-value function parameter cannot be a Block-decorated struct");
+                    paramOk = false;
+                    return;
+                }
+                pp.spvValTypeId = pSpvTy;
+                pp.ptrTypeId = 0u;
+                pp.prec = isFloat16Based(ctx, pSpvTy)
+                        ? PrecisionClass::Explicit16 : precInfo.precOf(pid);
+                pp.flags = uint8_t(LVF_PARAM_VAL);
+                spvValParamToLocalIdx[pid] = pIdx;
+                ++fnValParamCount;
+            }
+            parsedParams.push_back(pp);
+        }, /*run_on_debug_line_insts=*/false);
+        if (!paramOk) {
+            return false;
+        }
+
+        const Instruction& fnDefInst = fn.DefInst();
+        if (fnDefInst.NumInOperands() < 2u || !hasSingleWordOperand(fnDefInst, 1u)) {
+            outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                    "malformed OpFunction header");
+            return false;
+        }
+        const Instruction* fnTyDef = defUse->GetDef(fnDefInst.GetSingleWordInOperand(1u));
+        if (!fnTyDef || fnTyDef->opcode() != spv::Op::OpTypeFunction ||
+                fnTyDef->NumInOperands() != 1u + parsedParams.size() ||
+                !hasSingleWordOperand(*fnTyDef, 0u) ||
+                fnTyDef->GetSingleWordInOperand(0u) != fnRetSpvTypeId) {
+            outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                    "OpFunction header mismatches OpTypeFunction signature");
+            return false;
+        }
+        for (size_t p = 0u; p < parsedParams.size(); ++p) {
+            if (!hasSingleWordOperand(*fnTyDef, uint32_t(1u + p)) ||
+                    fnTyDef->GetSingleWordInOperand(uint32_t(1u + p)) !=
+                            parsedParams[p].spvTypeId) {
+                outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter,
+                        parsedParams[p].spvId,
+                        "OpFunctionParameter type mismatches OpTypeFunction operand");
+                return false;
+            }
+        }
+        const uint8_t fnParamCount = uint8_t(parsedParams.size());
+        std::set<uint16_t> directGlobals;
+        if (isEntry) {
+            directGlobals = entryIfaceSeed;
+        }
+
+        // 1. Upfront strict instruction whitelist across EVERY instruction in fn (including
+        //    rid == 0, useCount == 0, and instructions after kill-helper calls).
+        for (const BasicBlock& bb : fn) {
         for (const Instruction& ins : bb) {
             const spv::Op op = ins.opcode();
             const uint32_t rid = ins.result_id();
@@ -6386,12 +7363,51 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                     break;
                 }
                 case spv::Op::OpReturn:
+                    if (fnRetTypeId != TYPE_VOID) {
+                        outError = formatEntryOpId(prefix, op, rid,
+                                "OpReturn is only valid in void functions");
+                        return false;
+                    }
+                    break;
                 case spv::Op::OpUnreachable:
                     break;
-                case spv::Op::OpReturnValue:
-                    outError = formatEntryOpId(prefix, op, rid,
-                            "OpReturnValue is not supported on irVersion = 1 void entry points");
-                    return false;
+                case spv::Op::OpReturnValue: {
+                    if (isEntry || fnRetTypeId == TYPE_VOID) {
+                        outError = formatEntryOpId(prefix, op, rid,
+                                "OpReturnValue is only valid in non-entry non-void functions");
+                        return false;
+                    }
+                    if (ins.NumInOperands() != 1u || !hasSingleWordOperand(ins, 0u)) {
+                        outError = formatEntryOpId(prefix, op, rid,
+                                "malformed OpReturnValue operands");
+                        return false;
+                    }
+                    const uint32_t rvId = ins.GetSingleWordInOperand(0u);
+                    Instruction* rvDef = defUse->GetDef(rvId);
+                    if (!rvDef || rvDef->type_id() == 0u) {
+                        outError = formatEntryOpId(prefix, op, rid,
+                                "OpReturnValue references undefined operand %" +
+                                std::to_string(rvId));
+                        return false;
+                    }
+                    if (rvDef->opcode() == spv::Op::OpFunctionParameter &&
+                            spvValParamToLocalIdx.count(rvId) == 0u) {
+                        outError = formatEntryOpId(prefix, op, rid,
+                                "OpReturnValue operand is not a by-value parameter of this "
+                                "function");
+                        return false;
+                    }
+                    uint16_t rvTid = 0u;
+                    if (!lookupType(rvDef->type_id(), op, rid, rvTid)) {
+                        return false;
+                    }
+                    if (rvDef->type_id() != fnRetSpvTypeId || rvTid != fnRetTypeId) {
+                        outError = formatEntryOpId(prefix, op, rid,
+                                "OpReturnValue operand type mismatches function return type");
+                        return false;
+                    }
+                    break;
+                }
                 case spv::Op::OpKill:
                 case spv::Op::OpTerminateInvocation:
                     if (stage != uint8_t(filament::backend::ShaderStage::FRAGMENT)) {
@@ -6450,6 +7466,241 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                             outError = formatEntryOpId(prefix, op, rid,
                                     "void kill helper call result cannot have uses");
                             return false;
+                        }
+                    } else if (auto efit = encodedFuncs.find(calleeId);
+                            efit != encodedFuncs.end()) {
+                        const EncodedFuncInfo& callee = efit->second;
+                        if (rid == 0u ||
+                                ins.NumInOperands() != 1u + uint32_t(callee.paramCount)) {
+                            outError = formatEntryOpId(prefix, op, rid,
+                                    "OpFunctionCall missing result ID or argument count mismatch "
+                                    "for callee %" + std::to_string(calleeId));
+                            return false;
+                        }
+                        uint16_t retTid = 0u;
+                        if (!lookupType(ins.type_id(), op, rid, retTid)) {
+                            return false;
+                        }
+                        if (ins.type_id() != callee.retSpvTypeId || retTid != callee.retTypeId) {
+                            outError = formatEntryOpId(prefix, op, rid,
+                                    "OpFunctionCall return type mismatches callee %" +
+                                    std::to_string(calleeId));
+                            return false;
+                        }
+                        if (callee.retTypeId == TYPE_VOID) {
+                            bool hasRealUser = false;
+                            defUse->WhileEachUser(&ins, [&](Instruction* u) {
+                                if (!isMetaInstruction(u)) {
+                                    hasRealUser = true;
+                                    return false;
+                                }
+                                return true;
+                            });
+                            if (hasRealUser) {
+                                outError = formatEntryOpId(prefix, op, rid,
+                                        "void OpFunctionCall result cannot have uses");
+                                return false;
+                            }
+                        }
+                        std::vector<std::pair<uint32_t, bool>> seenFuncPtrArgs;
+                        for (uint32_t p = 0u; p < callee.paramCount; ++p) {
+                            if (!hasSingleWordOperand(ins, 1u + p)) {
+                                outError = formatEntryOpId(prefix, op, rid,
+                                        "malformed OpFunctionCall argument " + std::to_string(p));
+                                return false;
+                            }
+                            const EncodedParamInfo& cp = callee.params[p];
+                            const uint32_t rawArgId = ins.GetSingleWordInOperand(1u + p);
+                            Instruction* rawArgDef = defUse->GetDef(rawArgId);
+                            if (!rawArgDef || rawArgDef->type_id() == 0u) {
+                                outError = formatEntryOpId(prefix, op, rid,
+                                        "OpFunctionCall argument " + std::to_string(p) +
+                                        " references undefined ID %" + std::to_string(rawArgId));
+                                return false;
+                            }
+                            if (rawArgDef->type_id() != cp.spvTypeId) {
+                                outError = formatEntryOpId(prefix, op, rid,
+                                        "OpFunctionCall argument " + std::to_string(p) +
+                                        " type mismatches callee parameter");
+                                return false;
+                            }
+                            if (cp.flags == uint8_t(LVF_PARAM_VAL)) {
+                                if (rawArgDef->opcode() == spv::Op::OpFunctionParameter &&
+                                        spvValParamToLocalIdx.count(rawArgId) == 0u) {
+                                    outError = formatEntryOpId(prefix, op, rid,
+                                            "OpFunctionCall value argument " + std::to_string(p) +
+                                            " is not a by-value parameter of this function");
+                                    return false;
+                                }
+                                uint16_t argTid = 0u;
+                                if (!lookupType(rawArgDef->type_id(), op, rid, argTid)) {
+                                    return false;
+                                }
+                                if (argTid != cp.valueTypeId) {
+                                    outError = formatEntryOpId(prefix, op, rid,
+                                            "OpFunctionCall value argument " + std::to_string(p) +
+                                            " UIR type mismatches callee parameter");
+                                    return false;
+                                }
+                            } else if (cp.flags >= uint8_t(LVF_PARAM_IN) &&
+                                    cp.flags <= uint8_t(LVF_PARAM_INOUT)) {
+                                bool ov = false;
+                                const uint32_t argRootId = unwrapCopyObject(defUse, rawArgId, ov);
+                                if (ov) {
+                                    outError = formatEntryOpId(prefix, op, rid,
+                                            "cyclic OpCopyObject on OpFunctionCall "
+                                            "Function-pointer argument " + std::to_string(p));
+                                    return false;
+                                }
+                                Instruction* argDef = defUse->GetDef(argRootId);
+                                if (!argDef) {
+                                    outError = formatEntryOpId(prefix, op, rid,
+                                            "OpFunctionCall Function-pointer argument " +
+                                            std::to_string(p) + " root is undefined");
+                                    return false;
+                                }
+                                if (argDef->opcode() == spv::Op::OpAccessChain ||
+                                        argDef->opcode() == spv::Op::OpInBoundsAccessChain) {
+                                    outError = formatEntryOpId(prefix, op, rid,
+                                            "OpFunctionCall Function-pointer argument cannot be "
+                                            "an interior OpAccessChain");
+                                    return false;
+                                }
+                                uint16_t argValTid = 0u;
+                                PrecisionClass callerArgPrec = PrecisionClass::High32;
+                                if (argDef->opcode() == spv::Op::OpVariable) {
+                                    if (!hasSingleWordOperand(*argDef, 0u) ||
+                                            spv::StorageClass(argDef->GetSingleWordInOperand(0u)) !=
+                                                    spv::StorageClass::Function) {
+                                        outError = formatEntryOpId(prefix, op, rid,
+                                                "OpFunctionCall Function-pointer argument " +
+                                                std::to_string(p) +
+                                                " must have Function storage class");
+                                        return false;
+                                    }
+                                    BasicBlock* argBb = ctx->get_instr_block(argDef);
+                                    if (!argBb || argBb->GetParent() != &fn) {
+                                        outError = formatEntryOpId(prefix, op, rid,
+                                                "OpFunctionCall Function-pointer OpVariable "
+                                                "argument does not belong to calling function");
+                                        return false;
+                                    }
+                                    Instruction* argPtrTy = defUse->GetDef(argDef->type_id());
+                                    if (!argPtrTy || argPtrTy->opcode() != spv::Op::OpTypePointer ||
+                                            argPtrTy->NumInOperands() != 2u ||
+                                            !hasSingleWordOperand(*argPtrTy, 1u) ||
+                                            argDef->type_id() != cp.spvTypeId) {
+                                        outError = formatEntryOpId(prefix, op, rid,
+                                                "OpFunctionCall Function-pointer argument has "
+                                                "mismatched pointer type");
+                                        return false;
+                                    }
+                                    const uint32_t argValSpvTy =
+                                            argPtrTy->GetSingleWordInOperand(1u);
+                                    if (!lookupType(argValSpvTy, op, rid, argValTid)) {
+                                        return false;
+                                    }
+                                    callerArgPrec = isFloat16Based(ctx, argValSpvTy)
+                                            ? PrecisionClass::Explicit16
+                                            : ((pe.relaxedSet.count(argRootId) != 0u)
+                                                    ? PrecisionClass::RelaxedKeep32OnMsl
+                                                    : PrecisionClass::High32);
+                                } else if (argDef->opcode() == spv::Op::OpFunctionParameter) {
+                                    auto fpit = spvFuncPtrParamToIdx.find(argRootId);
+                                    if (fpit == spvFuncPtrParamToIdx.end()) {
+                                        outError = formatEntryOpId(prefix, op, rid,
+                                                "OpFunctionCall Function-pointer parameter "
+                                                "argument does not belong to calling function");
+                                        return false;
+                                    }
+                                    const PreParsedParam& cpp = parsedParams[fpit->second];
+                                    argValTid = cpp.valueTypeId;
+                                    callerArgPrec = cpp.prec;
+                                } else {
+                                    outError = formatEntryOpId(prefix, op, rid,
+                                            "OpFunctionCall Function-pointer argument " +
+                                            std::to_string(p) +
+                                            " must be a direct Function-scope OpVariable or "
+                                            "forwarded Function-pointer OpFunctionParameter");
+                                    return false;
+                                }
+                                if (argValTid != cp.valueTypeId) {
+                                    outError = formatEntryOpId(prefix, op, rid,
+                                            "OpFunctionCall Function-pointer argument " +
+                                            std::to_string(p) + " pointee type mismatch");
+                                    return false;
+                                }
+                                if (isHalfPrec(callerArgPrec) != isHalfPrec(cp.prec)) {
+                                    outError = formatEntryOpId(prefix, op, rid,
+                                            "OpFunctionCall Function-pointer argument " +
+                                            std::to_string(p) + " half-precision mismatch");
+                                    return false;
+                                }
+                                const bool isWritable = (cp.flags != uint8_t(LVF_PARAM_IN));
+                                bool foundAlias = false;
+                                for (const auto& seen : seenFuncPtrArgs) {
+                                    if (seen.first == argRootId) {
+                                        if (seen.second || isWritable) {
+                                            outError = formatEntryOpId(prefix, op, rid,
+                                                    "aliasing Function-pointer arguments on "
+                                                    "OpFunctionCall when a parameter is writable");
+                                            return false;
+                                        }
+                                        foundAlias = true;
+                                        break;
+                                    }
+                                }
+                                if (!foundAlias) {
+                                    seenFuncPtrArgs.emplace_back(argRootId, isWritable);
+                                }
+                            } else {
+                                const bool wantExt = (cp.flags == uint8_t(LVF_PARAM_UC_EXT));
+                                bool ov = false;
+                                const uint32_t argRootId = unwrapCopyObject(defUse, rawArgId, ov);
+                                if (ov) {
+                                    outError = formatEntryOpId(prefix, op, rid,
+                                            "cyclic OpCopyObject on OpFunctionCall "
+                                            "UniformConstant argument " + std::to_string(p));
+                                    return false;
+                                }
+                                if (auto git = spvToGlobalId.find(argRootId);
+                                        git != spvToGlobalId.end()) {
+                                    const GlobalRecord* gr = mb.tryGetGlobal(git->second);
+                                    if (!gr || spv::StorageClass(gr->storageClass) !=
+                                                    spv::StorageClass::UniformConstant ||
+                                            gr->valueTypeId != cp.valueTypeId ||
+                                            ((gr->flags & GF_EXTERNAL_2D) != 0u) != wantExt ||
+                                            (gr->flags & GF_HAS_INPUT_ATT) != 0u) {
+                                        outError = formatEntryOpId(prefix, op, rid,
+                                                "OpFunctionCall UniformConstant global argument " +
+                                                std::to_string(p) +
+                                                " is incompatible with callee parameter");
+                                        return false;
+                                    }
+                                    std::string reason;
+                                    if (!validateUcParamPointeeType(
+                                            mb, gr->valueTypeId, wantExt, reason)) {
+                                        outError = formatEntryOpId(prefix, op, rid, reason);
+                                        return false;
+                                    }
+                                } else if (auto ucit = spvUcParamMap.find(argRootId);
+                                        ucit != spvUcParamMap.end()) {
+                                    if (parsedParams[ucit->second.first].flags != cp.flags ||
+                                            ucit->second.second != cp.valueTypeId) {
+                                        outError = formatEntryOpId(prefix, op, rid,
+                                                "OpFunctionCall forwarded UniformConstant "
+                                                "parameter argument " + std::to_string(p) +
+                                                " mismatches callee parameter");
+                                        return false;
+                                    }
+                                } else {
+                                    outError = formatEntryOpId(prefix, op, rid,
+                                            "UniformConstant call argument must be a module-scope "
+                                            "UniformConstant OpVariable or forwarded "
+                                            "UniformConstant OpFunctionParameter");
+                                    return false;
+                                }
+                            }
                         }
                     } else {
                         const Function* calleeFn = ctx->GetFunction(calleeId);
@@ -6703,13 +7954,43 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                                     "malformed texture/image instruction operands");
                             return false;
                         }
-                        uint16_t sampGlobIdx = 0u;
-                        if (!resolveImageGlobalOperand(defUse, pe, ins.GetSingleWordInOperand(0u),
-                                sampGlobIdx)) {
+                        ResolvedImageOperand ro{};
+                        if (!resolveImageOperand(defUse, pe, mb, spvUcParamMap,
+                                ins.GetSingleWordInOperand(0u), ro)) {
                             outError = formatEntryOpId(prefix, op, rid,
                                     "image/sampler operand must load directly from a global "
-                                    "variable (separate OpSampledImage is not supported)");
+                                    "variable or UniformConstant parameter (separate "
+                                    "OpSampledImage is not supported)");
                             return false;
+                        }
+                        if (ro.isParam) {
+                            if (op == spv::Op::OpImageRead) {
+                                outError = formatEntryOpId(prefix, op, rid,
+                                        "OpImageRead is not supported on a UniformConstant "
+                                        "parameter");
+                                return false;
+                            }
+                            const TypeRecord* sTy = mb.tryGetType(ro.valueTypeId);
+                            if (!sTy || (TypeKind(sTy->kind) != TypeKind::SampledImage &&
+                                    TypeKind(sTy->kind) != TypeKind::Image)) {
+                                outError = formatEntryOpId(prefix, op, rid,
+                                        "texture/image instruction requires a SampledImage or "
+                                        "Image UniformConstant parameter");
+                                return false;
+                            }
+                            if (ro.sawOpImage && TypeKind(sTy->kind) != TypeKind::SampledImage) {
+                                outError = formatEntryOpId(prefix, op, rid,
+                                        "OpImage operand must load from a SampledImage "
+                                        "UniformConstant parameter");
+                                return false;
+                            }
+                            if (op != spv::Op::OpImageFetch &&
+                                    TypeKind(sTy->kind) != TypeKind::SampledImage) {
+                                outError = formatEntryOpId(prefix, op, rid,
+                                        "bare Image UniformConstant parameter is only supported "
+                                        "with OpImageFetch");
+                                return false;
+                            }
                         }
                         const uint32_t imgMask = (ins.NumInOperands() > optStart)
                                 ? (hasSingleWordOperand(ins, optStart)
@@ -6744,28 +8025,35 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                                     "unexpected operand count on image query instruction");
                             return false;
                         }
-                        uint16_t sampGlobIdx = 0u;
-                        if (!resolveImageGlobalOperand(defUse, pe, ins.GetSingleWordInOperand(0u),
-                                sampGlobIdx)) {
+                        ResolvedImageOperand ro{};
+                        if (!resolveImageOperand(defUse, pe, mb, spvUcParamMap,
+                                ins.GetSingleWordInOperand(0u), ro)) {
                             outError = formatEntryOpId(prefix, op, rid,
-                                    "image query operand must load directly from a global");
+                                    "image query operand must load directly from a global or "
+                                    "UniformConstant parameter");
                             return false;
                         }
-                        const GlobalRecord* sgr = mb.tryGetGlobal(sampGlobIdx);
-                        const TypeRecord* sTy = sgr ? mb.tryGetType(sgr->valueTypeId) : nullptr;
+                        const TypeRecord* sTy = mb.tryGetType(ro.valueTypeId);
                         if (!sTy) {
                             outError = formatEntryOpId(prefix, op, rid,
-                                    "missing global type for image query");
+                                    "missing global/parameter type for image query");
+                            return false;
+                        }
+                        if (ro.isParam && ro.sawOpImage &&
+                                TypeKind(sTy->kind) != TypeKind::SampledImage) {
+                            outError = formatEntryOpId(prefix, op, rid,
+                                    "OpImage operand on image query must load from a "
+                                    "SampledImage UniformConstant parameter");
                             return false;
                         }
                         if (op == spv::Op::OpImageQueryLod &&
                                 TypeKind(sTy->kind) != TypeKind::SampledImage) {
                             outError = formatEntryOpId(prefix, op, rid,
-                                    "OpImageQueryLod requires a SampledImage global");
+                                    "OpImageQueryLod requires a SampledImage global or parameter");
                             return false;
                         }
                         const uint16_t rawImgTy = (TypeKind(sTy->kind) == TypeKind::SampledImage)
-                                ? sTy->subTypeId : sgr->valueTypeId;
+                                ? sTy->subTypeId : ro.valueTypeId;
                         const TypeRecord* imgTr = mb.tryGetType(rawImgTy);
                         if (!imgTr || TypeKind(imgTr->kind) != TypeKind::Image) {
                             outError = formatEntryOpId(prefix, op, rid,
@@ -7139,6 +8427,56 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
     };
     std::unordered_map<uint32_t, std::vector<PhiEdgeStore>> predPhiStores;
 
+    // Pre-populate parameter slots [0..fnParamCount) directly (do not go through allocLocal,
+    // because LVF_PARAM_VAL uses ptrTypeId == 0 and LVF_PARAM_UC* uses UniformConstant ptrTypeId).
+    fnLocals.reserve(parsedParams.size());
+    for (size_t p = 0u; p < parsedParams.size(); ++p) {
+        const PreParsedParam& pp = parsedParams[p];
+        LocalVarDecl lvd{};
+        lvd.valueTypeId = pp.valueTypeId;
+        lvd.ptrTypeId = pp.ptrTypeId;
+        lvd.precClass = uint8_t(pp.prec);
+        lvd.flags = pp.flags; // LVF_PARAM_IN upgraded to LVF_PARAM_INOUT below if written.
+        fnLocals.push_back(lvd);
+        if (pp.flags == uint8_t(LVF_PARAM_IN)) {
+            spvVarToLocalIdx[pp.spvId] = uint16_t(p);
+        }
+        if (pp.flags >= uint8_t(LVF_PARAM_VAL) && pp.flags <= uint8_t(LVF_PARAM_INOUT)) {
+            const TypeRecord* vtr = mb.tryGetType(pp.valueTypeId);
+            if (vtr && TypeKind(vtr->kind) == TypeKind::Array) {
+                featureFlags |= FEAT_USES_UNSAFE_ARRAY;
+            }
+        }
+    }
+
+    auto recordCallMutableLocalArgs = [&](const Instruction& callIns,
+            std::set<uint32_t>& outWritten) -> bool {
+        const uint32_t cid = callIns.GetSingleWordInOperand(0u);
+        if (sentinelCalls.count(&callIns) != 0u || pe.killHelperFuncIds.count(cid) != 0u) {
+            return true;
+        }
+        auto efit = encodedFuncs.find(cid);
+        if (efit == encodedFuncs.end()) {
+            return true;
+        }
+        const EncodedFuncInfo& callee = efit->second;
+        for (uint32_t p = 0u; p < callee.paramCount; ++p) {
+            const uint8_t pf = callee.params[p].flags;
+            if (pf == uint8_t(LVF_PARAM_OUT) || pf == uint8_t(LVF_PARAM_INOUT)) {
+                bool ov = false;
+                const uint32_t argRoot = unwrapCopyObject(
+                        defUse, callIns.GetSingleWordInOperand(1u + p), ov);
+                if (ov) {
+                    outError = formatEntryOpId(prefix, callIns.opcode(), callIns.result_id(),
+                            "cyclic OpCopyObject on OpFunctionCall mutable argument");
+                    return false;
+                }
+                outWritten.insert(argRoot);
+            }
+        }
+        return true;
+    };
+
     auto allocLocal = [&](uint32_t spvValTypeId, PrecisionClass pc, spv::Op ctxOp, uint32_t ctxId,
             uint16_t& outIdx) -> bool {
         uint16_t valTy = 0u;
@@ -7161,7 +8499,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
         if (!mb.internType(ptrRec, nullptr, 0u, ptrTy, outError)) {
             return false;
         }
-        if (fnLocals.size() > 0xFFFFu) {
+        if (fnLocals.size() >= 0xFFFFu) {
             outError = formatEntryOpId(prefix, ctxOp, ctxId,
                     "function local variable count exceeds uint16_t limit (65535)");
             return false;
@@ -7188,7 +8526,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
         if (!mb.internType(ptrRec, nullptr, 0u, ptrTy, outError)) {
             return false;
         }
-        if (fnLocals.size() > 0xFFFFu) {
+        if (fnLocals.size() >= 0xFFFFu) {
             outError = formatEntryOpId(prefix, ctxOp, ctxId,
                     "function local variable count exceeds uint16_t limit (65535)");
             return false;
@@ -7231,6 +8569,10 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                     return false;
                 }
                 writtenVarsInFunc.insert(rootId);
+            } else if (op == spv::Op::OpFunctionCall) {
+                if (!recordCallMutableLocalArgs(ins, writtenVarsInFunc)) {
+                    return false;
+                }
             }
             if ((op == spv::Op::OpAccessChain || op == spv::Op::OpInBoundsAccessChain) &&
                     ins.NumInOperands() >= 2u) {
@@ -7269,11 +8611,10 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
             } else if (op == spv::Op::OpImageGather) {
                 featureFlags |= FEAT_USES_TEX_GATHER;
             } else if (op == spv::Op::OpImageRead) {
-                uint16_t sampGlobIdx = 0u;
-                if (resolveImageGlobalOperand(defUse, pe, ins.GetSingleWordInOperand(0u),
-                        sampGlobIdx)) {
-                    const GlobalRecord* sgr = mb.tryGetGlobal(sampGlobIdx);
-                    const TypeRecord* sTy = sgr ? mb.tryGetType(sgr->valueTypeId) : nullptr;
+                ResolvedImageOperand ro{};
+                if (resolveImageOperand(defUse, pe, mb, spvUcParamMap,
+                        ins.GetSingleWordInOperand(0u), ro) && !ro.isParam) {
+                    const TypeRecord* sTy = mb.tryGetType(ro.valueTypeId);
                     const TypeRecord* rawImgTr = (sTy &&
                             TypeKind(sTy->kind) == TypeKind::SampledImage)
                             ? mb.tryGetType(sTy->subTypeId) : sTy;
@@ -7312,8 +8653,10 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                     return false;
                 }
                 const uint32_t vTySpv = pDef->GetSingleWordInOperand(1u);
-                const PrecisionClass pc = (pe.relaxedSet.count(rid) != 0u)
-                        ? PrecisionClass::RelaxedKeep32OnMsl : PrecisionClass::High32;
+                const PrecisionClass pc = isFloat16Based(ctx, vTySpv)
+                        ? PrecisionClass::Explicit16
+                        : ((pe.relaxedSet.count(rid) != 0u)
+                                ? PrecisionClass::RelaxedKeep32OnMsl : PrecisionClass::High32);
                 uint16_t lidx = 0u;
                 if (!allocLocal(vTySpv, pc, op, rid, lidx)) {
                     return false;
@@ -7347,10 +8690,20 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                     useCount[refId]++;
                     auto git = spvToGlobalId.find(refId);
                     if (git != spvToGlobalId.end()) {
-                        activeGlobalSet.insert(git->second);
+                        directGlobals.insert(git->second);
                     }
                 });
             }
+        }
+    }
+
+    // Finalize Function-pointer parameter mutability: always upgrade written params to
+    // LVF_PARAM_INOUT (never LVF_PARAM_OUT) so partial struct/array or conditional writes preserve
+    // caller-initialized untouched elements/paths.
+    for (uint32_t p = 0u; p < fnParamCount; ++p) {
+        if (fnLocals[p].flags == uint8_t(LVF_PARAM_IN) &&
+                writtenVarsInFunc.count(parsedParams[p].spvId) != 0u) {
+            fnLocals[p].flags = uint8_t(LVF_PARAM_INOUT);
         }
     }
 
@@ -7369,8 +8722,6 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
     std::unordered_map<uint32_t, uint16_t> loopContFlagLocal;
     std::map<std::pair<uint32_t, bool>, uint32_t> castUseCounts;
     std::map<std::pair<uint32_t, bool>, uint16_t> hoistedCastLocal;
-    std::unordered_set<uint16_t> entryUsedConstIds;
-    std::unordered_set<uint16_t> entryUsedTypeIds;
     std::vector<uint32_t> firstTouchRank;
     uint32_t nextTouchRank = 0u;
     std::vector<uint16_t> localRemap;
@@ -7554,6 +8905,28 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         if (sov || root == ptrId) {
                             return false;
                         }
+                    } else if (bi.opcode() == spv::Op::OpFunctionCall &&
+                            sentinelCalls.count(&bi) == 0u) {
+                        const uint32_t cid = bi.GetSingleWordInOperand(0u);
+                        if (pe.killHelperFuncIds.count(cid) != 0u) {
+                            continue;
+                        }
+                        auto efit = encodedFuncs.find(cid);
+                        if (efit == encodedFuncs.end()) {
+                            return false;
+                        }
+                        const EncodedFuncInfo& callee = efit->second;
+                        for (uint32_t p = 0u; p < callee.paramCount; ++p) {
+                            const uint8_t pf = callee.params[p].flags;
+                            if (pf == uint8_t(LVF_PARAM_OUT) || pf == uint8_t(LVF_PARAM_INOUT)) {
+                                bool sov = false;
+                                const uint32_t root = unwrapCopyObject(
+                                        defUse, bi.GetSingleWordInOperand(1u + p), sov);
+                                if (sov || root == ptrId) {
+                                    return false;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -7605,7 +8978,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
         };
 
         auto canFoldInlineInBb = [&](Instruction* ins, uint32_t bbId,
-                const std::set<uint32_t>& writtenVarsInBb) -> bool {
+                const std::set<uint32_t>& writtenVarsInBb, bool bbHasNonTrivialCall) -> bool {
             const uint32_t rid = ins->result_id();
             if (rid == 0u || promotedSsaToLocal.count(rid) != 0u) {
                 return false;
@@ -7651,10 +9024,27 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 if (ov) {
                     return false;
                 }
-                if ((spvVarToLocalIdx.find(rootId) != spvVarToLocalIdx.end() ||
-                        spvToGlobalId.find(rootId) != spvToGlobalId.end()) &&
-                        writtenVarsInBb.count(rootId) != 0u) {
-                    return false;
+                if (spvVarToLocalIdx.find(rootId) != spvVarToLocalIdx.end()) {
+                    if (writtenVarsInBb.count(rootId) != 0u) {
+                        return false;
+                    }
+                } else if (auto git = spvToGlobalId.find(rootId); git != spvToGlobalId.end()) {
+                    if (writtenVarsInBb.count(rootId) != 0u) {
+                        return false;
+                    }
+                    if (bbHasNonTrivialCall) {
+                        const GlobalRecord* gr = mb.tryGetGlobal(git->second);
+                        if (!gr) {
+                            return false;
+                        }
+                        const auto sc = spv::StorageClass(gr->storageClass);
+                        if (sc != spv::StorageClass::Input &&
+                                sc != spv::StorageClass::Uniform &&
+                                sc != spv::StorageClass::PushConstant &&
+                                sc != spv::StorageClass::UniformConstant) {
+                            return false;
+                        }
+                    }
                 }
             }
             const Instruction* singleUser = nullptr;
@@ -7700,6 +9090,17 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
             return userBb && userBb->id() == bbId;
         };
 
+        auto effectivePrecOf = [&](uint32_t id, const Instruction* def) noexcept -> PrecisionClass {
+            if (def && def->opcode() == spv::Op::OpFunctionCall &&
+                    sentinelCalls.count(def) == 0u) {
+                const uint32_t cid = def->GetSingleWordInOperand(0u);
+                if (auto efit = encodedFuncs.find(cid); efit != encodedFuncs.end()) {
+                    return efit->second.retPrec;
+                }
+            }
+            return precInfo.precOf(id);
+        };
+
         std::function<bool(uint32_t, int, BlockStreamBuf&, uint32_t)> emitValueExpr;
         std::function<bool(Instruction*, BlockStreamBuf&, uint32_t)> emitInlineInstExpr;
 
@@ -7731,10 +9132,43 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 return true;
             }
 
+            if (auto vpit = spvValParamToLocalIdx.find(valId);
+                    vpit != spvValParamToLocalIdx.end()) {
+                const uint16_t pIdx = vpit->second;
+                const LocalVarDecl& plvd = fnLocals[pIdx];
+                const uint16_t valTyId = plvd.valueTypeId;
+                if (!dryRun) {
+                    entryUsedTypeIds.insert(valTyId);
+                }
+                const PrecisionClass nativePc = PrecisionClass(plvd.precClass);
+                const bool nativeIsHalf = isHalfPrec(nativePc);
+                const bool isFlt = isFloat32Based(ctx, parsedParams[pIdx].spvValTypeId);
+                if (isFlt && wantHalfMode >= 0 && (wantHalfMode == 1) != nativeIsHalf) {
+                    if (exprDepth + 1u >= kMaxEmitExprDepth) {
+                        outError = formatEntryOpId(prefix, spv::Op::OpFunctionParameter, valId,
+                                "expression nesting depth exceeds limit (256)");
+                        return false;
+                    }
+                    const PrecisionClass dstPc = (wantHalfMode == 1)
+                            ? PrecisionClass::RelaxedHalf16 : PrecisionClass::High32;
+                    // Intentionally do NOT increment castUseCounts: emitHoistedCastStoresForDef
+                    // never runs for OpFunctionParameter slots.
+                    if (!dryRun) {
+                        outStats.totalWidthCasts = saturatingAddU32(outStats.totalWidthCasts, 1u);
+                    }
+                    buf.ops.push_back(uint8_t(IrOp::ExprWidthCast));
+                    writeUleb(buf.tags, (uint32_t(valTyId) << 2u) | uint32_t(dstPc));
+                }
+                buf.ops.push_back(uint8_t(IrOp::ExprLoadLocal));
+                // pIdx < fnParamCount is pinned across localRemap.
+                writeUleb(buf.opnds, (uint32_t(pIdx) << 2u) | uint32_t(nativePc));
+                return true;
+            }
+
             auto iit = instById.find(valId);
             if (iit == instById.end() || !iit->second) {
                 outError = formatEntryOpId(prefix, spv::Op::OpNop, valId,
-                        "value ID is neither a mapped constant nor an instruction in entryFn");
+                        "value ID is neither a mapped constant nor an instruction in function");
                 return false;
             }
             Instruction* def = iit->second;
@@ -7745,7 +9179,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
             if (!dryRun) {
                 entryUsedTypeIds.insert(valTyId);
             }
-            const PrecisionClass nativePc = precInfo.precOf(valId);
+            const PrecisionClass nativePc = effectivePrecOf(valId, def);
             const bool nativeIsHalf = isHalfPrec(nativePc);
             const bool isFlt = isFloat32Based(ctx, def->type_id());
 
@@ -7813,7 +9247,9 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                     emittedAsLetInPass.count(valId) != 0u ||
                     hoistedCastLocal.count({ valId, true }) != 0u ||
                     hoistedCastLocal.count({ valId, false }) != 0u ||
-                    isDerivativeOrImplicitLodOp(uint32_t(def->opcode()))) {
+                    isDerivativeOrImplicitLodOp(uint32_t(def->opcode())) ||
+                    (def->opcode() == spv::Op::OpFunctionCall &&
+                            sentinelCalls.count(def) == 0u)) {
                 if (dryRun) {
                     uint16_t lidx = 0u;
                     if (!allocLocal(def->type_id(), nativePc, def->opcode(), valId, lidx)) {
@@ -7835,6 +9271,76 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         saturatingAddU32(outStats.totalFoldedSingleUseExprs, 1u);
             }
             return emitInlineInstExpr(def, buf, exprDepth + 1u);
+        };
+
+        auto emitCallOp = [&](const Instruction* ins, IrOp callOp, BlockStreamBuf& buf,
+                uint32_t exprDepth) -> bool {
+            const uint32_t calleeId = ins->GetSingleWordInOperand(0u);
+            auto efit = encodedFuncs.find(calleeId);
+            if (efit == encodedFuncs.end()) {
+                outError = formatEntryOpId(prefix, ins->opcode(), ins->result_id(),
+                        "unmapped callee in call emission");
+                return false;
+            }
+            const EncodedFuncInfo& callee = efit->second;
+            buf.ops.push_back(uint8_t(callOp)); // Tag-free: do not write to buf.tags.
+            writeUleb(buf.opnds, callee.uirFnId);
+            writeUleb(buf.opnds, callee.ptrParamCount);
+            writeUleb(buf.opnds, callee.valParamCount);
+            // 1. All pointer arguments upfront in ascending parameter order.
+            for (uint32_t p = 0u; p < callee.paramCount; ++p) {
+                const EncodedParamInfo& cp = callee.params[p];
+                if (cp.flags == uint8_t(LVF_PARAM_VAL)) {
+                    continue;
+                }
+                bool ov = false;
+                const uint32_t argRoot = unwrapCopyObject(
+                        defUse, ins->GetSingleWordInOperand(1u + p), ov);
+                if (ov) {
+                    outError = formatEntryOpId(prefix, ins->opcode(), ins->result_id(),
+                            "cyclic OpCopyObject on OpFunctionCall pointer argument");
+                    return false;
+                }
+                if (cp.flags >= uint8_t(LVF_PARAM_IN) && cp.flags <= uint8_t(LVF_PARAM_INOUT)) {
+                    auto lit = spvVarToLocalIdx.find(argRoot);
+                    if (lit == spvVarToLocalIdx.end()) {
+                        outError = formatEntryOpId(prefix, ins->opcode(), ins->result_id(),
+                                "missing local slot for OpFunctionCall Function-pointer argument");
+                        return false;
+                    }
+                    // Route through emitLocalIdx() for firstTouchRank & localRemap parity.
+                    writeUleb(buf.opnds, emitLocalIdx(lit->second));
+                } else {
+                    // LVF_PARAM_UC / LVF_PARAM_UC_EXT: (id << 1) | isParam.
+                    if (auto ucit = spvUcParamMap.find(argRoot); ucit != spvUcParamMap.end()) {
+                        writeUleb(buf.opnds, (uint32_t(ucit->second.first) << 1u) | 1u);
+                    } else if (auto git = spvToGlobalId.find(argRoot);
+                            git != spvToGlobalId.end()) {
+                        if (!dryRun) {
+                            directGlobals.insert(git->second);
+                        }
+                        writeUleb(buf.opnds, (uint32_t(git->second) << 1u) | 0u);
+                    } else {
+                        outError = formatEntryOpId(prefix, ins->opcode(), ins->result_id(),
+                                "missing global/param for OpFunctionCall UniformConstant argument");
+                        return false;
+                    }
+                }
+            }
+            // 2. All value arguments in ascending parameter order.
+            const uint32_t childDepth = (callOp == IrOp::ExprCall) ? (exprDepth + 1u) : 0u;
+            for (uint32_t p = 0u; p < callee.paramCount; ++p) {
+                const EncodedParamInfo& cp = callee.params[p];
+                if (cp.flags != uint8_t(LVF_PARAM_VAL)) {
+                    continue;
+                }
+                const int argWantHalf = isHalfPrec(cp.prec) ? 1 : 0;
+                if (!emitValueExpr(ins->GetSingleWordInOperand(1u + p), argWantHalf, buf,
+                        childDepth)) {
+                    return false;
+                }
+            }
+            return true;
         };
 
         emitInlineInstExpr = [&](Instruction* ins, BlockStreamBuf& buf,
@@ -7873,8 +9379,8 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 } else if (isFloatComparisonOp(op) && ins->NumInOperands() == 2u) {
                     const uint32_t a0 = ins->GetSingleWordInOperand(0u);
                     const uint32_t a1 = ins->GetSingleWordInOperand(1u);
-                    const bool h0 = isHalfPrec(precInfo.precOf(a0));
-                    const bool h1 = isHalfPrec(precInfo.precOf(a1));
+                    const bool h0 = isHalfPrec(effectivePrecOf(a0, defUse->GetDef(a0)));
+                    const bool h1 = isHalfPrec(effectivePrecOf(a1, defUse->GetDef(a1)));
                     const bool c0 = spvToConstId.find(a0) != spvToConstId.end() &&
                             !precInfo.isUnsafeHalfConst(a0);
                     const bool c1 = spvToConstId.find(a1) != spvToConstId.end() &&
@@ -7892,13 +9398,11 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 case spv::Op::OpFunctionCall: {
                     auto sit = sentinelCalls.find(ins);
                     if (sit == sentinelCalls.end()) {
-                        outError = formatEntryOpId(prefix, op, rid,
-                                "unexpected OpFunctionCall in expression emission");
-                        return false;
+                        return emitCallOp(ins, IrOp::ExprCall, buf, exprDepth);
                     }
                     const ResolvedSentinelCall& rsc = sit->second;
                     if (!dryRun) {
-                        activeGlobalSet.insert(rsc.uboGlobId);
+                        directGlobals.insert(rsc.uboGlobId);
                     }
                     buf.ops.push_back(uint8_t(IrOp::ExprClipSpaceFixup));
                     writeUleb(buf.opnds, uint32_t(rsc.uboGlobId) + 1u);
@@ -8228,25 +9732,24 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 }
                 default: {
                     if (isTexOpOpcode(op)) {
-                        uint16_t sampGlobIdx = 0u;
-                        if (!resolveImageGlobalOperand(defUse, pe, ins->GetSingleWordInOperand(0u),
-                                sampGlobIdx)) {
+                        ResolvedImageOperand ro{};
+                        if (!resolveImageOperand(defUse, pe, mb, spvUcParamMap,
+                                ins->GetSingleWordInOperand(0u), ro)) {
                             outError = formatEntryOpId(prefix, op, rid,
-                                    "failed to resolve global image/sampler operand");
+                                    "failed to resolve global/parameter image/sampler operand");
                             return false;
                         }
-                        const GlobalRecord* sgr = mb.tryGetGlobal(sampGlobIdx);
-                        const TypeRecord* sTy = sgr ? mb.tryGetType(sgr->valueTypeId) : nullptr;
+                        const TypeRecord* sTy = mb.tryGetType(ro.valueTypeId);
                         if (!sTy) {
                             outError = formatEntryOpId(prefix, op, rid,
-                                    "missing global type for ExprTexOp");
+                                    "missing global/parameter type for ExprTexOp");
                             return false;
                         }
-                        if (!dryRun) {
-                            activeGlobalSet.insert(sampGlobIdx);
+                        if (!ro.isParam && !dryRun) {
+                            directGlobals.insert(ro.idx);
                         }
                         const uint16_t rawImgTy = (TypeKind(sTy->kind) == TypeKind::SampledImage)
-                                ? sTy->subTypeId : sgr->valueTypeId;
+                                ? sTy->subTypeId : ro.valueTypeId;
                         const bool hasDrefOrGather =
                                 isTexOpWithDref(op) || op == spv::Op::OpImageGather;
                         const uint32_t optStart = hasDrefOrGather ? 3u : 2u;
@@ -8259,7 +9762,9 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         writeUleb(buf.tags, tag);
                         writeUleb(buf.opnds, uint32_t(op));
                         writeUleb(buf.opnds, imgMask);
-                        writeUleb(buf.opnds, sampGlobIdx);
+                        writeUleb(buf.opnds, ro.isParam
+                                ? (filair::kSamplerParamFlag | uint32_t(ro.idx))
+                                : uint32_t(ro.idx));
                         writeUleb(buf.opnds, rawImgTy);
                         writeUleb(buf.opnds, extraCnt);
 
@@ -8280,32 +9785,34 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         return true;
                     }
                     if (isImageQueryOpcode(op)) {
-                        uint16_t sampGlobIdx = 0u;
-                        if (!resolveImageGlobalOperand(defUse, pe, ins->GetSingleWordInOperand(0u),
-                                sampGlobIdx)) {
+                        ResolvedImageOperand ro{};
+                        if (!resolveImageOperand(defUse, pe, mb, spvUcParamMap,
+                                ins->GetSingleWordInOperand(0u), ro)) {
                             outError = formatEntryOpId(prefix, op, rid,
-                                    "failed to resolve global image/sampler for image query");
+                                    "failed to resolve global/parameter image/sampler for image "
+                                    "query");
                             return false;
                         }
-                        const GlobalRecord* sgr = mb.tryGetGlobal(sampGlobIdx);
-                        const TypeRecord* sTy = sgr ? mb.tryGetType(sgr->valueTypeId) : nullptr;
+                        const TypeRecord* sTy = mb.tryGetType(ro.valueTypeId);
                         if (!sTy) {
                             outError = formatEntryOpId(prefix, op, rid,
-                                    "missing global type for ExprImageQuery");
+                                    "missing global/parameter type for ExprImageQuery");
                             return false;
                         }
-                        if (!dryRun) {
-                            activeGlobalSet.insert(sampGlobIdx);
+                        if (!ro.isParam && !dryRun) {
+                            directGlobals.insert(ro.idx);
                         }
                         const uint16_t rawImgTy = (TypeKind(sTy->kind) == TypeKind::SampledImage)
-                                ? sTy->subTypeId : sgr->valueTypeId;
+                                ? sTy->subTypeId : ro.valueTypeId;
                         const uint32_t hasLod = (op == spv::Op::OpImageQuerySizeLod ||
                                 op == spv::Op::OpImageQueryLod) ? 1u : 0u;
 
                         buf.ops.push_back(uint8_t(IrOp::ExprImageQuery));
                         writeUleb(buf.tags, tag);
                         writeUleb(buf.opnds, uint32_t(op));
-                        writeUleb(buf.opnds, sampGlobIdx);
+                        writeUleb(buf.opnds, ro.isParam
+                                ? (filair::kSamplerParamFlag | uint32_t(ro.idx))
+                                : uint32_t(ro.idx));
                         writeUleb(buf.opnds, rawImgTy);
                         writeUleb(buf.opnds, hasLod);
                         if (hasLod != 0u) {
@@ -8442,8 +9949,10 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 bool& outTerminatedByDiscard) -> bool {
             outTerminatedByDiscard = false;
             std::set<uint32_t> writtenVarsInBb;
+            bool bbHasNonTrivialCall = false;
             for (const Instruction& ins : *bb) {
-                if (ins.opcode() == spv::Op::OpStore && elidedStores.count(&ins) == 0u) {
+                const spv::Op iop = ins.opcode();
+                if (iop == spv::Op::OpStore && elidedStores.count(&ins) == 0u) {
                     bool ov = false;
                     const uint32_t rootId = flattenAccessChainChecked(
                             defUse, ins.GetSingleWordInOperand(0u), nullptr, ov);
@@ -8453,6 +9962,14 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         return false;
                     }
                     writtenVarsInBb.insert(rootId);
+                } else if (iop == spv::Op::OpFunctionCall && sentinelCalls.count(&ins) == 0u) {
+                    const uint32_t cid = ins.GetSingleWordInOperand(0u);
+                    if (pe.killHelperFuncIds.count(cid) == 0u) {
+                        bbHasNonTrivialCall = true;
+                        if (!recordCallMutableLocalArgs(ins, writtenVarsInBb)) {
+                            return false;
+                        }
+                    }
                 }
             }
 
@@ -8465,6 +9982,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         op == spv::Op::OpSelectionMerge || op == spv::Op::OpLoopMerge ||
                         op == spv::Op::OpBranch || op == spv::Op::OpBranchConditional ||
                         op == spv::Op::OpSwitch || op == spv::Op::OpReturn ||
+                        op == spv::Op::OpReturnValue ||
                         op == spv::Op::OpKill || op == spv::Op::OpTerminateInvocation ||
                         op == spv::Op::OpUnreachable || op == spv::Op::OpUndef ||
                         op == spv::Op::OpNop || op == spv::Op::OpLifetimeStart ||
@@ -8487,6 +10005,21 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         buf.ops.push_back(uint8_t(IrOp::StmtDiscard));
                         outTerminatedByDiscard = true;
                         return true;
+                    }
+                    if (sentinelCalls.count(&ins) == 0u) {
+                        auto efit = encodedFuncs.find(calleeId);
+                        if (efit != encodedFuncs.end() &&
+                                (efit->second.retTypeId == TYPE_VOID || getUseCount(rid) == 0u)) {
+                            if (++passStmtVisits > kMaxStmtVisits) {
+                                outError = formatEntryOpId(prefix, op, rid,
+                                        "statement count exceeds emitter limit (262144)");
+                                return false;
+                            }
+                            if (!emitCallOp(&ins, IrOp::StmtCall, buf, 0u)) {
+                                return false;
+                            }
+                            continue;
+                        }
                     }
                 }
                 if (op == spv::Op::OpPhi) {
@@ -8569,7 +10102,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         }
                     } else if (auto git = spvToGlobalId.find(ptrId); git != spvToGlobalId.end()) {
                         if (!dryRun) {
-                            activeGlobalSet.insert(git->second);
+                            directGlobals.insert(git->second);
                         }
                         buf.ops.push_back(uint8_t(IrOp::StmtStoreGlobal));
                         writeUleb(buf.opnds, git->second);
@@ -8595,7 +10128,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                             return false;
                         }
                         if (!isLocal && !dryRun) {
-                            activeGlobalSet.insert(bgit->second);
+                            directGlobals.insert(bgit->second);
                         }
                         buf.ops.push_back(uint8_t(
                                 isLocal ? IrOp::StmtStoreChainLocal : IrOp::StmtStoreChainGlobal));
@@ -8617,7 +10150,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 if (rid == 0u || getUseCount(rid) == 0u) {
                     continue;
                 }
-                if (canFoldInlineInBb(&ins, bb->id(), writtenVarsInBb)) {
+                if (canFoldInlineInBb(&ins, bb->id(), writtenVarsInBb, bbHasNonTrivialCall)) {
                     foldedExprDepth[rid] = estimateFoldedDepth(&ins);
                     continue;
                 }
@@ -8626,7 +10159,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 if (!lookupType(ins.type_id(), op, rid, tyId)) {
                     return false;
                 }
-                const PrecisionClass pc = precInfo.precOf(rid);
+                const PrecisionClass pc = effectivePrecOf(rid, &ins);
                 if (inContRegion && dryRun &&
                         promotedSsaToLocal.find(rid) == promotedSsaToLocal.end()) {
                     uint16_t plidx = 0u;
@@ -8722,7 +10255,7 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         return true;
                     }
                     if (iop == spv::Op::OpKill || iop == spv::Op::OpTerminateInvocation ||
-                            iop == spv::Op::OpReturn) {
+                            iop == spv::Op::OpReturn || iop == spv::Op::OpReturnValue) {
                         return true;
                     }
                 }
@@ -9379,6 +10912,21 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                         }
                         curId = 0u;
                         break;
+                    case spv::Op::OpReturnValue: {
+                        if (++passStmtVisits > kMaxStmtVisits) {
+                            outError = formatEntryOpId(prefix, term->opcode(), curId,
+                                    "statement count exceeds emitter limit (262144)");
+                            return false;
+                        }
+                        buf.ops.push_back(uint8_t(IrOp::StmtReturnVal));
+                        const int retWantHalf = isHalfPrec(fnRetPrec) ? 1 : 0;
+                        if (!emitValueExpr(term->GetSingleWordInOperand(0u), retWantHalf, buf,
+                                0u)) {
+                            return false;
+                        }
+                        curId = 0u;
+                        break;
+                    }
                     case spv::Op::OpKill:
                     case spv::Op::OpTerminateInvocation:
                         buf.ops.push_back(uint8_t(IrOp::StmtDiscard));
@@ -9438,27 +10986,31 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
         }
     }
     if (!converged) {
-        outError = formatEntryOpId(prefix, spv::Op::OpFunction, pe.entryFnId,
+        outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
                 "SSA-to-local promotion failed to converge across dry-run passes");
         return false;
     }
     if (fnLocals.size() > 0xFFFFu) {
-        outError = formatEntryOpId(prefix, spv::Op::OpFunction, pe.entryFnId,
+        outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
                 "local variable count exceeds uint16_t");
         return false;
     }
-    if (isOptimized && fnLocals.size() > 1u) {
-        // Pure 1-to-1 bijective alpha-renaming by canonical first-use order in the converged
-        // structured traversal (never coalesces or drops slots; -g keeps debug allocation order).
+    if (isOptimized && fnLocals.size() > size_t(fnParamCount) + 1u) {
+        // Pure 1-to-1 bijective alpha-renaming of body locals [fnParamCount..N) by canonical
+        // first-use order (parameter slots [0..fnParamCount) stay pinned in signature order;
+        // -g keeps debug allocation order).
         std::vector<uint16_t> order(fnLocals.size());
         for (size_t i = 0u; i < fnLocals.size(); ++i) {
             order[i] = uint16_t(i);
         }
-        std::stable_sort(order.begin(), order.end(), [&](uint16_t a, uint16_t b) {
-            const uint32_t ra = (a < firstTouchRank.size()) ? firstTouchRank[a] : UINT32_MAX;
-            const uint32_t rb = (b < firstTouchRank.size()) ? firstTouchRank[b] : UINT32_MAX;
-            return ra < rb;
-        });
+        std::stable_sort(order.begin() + ptrdiff_t(fnParamCount), order.end(),
+                [&](uint16_t a, uint16_t b) {
+                    const uint32_t ra =
+                            (a < firstTouchRank.size()) ? firstTouchRank[a] : UINT32_MAX;
+                    const uint32_t rb =
+                            (b < firstTouchRank.size()) ? firstTouchRank[b] : UINT32_MAX;
+                    return ra < rb;
+                });
         localRemap.resize(fnLocals.size());
         for (size_t newIdx = 0u; newIdx < order.size(); ++newIdx) {
             localRemap[order[newIdx]] = uint16_t(newIdx);
@@ -9476,15 +11028,77 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
         fnLocals = std::move(reordered);
     }
 
-    // 5. Deduplicate FuncRecord and compute deterministic 32-bit FNV-1a contentHash32.
+    // 5. Compute transitive global set, deduplicate FuncRecord, and emit deterministic contentHash.
+    std::set<uint16_t> transSet = directGlobals;
+    for (const BasicBlock& bb : fn) {
+        for (const Instruction& ins : bb) {
+            if (ins.opcode() != spv::Op::OpFunctionCall || sentinelCalls.count(&ins) != 0u) {
+                continue;
+            }
+            const uint32_t cid = ins.GetSingleWordInOperand(0u);
+            if (pe.killHelperFuncIds.count(cid) != 0u) {
+                continue;
+            }
+            auto efit = encodedFuncs.find(cid);
+            if (efit == encodedFuncs.end()) {
+                outError = formatEntryOpId(prefix, spv::Op::OpFunctionCall, cid,
+                        "internal error: missing encoded callee for transitive global union");
+                return false;
+            }
+            for (uint16_t gid : efit->second.transGlobals) {
+                transSet.insert(gid);
+            }
+        }
+    }
+    if (transSet.size() > 0xFFFFu) {
+        outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                "function transitive interface global count exceeds uint16_t (65535)");
+        return false;
+    }
+    std::vector<uint16_t> fnTransGlobals(transSet.begin(), transSet.end());
+
+    // Record return & local/parameter value types into entryUsedTypeIds before fnLocals leaves
+    // scope (even on funcDedupMap cache hit) so transitive spec-const array lengths are retained.
+    if (fnRetTypeId != TYPE_VOID) {
+        entryUsedTypeIds.insert(fnRetTypeId);
+    }
+    for (const LocalVarDecl& lv : fnLocals) {
+        entryUsedTypeIds.insert(lv.valueTypeId);
+    }
+
+    // Pack FUNC_NOINLINE and retPrec into fnFlags BEFORE constructing fnKey and fnHash.
+    FuncRecord tmpFrec{};
+    tmpFrec.funcFlags = isEntry ? uint8_t(FUNC_ENTRY) : uint8_t(FUNC_NONE);
+    if (!isEntry) {
+        if ((fn.control_mask() & uint32_t(spv::FunctionControlMask::DontInline)) != 0u) {
+            tmpFrec.funcFlags |= uint8_t(FUNC_NOINLINE);
+        }
+        tmpFrec.setRetPrec(fnRetPrec);
+    }
+    const uint8_t fnFlags = tmpFrec.funcFlags;
+
+    static_assert(std::has_unique_object_representations_v<LocalVarDecl>,
+            "LocalVarDecl must have no implicit padding bytes");
     const uint16_t lvCnt = uint16_t(fnLocals.size());
+    const uint16_t tgCnt = uint16_t(fnTransGlobals.size());
     std::string fnKey;
-    fnKey.reserve(6u + size_t(lvCnt) * sizeof(LocalVarDecl));
+    fnKey.reserve(10u + size_t(lvCnt) * sizeof(LocalVarDecl) +
+            (isEntry ? 0u : (2u + size_t(tgCnt) * sizeof(uint16_t))));
+    fnKey.append(reinterpret_cast<const char*>(&fnRetTypeId), 2u);
+    fnKey.append(reinterpret_cast<const char*>(&fnParamCount), 1u);
+    fnKey.append(reinterpret_cast<const char*>(&fnFlags), 1u);
     fnKey.append(reinterpret_cast<const char*>(&rootBlockId), 4u);
     fnKey.append(reinterpret_cast<const char*>(&lvCnt), 2u);
     if (lvCnt > 0u) {
         fnKey.append(reinterpret_cast<const char*>(fnLocals.data()),
                 size_t(lvCnt) * sizeof(LocalVarDecl));
+    }
+    if (!isEntry) {
+        fnKey.append(reinterpret_cast<const char*>(&tgCnt), 2u);
+        if (tgCnt > 0u) {
+            fnKey.append(reinterpret_cast<const char*>(fnTransGlobals.data()),
+                    size_t(tgCnt) * sizeof(uint16_t));
+        }
     }
 
     uint16_t funcId = 0u;
@@ -9492,46 +11106,131 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
     if (fit != mb.funcDedupMap.end()) {
         funcId = fit->second;
     } else {
-        if (mb.funcs.size() > 0xFFFFu) {
-            outError = formatEntryOpId(prefix, spv::Op::OpFunction, pe.entryFnId,
-                    "SEC_FUNCS unique function count exceeds uint16_t (65536)");
+        if (mb.funcs.size() >= 0xFFFFu) {
+            outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                    "SEC_FUNCS unique function count exceeds uint16_t (65535)");
             return false;
         }
-        if (lvCnt > 0u && (mb.localVars.size() > 0xFFFFu ||
-                size_t(lvCnt) > 0xFFFFu - mb.localVars.size())) {
-            outError = formatEntryOpId(prefix, spv::Op::OpFunction, pe.entryFnId,
-                    "SEC_FUNCS LocalVarDecl pool exceeds uint16_t limit");
+        if (lvCnt > 0u && (mb.localVars.size() > kMaxTotalLocalVars ||
+                size_t(lvCnt) > kMaxTotalLocalVars - mb.localVars.size())) {
+            outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                    "SEC_FUNCS LocalVarDecl pool exceeds maximum capacity");
             return false;
         }
+        if (uint32_t(fnParamCount) > kMaxTotalFuncParamRefs - mb.totalFuncParamRefs) {
+            outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                    "SEC_FUNCS total function parameter count exceeds limit (131072)");
+            return false;
+        }
+
+        FuncExtMeta extMeta{};
+        bool appendIfaceSlice = false;
+        std::string sliceKey;
+        if (!isEntry && tgCnt > 0u) {
+            sliceKey.assign(reinterpret_cast<const char*>(fnTransGlobals.data()),
+                    size_t(tgCnt) * sizeof(uint16_t));
+            auto sit = mb.ifaceSliceDedupMap.find(sliceKey);
+            if (sit != mb.ifaceSliceDedupMap.end()) {
+                extMeta.ifaceStart = sit->second;
+                extMeta.ifaceCount = tgCnt;
+            } else {
+                const uint64_t maxU32Val = uint64_t(std::numeric_limits<uint32_t>::max());
+                if (uint64_t(mb.ifaceGlobalPool.size()) + uint64_t(tgCnt) > maxU32Val) {
+                    outError = formatEntryOpId(prefix, spv::Op::OpFunction, curSpvFnId,
+                            "SEC_GLOBALS interface global pool exceeds uint32_t");
+                    return false;
+                }
+                extMeta.ifaceStart = uint32_t(mb.ifaceGlobalPool.size());
+                extMeta.ifaceCount = tgCnt;
+                appendIfaceSlice = true;
+            }
+        }
+
+        const uint32_t lvStart32 = (lvCnt > 0u) ? uint32_t(mb.localVars.size()) : 0u;
+        extMeta.localVarStartHi = uint16_t(lvStart32 >> 16u);
+
         uint32_t fnHash = kFnv1aOffset;
-        fnHash = fnv1aU16(fnHash, TYPE_VOID);
-        fnHash = fnv1aU8(fnHash, 0u);
-        fnHash = fnv1aU8(fnHash, FUNC_ENTRY);
+        fnHash = fnv1aU16(fnHash, fnRetTypeId);
+        fnHash = fnv1aU8(fnHash, fnParamCount);
+        fnHash = fnv1aU8(fnHash, fnFlags);
         fnHash = fnv1aU32(fnHash, rootBlockId);
         fnHash = fnv1aU16(fnHash, lvCnt);
         for (const LocalVarDecl& lv : fnLocals) {
             fnHash = fnv1aU16(fnHash, lv.valueTypeId);
             fnHash = fnv1aU16(fnHash, lv.ptrTypeId);
             fnHash = fnv1aU8(fnHash, lv.precClass);
-            fnHash = fnv1aU8(fnHash, 0u);
+            fnHash = fnv1aU8(fnHash, lv.flags);
             fnHash = fnv1aU8(fnHash, 0u);
             fnHash = fnv1aU8(fnHash, 0u);
         }
+        if (!isEntry) {
+            fnHash = fnv1aU16(fnHash, tgCnt);
+            for (uint16_t gid : fnTransGlobals) {
+                fnHash = fnv1aU16(fnHash, gid);
+            }
+        }
+
         FuncRecord frec{};
-        frec.retTypeId = TYPE_VOID;
-        frec.paramCount = 0u;
-        frec.funcFlags = FUNC_ENTRY;
-        frec.localVarStart = (lvCnt > 0u) ? uint16_t(mb.localVars.size()) : 0u;
+        frec.retTypeId = fnRetTypeId;
+        frec.paramCount = fnParamCount;
+        frec.funcFlags = fnFlags;
+        frec.localVarStart = uint16_t(lvStart32 & 0xFFFFu);
         frec.localVarCount = lvCnt;
         frec.rootBlockId = rootBlockId;
         frec.contentHash32 = fnHash;
+
+        if (appendIfaceSlice) {
+            mb.ifaceGlobalPool.insert(mb.ifaceGlobalPool.end(),
+                    fnTransGlobals.begin(), fnTransGlobals.end());
+            mb.ifaceSliceDedupMap.emplace(std::move(sliceKey), extMeta.ifaceStart);
+        }
         mb.localVars.insert(mb.localVars.end(), fnLocals.begin(), fnLocals.end());
         funcId = uint16_t(mb.funcs.size());
         mb.funcs.push_back(frec);
+        mb.funcExtMeta.push_back(extMeta);
+        mb.totalFuncParamRefs += uint32_t(fnParamCount);
         mb.funcDedupMap.emplace(std::move(fnKey), funcId);
+
+        if (!isEntry || lvStart32 > 0xFFFFu || fnParamCount > 0u ||
+                (fnFlags & ~uint8_t(FUNC_ENTRY)) != 0u) {
+            mb.needsFuncExt = true;
+        }
+    }
+
+    EncodedFuncInfo efi;
+    efi.uirFnId = funcId;
+    efi.retSpvTypeId = fnRetSpvTypeId;
+    efi.retTypeId = fnRetTypeId;
+    efi.retPrec = fnRetPrec;
+    efi.paramCount = fnParamCount;
+    efi.ptrParamCount = fnPtrParamCount;
+    efi.valParamCount = fnValParamCount;
+    efi.params.reserve(fnParamCount);
+    for (uint32_t p = 0u; p < fnParamCount; ++p) {
+        const PreParsedParam& pp = parsedParams[p];
+        EncodedParamInfo epi{};
+        epi.spvTypeId = pp.spvTypeId;
+        epi.spvValTypeId = pp.spvValTypeId;
+        epi.valueTypeId = pp.valueTypeId;
+        epi.flags = fnLocals[p].flags;
+        epi.prec = pp.prec;
+        efi.params.push_back(epi);
+    }
+    efi.transGlobals = std::move(fnTransGlobals);
+    encodedFuncs.emplace(curSpvFnId, std::move(efi));
+    return true;
+    };
+
+    for (uint32_t fid : pe.reachableFuncs) {
+        if (!encodeFunctionBody(fid, fid == pe.entryFnId)) {
+            return false;
+        }
     }
 
     // 6. Finalize EntryRecord interface globals, feature flags, and transitive spec-const slice.
+    const EncodedFuncInfo& entryInfo = encodedFuncs.at(pe.entryFnId);
+    const uint16_t funcId = entryInfo.uirFnId;
+    const std::vector<uint16_t>& activeGlobalSet = entryInfo.transGlobals;
     if (activeGlobalSet.size() > 0xFFFFu) {
         outError = formatEntryOpId(prefix, spv::Op::OpEntryPoint, pe.entryFnId,
                 "active interface global count exceeds uint16_t (65535)");
@@ -9667,9 +11366,6 @@ bool encodeEntryBody(const InputEntry& entry, uint8_t mslProfileIdx, const Encod
                 markTypeRec(gr->valueTypeId);
             }
         }
-        for (const LocalVarDecl& lv : fnLocals) {
-            markTypeRec(lv.valueTypeId);
-        }
         for (uint16_t tid : entryUsedTypeIds) {
             markTypeRec(tid);
         }
@@ -9753,8 +11449,74 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
         outError = "UirEncoder: round-trip verify failed: null UirHeader";
         return false;
     }
-    const uint32_t blockCount =
-            hdr->sections[SEC_BLOCKS].countOrByteLen / uint32_t(sizeof(RawBlockRecord));
+    const uint32_t blockCount = pkg.blockCount();
+    const uint32_t funcCount = pkg.uniqueFuncCount();
+
+    // Exact SEC_FUNCS byte-length and per-function metadata sweep (covers invariants that
+    // metadata-only UirPackageView::parse() deliberately leaves to callers/offline checks).
+    {
+        const uint64_t expectedFuncSecBytes = pkg.hasFuncExt()
+                ? (4ull +
+                        uint64_t(funcCount) * (sizeof(FuncRecord) + sizeof(FuncExtMeta)) +
+                        uint64_t(pkg.localVarCount()) * sizeof(LocalVarDecl))
+                : (uint64_t(funcCount) * sizeof(FuncRecord) +
+                        uint64_t(pkg.localVarCount()) * sizeof(LocalVarDecl));
+        if (expectedFuncSecBytes != uint64_t(hdr->sections[SEC_FUNCS].countOrByteLen)) {
+            outError = "UirEncoder: round-trip verify failed: SEC_FUNCS byte length mismatch";
+            return false;
+        }
+        for (uint32_t fid = 0u; fid < funcCount; ++fid) {
+            const uint16_t fid16 = uint16_t(fid);
+            const FuncRecord& fr = pkg.func(fid16);
+            if ((fr.funcFlags & FUNC_EXTERNAL_IMPORT) != 0u) {
+                outError = "UirEncoder: round-trip verify failed: unexpected FUNC_EXTERNAL_IMPORT "
+                        "function " + std::to_string(fid);
+                return false;
+            }
+            const uint32_t lvStart = pkg.funcLocalVarStart(fid16);
+            for (uint32_t lv = 0u; lv < fr.localVarCount; ++lv) {
+                const LocalVarDecl& lvd = pkg.localVar(lvStart + lv);
+                if (lvd.precClass > uint8_t(PrecisionClass::Explicit16) ||
+                        lvd.pad[0] != 0u || lvd.pad[1] != 0u) {
+                    outError = "UirEncoder: round-trip verify failed: invalid LocalVarDecl "
+                            "precClass or padding in function " + std::to_string(fid);
+                    return false;
+                }
+                if (lv >= fr.paramCount && lvd.flags != uint8_t(LVF_LOCAL)) {
+                    outError = "UirEncoder: round-trip verify failed: non-parameter local slot "
+                            "has non-LVF_LOCAL flags in function " + std::to_string(fid);
+                    return false;
+                }
+            }
+            if (pkg.hasFuncExt()) {
+                const FuncExtMeta* fext = pkg.funcExt(fid16);
+                if (!fext) {
+                    outError = "UirEncoder: round-trip verify failed: missing FuncExtMeta for "
+                            "function " + std::to_string(fid);
+                    return false;
+                }
+                if ((fr.funcFlags & FUNC_ENTRY) != 0u) {
+                    if (fext->ifaceStart != 0u || fext->ifaceCount != 0u) {
+                        outError = "UirEncoder: round-trip verify failed: FUNC_ENTRY function " +
+                                std::to_string(fid) + " has non-empty FuncExtMeta iface slice";
+                        return false;
+                    }
+                } else {
+                    uint16_t prevGid = 0u;
+                    for (uint32_t i = 0u; i < fext->ifaceCount; ++i) {
+                        const uint16_t gid = pkg.ifaceGlobalId(fext->ifaceStart + i);
+                        if (i > 0u && gid <= prevGid) {
+                            outError = "UirEncoder: round-trip verify failed: non-entry function " +
+                                    std::to_string(fid) +
+                                    " FuncExtMeta iface slice is not strictly ascending";
+                            return false;
+                        }
+                        prevGid = gid;
+                    }
+                }
+            }
+        }
+    }
 
     std::vector<uint32_t> evalWords(pkg.constCount(), 0u);
     std::vector<uint8_t> isSpec(pkg.constCount(), 0u);
@@ -9949,46 +11711,106 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
         }
     }
 
+    struct CallDfsFrame {
+        uint16_t funcId = 0u;
+        uint32_t edgeBase = 0u;
+        uint32_t edgeCursor = 0u;
+    };
+    struct ExprCheckItem {
+        uint16_t expectedTypeId = TYPE_VOID;
+        bool checkType = false;
+    };
+
     std::vector<uint32_t> letTypePrecs;
+    std::vector<uint8_t> funcState(funcCount, 0u);
+    std::vector<uint8_t> subtreeHeight(funcCount, 0u);
+    std::vector<uint16_t> calleeEdges;
+    std::vector<CallDfsFrame> dfsFrames;
+    std::vector<ExprCheckItem> exprStack;
+    std::vector<uint8_t> entryIfaceMask(pkg.globalCount(), 0u);
+    std::vector<uint8_t> callerAllowedGlobals(pkg.globalCount(), 0u);
+
     for (uint32_t e = 0u; e < pkg.entryCount(); ++e) {
         const EntryRecord& er = pkg.entry(e);
         const std::string prefix = formatEntryPrefix(er.shaderModel, er.variant, er.stage);
-        const FuncRecord& fn = pkg.func(er.rootFuncId);
-        letTypePrecs.clear();
+        const uint16_t entryRootFid = er.rootFuncId;
+        const FuncRecord& rootFn = pkg.func(entryRootFid);
+        if ((rootFn.funcFlags & FUNC_ENTRY) == 0u ||
+                (rootFn.funcFlags & FUNC_EXTERNAL_IMPORT) != 0u ||
+                rootFn.retTypeId != TYPE_VOID || rootFn.paramCount != 0u) {
+            outError = "UirEncoder: round-trip verify failed on " + prefix +
+                    ": entry root function header violates FUNC_ENTRY invariants";
+            return false;
+        }
+
+        std::fill(funcState.begin(), funcState.end(), uint8_t(0u));
+        std::fill(subtreeHeight.begin(), subtreeHeight.end(), uint8_t(0u));
+        calleeEdges.clear();
+        dfsFrames.clear();
+        uint32_t finishedNonEntry = 0u;
         uint32_t blockVisits = 0u;
         uint32_t stmtVisits = 0u;
+        uint32_t exprOpVisits = 0u;
         uint32_t activeSwitchCases = 0u;
         uint32_t workUsed = 0u;
         size_t bytesScanned = 0u;
 
-        std::function<bool(uint32_t, uint32_t, bool)> walkBlock = [&](uint32_t blkId,
-                uint32_t depth, bool inLoopCont) -> bool {
-            if (blkId >= blockCount) {
+        for (uint32_t i = 0u; i < er.ifaceCount; ++i) {
+            entryIfaceMask[pkg.ifaceGlobalId(er.ifaceStart + i)] = 1u;
+        }
+
+        auto foldChildHeight = [&](uint16_t parentId, uint32_t parentDepth,
+                uint16_t childId) -> bool {
+            const uint8_t ch = subtreeHeight[childId];
+            if (ch >= kMaxCallDepth - parentDepth) {
                 outError = "UirEncoder: round-trip verify failed on " + prefix +
-                        ": block ID " + std::to_string(blkId) + " out of range";
+                        ": call graph depth exceeds " + std::to_string(kMaxCallDepth);
                 return false;
             }
-            if (depth >= kMaxBlockDepth) {
-                outError = "UirEncoder: round-trip verify failed on " + prefix +
-                        ": block nesting depth exceeded 64";
-                return false;
+            const uint8_t cand = uint8_t(ch + 1u);
+            if (cand > subtreeHeight[parentId]) {
+                subtreeHeight[parentId] = cand;
             }
-            if (++blockVisits > kMaxBlockVisits) {
-                outError = "UirEncoder: round-trip verify failed on " + prefix +
-                        ": block visit limit exceeded";
-                return false;
+            return true;
+        };
+
+        // Unpruned per-function bytecode verification: walks all branches/cases so the package
+        // is verified valid under every runtime specialization-constant configuration.
+        auto scanFunction = [&](uint16_t curFid, uint32_t curDepth, uint32_t edgeBase) -> bool {
+            const FuncRecord& fn = pkg.func(curFid);
+            const uint32_t fnLvStart = pkg.funcLocalVarStart(curFid);
+            const bool isEntry = (curFid == entryRootFid);
+            const FuncExtMeta* fext = nullptr;
+            if (!isEntry) {
+                if (!pkg.hasFuncExt()) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": non-entry callee encountered without HDR_HAS_FUNC_EXT";
+                    return false;
+                }
+                fext = pkg.funcExt(curFid);
+                if (!fext) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": missing FuncExtMeta on callee " + std::to_string(curFid);
+                    return false;
+                }
+                for (uint32_t i = 0u; i < fext->ifaceCount; ++i) {
+                    const uint16_t gid = pkg.ifaceGlobalId(fext->ifaceStart + i);
+                    if (entryIfaceMask[gid] == 0u) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": callee " + std::to_string(curFid) + " references global " +
+                                std::to_string(gid) + " outside entry ifaceGlobals";
+                        return false;
+                    }
+                    callerAllowedGlobals[gid] = 1u;
+                }
             }
 
-            const UirPackageView::BlockView bv = pkg.block(blkId);
-            const uint8_t* opP = bv.opPtr;
-            const uint8_t* const opEnd = bv.opPtr + bv.opCount;
-            const uint8_t* tagP = bv.tagPtr;
-            const uint8_t* const tagEnd = bv.tagEnd;
-            const uint8_t* opndP = bv.opndPtr;
-            const uint8_t* const opndEnd = bv.opndEnd;
-            const size_t savedDepth = letTypePrecs.size();
+            letTypePrecs.clear();
 
-            auto checkExpr = [&](ExprTypePrec& outEtp) -> bool {
+            auto inferAt = [&](const uint8_t* opP, const uint8_t* opEnd,
+                    const uint8_t* tagP, const uint8_t* tagEnd,
+                    const uint8_t* opndP, const uint8_t* opndEnd,
+                    uint32_t blkId, ExprTypePrec& outEtp) -> bool {
                 // Reset `failed` before every call because inferExprTypeAndPrec's outFailed is
                 // sticky (only set on failure, never cleared on success).
                 bool failed = false;
@@ -10002,211 +11824,1056 @@ bool verifyEncodedPackageStreams(const UirPackageView& pkg,
 
                 outEtp = inferExprTypeAndPrec(
                         pkg, fn, letTypePrecs.data(), letTypePrecs.size(), evalWords.data(),
-                        opP, opEnd, tagP, tagEnd, opndP, opndEnd, &failed, &budget);
+                        opP, opEnd, tagP, tagEnd, opndP, opndEnd, &failed, &budget, fnLvStart);
                 if (failed || !pkg.isTypePresent(outEtp.typeId)) {
                     outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            " func " + std::to_string(curFid) +
                             " block " + std::to_string(blkId) +
                             ": inferExprTypeAndPrec rejected expression";
                     return false;
                 }
-                skipExprSubtree(opP, opEnd, tagP, tagEnd, opndP, opndEnd);
                 return true;
             };
 
-            while (opP < opEnd) {
-                if (++stmtVisits > kMaxStmtVisits) {
+            auto validateSamplerRef = [&](uint32_t rawRef, uint16_t imgTyId,
+                    const TypeRecord& imgTr, bool isTexOp, uint32_t spvOp) -> bool {
+                if (TypeKind(imgTr.kind) != TypeKind::Image) {
                     outError = "UirEncoder: round-trip verify failed on " + prefix +
-                            ": statement visit limit exceeded";
+                            ": sampler/image operand imgTy is not TypeKind::Image";
                     return false;
                 }
-                const auto op = IrOp(*opP++);
+                if (rawRef < kSamplerParamFlag) {
+                    if (rawRef >= pkg.globalCount() || !pkg.isGlobalPresent(uint16_t(rawRef))) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": sampler/image GlobalId out of range";
+                        return false;
+                    }
+                    const GlobalRecord& gr = pkg.global(uint16_t(rawRef));
+                    if (spv::StorageClass(gr.storageClass) != spv::StorageClass::UniformConstant) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": sampler/image global is not UniformConstant";
+                        return false;
+                    }
+                    const TypeRecord& vtr = pkg.type(gr.valueTypeId);
+                    if (TypeKind(vtr.kind) != TypeKind::SampledImage &&
+                            TypeKind(vtr.kind) != TypeKind::Image) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": sampler/image global must be SampledImage or Image";
+                        return false;
+                    }
+                    if (!isEntry && callerAllowedGlobals[rawRef] == 0u) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": callee " + std::to_string(curFid) +
+                                " accesses sampler/image global " + std::to_string(rawRef) +
+                                " outside FuncExtMeta";
+                        return false;
+                    }
+                    return true;
+                }
+
+                if (!pkg.hasFuncExt() || (rawRef & 0xFFFFFF00u) != kSamplerParamFlag) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": invalid sampler parameter reference";
+                    return false;
+                }
+                const uint32_t pIdx = rawRef & 0xFFu;
+                if (pIdx >= fn.paramCount || uint64_t(fnLvStart) + pIdx >= pkg.localVarCount()) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": sampler parameter index out of range";
+                    return false;
+                }
+                const LocalVarDecl& lvd = pkg.localVar(fnLvStart + pIdx);
+                if (lvd.flags != uint8_t(LVF_PARAM_UC) && lvd.flags != uint8_t(LVF_PARAM_UC_EXT)) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": sampler parameter slot is not LVF_PARAM_UC*";
+                    return false;
+                }
+                const TypeRecord& vtr = pkg.type(lvd.valueTypeId);
+                if (TypeKind(vtr.kind) != TypeKind::SampledImage &&
+                        TypeKind(vtr.kind) != TypeKind::Image) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": sampler parameter must be SampledImage or Image";
+                    return false;
+                }
+                if ((imgTr.flags & (TF_IMAGE_SUBPASS | TF_IMAGE_STORAGE)) != 0u ||
+                        spv::Dim(imgTr.widthOrDim) == spv::Dim::SubpassData) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": SubpassData/storage image forbidden on sampler parameter";
+                    return false;
+                }
+                const uint16_t expectedImgTy = (TypeKind(vtr.kind) == TypeKind::SampledImage)
+                        ? vtr.subTypeId : lvd.valueTypeId;
+                if (imgTyId != expectedImgTy) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": sampler parameter imgTy mismatch";
+                    return false;
+                }
+                if (isTexOp) {
+                    if (spv::Op(spvOp) == spv::Op::OpImageRead ||
+                            (TypeKind(vtr.kind) == TypeKind::Image &&
+                                    spv::Op(spvOp) != spv::Op::OpImageFetch)) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": unsupported texture opcode on sampler/image parameter";
+                        return false;
+                    }
+                } else if (spv::Op(spvOp) == spv::Op::OpImageQueryLod &&
+                        TypeKind(vtr.kind) != TypeKind::SampledImage) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": OpImageQueryLod requires SampledImage parameter";
+                    return false;
+                }
+                return true;
+            };
+
+            auto validateCallHeader = [&](bool isExpr, const uint8_t*& opndP,
+                    const uint8_t* opndEnd, uint32_t& outValCnt,
+                    uint16_t (&outExpectedValTypes)[kMaxFuncParams]) -> bool {
                 bool lebFail = false;
-                ExprTypePrec etp{};
-                switch (op) {
-                    case IrOp::StmtStoreLocal: {
-                        const uint32_t lidx = readUlebChecked(opndP, opndEnd, lebFail);
-                        if (lebFail || lidx >= fn.localVarCount) {
-                            outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                    ": StmtStoreLocal index out of range";
-                            return false;
-                        }
-                        if (!checkExpr(etp)) {
-                            return false;
-                        }
-                        break;
+                const uint32_t rawCalleeId = readUlebChecked(opndP, opndEnd, lebFail);
+                const uint32_t ptrCnt = readUlebChecked(opndP, opndEnd, lebFail);
+                const uint32_t valCnt = readUlebChecked(opndP, opndEnd, lebFail);
+                if (lebFail || !pkg.hasFuncExt() || rawCalleeId >= funcCount ||
+                        ptrCnt > kMaxFuncParams || valCnt > kMaxFuncParams) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": malformed call header or missing HDR_HAS_FUNC_EXT";
+                    return false;
+                }
+                const uint16_t cid = uint16_t(rawCalleeId);
+                const FuncRecord& callee = pkg.func(cid);
+                const uint32_t calleeLvStart = pkg.funcLocalVarStart(cid);
+                if ((callee.funcFlags & (FUNC_ENTRY | FUNC_EXTERNAL_IMPORT)) != 0u ||
+                        cid == entryRootFid) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": call targets entry or external import function";
+                    return false;
+                }
+                if (isExpr && callee.retTypeId == TYPE_VOID) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": ExprCall targets void callee";
+                    return false;
+                }
+                if (ptrCnt + valCnt != uint32_t(callee.paramCount) ||
+                        callee.paramCount > callee.localVarCount ||
+                        uint64_t(calleeLvStart) + callee.localVarCount > pkg.localVarCount()) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": call argument count or callee localVar slice invalid";
+                    return false;
+                }
+                uint32_t ptrArgs[kMaxFuncParams];
+                for (uint32_t i = 0u; i < ptrCnt; ++i) {
+                    ptrArgs[i] = readUlebChecked(opndP, opndEnd, lebFail);
+                    if (lebFail) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": truncated call ptrArg stream";
+                        return false;
                     }
-                    case IrOp::StmtStoreGlobal: {
-                        const uint32_t gidx = readUlebChecked(opndP, opndEnd, lebFail);
-                        if (lebFail || gidx >= pkg.globalCount() ||
-                                !pkg.isGlobalPresent(uint16_t(gidx))) {
+                }
+                uint32_t ptrSeen = 0u;
+                uint32_t valSeen = 0u;
+                std::vector<std::pair<uint32_t, bool>> seenFuncPtrLocals;
+                for (uint32_t p = 0u; p < callee.paramCount; ++p) {
+                    const LocalVarDecl& cp = pkg.localVar(calleeLvStart + p);
+                    const uint8_t pf = cp.flags;
+                    if (pf == uint8_t(LVF_PARAM_VAL)) {
+                        if (valSeen >= valCnt) {
                             outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                    ": StmtStoreGlobal index out of range";
+                                    ": call value parameter count mismatch";
                             return false;
                         }
-                        if (!checkExpr(etp)) {
-                            return false;
-                        }
-                        break;
-                    }
-                    case IrOp::StmtStoreChainLocal:
-                    case IrOp::StmtStoreChainGlobal: {
-                        const uint32_t idx = readUlebChecked(opndP, opndEnd, lebFail);
-                        const uint32_t n = readUlebChecked(opndP, opndEnd, lebFail);
-                        if (lebFail || n == 0u || n > kMaxAccessChainIndices) {
+                        outExpectedValTypes[valSeen++] = cp.valueTypeId;
+                    } else if (pf >= uint8_t(LVF_PARAM_IN) && pf <= uint8_t(LVF_PARAM_INOUT)) {
+                        if (ptrSeen >= ptrCnt) {
                             outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                    ": StmtStoreChain index count invalid";
+                                    ": call pointer parameter count mismatch";
                             return false;
                         }
-                        if (op == IrOp::StmtStoreChainLocal) {
-                            if (idx >= fn.localVarCount) {
-                                outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                        ": StmtStoreChainLocal index out of range";
-                                return false;
-                            }
-                        } else if (idx >= pkg.globalCount() ||
-                                !pkg.isGlobalPresent(uint16_t(idx))) {
+                        const uint32_t raw = ptrArgs[ptrSeen++];
+                        if (raw >= fn.localVarCount) {
                             outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                    ": StmtStoreChainGlobal index out of range";
+                                    ": call Function-pointer local index out of range";
                             return false;
                         }
-                        for (uint32_t i = 0u; i < n; ++i) {
-                            if (!checkExpr(etp)) {
-                                return false;
-                            }
-                        }
-                        if (!checkExpr(etp)) {
-                            return false;
-                        }
-                        break;
-                    }
-                    case IrOp::StmtLet: {
-                        if (!checkExpr(etp)) {
-                            return false;
-                        }
-                        letTypePrecs.push_back(
-                                (uint32_t(etp.typeId) << 2u) | uint32_t(etp.prec));
-                        break;
-                    }
-                    case IrOp::StmtIfElse: {
-                        const uint32_t tb = readUlebChecked(opndP, opndEnd, lebFail);
-                        const uint32_t eb = readUlebChecked(opndP, opndEnd, lebFail);
-                        if (lebFail) {
+                        const LocalVarDecl& callerLv = pkg.localVar(fnLvStart + raw);
+                        const bool needWrite = (pf != uint8_t(LVF_PARAM_IN));
+                        if (!isChainLoadableLocalFlag(callerLv.flags) ||
+                                (needWrite && !isWritableLocalFlag(callerLv.flags)) ||
+                                callerLv.valueTypeId != cp.valueTypeId ||
+                                (callerLv.precClass | cp.precClass) >
+                                        uint8_t(PrecisionClass::Explicit16) ||
+                                isHalfPrec(PrecisionClass(callerLv.precClass)) !=
+                                        isHalfPrec(PrecisionClass(cp.precClass))) {
                             outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                    ": malformed StmtIfElse operands";
+                                    ": call Function-pointer argument incompatible with callee";
                             return false;
                         }
-                        if (!checkExpr(etp)) {
-                            return false;
-                        }
-                        if (tb != 0u && !walkBlock(tb - 1u, depth + 1u, inLoopCont)) {
-                            return false;
-                        }
-                        if (eb != 0u && !walkBlock(eb - 1u, depth + 1u, inLoopCont)) {
-                            return false;
-                        }
-                        break;
-                    }
-                    case IrOp::StmtSwitch: {
-                        const uint32_t db = readUlebChecked(opndP, opndEnd, lebFail);
-                        const uint32_t cc = readUlebChecked(opndP, opndEnd, lebFail);
-                        if (lebFail || cc > kMaxSwitchCasesPerSwitch ||
-                                cc > kMaxCumulativeSwitchCases - activeSwitchCases ||
-                                cc > size_t(opndEnd - opndP) / 2u) {
-                            outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                    ": StmtSwitch case count invalid or out of bounds";
-                            return false;
-                        }
-                        std::vector<uint32_t> cbs(cc);
-                        for (uint32_t i = 0u; i < cc; ++i) {
-                            (void)readSlebChecked(opndP, opndEnd, lebFail);
-                            cbs[i] = readUlebChecked(opndP, opndEnd, lebFail);
-                            if (lebFail) {
-                                outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                        ": malformed StmtSwitch case pair";
-                                return false;
-                            }
-                        }
-                        if (!checkExpr(etp)) {
-                            return false;
-                        }
-                        activeSwitchCases += cc;
-                        bool ok = true;
-                        for (uint32_t cb : cbs) {
-                            if (cb != 0u && !walkBlock(cb - 1u, depth + 1u, inLoopCont)) {
-                                ok = false;
+                        bool foundLocal = false;
+                        for (const auto& seen : seenFuncPtrLocals) {
+                            if (seen.first == raw) {
+                                if (seen.second || needWrite) {
+                                    outError = "UirEncoder: round-trip verify failed on " +
+                                            prefix + ": aliasing Function-pointer arguments on "
+                                            "call when a parameter is writable";
+                                    return false;
+                                }
+                                foundLocal = true;
                                 break;
                             }
                         }
-                        if (ok && db != 0u && !walkBlock(db - 1u, depth + 1u, inLoopCont)) {
-                            ok = false;
+                        if (!foundLocal) {
+                            seenFuncPtrLocals.emplace_back(raw, needWrite);
                         }
-                        activeSwitchCases -= cc;
-                        if (!ok) {
-                            return false;
-                        }
-                        break;
-                    }
-                    case IrOp::StmtLoop: {
-                        const uint32_t bbId = readUlebChecked(opndP, opndEnd, lebFail);
-                        const uint32_t cbId = readUlebChecked(opndP, opndEnd, lebFail);
-                        const uint32_t flags = readUlebChecked(opndP, opndEnd, lebFail);
-                        if (lebFail || flags > 3u) {
+                    } else if (pf == uint8_t(LVF_PARAM_UC) || pf == uint8_t(LVF_PARAM_UC_EXT)) {
+                        if (ptrSeen >= ptrCnt) {
                             outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                    ": malformed StmtLoop operands or flags";
+                                    ": call UniformConstant parameter count mismatch";
                             return false;
                         }
-                        if (!walkBlock(bbId, depth + 1u, inLoopCont)) {
-                            return false;
-                        }
-                        if (cbId != 0u && !walkBlock(cbId - 1u, depth + 1u, true)) {
-                            return false;
-                        }
-                        break;
-                    }
-                    case IrOp::StmtBreak:
-                    case IrOp::StmtContinue:
-                        break;
-                    case IrOp::StmtReturn:
-                        if (inLoopCont) {
+                        const uint32_t raw = ptrArgs[ptrSeen++];
+                        const bool isExt = (pf == uint8_t(LVF_PARAM_UC_EXT));
+                        if (TypeKind(pkg.type(cp.valueTypeId).kind) == TypeKind::Sampler) {
                             outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                    ": StmtReturn inside loop continue block";
+                                    (isExt ? ": bare Sampler passed to LVF_PARAM_UC_EXT"
+                                           : ": bare Sampler passed as UniformConstant parameter");
                             return false;
                         }
-                        break;
-                    case IrOp::StmtDiscard:
-                        if (er.stage != uint8_t(filament::backend::ShaderStage::FRAGMENT)) {
-                            outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                    ": StmtDiscard in non-fragment entry";
-                            return false;
+                        const bool isParam = (raw & 1u) != 0u;
+                        const uint32_t id = raw >> 1u;
+                        if (!isParam) {
+                            if (id >= pkg.globalCount() || !pkg.isGlobalPresent(uint16_t(id))) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": call UniformConstant global ID out of range";
+                                return false;
+                            }
+                            if (!isEntry && callerAllowedGlobals[id] == 0u) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": callee passes UC global outside its FuncExtMeta";
+                                return false;
+                            }
+                            const GlobalRecord& gr = pkg.global(uint16_t(id));
+                            if (spv::StorageClass(gr.storageClass) !=
+                                            spv::StorageClass::UniformConstant ||
+                                    gr.valueTypeId != cp.valueTypeId ||
+                                    ((gr.flags & GF_EXTERNAL_2D) != 0u) != isExt ||
+                                    (gr.flags & GF_HAS_INPUT_ATT) != 0u) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": call UniformConstant global argument mismatch";
+                                return false;
+                            }
+                            const TypeRecord& vtr = pkg.type(gr.valueTypeId);
+                            const auto vk = TypeKind(vtr.kind);
+                            if (vk == TypeKind::SampledImage || vk == TypeKind::Image) {
+                                const uint16_t imgId = (vk == TypeKind::SampledImage)
+                                        ? vtr.subTypeId : gr.valueTypeId;
+                                if (imgId >= pkg.typeCount() || !pkg.isTypePresent(imgId)) {
+                                    outError = "UirEncoder: round-trip verify failed on " +
+                                            prefix + ": invalid image type in UC global arg";
+                                    return false;
+                                }
+                                const TypeRecord& imgTr = pkg.type(imgId);
+                                if (TypeKind(imgTr.kind) != TypeKind::Image ||
+                                        (imgTr.flags & (TF_IMAGE_SUBPASS | TF_IMAGE_STORAGE)) !=
+                                                0u ||
+                                        spv::Dim(imgTr.widthOrDim) == spv::Dim::SubpassData) {
+                                    outError = "UirEncoder: round-trip verify failed on " +
+                                            prefix + ": SubpassData/storage image passed as UC arg";
+                                    return false;
+                                }
+                                if (!isSupportedUcImageShape(imgTr)) {
+                                    outError = "UirEncoder: round-trip verify failed on " +
+                                            prefix + ": unsupported image dimension or flags "
+                                            "passed as UC arg";
+                                    return false;
+                                }
+                            } else {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": non-sampler/image UC global arg";
+                                return false;
+                            }
+                        } else {
+                            if (id >= fn.paramCount) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": forwarded UC parameter index out of range";
+                                return false;
+                            }
+                            const LocalVarDecl& callerLv = pkg.localVar(fnLvStart + id);
+                            if (callerLv.flags != pf || callerLv.valueTypeId != cp.valueTypeId) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": forwarded UC parameter mismatch";
+                                return false;
+                            }
                         }
-                        if (inLoopCont) {
-                            outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                    ": StmtDiscard inside loop continue block";
-                            return false;
-                        }
-                        break;
-                    case IrOp::StmtReturnVal:
+                    } else {
                         outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                ": StmtReturnVal is forbidden in irVersion = 1";
+                                ": invalid callee parameter flags";
                         return false;
-                    default:
-                        outError = "UirEncoder: round-trip verify failed on " + prefix +
-                                ": unexpected statement opcode " + std::to_string(uint32_t(op));
-                        return false;
+                    }
                 }
-            }
+                if (ptrSeen != ptrCnt || valSeen != valCnt) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": call parameter partition mismatch";
+                    return false;
+                }
+                const FuncExtMeta* cext = pkg.funcExt(cid);
+                if (!cext) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": missing FuncExtMeta on called function " + std::to_string(cid);
+                    return false;
+                }
+                for (uint32_t i = 0u; i < cext->ifaceCount; ++i) {
+                    const uint16_t cgid = pkg.ifaceGlobalId(cext->ifaceStart + i);
+                    if (entryIfaceMask[cgid] == 0u ||
+                            (!isEntry && callerAllowedGlobals[cgid] == 0u)) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": callee " + std::to_string(cid) + " global " +
+                                std::to_string(cgid) + " is not a subset of caller/entry globals";
+                        return false;
+                    }
+                }
 
-            if (opP != opEnd || tagP != tagEnd || opndP != opndEnd) {
-                outError = "UirEncoder: round-trip verify failed on " + prefix + " block " +
-                        std::to_string(blkId) + ": trailing unconsumed SoA stream bytes";
+                const uint8_t st = funcState[cid];
+                if (st == 1u) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": recursive call cycle involving function " + std::to_string(cid);
+                    return false;
+                }
+                if (st == 2u) {
+                    if (!foldChildHeight(curFid, curDepth, cid)) {
+                        return false;
+                    }
+                } else if (st == 0u) {
+                    if (uint64_t(finishedNonEntry) + uint64_t(curDepth) +
+                            uint64_t(calleeEdges.size() - edgeBase) >= kMaxReachableFuncs) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": reachable non-entry function count exceeds " +
+                                std::to_string(kMaxReachableFuncs);
+                        return false;
+                    }
+                    funcState[cid] = 3u;
+                    calleeEdges.push_back(cid);
+                }
+
+                outValCnt = valCnt;
+                return true;
+            };
+
+            auto validateExprSubtree = [&](const uint8_t*& opP, const uint8_t* opEnd,
+                    const uint8_t*& tagP, const uint8_t* tagEnd,
+                    const uint8_t*& opndP, const uint8_t* opndEnd, uint32_t blkId) -> bool {
+                exprStack.clear();
+                exprStack.push_back({ TYPE_VOID, false });
+                while (!exprStack.empty()) {
+                    const ExprCheckItem item = exprStack.back();
+                    exprStack.pop_back();
+                    if (opP >= opEnd || ++exprOpVisits > kMaxVerifyExprOps) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                " block " + std::to_string(blkId) +
+                                ": expression stream truncated or op budget exceeded";
+                        return false;
+                    }
+                    if (item.checkType) {
+                        ExprTypePrec valEtp{};
+                        if (!inferAt(opP, opEnd, tagP, tagEnd, opndP, opndEnd, blkId, valEtp)) {
+                            return false;
+                        }
+                        if (valEtp.typeId != item.expectedTypeId) {
+                            outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                    " block " + std::to_string(blkId) +
+                                    ": ExprCall value argument type mismatch";
+                            return false;
+                        }
+                    }
+                    const auto op = IrOp(*opP++);
+                    bool lebFail = false;
+                    uint64_t add = 0u;
+                    auto checkTag = [&]() -> bool {
+                        const uint32_t t = readUlebChecked(tagP, tagEnd, lebFail);
+                        const uint32_t ty = t >> 2u;
+                        return !lebFail && ty < pkg.typeCount() && pkg.isTypePresent(uint16_t(ty));
+                    };
+
+                    switch (op) {
+                        case IrOp::ExprLocalLet: {
+                            const uint32_t dist = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail || dist >= letTypePrecs.size()) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": ExprLocalLet distance out of range";
+                                return false;
+                            }
+                            break;
+                        }
+                        case IrOp::ExprConst: {
+                            const uint32_t raw = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t cid = raw >> 1u;
+                            if (lebFail || cid >= pkg.constCount() ||
+                                    !pkg.isConstPresent(uint16_t(cid))) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": ExprConst index out of range";
+                                return false;
+                            }
+                            break;
+                        }
+                        case IrOp::ExprLoadLocal: {
+                            const uint32_t raw = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t lidx = raw >> 2u;
+                            if (lebFail || lidx >= fn.localVarCount ||
+                                    !isReadableLocalFlag(pkg.localVar(fnLvStart + lidx).flags)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": ExprLoadLocal index or local flags invalid";
+                                return false;
+                            }
+                            break;
+                        }
+                        case IrOp::ExprLoadGlobal: {
+                            const uint32_t raw = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t gidx = raw >> 2u;
+                            if (lebFail || gidx >= pkg.globalCount() ||
+                                    !pkg.isGlobalPresent(uint16_t(gidx)) ||
+                                    (!isEntry && callerAllowedGlobals[gidx] == 0u)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": ExprLoadGlobal index out of range or disallowed";
+                                return false;
+                            }
+                            break;
+                        }
+                        case IrOp::ExprLoadChainLocal: {
+                            const uint32_t lidx = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t w1 = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t n = w1 >> 2u;
+                            if (lebFail || n == 0u || n > kMaxAccessChainIndices ||
+                                    lidx >= fn.localVarCount ||
+                                    !isChainLoadableLocalFlag(
+                                            pkg.localVar(fnLvStart + lidx).flags)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": ExprLoadChainLocal index, flags, or chain depth invalid";
+                                return false;
+                            }
+                            add = n;
+                            break;
+                        }
+                        case IrOp::ExprLoadChainGlobal: {
+                            const uint32_t gidx = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t w1 = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t n = w1 >> 2u;
+                            if (lebFail || n == 0u || n > kMaxAccessChainIndices ||
+                                    gidx >= pkg.globalCount() ||
+                                    !pkg.isGlobalPresent(uint16_t(gidx)) ||
+                                    (!isEntry && callerAllowedGlobals[gidx] == 0u)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": ExprLoadChainGlobal index or chain depth invalid";
+                                return false;
+                            }
+                            add = n;
+                            break;
+                        }
+                        case IrOp::ExprWidthCast:
+                            if (!checkTag()) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprWidthCast tag";
+                                return false;
+                            }
+                            add = 1u;
+                            break;
+                        case IrOp::ExprConstruct: {
+                            if (!checkTag()) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprConstruct tag";
+                                return false;
+                            }
+                            const uint32_t arity = readUlebChecked(opndP, opndEnd, lebFail);
+                            add = arity;
+                            break;
+                        }
+                        case IrOp::ExprExtract: {
+                            const uint32_t w = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t n = w >> 2u;
+                            if (lebFail || n == 0u || n > kMaxExtractInsertIndices) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprExtract index count";
+                                return false;
+                            }
+                            for (uint32_t i = 0u; i < n; ++i) {
+                                (void)readUlebChecked(opndP, opndEnd, lebFail);
+                            }
+                            add = 1u;
+                            break;
+                        }
+                        case IrOp::ExprInsert: {
+                            if (!checkTag()) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprInsert tag";
+                                return false;
+                            }
+                            const uint32_t n = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail || n == 0u || n > kMaxExtractInsertIndices) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprInsert index count";
+                                return false;
+                            }
+                            for (uint32_t i = 0u; i < n; ++i) {
+                                (void)readUlebChecked(opndP, opndEnd, lebFail);
+                            }
+                            add = 2u;
+                            break;
+                        }
+                        case IrOp::ExprSwizzle: {
+                            const uint32_t lf = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t len = lf & 7u;
+                            const bool sameVec = (lf & 0x20u) != 0u;
+                            if (lebFail || len < 1u || len > 4u) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprSwizzle length";
+                                return false;
+                            }
+                            const uint32_t cnt = sameVec ? 1u : len;
+                            for (uint32_t i = 0u; i < cnt; ++i) {
+                                (void)readUlebChecked(opndP, opndEnd, lebFail);
+                            }
+                            add = sameVec ? 1u : 2u;
+                            break;
+                        }
+                        case IrOp::ExprVecDynExtract:
+                        case IrOp::ExprVecDynInsert: {
+                            const uint32_t pc = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail || pc > 3u) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprVecDyn precision";
+                                return false;
+                            }
+                            add = (op == IrOp::ExprVecDynExtract) ? 2u : 3u;
+                            break;
+                        }
+                        case IrOp::ExprSpvUnary: {
+                            const uint32_t w = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t sub = w >> 2u;
+                            if (lebFail || sub >= uint32_t(UOP_COUNT)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprSpvUnary sub-opcode";
+                                return false;
+                            }
+                            if (opNeedsExplicitTag(op, sub) && !checkTag()) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprSpvUnary tag";
+                                return false;
+                            }
+                            add = 1u;
+                            break;
+                        }
+                        case IrOp::ExprSpvBinary: {
+                            const uint32_t w = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t sub = w >> 2u;
+                            if (lebFail || sub >= uint32_t(BOP_COUNT)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprSpvBinary sub-opcode";
+                                return false;
+                            }
+                            if (opNeedsExplicitTag(op, sub) && !checkTag()) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprSpvBinary tag";
+                                return false;
+                            }
+                            add = 2u;
+                            break;
+                        }
+                        case IrOp::ExprSelect:
+                            if (!checkTag()) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprSelect tag";
+                                return false;
+                            }
+                            add = 3u;
+                            break;
+                        case IrOp::ExprExtInst: {
+                            const uint32_t w = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t sub = w >> 2u;
+                            if (lebFail || sub >= uint32_t(EOP_COUNT)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprExtInst sub-opcode";
+                                return false;
+                            }
+                            if (opNeedsExplicitTag(op, sub) && !checkTag()) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprExtInst tag";
+                                return false;
+                            }
+                            add = kExtOpTable[sub].arity;
+                            break;
+                        }
+                        case IrOp::ExprTexOp: {
+                            if (!checkTag()) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprTexOp tag";
+                                return false;
+                            }
+                            const uint32_t spvImgOp = readUlebChecked(opndP, opndEnd, lebFail);
+                            (void)readUlebChecked(opndP, opndEnd, lebFail); // mask
+                            const uint32_t rawRef = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t imgTy = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t extra = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail || !isTexOpOpcode(spv::Op(spvImgOp)) ||
+                                    imgTy >= pkg.typeCount() ||
+                                    !pkg.isTypePresent(uint16_t(imgTy))) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprTexOp operands";
+                                return false;
+                            }
+                            const TypeRecord& imgTr = pkg.type(uint16_t(imgTy));
+                            const bool hasDref = texOpHasDrefOrGather(spvImgOp);
+                            if (hasDref && (imgTr.flags & TF_IMAGE_SUBPASS) != 0u) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": SubpassData image cannot use dref/gather texture op";
+                                return false;
+                            }
+                            if (!validateSamplerRef(rawRef, uint16_t(imgTy), imgTr, true,
+                                    spvImgOp)) {
+                                return false;
+                            }
+                            add = 1ull + (hasDref ? 1ull : 0ull) + uint64_t(extra);
+                            break;
+                        }
+                        case IrOp::ExprImageQuery: {
+                            if (!checkTag()) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprImageQuery tag";
+                                return false;
+                            }
+                            const uint32_t spvQOp = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t rawRef = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t imgTy = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t hasLod = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail || !isImageQueryOpcode(spv::Op(spvQOp)) || hasLod > 1u ||
+                                    imgTy >= pkg.typeCount() ||
+                                    !pkg.isTypePresent(uint16_t(imgTy))) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": invalid ExprImageQuery operands";
+                                return false;
+                            }
+                            const TypeRecord& imgTr = pkg.type(uint16_t(imgTy));
+                            if (!validateSamplerRef(rawRef, uint16_t(imgTy), imgTr, false,
+                                    spvQOp)) {
+                                return false;
+                            }
+                            add = hasLod;
+                            break;
+                        }
+                        case IrOp::ExprClipSpaceFixup: {
+                            const uint32_t uboGlobP1 = readUlebChecked(opndP, opndEnd, lebFail);
+                            (void)readUlebChecked(opndP, opndEnd, lebFail); // fieldIdx
+                            if (lebFail) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": malformed ExprClipSpaceFixup operands";
+                                return false;
+                            }
+                            if (uboGlobP1 > 0u) {
+                                const uint32_t g = uboGlobP1 - 1u;
+                                if (g >= pkg.globalCount() || !pkg.isGlobalPresent(uint16_t(g)) ||
+                                        (!isEntry && callerAllowedGlobals[g] == 0u)) {
+                                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                            ": ExprClipSpaceFixup global out of range or "
+                                            "disallowed";
+                                    return false;
+                                }
+                            }
+                            add = 1u;
+                            break;
+                        }
+                        case IrOp::ExprCall: {
+                            uint32_t valCnt = 0u;
+                            uint16_t expectedValTypes[kMaxFuncParams];
+                            if (!validateCallHeader(true, opndP, opndEnd, valCnt,
+                                    expectedValTypes)) {
+                                return false;
+                            }
+                            const uint64_t avail = uint64_t(opEnd - opP);
+                            if (valCnt > avail || exprStack.size() > avail - valCnt) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": ExprCall child count exceeds remaining opcodes";
+                                return false;
+                            }
+                            // Push in reverse so LIFO pops valArg[0] first.
+                            for (uint32_t k = valCnt; k > 0u; --k) {
+                                exprStack.push_back({ expectedValTypes[k - 1u], true });
+                            }
+                            break;
+                        }
+                        default:
+                            outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                    ": unexpected expression opcode " +
+                                    std::to_string(uint32_t(op));
+                            return false;
+                    }
+                    if (lebFail) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": truncated ULEB128 in expression stream";
+                        return false;
+                    }
+                    if (add > 0u) {
+                        const uint64_t avail = uint64_t(opEnd - opP);
+                        if (add > avail || exprStack.size() > avail - add) {
+                            outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                    ": expression child count exceeds remaining opcodes";
+                            return false;
+                        }
+                        for (uint64_t i = 0u; i < add; ++i) {
+                            exprStack.push_back({ TYPE_VOID, false });
+                        }
+                    }
+                }
+                return true;
+            };
+
+            std::function<bool(uint32_t, uint32_t, bool)> walkBlock = [&](uint32_t blkId,
+                    uint32_t depth, bool inLoopCont) -> bool {
+                if (blkId >= blockCount) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": block ID " + std::to_string(blkId) + " out of range";
+                    return false;
+                }
+                if (depth >= kMaxBlockDepth) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": block nesting depth exceeded 64";
+                    return false;
+                }
+                if (++blockVisits > kMaxBlockVisits) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": block visit limit exceeded";
+                    return false;
+                }
+
+                const UirPackageView::BlockView bv = pkg.block(blkId);
+                const uint8_t* opP = bv.opPtr;
+                const uint8_t* const opEnd = bv.opPtr + bv.opCount;
+                const uint8_t* tagP = bv.tagPtr;
+                const uint8_t* const tagEnd = bv.tagEnd;
+                const uint8_t* opndP = bv.opndPtr;
+                const uint8_t* const opndEnd = bv.opndEnd;
+                const size_t savedDepth = letTypePrecs.size();
+
+                auto checkExpr = [&](ExprTypePrec& outEtp) -> bool {
+                    if (!inferAt(opP, opEnd, tagP, tagEnd, opndP, opndEnd, blkId, outEtp)) {
+                        return false;
+                    }
+                    return validateExprSubtree(opP, opEnd, tagP, tagEnd, opndP, opndEnd, blkId);
+                };
+
+                while (opP < opEnd) {
+                    if (++stmtVisits > kMaxStmtVisits) {
+                        outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                ": statement visit limit exceeded";
+                        return false;
+                    }
+                    const auto op = IrOp(*opP++);
+                    bool lebFail = false;
+                    ExprTypePrec etp{};
+                    switch (op) {
+                        case IrOp::StmtStoreLocal: {
+                            const uint32_t lidx = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail || lidx >= fn.localVarCount ||
+                                    !isWritableLocalFlag(pkg.localVar(fnLvStart + lidx).flags)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtStoreLocal index out of range or not writable";
+                                return false;
+                            }
+                            if (!checkExpr(etp)) {
+                                return false;
+                            }
+                            break;
+                        }
+                        case IrOp::StmtStoreGlobal: {
+                            const uint32_t gidx = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail || gidx >= pkg.globalCount() ||
+                                    !pkg.isGlobalPresent(uint16_t(gidx)) ||
+                                    (!isEntry && callerAllowedGlobals[gidx] == 0u)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtStoreGlobal index out of range or disallowed";
+                                return false;
+                            }
+                            if (!checkExpr(etp)) {
+                                return false;
+                            }
+                            break;
+                        }
+                        case IrOp::StmtStoreChainLocal:
+                        case IrOp::StmtStoreChainGlobal: {
+                            const uint32_t idx = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t n = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail || n == 0u || n > kMaxAccessChainIndices) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtStoreChain index count invalid";
+                                return false;
+                            }
+                            if (op == IrOp::StmtStoreChainLocal) {
+                                if (idx >= fn.localVarCount ||
+                                        !isWritableLocalFlag(
+                                                pkg.localVar(fnLvStart + idx).flags)) {
+                                    outError = "UirEncoder: round-trip verify failed on " +
+                                            prefix +
+                                            ": StmtStoreChainLocal index out of range or not "
+                                            "writable";
+                                    return false;
+                                }
+                            } else if (idx >= pkg.globalCount() ||
+                                    !pkg.isGlobalPresent(uint16_t(idx)) ||
+                                    (!isEntry && callerAllowedGlobals[idx] == 0u)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtStoreChainGlobal index out of range or disallowed";
+                                return false;
+                            }
+                            for (uint32_t i = 0u; i < n; ++i) {
+                                if (!checkExpr(etp)) {
+                                    return false;
+                                }
+                            }
+                            if (!checkExpr(etp)) {
+                                return false;
+                            }
+                            break;
+                        }
+                        case IrOp::StmtLet: {
+                            if (!checkExpr(etp)) {
+                                return false;
+                            }
+                            letTypePrecs.push_back(
+                                    (uint32_t(etp.typeId) << 2u) | uint32_t(etp.prec));
+                            break;
+                        }
+                        case IrOp::StmtIfElse: {
+                            const uint32_t tb = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t eb = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": malformed StmtIfElse operands";
+                                return false;
+                            }
+                            if (!checkExpr(etp)) {
+                                return false;
+                            }
+                            if (tb != 0u && !walkBlock(tb - 1u, depth + 1u, inLoopCont)) {
+                                return false;
+                            }
+                            if (eb != 0u && !walkBlock(eb - 1u, depth + 1u, inLoopCont)) {
+                                return false;
+                            }
+                            break;
+                        }
+                        case IrOp::StmtSwitch: {
+                            const uint32_t db = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t cc = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail || cc > kMaxSwitchCasesPerSwitch ||
+                                    cc > kMaxCumulativeSwitchCases - activeSwitchCases ||
+                                    cc > size_t(opndEnd - opndP) / 2u) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtSwitch case count invalid or out of bounds";
+                                return false;
+                            }
+                            std::vector<uint32_t> cbs(cc);
+                            for (uint32_t i = 0u; i < cc; ++i) {
+                                (void)readSlebChecked(opndP, opndEnd, lebFail);
+                                cbs[i] = readUlebChecked(opndP, opndEnd, lebFail);
+                                if (lebFail) {
+                                    outError = "UirEncoder: round-trip verify failed on " +
+                                            prefix + ": malformed StmtSwitch case pair";
+                                    return false;
+                                }
+                            }
+                            if (!checkExpr(etp)) {
+                                return false;
+                            }
+                            activeSwitchCases += cc;
+                            bool ok = true;
+                            for (uint32_t cb : cbs) {
+                                if (cb != 0u && !walkBlock(cb - 1u, depth + 1u, inLoopCont)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (ok && db != 0u && !walkBlock(db - 1u, depth + 1u, inLoopCont)) {
+                                ok = false;
+                            }
+                            activeSwitchCases -= cc;
+                            if (!ok) {
+                                return false;
+                            }
+                            break;
+                        }
+                        case IrOp::StmtLoop: {
+                            const uint32_t bbId = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t cbId = readUlebChecked(opndP, opndEnd, lebFail);
+                            const uint32_t flags = readUlebChecked(opndP, opndEnd, lebFail);
+                            if (lebFail || flags > 3u) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": malformed StmtLoop operands or flags";
+                                return false;
+                            }
+                            if (!walkBlock(bbId, depth + 1u, inLoopCont)) {
+                                return false;
+                            }
+                            if (cbId != 0u && !walkBlock(cbId - 1u, depth + 1u, true)) {
+                                return false;
+                            }
+                            break;
+                        }
+                        case IrOp::StmtBreak:
+                        case IrOp::StmtContinue:
+                            break;
+                        case IrOp::StmtReturn:
+                            if (fn.retTypeId != TYPE_VOID) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtReturn in non-void function";
+                                return false;
+                            }
+                            if (inLoopCont) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtReturn inside loop continue block";
+                                return false;
+                            }
+                            break;
+                        case IrOp::StmtDiscard:
+                            if (er.stage != uint8_t(filament::backend::ShaderStage::FRAGMENT)) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtDiscard in non-fragment entry";
+                                return false;
+                            }
+                            if (inLoopCont) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtDiscard inside loop continue block";
+                                return false;
+                            }
+                            break;
+                        case IrOp::StmtReturnVal:
+                            if (!pkg.hasFuncExt() || isEntry || fn.retTypeId == TYPE_VOID) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtReturnVal requires non-entry non-void function "
+                                        "with HDR_HAS_FUNC_EXT";
+                                return false;
+                            }
+                            if (inLoopCont) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtReturnVal inside loop continue block";
+                                return false;
+                            }
+                            if (!checkExpr(etp)) {
+                                return false;
+                            }
+                            if (etp.typeId != fn.retTypeId) {
+                                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                        ": StmtReturnVal expression type mismatches callee return "
+                                        "type";
+                                return false;
+                            }
+                            break;
+                        case IrOp::StmtCall: {
+                            uint32_t valCnt = 0u;
+                            uint16_t expectedValTypes[kMaxFuncParams];
+                            if (!validateCallHeader(false, opndP, opndEnd, valCnt,
+                                    expectedValTypes)) {
+                                return false;
+                            }
+                            for (uint32_t k = 0u; k < valCnt; ++k) {
+                                if (!checkExpr(etp)) {
+                                    return false;
+                                }
+                                if (etp.typeId != expectedValTypes[k]) {
+                                    outError = "UirEncoder: round-trip verify failed on " +
+                                            prefix + ": StmtCall value argument type mismatch";
+                                    return false;
+                                }
+                            }
+                            break;
+                        }
+                        default:
+                            outError = "UirEncoder: round-trip verify failed on " + prefix +
+                                    ": unexpected statement opcode " +
+                                    std::to_string(uint32_t(op));
+                            return false;
+                    }
+                }
+
+                if (opP != opEnd || tagP != tagEnd || opndP != opndEnd) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix + " block " +
+                            std::to_string(blkId) + ": trailing unconsumed SoA stream bytes";
+                    return false;
+                }
+                letTypePrecs.resize(savedDepth);
+                return true;
+            };
+
+            if (!walkBlock(fn.rootBlockId, 0u, false)) {
                 return false;
             }
-            letTypePrecs.resize(savedDepth);
+            if (!letTypePrecs.empty()) {
+                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                        ": unbalanced StmtLet stack at function exit";
+                return false;
+            }
+            if (fext) {
+                for (uint32_t i = 0u; i < fext->ifaceCount; ++i) {
+                    callerAllowedGlobals[pkg.ifaceGlobalId(fext->ifaceStart + i)] = 0u;
+                }
+            }
+            // Reset transient per-frame edge-dedup marks (3 -> 0) before descending into any child
+            // so sibling branches sharing a diamond callee still fold its subtree height.
+            for (size_t i = edgeBase; i < calleeEdges.size(); ++i) {
+                funcState[calleeEdges[i]] = 0u;
+            }
             return true;
         };
 
-        if (!walkBlock(fn.rootBlockId, 0u, false)) {
+        funcState[entryRootFid] = 1u;
+        dfsFrames.push_back({ entryRootFid, 0u, 0u });
+        if (!scanFunction(entryRootFid, 0u, 0u)) {
             return false;
+        }
+        while (!dfsFrames.empty()) {
+            CallDfsFrame& frame = dfsFrames.back();
+            const uint32_t curDepth = uint32_t(dfsFrames.size() - 1u);
+            if (frame.edgeCursor < calleeEdges.size()) {
+                const uint16_t curFn = frame.funcId;
+                const uint16_t childId = calleeEdges[frame.edgeCursor++];
+                const uint8_t st = funcState[childId];
+                if (st == 1u) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": recursive call cycle detected";
+                    return false;
+                }
+                if (st == 2u) {
+                    if (!foldChildHeight(curFn, curDepth, childId)) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (curDepth >= kMaxCallDepth) {
+                    outError = "UirEncoder: round-trip verify failed on " + prefix +
+                            ": call graph depth exceeds " + std::to_string(kMaxCallDepth);
+                    return false;
+                }
+                funcState[childId] = 1u;
+                const uint32_t childEdgeBase = uint32_t(calleeEdges.size());
+                dfsFrames.push_back({ childId, childEdgeBase, childEdgeBase });
+                if (!scanFunction(childId, curDepth + 1u, childEdgeBase)) {
+                    return false;
+                }
+                continue;
+            }
+            calleeEdges.resize(frame.edgeBase);
+            const uint16_t curFn = frame.funcId;
+            dfsFrames.pop_back();
+            funcState[curFn] = 2u;
+            if (curFn != entryRootFid && ++finishedNonEntry > kMaxReachableFuncs) {
+                outError = "UirEncoder: round-trip verify failed on " + prefix +
+                        ": reachable non-entry function count exceeds " +
+                        std::to_string(kMaxReachableFuncs);
+                return false;
+            }
+            if (!dfsFrames.empty()) {
+                if (!foldChildHeight(dfsFrames.back().funcId, uint32_t(dfsFrames.size() - 1u),
+                        curFn)) {
+                    return false;
+                }
+            }
+        }
+
+        for (uint32_t i = 0u; i < er.ifaceCount; ++i) {
+            entryIfaceMask[pkg.ifaceGlobalId(er.ifaceStart + i)] = 0u;
         }
     }
     return true;
@@ -10463,24 +13130,90 @@ bool serializeAndVerifyPackage(const EncodeOptions& opts,
         }
     }
 
-    // SEC_FUNCS (align 4): FuncRecord[] + LocalVarDecl[]
+    // SEC_FUNCS (align 4):
+    //   !needsFuncExt: FuncRecord[N] + LocalVarDecl[M] (byte-identical to M2)
+    //   needsFuncExt:  [u32 lvCount] + FuncRecord[N] + LocalVarDecl[M] + FuncExtMeta[N]
     {
-        const uint64_t secBytes64 = uint64_t(mb.funcs.size()) * sizeof(FuncRecord) +
-                uint64_t(mb.localVars.size()) * sizeof(LocalVarDecl);
-        if (secBytes64 > maxU32) {
-            outError = "UirEncoder: SEC_FUNCS byte size exceeds uint32_t";
+        if (mb.funcs.size() > 0xFFFFu) {
+            outError = "UirEncoder: SEC_FUNCS unique function count exceeds uint16_t (65535)";
             return false;
         }
-        std::vector<uint8_t> sec(static_cast<size_t>(secBytes64));
-        if (!mb.funcs.empty()) {
-            std::memcpy(sec.data(), mb.funcs.data(), mb.funcs.size() * sizeof(FuncRecord));
-        }
-        if (!mb.localVars.empty()) {
-            std::memcpy(sec.data() + mb.funcs.size() * sizeof(FuncRecord),
-                    mb.localVars.data(), mb.localVars.size() * sizeof(LocalVarDecl));
-        }
-        if (!addSection(SEC_FUNCS, sec.data(), sec.size(), 4u)) {
+        if (mb.localVars.size() > maxU32) {
+            outError = "UirEncoder: SEC_FUNCS LocalVarDecl count exceeds uint32_t";
             return false;
+        }
+        if (mb.funcExtMeta.size() != mb.funcs.size()) {
+            outError = "UirEncoder: internal error: funcExtMeta size mismatch with funcs";
+            return false;
+        }
+        // Verify every function's 32-bit LocalVarDecl slice stays in range even when
+        // opts.verifyRoundTrip == false.
+        for (size_t i = 0u; i < mb.funcs.size(); ++i) {
+            const uint32_t lvStart32 = uint32_t(mb.funcs[i].localVarStart) |
+                    (uint32_t(mb.funcExtMeta[i].localVarStartHi) << 16u);
+            if (uint64_t(lvStart32) + uint64_t(mb.funcs[i].localVarCount) >
+                    uint64_t(mb.localVars.size())) {
+                outError = "UirEncoder: internal error: function " + std::to_string(i) +
+                        " LocalVarDecl slice exceeds pool size";
+                return false;
+            }
+        }
+        if (mb.needsFuncExt) {
+            const uint64_t secBytes64 = 4ull +
+                    uint64_t(mb.funcs.size()) * (sizeof(FuncRecord) + sizeof(FuncExtMeta)) +
+                    uint64_t(mb.localVars.size()) * sizeof(LocalVarDecl);
+            if (secBytes64 > maxU32) {
+                outError = "UirEncoder: SEC_FUNCS byte size exceeds uint32_t";
+                return false;
+            }
+            const uint32_t lvCnt = uint32_t(mb.localVars.size());
+            const size_t funcsBytes = mb.funcs.size() * sizeof(FuncRecord);
+            const size_t localsBytes = mb.localVars.size() * sizeof(LocalVarDecl);
+            const size_t extBytes = mb.funcExtMeta.size() * sizeof(FuncExtMeta);
+            std::vector<uint8_t> sec(static_cast<size_t>(secBytes64));
+            uint8_t* p = sec.data();
+            std::memcpy(p, &lvCnt, 4u);
+            p += 4u;
+            if (!mb.funcs.empty()) {
+                std::memcpy(p, mb.funcs.data(), funcsBytes);
+                p += funcsBytes;
+            }
+            if (!mb.localVars.empty()) {
+                std::memcpy(p, mb.localVars.data(), localsBytes);
+                p += localsBytes;
+            }
+            if (!mb.funcExtMeta.empty()) {
+                std::memcpy(p, mb.funcExtMeta.data(), extBytes);
+            }
+            if (!addSection(SEC_FUNCS, sec.data(), sec.size(), 4u)) {
+                return false;
+            }
+        } else {
+            for (const FuncExtMeta& ext : mb.funcExtMeta) {
+                if (ext.ifaceStart != 0u || ext.ifaceCount != 0u || ext.localVarStartHi != 0u) {
+                    outError = "UirEncoder: internal error: non-zero FuncExtMeta without "
+                            "HDR_HAS_FUNC_EXT";
+                    return false;
+                }
+            }
+            const uint64_t secBytes64 = uint64_t(mb.funcs.size()) * sizeof(FuncRecord) +
+                    uint64_t(mb.localVars.size()) * sizeof(LocalVarDecl);
+            if (secBytes64 > maxU32) {
+                outError = "UirEncoder: SEC_FUNCS byte size exceeds uint32_t";
+                return false;
+            }
+            const size_t funcsBytes = mb.funcs.size() * sizeof(FuncRecord);
+            const size_t localsBytes = mb.localVars.size() * sizeof(LocalVarDecl);
+            std::vector<uint8_t> sec(static_cast<size_t>(secBytes64));
+            if (!mb.funcs.empty()) {
+                std::memcpy(sec.data(), mb.funcs.data(), funcsBytes);
+            }
+            if (!mb.localVars.empty()) {
+                std::memcpy(sec.data() + funcsBytes, mb.localVars.data(), localsBytes);
+            }
+            if (!addSection(SEC_FUNCS, sec.data(), sec.size(), 4u)) {
+                return false;
+            }
         }
     }
 
@@ -10505,7 +13238,7 @@ bool serializeAndVerifyPackage(const EncodeOptions& opts,
 
     hdr.magic = UIR_MAGIC;
     hdr.irVersion = UIR_VERSION;
-    hdr.flags = 0u;
+    hdr.flags = mb.needsFuncExt ? uint16_t(HDR_HAS_FUNC_EXT) : uint16_t(HDR_NONE);
     hdr.supportedApiMask = opts.targetApiMask;
     hdr.shaderModelMask = 0u;
     for (const EntryRecord& e : mb.entries) {
@@ -10651,6 +13384,113 @@ bool encodeMaterialToUir(
 
         if (!runStageAOnEntry(entry, opts, isOptimized, abiSyms, pe, outError)) {
             return fail();
+        }
+
+        // Prune dead Function* keys freed by Stage A before Stage C can allocate new clones
+        // (prevents heap-allocator ABA stale-name inheritance).
+        pruneStaleFuncNameEntries(pe.ctx->module(), pe.preStripFuncNames);
+        if (!discoverAndValidateCallGraph(pe.ctx.get(), pe, pe.reachableFuncs, outError)) {
+            return fail();
+        }
+
+        // Stage C: External-only sampler parameter specialization (Option S1).
+        pe.externalSamplerParams.clear();
+        if (pe.reachableFuncs.size() > 1u && !abiSyms.externalSamplerDescs.empty()) {
+            std::unordered_set<uint32_t> externalGlobalIds;
+            if (!collectExternalSamplerGlobalIds(pe.ctx->module(), abiSyms, pe.prefix,
+                    externalGlobalIds, outError)) {
+                return fail();
+            }
+            if (!externalGlobalIds.empty()) {
+                const Function* entryFnPtr = nullptr;
+                const Function* sentinelFnPtr = nullptr;
+                std::unordered_set<const Function*> killHelperFnPtrs;
+                for (const Function& fn : *pe.ctx->module()) {
+                    const uint32_t fid = fn.result_id();
+                    if (fid == pe.entryFnId) {
+                        entryFnPtr = &fn;
+                    }
+                    if (pe.sentinelFuncId != 0u && fid == pe.sentinelFuncId) {
+                        sentinelFnPtr = &fn;
+                    }
+                    if (pe.killHelperFuncIds.count(fid) != 0u) {
+                        killHelperFnPtrs.insert(&fn);
+                    }
+                }
+
+                bool cloneChanged = false;
+                std::string cloneErr;
+                if (!cloneExternalSamplerCallees(pe.ctx.get(), pe.entryFnId, pe.sentinelFuncId,
+                        pe.killHelperFuncIds, externalGlobalIds, pe.preStripFuncNames,
+                        pe.externalSamplerParams, cloneChanged, cloneErr)) {
+                    outError = "UirEncoder: " + pe.prefix + ": " + cloneErr;
+                    return fail();
+                }
+
+                if (cloneChanged) {
+                    std::string& diag = *pe.diagSink;
+                    PassManager pm;
+                    pm.SetTargetEnv(SPV_ENV_UNIVERSAL_1_3);
+                    pm.SetMessageConsumer(makeDiagnosticConsumer(diag));
+                    pm.AddPass<spvtools::opt::EliminateDeadFunctionsPass>();
+                    pm.AddPass<spvtools::opt::CompactIdsPass>();
+                    if (!runPassManagerChecked(pe.ctx.get(), pm, pe.prefix,
+                            "StageC-PostCloneCleanup", diag, outError)) {
+                        return fail();
+                    }
+
+                    // Refresh compacted IDs by live Function* membership without dereferencing
+                    // any snapshotted pointer that EliminateDeadFunctionsPass may have freed.
+                    std::unordered_set<const Function*> liveFns;
+                    uint32_t newEntryFnId = 0u;
+                    uint32_t newSentinelFnId = 0u;
+                    std::unordered_set<uint32_t> newKillHelperFuncIds;
+                    for (const Function& fn : *pe.ctx->module()) {
+                        const Function* fp = &fn;
+                        const uint32_t fid = fn.result_id();
+                        liveFns.insert(fp);
+                        if (fp == entryFnPtr) {
+                            newEntryFnId = fid;
+                        }
+                        if (sentinelFnPtr != nullptr && fp == sentinelFnPtr) {
+                            newSentinelFnId = fid;
+                        }
+                        if (killHelperFnPtrs.count(fp) != 0u) {
+                            newKillHelperFuncIds.insert(fid);
+                        }
+                    }
+                    if (newEntryFnId == 0u) {
+                        outError = "UirEncoder: " + pe.prefix +
+                                ": entry function lost after Stage C cleanup";
+                        return fail();
+                    }
+                    pe.entryFnId = newEntryFnId;
+                    pe.sentinelFuncId = newSentinelFnId;
+                    pe.killHelperFuncIds = std::move(newKillHelperFuncIds);
+
+                    for (auto it = pe.externalSamplerParams.begin();
+                            it != pe.externalSamplerParams.end(); ) {
+                        if (liveFns.count(it->first) == 0u) {
+                            it = pe.externalSamplerParams.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    for (auto it = pe.preStripFuncNames.begin();
+                            it != pe.preStripFuncNames.end(); ) {
+                        if (liveFns.count(it->first) == 0u) {
+                            it = pe.preStripFuncNames.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+
+                    if (!discoverAndValidateCallGraph(pe.ctx.get(), pe, pe.reachableFuncs,
+                            outError)) {
+                        return fail();
+                    }
+                }
+            }
         }
 
         std::string stageBErr;
