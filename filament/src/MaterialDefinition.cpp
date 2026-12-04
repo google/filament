@@ -390,9 +390,9 @@ void MaterialDefinition::updateProgramKeyMasks() noexcept {
     Key::type_t const shadowReceiver =
             isLit && isShadowReceiverSupported() ? Key::SHADOW_RECEIVER : Key::type_t(0);
 
-    // SRE is a spec constant, and unlit materials have no lighting variants.
+    // Unlit materials have no lighting variants.
     Variant::type_t const variant =
-            isVariantLit ? Variant::type_t(~Variant::SRE) : Variant::UNLIT_MASK;
+            isVariantLit ? Variant::type_t(~0u) : Variant::UNLIT_MASK;
 
     // Depth and SSR variants keep their variant and take no dynamic spec constants.
     programKeyMasks[0] = { Variant::type_t(~0u), 0 };

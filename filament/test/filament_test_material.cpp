@@ -451,9 +451,6 @@ TEST(Material, CompileLitMaterialWithShadowReceiverEnabled) {
     EXPECT_TRUE(definition.isValidProgram(
             Variant(Variant::S2D), dynamicLighting,
             fengine.getShaderModel(), fengine.isStereoSupported()));
-    EXPECT_FALSE(definition.isValidProgram(
-            Variant(Variant::S2D | Variant::SRE), dynamicLighting,
-            fengine.getShaderModel(), fengine.isStereoSupported()));
     EXPECT_TRUE(definition.isValidProgram(
             Variant(Variant::SPECIAL_SSR_VARIANT), DynamicSpecConstKey{},
             fengine.getShaderModel(), fengine.isStereoSupported()));
@@ -484,22 +481,21 @@ TEST(Material, CompileLitMaterialWithShadowReceiverEnabled) {
     Engine::destroy(engine);
 }
 
-TEST(MaterialVariant, DynamicLightingSpecKeySupportsPunctualShadowReceivers) {
+TEST(MaterialVariant, DynamicLightingSpecKeySupportsStandardVariants) {
     DynamicSpecConstKey dynamicLighting;
     dynamicLighting.setDynamicLighting(true);
 
-    constexpr Variant::type_t SHADOW_VARIANTS[] = {
-            Variant::SRE,
-            Variant::SRE | Variant::SKN,
-            Variant::S2D | Variant::SRE,
-            Variant::S2D | Variant::SRE | Variant::SKN,
-            Variant::S2D | Variant::SRE | Variant::STE,
+    constexpr Variant::type_t STANDARD_VARIANTS[] = {
+            0,
+            Variant::SKN,
+            Variant::S2D,
+            Variant::S2D | Variant::SKN,
+            Variant::S2D | Variant::STE,
     };
 
-    for (Variant::type_t const key : SHADOW_VARIANTS) {
+    for (Variant::type_t const key : STANDARD_VARIANTS) {
         Variant const variant(key);
         EXPECT_FALSE(Variant::isSSRVariant(variant));
-        EXPECT_TRUE(Variant::isShadowReceiverVariant(variant));
         EXPECT_TRUE(DynamicSpecConstKey::filterProgramSpecKey(
                 variant, dynamicLighting, MaterialDomain::SURFACE, true).hasDynamicLighting());
     }
@@ -511,7 +507,7 @@ TEST(MaterialVariant, DynamicLightingSpecKeySupportsPunctualShadowReceivers) {
             Variant(Variant::DEPTH_VARIANT), dynamicLighting,
             MaterialDomain::SURFACE, true).hasDynamicLighting());
     EXPECT_FALSE(DynamicSpecConstKey::filterProgramSpecKey(
-            Variant(Variant::S2D | Variant::SRE), dynamicLighting,
+            Variant(Variant::S2D), dynamicLighting,
             MaterialDomain::SURFACE, false).hasDynamicLighting());
 }
 
@@ -529,7 +525,7 @@ TEST(MaterialVariant, DirectionalLightingSpecKeyExcludesDepthAndSsr) {
             Variant(Variant::DEPTH_VARIANT), directionalLighting,
             MaterialDomain::SURFACE, true).hasDirectionalLighting());
     EXPECT_FALSE(DynamicSpecConstKey::filterProgramSpecKey(
-            Variant(Variant::S2D | Variant::SRE), directionalLighting,
+            Variant(Variant::S2D), directionalLighting,
             MaterialDomain::SURFACE, false).hasDirectionalLighting());
     EXPECT_FALSE(DynamicSpecConstKey::filterProgramSpecKey(
             Variant{}, directionalLighting,
@@ -537,7 +533,7 @@ TEST(MaterialVariant, DirectionalLightingSpecKeyExcludesDepthAndSsr) {
 
     // An ordinary lit surface variant keeps it, otherwise the assertions above prove nothing.
     EXPECT_TRUE(DynamicSpecConstKey::filterProgramSpecKey(
-            Variant(Variant::S2D | Variant::SRE), directionalLighting,
+            Variant(Variant::S2D), directionalLighting,
             MaterialDomain::SURFACE, true).hasDirectionalLighting());
 }
 
@@ -580,7 +576,7 @@ TEST(MaterialVariant, FogSpecKeyIsOnlyValidForColorSurfaceVariants) {
         EXPECT_TRUE(DynamicSpecConstKey::isValidProgramSpecKey(
                 Variant{}, fog, MaterialDomain::SURFACE, isLit));
         EXPECT_TRUE(DynamicSpecConstKey::isValidProgramSpecKey(
-                Variant(Variant::SRE | Variant::SKN), fog, MaterialDomain::SURFACE, isLit));
+                Variant(Variant::S2D | Variant::SKN), fog, MaterialDomain::SURFACE, isLit));
         EXPECT_TRUE(DynamicSpecConstKey::filterProgramSpecKey(
                 Variant{}, fog, MaterialDomain::SURFACE, isLit).hasFog());
     }
@@ -691,10 +687,6 @@ TEST(Material, SsrFilteredLitMaterialContainsPunctualShadowPrograms) {
                     fengine.isStereoSupported()))
                     << "variant=" << +key << " specKey=" << specKey.key;
         }
-        EXPECT_FALSE(definition.isValidProgram(
-                Variant(key | Variant::SRE), DynamicSpecConstKey{}, fengine.getShaderModel(),
-                fengine.isStereoSupported()))
-                << "variant=" << +key;
     }
     EXPECT_FALSE(definition.isValidProgram(
             Variant(Variant::SPECIAL_SSR_VARIANT), DynamicSpecConstKey{},
@@ -1016,7 +1008,7 @@ TEST(Material, CompileUnlitMaterialShadowMultiplierWithShadowReceiverEnabled) {
 
     builder.name("UnlitMaterial");
     builder.shading(Shading::UNLIT);
-    // This is necessary for the shadow receiver variant to be generated.
+    // Unlit materials only have shadowing code with a shadow multiplier.
     builder.shadowMultiplier(true);
 
     filamat::Package result = builder.build(engine->getJobSystem());
