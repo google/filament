@@ -373,6 +373,14 @@ struct SpvScratch {
     // 11 SPIR-V 1.3 section streams indexed by SpvSec
     SpvWordStream sec[SPV_SEC_COUNT];
 
+    // Multi-function scratch (all default/zero-initialized for 0 B __emutls_t; minCap=0 so
+    // single-function !hasFuncExt() shaders allocate 0 bytes for these vectors).
+    CallGraphScratch      callGraph;
+    SpvWordStream         emittedFuncs;
+    std::vector<uint32_t> spvFuncIds;
+    std::vector<uint32_t> fnTypeSigWords; // flat [retSpvTy, param0SpvTy, ...]
+    std::vector<uint32_t> fnTypeEntries;  // packed quads: [sigOffset, sigLen, spvFnTyId, sigHash]
+
     FILAIR_NOINLINE void resetEmptyVecs(bool trim) {
         struct EmptyField {
             std::vector<uint32_t> SpvScratch::* mem;
@@ -385,6 +393,9 @@ struct SpvScratch {
             { &SpvScratch::continueTargetStack, 32u  },
             { &SpvScratch::entryIfaceSpvIds,    64u  },
             { &SpvScratch::wordArgs,            128u },
+            { &SpvScratch::spvFuncIds,          0u   },
+            { &SpvScratch::fnTypeSigWords,      0u   },
+            { &SpvScratch::fnTypeEntries,       0u   },
         };
         for (const EmptyField& f : kEmptyFields) {
             resetEmptyU32(this->*f.mem, f.minCap, trim);
@@ -392,12 +403,16 @@ struct SpvScratch {
         for (uint32_t s = 0u; s < SPV_SEC_COUNT; ++s) {
             resetEmptyU32(sec[s].words, kSecMinCap[s], trim);
         }
-        if (FILAIR_UNLIKELY(trim && ptrTypeCache.slots.capacity() > 65536u)) {
-            resetEmptyU32(ptrTypeCache.slots, 0u, true);
+        resetEmptyU32(emittedFuncs.words, 0u, trim);
+        if (FILAIR_UNLIKELY(trim)) {
+            callGraph.trim();
+            if (ptrTypeCache.slots.capacity() > 65536u) {
+                resetEmptyU32(ptrTypeCache.slots, 0u, true);
+            }
         }
     }
 
-    void reset(const UirPackageView& pkg, const FuncRecord& fn) {
+    void reset(const UirPackageView& pkg) {
         struct ZeroedU32Spec {
             std::vector<uint32_t>* vec;
             size_t count;
@@ -408,7 +423,6 @@ struct SpvScratch {
             { &typeIds,     pkg.typeCount(),   256u },
             { &constIds,    pkg.constCount(),  256u },
             { &globalIds,   pkg.globalCount(), 128u },
-            { &localVarIds, fn.localVarCount,  64u  },
         };
         for (const ZeroedU32Spec& spec : zeroedU32s) {
             resetZeroed(*spec.vec, spec.count, spec.minCap);
@@ -423,20 +437,25 @@ struct SpvScratch {
 struct SpvEmitCtx {
     const UirPackageView&   pkg;
     const EntryRecord&      entry;
-    const FuncRecord&       fn;
+    const FuncRecord*       fn;
+    uint16_t                fnId;
+    uint32_t                fnLvStart;
+    bool                    isEntry;
     const RehydrateOptions& opts;
     SpvScratch&             scratch;
     const uint32_t          blockCount;
 
-    SpvEmitCtx(const UirPackageView& p, const EntryRecord& e, const FuncRecord& f,
-            const RehydrateOptions& o, SpvScratch& s) noexcept
+    SpvEmitCtx(const UirPackageView& p, const EntryRecord& e, const FuncRecord* f,
+            uint16_t fId, const RehydrateOptions& o, SpvScratch& s) noexcept
             : pkg(p),
               entry(e),
               fn(f),
+              fnId(fId),
+              fnLvStart(p.funcLocalVarStart(fId)),
+              isEntry(true),
               opts(o),
               scratch(s),
-              blockCount(p.header()->sections[SEC_BLOCKS].countOrByteLen /
-                      uint32_t(sizeof(RawBlockRecord))) {}
+              blockCount(p.blockCount()) {}
 
     uint32_t nextId = 1u;
     uint32_t extInstImportId = 0u;
@@ -485,7 +504,7 @@ struct SpvEmitCtx {
     }
 
     bool isValidLocal(uint32_t lv) const noexcept {
-        return lv < fn.localVarCount && scratch.localVarIds[lv] != 0u;
+        return lv < fn->localVarCount && scratch.localVarIds[lv] != 0u;
     }
 
     bool reserveWords(size_t addWords) noexcept {
@@ -591,6 +610,8 @@ struct SpvEmitCtx {
 
     uint32_t needType(uint16_t uirTy, uint32_t storedDepth = 0u);
     uint32_t needPtrType(spv::StorageClass sc, uint16_t pointeeUirTy, uint32_t storedDepth = 0u);
+    uint32_t resolveParamSpvType(const LocalVarDecl& lvd);
+    uint32_t needFuncType(const FuncRecord& f, uint32_t lvStart);
     uint32_t emitCompositeConst(uint16_t uirConstId, uint32_t spvTy, uint16_t arity,
             spv::Op op, uint32_t depth);
     uint32_t needConst(uint16_t uirConstId, uint32_t depth = 0u);
@@ -643,6 +664,85 @@ uint32_t SpvEmitCtx::needPtrType(spv::StorageClass sc, uint16_t pointeeUirTy,
     }
     scratch.ptrTypeCache.insert(key, id);
     return id;
+}
+
+uint32_t hashFnTypeSig(const uint32_t* words, uint32_t len) noexcept {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0u; i < len; ++i) {
+        h = (h ^ words[i]) * 16777619u;
+    }
+    return h;
+}
+
+void registerFuncType(SpvScratch& sc, const uint32_t* sig, uint32_t sigLen, uint32_t fnTyId) {
+    const uint32_t off = uint32_t(sc.fnTypeSigWords.size());
+    const uint32_t h = hashFnTypeSig(sig, sigLen);
+    for (uint32_t i = 0u; i < sigLen; ++i) {
+        pushU32(sc.fnTypeSigWords, sig[i]);
+    }
+    pushU32(sc.fnTypeEntries, off);
+    pushU32(sc.fnTypeEntries, sigLen);
+    pushU32(sc.fnTypeEntries, fnTyId);
+    pushU32(sc.fnTypeEntries, h);
+}
+
+uint32_t SpvEmitCtx::resolveParamSpvType(const LocalVarDecl& lvd) {
+    const uint8_t pf = lvd.flags;
+    if (pf == uint8_t(LVF_PARAM_VAL)) {
+        return needType(lvd.valueTypeId);
+    }
+    if (pf >= uint8_t(LVF_PARAM_IN) && pf <= uint8_t(LVF_PARAM_INOUT)) {
+        return needPtrType(spv::StorageClass::Function, lvd.valueTypeId);
+    }
+    if (pf == uint8_t(LVF_PARAM_UC) || pf == uint8_t(LVF_PARAM_UC_EXT)) {
+        return needPtrType(spv::StorageClass::UniformConstant, lvd.valueTypeId);
+    }
+    fail();
+    return 0u;
+}
+
+uint32_t SpvEmitCtx::needFuncType(const FuncRecord& f, uint32_t lvStart) {
+    if (FILAIR_UNLIKELY(overflowed)) {
+        return 0u;
+    }
+    const uint32_t retSpvTy = needType(f.retTypeId);
+    if (FILAIR_UNLIKELY(overflowed)) {
+        return 0u;
+    }
+    const VecFrameGuard frame(scratch.wordArgs);
+    pushU32(scratch.wordArgs, 0u); // placeholder for result fnTyId
+    pushU32(scratch.wordArgs, retSpvTy);
+    for (uint32_t p = 0u; p < f.paramCount; ++p) {
+        const uint32_t pSpvTy = resolveParamSpvType(pkg.localVar(lvStart + p));
+        if (FILAIR_UNLIKELY(overflowed)) {
+            return 0u;
+        }
+        pushU32(scratch.wordArgs, pSpvTy);
+    }
+    const uint32_t sigLen = uint32_t(f.paramCount) + 1u;
+    const uint32_t* const sig = scratch.wordArgs.data() + frame.base + 1u;
+    const uint32_t h = hashFnTypeSig(sig, sigLen);
+    const size_t nEnt = scratch.fnTypeEntries.size();
+    for (size_t i = 0u; i < nEnt; i += 4u) {
+        if (scratch.fnTypeEntries[i + 1u] == sigLen &&
+                scratch.fnTypeEntries[i + 3u] == h &&
+                std::memcmp(scratch.fnTypeSigWords.data() + scratch.fnTypeEntries[i],
+                        sig, size_t(sigLen) * sizeof(uint32_t)) == 0) {
+            return scratch.fnTypeEntries[i + 2u];
+        }
+    }
+    const uint32_t fnTyId = allocId();
+    if (FILAIR_UNLIKELY(overflowed)) {
+        return 0u;
+    }
+    scratch.wordArgs[frame.base] = fnTyId;
+    emitOp(scratch.sec[SPV_SEC_TYPES_CONSTS_GLOBALS], spv::Op::OpTypeFunction,
+            scratch.wordArgs.data() + frame.base, sigLen + 1u);
+    if (FILAIR_UNLIKELY(overflowed)) {
+        return 0u;
+    }
+    registerFuncType(scratch, scratch.wordArgs.data() + frame.base + 1u, sigLen, fnTyId);
+    return fnTyId;
 }
 
 inline bool isExtendedStorageImageFormat(uint32_t fmt) noexcept {
@@ -982,14 +1082,21 @@ uint32_t SpvEmitCtx::needType(uint16_t uirTy, uint32_t storedDepth) {
             break;
         }
         case TypeKind::Pointer: {
+            const uint64_t pKey = makePtrTypeKey(spv::StorageClass(tr.widthOrDim), tr.subTypeId);
+            if (pkg.hasFuncExt()) {
+                const uint32_t cached = scratch.ptrTypeCache.find(pKey);
+                if (cached != 0u && (cached & kPendingPtrTypeBit) == 0u) {
+                    id = cached;
+                    break;
+                }
+            }
             const uint32_t sub = needType(tr.subTypeId, nextDepth);
             if (!overflowed) {
                 id = allocId();
                 emit3(scratch.sec[SPV_SEC_TYPES_CONSTS_GLOBALS], spv::Op::OpTypePointer, id,
                         tr.widthOrDim, sub);
                 if (!overflowed) {
-                    scratch.ptrTypeCache.insert(
-                            makePtrTypeKey(spv::StorageClass(tr.widthOrDim), tr.subTypeId), id);
+                    scratch.ptrTypeCache.insert(pKey, id);
                 }
             }
             break;
@@ -1223,6 +1330,41 @@ inline bool isBoolOrBVec(uint16_t tyId) noexcept {
     return tyId >= TYPE_BOOL && tyId <= TYPE_BVEC4;
 }
 
+bool isRelaxedDecoratableType(const UirPackageView& pkg, uint16_t typeId,
+        bool allowImage = false) noexcept {
+    const TypeRecord* const tr = tryGetType(pkg, typeId);
+    if (tr == nullptr) {
+        return false;
+    }
+    switch (TypeKind(tr->kind)) {
+        case TypeKind::Int:
+        case TypeKind::UInt:
+        case TypeKind::Float:
+            return tr->widthOrDim != 16u;
+        case TypeKind::Vector: {
+            const TypeRecord* const sub = tryGetType(pkg, tr->subTypeId);
+            if (sub == nullptr) {
+                return false;
+            }
+            const TypeKind sk = TypeKind(sub->kind);
+            return (sk == TypeKind::Int || sk == TypeKind::UInt ||
+                    sk == TypeKind::Float) && sub->widthOrDim != 16u;
+        }
+        case TypeKind::Matrix: {
+            const TypeRecord* const col = tryGetType(pkg, tr->subTypeId);
+            const TypeRecord* const sub = (col != nullptr)
+                    ? tryGetType(pkg, col->subTypeId) : nullptr;
+            return sub != nullptr && TypeKind(sub->kind) == TypeKind::Float &&
+                    sub->widthOrDim != 16u;
+        }
+        case TypeKind::Image:
+        case TypeKind::SampledImage:
+            return allowImage;
+        default:
+            return false;
+    }
+}
+
 inline bool isVectorScalarType(uint16_t tyId) noexcept {
     return tyId == TYPE_BOOL || tyId == TYPE_INT || tyId == TYPE_UINT || tyId == TYPE_FLOAT;
 }
@@ -1232,24 +1374,35 @@ inline ValRes failExpr(SpvEmitCtx& ctx) noexcept {
     return { 0u, 0u, false };
 }
 
-uint32_t loadTexOrImg(SpvEmitCtx& ctx, uint32_t sampGlob, uint32_t imgUirTy32,
+uint32_t loadTexOrImg(SpvEmitCtx& ctx, uint32_t sampRef, uint32_t imgUirTy32,
         bool takesRawImg, bool decRelaxed) {
-    if (FILAIR_UNLIKELY(!ctx.isValidGlobal(sampGlob))) {
+    ResolvedSamplerRef sref{};
+    if (FILAIR_UNLIKELY(!resolveSamplerRef(ctx.pkg, *ctx.fn, ctx.fnLvStart, sampRef, sref))) {
         ctx.fail();
         return 0u;
     }
-    const GlobalRecord& gr = ctx.pkg.global(uint16_t(sampGlob));
-    const TypeRecord& gtr = ctx.pkg.type(gr.valueTypeId);
+    const uint32_t ptrSpvId = sref.isParam
+            ? (ctx.isValidLocal(sref.idx) ? ctx.scratch.localVarIds[sref.idx] : 0u)
+            : (ctx.isValidGlobal(sref.idx) ? ctx.scratch.globalIds[sref.idx] : 0u);
+    if (FILAIR_UNLIKELY(ptrSpvId == 0u)) {
+        ctx.fail();
+        return 0u;
+    }
+    const TypeRecord& gtr = ctx.pkg.type(sref.valueTypeId);
     const TypeKind gk = TypeKind(gtr.kind);
     if (FILAIR_UNLIKELY(gk != TypeKind::SampledImage && (!takesRawImg || gk != TypeKind::Image))) {
         ctx.fail();
         return 0u;
     }
-    const uint32_t sampTypeSpv = ctx.needType(gr.valueTypeId);
+    if (FILAIR_UNLIKELY(sref.isParam && !isValidParamImageType(ctx.pkg, sref, imgUirTy32))) {
+        ctx.fail();
+        return 0u;
+    }
+    const uint32_t sampTypeSpv = ctx.needType(sref.valueTypeId);
     const uint32_t loadedSampId = ctx.allocId();
     ctx.emit3(ctx.scratch.sec[SPV_SEC_FN_BODY], spv::Op::OpLoad, sampTypeSpv, loadedSampId,
-            ctx.scratch.globalIds[sampGlob]);
-    if (decRelaxed && (gr.flags & GF_RELAXED)) {
+            ptrSpvId);
+    if (decRelaxed && sref.isRelaxed) {
         ctx.decorateRelaxed(loadedSampId);
     }
     if (takesRawImg && gk == TypeKind::SampledImage) {
@@ -1274,6 +1427,88 @@ ValRes emitLoadAndDecorate(SpvEmitCtx& ctx, uint16_t resTy, uint32_t ptrId, bool
         ctx.decorateRelaxed(id);
     }
     return { id, resTy, rel };
+}
+
+ValRes emitCall(SpvEmitCtx& ctx, BytecodeCursor& cur, bool isExpr, uint32_t exprDepth) {
+    const VecFrameGuard ptrArgGuard(ctx.scratch.callGraph.callPtrArgs);
+    CallHeader hdr{};
+    if (FILAIR_UNLIKELY(ctx.failed() || !readAndValidateCallHeader(
+            ctx.pkg, *ctx.fn, ctx.fnLvStart, isExpr, ctx.scratch.callGraph,
+            cur.opndP, cur.opndEnd, ctx.scratch.callGraph.callPtrArgs, hdr))) {
+        return failExpr(ctx);
+    }
+    if (FILAIR_UNLIKELY(hdr.calleeId >= ctx.scratch.spvFuncIds.size() ||
+            ctx.scratch.spvFuncIds[hdr.calleeId] == 0u)) {
+        return failExpr(ctx);
+    }
+    const FuncRecord& callee = ctx.pkg.func(hdr.calleeId);
+    const uint32_t calleeLvStart = ctx.pkg.funcLocalVarStart(hdr.calleeId);
+    const uint32_t calleeSpvFnId = ctx.scratch.spvFuncIds[hdr.calleeId];
+    // SPIR-V requires %resultType == callee's return type even for StmtCall discarding a value.
+    const uint32_t retSpvTy = ctx.needType(callee.retTypeId);
+    if (FILAIR_UNLIKELY(ctx.failed())) {
+        return { 0u, 0u, false };
+    }
+    const uint32_t childDepth = isExpr ? (exprDepth + 1u) : 0u;
+    uint32_t resId = 0u;
+    {
+        const VecFrameGuard wordFrame(ctx.scratch.wordArgs);
+        pushU32(ctx.scratch.wordArgs, retSpvTy);
+        pushU32(ctx.scratch.wordArgs, 0u); // placeholder for resId
+        pushU32(ctx.scratch.wordArgs, calleeSpvFnId);
+
+        uint32_t ptrIdx = 0u;
+        uint32_t valIdx = 0u;
+        for (uint32_t p = 0u; p < callee.paramCount; ++p) {
+            const LocalVarDecl& param = ctx.pkg.localVar(calleeLvStart + p);
+            const uint8_t pf = param.flags;
+            if (pf == uint8_t(LVF_PARAM_VAL)) {
+                if (FILAIR_UNLIKELY(valIdx >= hdr.valCnt)) {
+                    return failExpr(ctx);
+                }
+                ++valIdx;
+                const ValRes arg = emitExpr(ctx, cur, childDepth);
+                if (FILAIR_UNLIKELY(ctx.failed() || arg.uirTypeId != param.valueTypeId)) {
+                    return failExpr(ctx);
+                }
+                pushU32(ctx.scratch.wordArgs, arg.spvId);
+            } else if (pf >= uint8_t(LVF_PARAM_IN) && pf <= uint8_t(LVF_PARAM_INOUT)) {
+                const uint32_t localIdx =
+                        ctx.scratch.callGraph.callPtrArgs[hdr.ptrArgsBase + ptrIdx++];
+                if (FILAIR_UNLIKELY(!ctx.isValidLocal(localIdx))) {
+                    return failExpr(ctx);
+                }
+                pushU32(ctx.scratch.wordArgs, ctx.scratch.localVarIds[localIdx]);
+            } else {
+                const uint32_t raw =
+                        ctx.scratch.callGraph.callPtrArgs[hdr.ptrArgsBase + ptrIdx++];
+                const uint32_t id = raw >> 1u;
+                const uint32_t argSpvId = ((raw & 1u) != 0u)
+                        ? (ctx.isValidLocal(id) ? ctx.scratch.localVarIds[id] : 0u)
+                        : (ctx.isValidGlobal(id) ? ctx.scratch.globalIds[id] : 0u);
+                if (FILAIR_UNLIKELY(argSpvId == 0u)) {
+                    return failExpr(ctx);
+                }
+                pushU32(ctx.scratch.wordArgs, argSpvId);
+            }
+        }
+
+        resId = ctx.allocId();
+        if (FILAIR_UNLIKELY(ctx.failed())) {
+            return { 0u, 0u, false };
+        }
+        ctx.scratch.wordArgs[wordFrame.base + 1u] = resId;
+        ctx.emitOp(ctx.scratch.sec[SPV_SEC_FN_BODY], spv::Op::OpFunctionCall,
+                ctx.scratch.wordArgs.data() + wordFrame.base,
+                uint32_t(ctx.scratch.wordArgs.size() - wordFrame.base));
+    }
+    const bool rel = callee.retTypeId != TYPE_VOID &&
+            callee.retPrec() != PrecisionClass::High32 &&
+            isRelaxedDecoratableType(ctx.pkg, callee.retTypeId);
+    if (rel) {
+        ctx.decorateRelaxed(resId);
+    }
+    return { resId, callee.retTypeId, rel };
 }
 
 ValRes emitExpr(SpvEmitCtx& ctx, BytecodeCursor& cur, uint32_t exprDepth) {
@@ -1319,14 +1554,27 @@ ValRes emitExpr(SpvEmitCtx& ctx, BytecodeCursor& cur, uint32_t exprDepth) {
             const uint32_t w0 = cur.readOpnd();
             const uint32_t w1 = isChain ? cur.readOpnd() : w0;
             const uint32_t idx = isChain ? w0 : (w0 >> 2u);
-            if (FILAIR_UNLIKELY(isLocal ? !ctx.isValidLocal(idx) : !ctx.isValidGlobal(idx))) {
+            if (FILAIR_UNLIKELY(ctx.failed() ||
+                    (isLocal ? !ctx.isValidLocal(idx) : !ctx.isValidGlobal(idx)))) {
                 return failExpr(ctx);
             }
             const bool rel = PrecisionClass(w1 & 3u) != PrecisionClass::High32;
             uint32_t ptrId = isLocal ? ctx.scratch.localVarIds[idx] : ctx.scratch.globalIds[idx];
-            uint16_t resTy = isLocal
-                    ? ctx.pkg.localVar(ctx.fn.localVarStart + idx).valueTypeId
-                    : ctx.pkg.global(uint16_t(idx)).valueTypeId;
+            uint16_t resTy = 0u;
+            if (isLocal) {
+                const LocalVarDecl& lvd = ctx.pkg.localVar(ctx.fnLvStart + idx);
+                if (FILAIR_UNLIKELY(isChain
+                        ? !isChainLoadableLocalFlag(lvd.flags)
+                        : !isReadableLocalFlag(lvd.flags))) {
+                    return failExpr(ctx);
+                }
+                resTy = lvd.valueTypeId;
+                if (!isChain && lvd.flags == uint8_t(LVF_PARAM_VAL)) {
+                    return { ptrId, resTy, rel }; // SSA OpFunctionParameter directly — no OpLoad
+                }
+            } else {
+                resTy = ctx.pkg.global(uint16_t(idx)).valueTypeId;
+            }
             if (isChain) {
                 const spv::StorageClass sc = isLocal ? spv::StorageClass::Function
                         : spv::StorageClass(ctx.pkg.global(uint16_t(idx)).storageClass);
@@ -1809,6 +2057,9 @@ ValRes emitExpr(SpvEmitCtx& ctx, BytecodeCursor& cur, uint32_t exprDepth) {
             }
             const uint16_t resTy = uint16_t(resTy32);
             const spv::Op spvOp = spv::Op(rawSpvOp);
+            if (FILAIR_UNLIKELY(spvOp == spv::Op::OpImageRead && sampGlob >= kSamplerParamFlag)) {
+                return failExpr(ctx);
+            }
             const bool takesRawImg =
                     (spvOp == spv::Op::OpImageFetch || spvOp == spv::Op::OpImageRead);
             const uint32_t targetImgOrSampId =
@@ -1818,12 +2069,7 @@ ValRes emitExpr(SpvEmitCtx& ctx, BytecodeCursor& cur, uint32_t exprDepth) {
             }
 
             const ValRes coord = emitExpr(ctx, cur, exprDepth + 1u);
-            const bool hasDrefOrComp = (spvOp == spv::Op::OpImageSampleDrefImplicitLod ||
-                    spvOp == spv::Op::OpImageSampleDrefExplicitLod ||
-                    spvOp == spv::Op::OpImageSampleProjDrefImplicitLod ||
-                    spvOp == spv::Op::OpImageSampleProjDrefExplicitLod ||
-                    spvOp == spv::Op::OpImageDrefGather ||
-                    spvOp == spv::Op::OpImageGather);
+            const bool hasDrefOrComp = texOpHasDrefOrGather(rawSpvOp);
             uint32_t drefOrCompId = 0u;
             if (hasDrefOrComp) {
                 drefOrCompId = emitExpr(ctx, cur, exprDepth + 1u).spvId;
@@ -1977,6 +2223,8 @@ ValRes emitExpr(SpvEmitCtx& ctx, BytecodeCursor& cur, uint32_t exprDepth) {
                     negYId, pos.spvId, 1u);
             return { resId, TYPE_VEC4, false };
         }
+        case IrOp::ExprCall:
+            return emitCall(ctx, cur, /*isExpr=*/true, exprDepth);
         default:
             return failExpr(ctx);
     }
@@ -2044,15 +2292,24 @@ void emitBlock(SpvEmitCtx& ctx, uint32_t blockId, uint32_t blockDepth) {
                         op == IrOp::StmtStoreChainGlobal);
                 const uint32_t idx = cur.readOpnd();
                 const uint32_t numIdx = isChain ? cur.readOpnd() : 0u;
-                if (FILAIR_UNLIKELY(isLoc ? !ctx.isValidLocal(idx) : !ctx.isValidGlobal(idx))) {
+                if (FILAIR_UNLIKELY(ctx.failed() ||
+                        (isLoc ? !ctx.isValidLocal(idx) : !ctx.isValidGlobal(idx)))) {
                     ctx.fail();
                     break;
                 }
                 uint32_t ptrId = isLoc ? ctx.scratch.localVarIds[idx] : ctx.scratch.globalIds[idx];
+                uint16_t baseTy = 0u;
+                if (isLoc) {
+                    const LocalVarDecl& lvd = ctx.pkg.localVar(ctx.fnLvStart + idx);
+                    if (FILAIR_UNLIKELY(!isWritableLocalFlag(lvd.flags))) {
+                        ctx.fail();
+                        break;
+                    }
+                    baseTy = lvd.valueTypeId;
+                } else {
+                    baseTy = ctx.pkg.global(uint16_t(idx)).valueTypeId;
+                }
                 if (isChain) {
-                    const uint16_t baseTy = isLoc
-                            ? ctx.pkg.localVar(ctx.fn.localVarStart + idx).valueTypeId
-                            : ctx.pkg.global(uint16_t(idx)).valueTypeId;
                     const spv::StorageClass sc = isLoc ? spv::StorageClass::Function
                             : spv::StorageClass(ctx.pkg.global(uint16_t(idx)).storageClass);
                     uint16_t finalTy = 0u;
@@ -2264,12 +2521,27 @@ void emitBlock(SpvEmitCtx& ctx, uint32_t blockId, uint32_t blockDepth) {
                 ctx.blockTerminated = true;
                 break;
             case IrOp::StmtReturn:
+                if (FILAIR_UNLIKELY(ctx.fn->retTypeId != TYPE_VOID)) {
+                    ctx.fail();
+                    break;
+                }
                 ctx.emit0(ctx.scratch.sec[SPV_SEC_FN_BODY], spv::Op::OpReturn);
                 ctx.blockTerminated = true;
                 break;
-            case IrOp::StmtReturnVal:
-                ctx.fail();
+            case IrOp::StmtReturnVal: {
+                if (FILAIR_UNLIKELY(ctx.isEntry || ctx.fn->retTypeId == TYPE_VOID)) {
+                    ctx.fail();
+                    break;
+                }
+                const ValRes val = emitExpr(ctx, cur, 0u);
+                if (FILAIR_UNLIKELY(ctx.failed() || val.uirTypeId != ctx.fn->retTypeId)) {
+                    ctx.fail();
+                    break;
+                }
+                ctx.emit1(ctx.scratch.sec[SPV_SEC_FN_BODY], spv::Op::OpReturnValue, val.spvId);
+                ctx.blockTerminated = true;
                 break;
+            }
             case IrOp::StmtDiscard:
                 if (FILAIR_UNLIKELY(ctx.entry.stage != 1u)) {
                     ctx.fail();
@@ -2277,6 +2549,9 @@ void emitBlock(SpvEmitCtx& ctx, uint32_t blockId, uint32_t blockDepth) {
                 }
                 ctx.emit0(ctx.scratch.sec[SPV_SEC_FN_BODY], spv::Op::OpKill);
                 ctx.blockTerminated = true;
+                break;
+            case IrOp::StmtCall:
+                (void)emitCall(ctx, cur, /*isExpr=*/false, 0u);
                 break;
             default:
                 ctx.fail();
@@ -2302,14 +2577,28 @@ bool rehydrateSpirv(const UirPackageView& pkg, uint32_t entryIdx,
         return false;
     }
 
-    static thread_local SpvScratch sScratch;
-    const FuncRecord& fn = pkg.func(entry.rootFuncId);
-    sScratch.reset(pkg, fn);
+    const FuncRecord& entryFn = pkg.func(entry.rootFuncId);
+    if (FILAIR_UNLIKELY((entryFn.funcFlags & FUNC_EXTERNAL_IMPORT) != 0u ||
+            entryFn.retTypeId != TYPE_VOID || entryFn.paramCount != 0u)) {
+        outSpirv.clear();
+        return false;
+    }
 
-    SpvEmitCtx ctx{ pkg, entry, fn, opts, sScratch };
+    static thread_local SpvScratch sScratch;
+    sScratch.reset(pkg);
+
+    SpvEmitCtx ctx{ pkg, entry, &entryFn, entry.rootFuncId, opts, sScratch };
     pkg.evaluateConstants(opts, /*flipRenderTargetY=*/true,
             sScratch.evalWords.data(), sScratch.isSpecConst.data(),
             /*forceEmulateGather=*/false);
+
+    const bool hasFuncExt = pkg.hasFuncExt();
+    if (hasFuncExt && FILAIR_UNLIKELY(!collectReachableFuncs(pkg, entry.rootFuncId,
+            sScratch.evalWords.data(), sScratch.isSpecConst.data(), sScratch.callGraph))) {
+        sScratch.resetEmptyVecs(true);
+        outSpirv.clear();
+        return false;
+    }
 
     ctx.extInstImportId = ctx.allocId();
     ctx.emitStringOp(sScratch.sec[SPV_SEC_IMPORTS], spv::Op::OpExtInstImport,
@@ -2319,7 +2608,11 @@ bool rehydrateSpirv(const UirPackageView& pkg, uint32_t entryIdx,
 
     const uint32_t voidSpvTy = ctx.needType(TYPE_VOID);
     const uint32_t voidFnTypeId = ctx.allocId();
-    ctx.emit2(sScratch.sec[SPV_SEC_TYPES_CONSTS_GLOBALS], spv::Op::OpTypeFunction, voidFnTypeId, voidSpvTy);
+    ctx.emit2(sScratch.sec[SPV_SEC_TYPES_CONSTS_GLOBALS], spv::Op::OpTypeFunction, voidFnTypeId,
+            voidSpvTy);
+    if (hasFuncExt && !ctx.failed()) {
+        registerFuncType(sScratch, &voidSpvTy, 1u, voidFnTypeId);
+    }
 
     ctx.entryFnId = ctx.allocId();
 
@@ -2344,7 +2637,7 @@ bool rehydrateSpirv(const UirPackageView& pkg, uint32_t entryIdx,
         }
         const spv::StorageClass sc = spv::StorageClass(gr.storageClass);
 
-        const uint32_t ptrSpv = (ctx.isValidType(gr.ptrTypeId) &&
+        const uint32_t ptrSpv = (!hasFuncExt && ctx.isValidType(gr.ptrTypeId) &&
                 TypeKind(pkg.type(gr.ptrTypeId).kind) == TypeKind::Pointer)
                 ? ctx.needType(gr.ptrTypeId)
                 : ctx.needPtrType(sc, gr.valueTypeId);
@@ -2466,20 +2759,66 @@ bool rehydrateSpirv(const UirPackageView& pkg, uint32_t entryIdx,
         }
     }
 
-    if (!ctx.failed()) {
-        const uint32_t entryLabelId = ctx.allocId();
-        ctx.emit4(sScratch.sec[SPV_SEC_FN_VARS], spv::Op::OpFunction, voidSpvTy, ctx.entryFnId,
-                0u, voidFnTypeId);
+    auto emitSingleFunction = [&](uint16_t fid, uint32_t spvFnId, bool isEntry) {
+        const FuncRecord& f = pkg.func(fid);
+        const uint32_t lvStart = pkg.funcLocalVarStart(fid);
+        ctx.fn = &f;
+        ctx.fnId = fid;
+        ctx.fnLvStart = lvStart;
+        ctx.isEntry = isEntry;
+
+        const uint32_t retSpvTy = isEntry ? voidSpvTy : ctx.needType(f.retTypeId);
+        const uint32_t fnTyId = isEntry ? voidFnTypeId : ctx.needFuncType(f, lvStart);
+        if (FILAIR_UNLIKELY(ctx.failed())) {
+            return;
+        }
+        const uint32_t fnCtrl = (!isEntry && (f.funcFlags & FUNC_NOINLINE) != 0u)
+                ? uint32_t(spv::FunctionControlMask::DontInline) : 0u;
+        // Allocate entryLabelId before OpFunction when paramCount == 0 (preserves exact M2 ID
+        // numbering on !hasFuncExt() entries; params take IDs before entryLabelId).
+        const uint32_t labelBeforeParams = (f.paramCount == 0u) ? ctx.allocId() : 0u;
+        ctx.emit4(sScratch.sec[SPV_SEC_FN_VARS], spv::Op::OpFunction, retSpvTy, spvFnId,
+                fnCtrl, fnTyId);
+        if (!isEntry && f.retTypeId != TYPE_VOID &&
+                f.retPrec() != PrecisionClass::High32 &&
+                isRelaxedDecoratableType(pkg, f.retTypeId)) {
+            ctx.decorateRelaxed(spvFnId);
+        }
+
+        resetZeroed(sScratch.localVarIds, f.localVarCount, 64u);
+        for (uint32_t p = 0u; p < f.paramCount && !ctx.failed(); ++p) {
+            const LocalVarDecl& lvd = pkg.localVar(lvStart + p);
+            const uint32_t paramSpvTy = ctx.resolveParamSpvType(lvd);
+            if (FILAIR_UNLIKELY(ctx.failed())) {
+                return;
+            }
+            const uint32_t pid = ctx.allocId();
+            sScratch.localVarIds[p] = pid;
+            ctx.emit2(sScratch.sec[SPV_SEC_FN_VARS], spv::Op::OpFunctionParameter,
+                    paramSpvTy, pid);
+            const bool isUc = (lvd.flags == uint8_t(LVF_PARAM_UC) ||
+                    lvd.flags == uint8_t(LVF_PARAM_UC_EXT));
+            if (PrecisionClass(lvd.precClass) != PrecisionClass::High32 &&
+                    isRelaxedDecoratableType(pkg, lvd.valueTypeId, isUc)) {
+                ctx.decorateRelaxed(pid);
+            }
+        }
+
+        const uint32_t entryLabelId = (f.paramCount == 0u) ? labelBeforeParams : ctx.allocId();
         ctx.emit1(sScratch.sec[SPV_SEC_FN_VARS], spv::Op::OpLabel, entryLabelId);
 
-        for (uint32_t lv = 0; lv < fn.localVarCount && !ctx.failed(); ++lv) {
-            const LocalVarDecl& lvd = pkg.localVar(fn.localVarStart + lv);
-            const uint32_t ptrSpv = (ctx.isValidType(lvd.ptrTypeId) &&
+        for (uint32_t lv = f.paramCount; lv < f.localVarCount && !ctx.failed(); ++lv) {
+            const LocalVarDecl& lvd = pkg.localVar(lvStart + lv);
+            if (FILAIR_UNLIKELY(lvd.flags != uint8_t(LVF_LOCAL))) {
+                ctx.fail();
+                return;
+            }
+            const uint32_t ptrSpv = (!hasFuncExt && ctx.isValidType(lvd.ptrTypeId) &&
                     TypeKind(pkg.type(lvd.ptrTypeId).kind) == TypeKind::Pointer)
                     ? ctx.needType(lvd.ptrTypeId)
                     : ctx.needPtrType(spv::StorageClass::Function, lvd.valueTypeId);
             if (FILAIR_UNLIKELY(ctx.failed())) {
-                break;
+                return;
             }
             const uint32_t vid = ctx.allocId();
             sScratch.localVarIds[lv] = vid;
@@ -2489,15 +2828,48 @@ bool rehydrateSpirv(const UirPackageView& pkg, uint32_t entryIdx,
                 ctx.decorateRelaxed(vid);
             }
         }
-    }
+        if (FILAIR_UNLIKELY(ctx.failed())) {
+            return;
+        }
 
-    if (!ctx.failed()) {
         ctx.blockTerminated = false;
-        emitBlock(ctx, fn.rootBlockId, 0u);
+        emitBlock(ctx, f.rootBlockId, 0u);
         if (!ctx.blockTerminated && !ctx.failed()) {
-            ctx.emit0(sScratch.sec[SPV_SEC_FN_BODY], spv::Op::OpReturn);
+            ctx.emit0(sScratch.sec[SPV_SEC_FN_BODY],
+                    (f.retTypeId == TYPE_VOID) ? spv::Op::OpReturn : spv::Op::OpUnreachable);
         }
         ctx.emit0(sScratch.sec[SPV_SEC_FN_BODY], spv::Op::OpFunctionEnd);
+
+        if (!isEntry && !ctx.failed()) {
+            // Move helper words into emittedFuncs without calling reserveWords() (already
+            // accounted in ctx.totalEmittedWords). Reuse pushU32 to keep -Oz footprint minimal.
+            auto flushTo = [&](SpvWordStream& src) {
+                for (const uint32_t w : src.words) {
+                    pushU32(sScratch.emittedFuncs.words, w);
+                }
+                src.words.clear();
+            };
+            flushTo(sScratch.sec[SPV_SEC_FN_VARS]);
+            flushTo(sScratch.sec[SPV_SEC_FN_BODY]);
+        }
+    };
+
+    if (!ctx.failed()) {
+        if (hasFuncExt && !sScratch.callGraph.topoOrder.empty()) {
+            resetZeroed(sScratch.spvFuncIds, pkg.uniqueFuncCount(), 0u);
+            for (const uint16_t fid : sScratch.callGraph.topoOrder) {
+                sScratch.spvFuncIds[fid] = ctx.allocId();
+            }
+            for (const uint16_t fid : sScratch.callGraph.topoOrder) {
+                if (FILAIR_UNLIKELY(ctx.failed())) {
+                    break;
+                }
+                emitSingleFunction(fid, sScratch.spvFuncIds[fid], /*isEntry=*/false);
+            }
+        }
+        if (!ctx.failed()) {
+            emitSingleFunction(entry.rootFuncId, ctx.entryFnId, /*isEntry=*/true);
+        }
     }
 
     if (!ctx.failed()) {
@@ -2542,7 +2914,8 @@ bool rehydrateSpirv(const UirPackageView& pkg, uint32_t entryIdx,
             sScratch.switchCases.empty() &&
             sScratch.letStack.empty() &&
             sScratch.breakTargetStack.empty() &&
-            sScratch.continueTargetStack.empty());
+            sScratch.continueTargetStack.empty() &&
+            sScratch.callGraph.callPtrArgs.empty());
 
     if (FILAIR_UNLIKELY(ctx.failed())) {
         sScratch.resetEmptyVecs(true);
@@ -2550,10 +2923,17 @@ bool rehydrateSpirv(const UirPackageView& pkg, uint32_t entryIdx,
         return false;
     }
 
-    size_t totalWords = kSpvHeaderWords;
+    const size_t emittedFnWords = sScratch.emittedFuncs.words.size();
+    if (FILAIR_UNLIKELY(emittedFnWords > kMaxSpirvWords - kSpvHeaderWords)) {
+        sScratch.resetEmptyVecs(true);
+        outSpirv.clear();
+        return false;
+    }
+    size_t totalWords = kSpvHeaderWords + emittedFnWords;
     for (uint32_t s = 0u; s < SPV_SEC_COUNT; ++s) {
         const size_t n = sScratch.sec[s].words.size();
         if (FILAIR_UNLIKELY(n > kMaxSpirvWords - totalWords)) {
+            sScratch.resetEmptyVecs(true);
             outSpirv.clear();
             return false;
         }
@@ -2571,11 +2951,19 @@ bool rehydrateSpirv(const UirPackageView& pkg, uint32_t entryIdx,
     dst += kSpvHeaderWords;
 
     for (uint32_t s = 0u; s < SPV_SEC_COUNT; ++s) {
+        if (s == SPV_SEC_FN_VARS && emittedFnWords != 0u) {
+            std::memcpy(dst, sScratch.emittedFuncs.words.data(),
+                    emittedFnWords * sizeof(uint32_t));
+            dst += emittedFnWords;
+        }
         const std::vector<uint32_t>& w = sScratch.sec[s].words;
         if (!w.empty()) {
             std::memcpy(dst, w.data(), w.size() * sizeof(uint32_t));
             dst += w.size();
         }
+    }
+    if (hasFuncExt) {
+        sScratch.callGraph.trim();
     }
     return true;
 }

@@ -39,6 +39,7 @@
 
 #include "uir/CalleeMergeReturnPass.h"
 #include "uir/DualPrecisionPass.h"
+#include "uir/ExternalSamplerCloner.h"
 #include "uir/SharedIdDictionary.h"
 #include "uir/UirEncoder.h"
 
@@ -488,16 +489,27 @@ struct IrScanSummary {
         uint32_t imgTypeId;
         uint32_t hasLod;
     };
+    struct CallInfo {
+        uint32_t funcId;
+        uint32_t ptrArgCount;
+        uint32_t valArgCount;
+        bool isExpr;
+        std::vector<uint32_t> ptrArgs;
+    };
 
     uint32_t discardCount = 0u;
     uint32_t switchCount = 0u;
     uint32_t rootSwitchCount = 0u;
     uint32_t rootLoopCount = 0u;
+    uint32_t callCount = 0u;
+    uint32_t returnValCount = 0u;
+    uint32_t widthCastCount = 0u;
     std::vector<LoopInfo> loops;
     std::vector<ClipFixupInfo> clipFixups;
     std::vector<SwizzleInfo> swizzles;
     std::vector<TexOpInfo> texOps;
     std::vector<ImageQueryInfo> imageQueries;
+    std::vector<CallInfo> calls;
     std::vector<uint16_t> constIds;
     bool streamDesync = false;
 };
@@ -531,6 +543,7 @@ void scanExpr(uint8_t const*& opP, uint8_t const* opEnd,
                 break;
             case filair::IrOp::ExprWidthCast:
                 (void) filair::readUleb(tagP, tagEnd);
+                ++out.widthCastCount;
                 rem += 1u;
                 break;
             case filair::IrOp::ExprConstruct:
@@ -636,6 +649,25 @@ void scanExpr(uint8_t const*& opP, uint8_t const* opEnd,
                 rem += 1u;
                 break;
             }
+            case filair::IrOp::ExprCall: {
+                IrScanSummary::CallInfo ci{};
+                ci.funcId = filair::readUleb(opndP, opndEnd);
+                ci.ptrArgCount = filair::readUleb(opndP, opndEnd);
+                ci.valArgCount = filair::readUleb(opndP, opndEnd);
+                ci.isExpr = true;
+                if (ci.ptrArgCount > 255u || ci.valArgCount > 255u) {
+                    out.streamDesync = true;
+                    return;
+                }
+                ci.ptrArgs.reserve(ci.ptrArgCount);
+                for (uint32_t k = 0u; k < ci.ptrArgCount; ++k) {
+                    ci.ptrArgs.push_back(filair::readUleb(opndP, opndEnd));
+                }
+                rem += ci.valArgCount;
+                ++out.callCount;
+                out.calls.push_back(std::move(ci));
+                break;
+            }
             default:
                 out.streamDesync = true;
                 return;
@@ -643,9 +675,13 @@ void scanExpr(uint8_t const*& opP, uint8_t const* opEnd,
     }
 }
 
-IrScanSummary scanEntryIr(filair::UirPackageView const& view, uint32_t entryIdx) {
+IrScanSummary scanFuncIr(filair::UirPackageView const& view, uint16_t funcId) {
     IrScanSummary out{};
-    uint32_t const rootBlock = view.func(view.entry(entryIdx).rootFuncId).rootBlockId;
+    if (funcId >= view.uniqueFuncCount()) {
+        out.streamDesync = true;
+        return out;
+    }
+    uint32_t const rootBlock = view.func(funcId).rootBlockId;
     std::vector<uint32_t> stack{ rootBlock };
     std::set<uint32_t> visited;
 
@@ -732,12 +768,36 @@ IrScanSummary scanEntryIr(filair::UirPackageView const& view, uint32_t entryIdx)
                 case filair::IrOp::StmtReturn:
                     break;
                 case filair::IrOp::StmtReturnVal:
+                    ++out.returnValCount;
+                    scanExpr(opP, opEnd, tagP, tagEnd, opndP, opndEnd, out);
+                    break;
                 case filair::IrOp::StmtLet:
                     scanExpr(opP, opEnd, tagP, tagEnd, opndP, opndEnd, out);
                     break;
                 case filair::IrOp::StmtDiscard:
                     ++out.discardCount;
                     break;
+                case filair::IrOp::StmtCall: {
+                    IrScanSummary::CallInfo ci{};
+                    ci.funcId = filair::readUleb(opndP, opndEnd);
+                    ci.ptrArgCount = filair::readUleb(opndP, opndEnd);
+                    ci.valArgCount = filair::readUleb(opndP, opndEnd);
+                    ci.isExpr = false;
+                    if (ci.ptrArgCount > 255u || ci.valArgCount > 255u) {
+                        out.streamDesync = true;
+                        break;
+                    }
+                    ci.ptrArgs.reserve(ci.ptrArgCount);
+                    for (uint32_t k = 0u; k < ci.ptrArgCount; ++k) {
+                        ci.ptrArgs.push_back(filair::readUleb(opndP, opndEnd));
+                    }
+                    for (uint32_t k = 0u; k < ci.valArgCount && !out.streamDesync; ++k) {
+                        scanExpr(opP, opEnd, tagP, tagEnd, opndP, opndEnd, out);
+                    }
+                    ++out.callCount;
+                    out.calls.push_back(std::move(ci));
+                    break;
+                }
                 default:
                     out.streamDesync = true;
                     break;
@@ -750,17 +810,22 @@ IrScanSummary scanEntryIr(filair::UirPackageView const& view, uint32_t entryIdx)
     return out;
 }
 
+IrScanSummary scanEntryIr(filair::UirPackageView const& view, uint32_t entryIdx) {
+    return scanFuncIr(view, view.entry(entryIdx).rootFuncId);
+}
+
 bool encodeSingleSpirv(std::string const& spvText, ShaderStage stage,
         MaterialBuilder::Optimization opt, EncodedUirPackage& out, std::string& outErr,
         bool emitMetalSideband = false, uint16_t apiMask = filair::API_VULKAN,
-        DescriptorSets metalDescs = {}) {
+        DescriptorSets metalDescs = {}, MaterialInfo const* customInfo = nullptr) {
     std::vector<uint32_t> bin;
     std::string asmLog;
     if (!assembleSpirv(spvText, bin, asmLog)) {
         outErr = "SPIR-V assemble failed: " + asmLog;
         return false;
     }
-    MaterialInfo info{};
+    MaterialInfo defaultInfo{};
+    MaterialInfo const& info = customInfo ? *customInfo : defaultInfo;
     InputEntry entry{};
     entry.model = ShaderModel::MOBILE;
     entry.variant = Variant{};
@@ -778,12 +843,13 @@ bool encodeSingleSpirv(std::string const& spvText, ShaderStage stage,
 void expectEncodeFailure(std::string const& spvText, ShaderStage stage,
         MaterialBuilder::Optimization opt, char const* expectedSubstring,
         bool emitMetalSideband = false, uint16_t apiMask = filair::API_VULKAN,
-        DescriptorSets metalDescs = {}) {
+        DescriptorSets metalDescs = {}, MaterialInfo const* customInfo = nullptr) {
     std::vector<uint32_t> bin;
     std::string asmLog;
     ASSERT_TRUE(assembleSpirv(spvText, bin, asmLog)) << asmLog;
 
-    MaterialInfo info{};
+    MaterialInfo defaultInfo{};
+    MaterialInfo const& info = customInfo ? *customInfo : defaultInfo;
     InputEntry entry{};
     entry.model = ShaderModel::MOBILE;
     entry.variant = Variant{};
@@ -808,6 +874,67 @@ void expectEncodeFailure(std::string const& spvText, ShaderStage stage,
     EXPECT_FALSE(err.empty());
     EXPECT_NE(err.find(expectedSubstring), std::string::npos)
             << "actual error: " << err << "\nexpected substring: " << expectedSubstring;
+}
+
+bool parseGlslSingleStage(EShLanguage lang, std::string_view src, int defaultVersion,
+        std::string* outLog = nullptr) {
+    glslang::TShader shader(lang);
+    filamat::GLSLangCleaner const cleaner;
+    std::string const copy(src);
+    char const* ptr = copy.c_str();
+    shader.setStrings(&ptr, 1);
+    bool const ok = shader.parse(&DefaultTBuiltInResource, defaultVersion, false, EShMsgDefault);
+    if (!ok && outLog) {
+        *outLog = shader.getInfoLog();
+    }
+    return ok;
+}
+
+struct TestSamplerDesc {
+    char const* name;
+    uint32_t binding;
+    SamplerType samplerType;
+    DescriptorType descType;
+    SamplerFormat format = SamplerFormat::FLOAT;
+    Precision precision = Precision::MEDIUM;
+    bool multisample = false;
+};
+
+MaterialInfo makeSamplerMaterialInfo(std::initializer_list<TestSamplerDesc> samplers,
+        ShaderStageFlags stages = ShaderStageFlags::FRAGMENT) {
+    MaterialInfo info{};
+    SamplerInterfaceBlock::Builder sb;
+    sb.name("materialParams").stageFlags(stages);
+    for (TestSamplerDesc const& s : samplers) {
+        sb.add(s.name, s.binding, s.samplerType, s.format, s.precision,
+                /*filterable=*/true, s.multisample);
+    }
+    info.sib = sb.build();
+    return info;
+}
+
+DescriptorSets makeSamplerMetalDescs(std::initializer_list<TestSamplerDesc> samplers,
+        ShaderStageFlags stages = ShaderStageFlags::FRAGMENT) {
+    DescriptorSets sets{};
+    size_t const perMat = static_cast<size_t>(DescriptorSetBindingPoints::PER_MATERIAL);
+    sets[perMat] = DescriptorSetInfo::with_capacity(samplers.size());
+    for (TestSamplerDesc const& s : samplers) {
+        DescriptorSetLayoutDescriptor layout{};
+        layout.type = s.descType;
+        layout.stageFlags = stages;
+        layout.binding = s.binding;
+        layout.flags = DescriptorFlags::NONE;
+        layout.count = 0u;
+        SamplerInterfaceBlock::SamplerInfo si{};
+        si.name = utils::CString(s.name);
+        si.binding = s.binding;
+        si.type = s.samplerType;
+        si.format = s.format;
+        si.precision = s.precision;
+        si.multisample = s.multisample;
+        sets[perMat].emplace_back(utils::CString(s.name), layout, si);
+    }
+    return sets;
 }
 
 uint8_t storageClassForDescriptor(DescriptorType dt) noexcept {
@@ -2202,7 +2329,46 @@ TEST_F(UirEncoderTest, DebugOptimizationPreservationAndLodBias) {
             ASSERT_TRUE(filair::rehydrateMsl(parsedMtl.view, static_cast<uint32_t>(idx),
                     filair::RehydrateOptions{}, mslBuf));
             std::string_view const mslSv(mslBuf.data(), mslBuf.size());
-            EXPECT_EQ(mslSv.find("_g"), std::string_view::npos) << mslSv;
+            size_t const mainPos = mslSv.find("main0(");
+            ASSERT_NE(mainPos, std::string_view::npos) << mslSv;
+            std::string_view const mainBody = mslSv.substr(mainPos);
+            auto isIdentChar = [](char c) noexcept -> bool {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_';
+            };
+            size_t pos = 0u;
+            while ((pos = mslSv.find("_g", pos)) != std::string_view::npos) {
+                if (pos > 0u && isIdentChar(mslSv[pos - 1u])) {
+                    pos += 2u;
+                    continue;
+                }
+                size_t end = pos + 2u;
+                while (end < mslSv.size() && mslSv[end] >= '0' && mslSv[end] <= '9') {
+                    ++end;
+                }
+                if (end > pos + 2u && (end == mslSv.size() || !isIdentChar(mslSv[end]))) {
+                    // Any _g<digits> token under un-inlined -g must be a declared Private global
+                    // (never an ABI global or descriptor field).
+                    if (pos > 0u) {
+                        EXPECT_NE(mslSv[pos - 1u], '.')
+                                << "unexpected member _g token at " << pos << "\n" << mslSv;
+                    }
+                    uint32_t gid = 0u;
+                    for (size_t d = pos + 2u; d < end; ++d) {
+                        gid = gid * 10u + static_cast<uint32_t>(mslSv[d] - '0');
+                    }
+                    ASSERT_LT(gid, parsedMtl.view.globalCount()) << mslSv;
+                    ASSERT_TRUE(parsedMtl.view.isGlobalPresent(static_cast<uint16_t>(gid)))
+                            << mslSv;
+                    EXPECT_EQ(parsedMtl.view.global(static_cast<uint16_t>(gid)).storageClass,
+                            static_cast<uint8_t>(spv::StorageClass::Private))
+                            << "non-Private _g" << gid << "\n" << mslSv;
+                    std::string const decl = " _g" + std::to_string(gid) + " = {};\n";
+                    EXPECT_NE(mainBody.find(decl), std::string_view::npos)
+                            << "missing declaration '" << decl << "'\n" << mslSv;
+                }
+                pos = end;
+            }
         }
     }
 
@@ -2873,7 +3039,7 @@ TEST_F(UirEncoderTest, RejectInvalidSpecIds) {
 }
 
 TEST_F(UirEncoderTest, RejectSurvivingFunctionCallsAndAcceptTrivialKillHelpers) {
-    // 1. DontInline helper rejected in both -O and -g, naming the callee.
+    // 1. DontInline helper accepted in both -O and -g as a multi-function call.
     std::string const dontInlineSpv = R"(
         OpCapability Shader
         OpMemoryModel Logical GLSL450
@@ -2900,10 +3066,55 @@ TEST_F(UirEncoderTest, RejectSurvivingFunctionCallsAndAcceptTrivialKillHelpers) 
         OpReturn
         OpFunctionEnd
     )";
-    expectEncodeFailure(dontInlineSpv, ShaderStage::FRAGMENT,
-            MaterialBuilder::Optimization::PERFORMANCE, "DontInline function");
-    expectEncodeFailure(dontInlineSpv, ShaderStage::FRAGMENT,
-            MaterialBuilder::Optimization::NONE, "('foo', DontInline function)");
+    for (auto const opt : {
+            MaterialBuilder::Optimization::PERFORMANCE,
+            MaterialBuilder::Optimization::NONE }) {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(dontInlineSpv, ShaderStage::FRAGMENT, opt, enc, err,
+                false, filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView view;
+        ASSERT_TRUE(view.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_TRUE(view.hasFuncExt());
+        EXPECT_EQ(view.header()->flags, static_cast<uint16_t>(filair::HDR_HAS_FUNC_EXT));
+        ASSERT_EQ(view.uniqueFuncCount(), 2u);
+        IrScanSummary const entryScan = scanEntryIr(view, 0u);
+        EXPECT_FALSE(entryScan.streamDesync);
+        ASSERT_EQ(entryScan.callCount, 1u);
+        EXPECT_FALSE(entryScan.calls[0].isExpr);
+        uint16_t const calleeId = static_cast<uint16_t>(entryScan.calls[0].funcId);
+        EXPECT_NE(view.func(calleeId).funcFlags & filair::FUNC_NOINLINE, 0u);
+
+        filair::RehydrateOptions ro{};
+        std::vector<uint32_t> reSpv;
+        ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, ro, reSpv));
+        std::string valLog;
+        EXPECT_TRUE(validateSpirv(reSpv, valLog)) << valLog;
+        std::string dis;
+        ASSERT_TRUE(disassembleSpirv(reSpv, dis));
+        EXPECT_NE(dis.find("DontInline"), std::string::npos) << dis;
+
+        filair::TextBuffer glslEs;
+        ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, ro, glslEs));
+        std::string glslLog;
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glslEs.data(), glslEs.size()), 300, &glslLog))
+                << glslLog << "\n" << std::string_view(glslEs.data(), glslEs.size());
+
+        filair::RehydrateOptions roDk{};
+        roDk.forceDesktopGlsl = true;
+        filair::TextBuffer glslDk;
+        ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, roDk, glslDk));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glslDk.data(), glslDk.size()), 110, &glslLog))
+                << glslLog << "\n" << std::string_view(glslDk.data(), glslDk.size());
+
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(view, 0u, ro, msl));
+        std::string_view const mslSv(msl.data(), msl.size());
+        EXPECT_NE(mslSv.find("static void _fn"), std::string_view::npos) << mslSv;
+        EXPECT_EQ(mslSv.find("noinline"), std::string_view::npos) << mslSv;
+    }
 
     // 2. Un-inlinable self-recursive helper rejected in both -O and -g.
     std::string const recSpv = R"(
@@ -2948,11 +3159,15 @@ TEST_F(UirEncoderTest, RejectSurvivingFunctionCallsAndAcceptTrivialKillHelpers) 
         OpFunctionEnd
     )";
     expectEncodeFailure(recSpv, ShaderStage::FRAGMENT,
-            MaterialBuilder::Optimization::PERFORMANCE, "unsupported surviving OpFunctionCall");
+            MaterialBuilder::Optimization::PERFORMANCE, "recursive");
+    expectEncodeFailure(recSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::PERFORMANCE, "'rec'");
+    expectEncodeFailure(recSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::NONE, "recursive");
     expectEncodeFailure(recSpv, ShaderStage::FRAGMENT,
             MaterialBuilder::Optimization::NONE, "'rec'");
 
-    // 3. DontInline { OpKill } helper must still be rejected.
+    // 3. DontInline { OpKill } helper is preserved as a helper in both -O and -g.
     std::string const dontInlineKillSpv = R"(
         OpCapability Shader
         OpMemoryModel Logical GLSL450
@@ -2975,11 +3190,52 @@ TEST_F(UirEncoderTest, RejectSurvivingFunctionCallsAndAcceptTrivialKillHelpers) 
         OpReturn
         OpFunctionEnd
     )";
-    expectEncodeFailure(dontInlineKillSpv, ShaderStage::FRAGMENT,
-            MaterialBuilder::Optimization::NONE, "DontInline function");
+    for (auto const opt : {
+            MaterialBuilder::Optimization::PERFORMANCE,
+            MaterialBuilder::Optimization::NONE }) {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(dontInlineKillSpv, ShaderStage::FRAGMENT, opt, enc, err,
+                false, filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView view;
+        ASSERT_TRUE(view.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_TRUE(view.hasFuncExt());
+        ASSERT_EQ(view.uniqueFuncCount(), 2u);
+        IrScanSummary const entryScan = scanEntryIr(view, 0u);
+        EXPECT_FALSE(entryScan.streamDesync);
+        ASSERT_EQ(entryScan.callCount, 1u);
+        uint16_t const calleeId = static_cast<uint16_t>(entryScan.calls[0].funcId);
+        EXPECT_NE(view.func(calleeId).funcFlags & filair::FUNC_NOINLINE, 0u);
+        IrScanSummary const calleeScan = scanFuncIr(view, calleeId);
+        EXPECT_FALSE(calleeScan.streamDesync);
+        EXPECT_EQ(calleeScan.discardCount, 1u);
 
-    // 4. Positive -g: trivial single-block { OpKill } and { OpTerminateInvocation } helpers
-    //    lower to IrOp::StmtDiscard in fragment shaders.
+        filair::RehydrateOptions ro{};
+        std::vector<uint32_t> reSpv;
+        ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, ro, reSpv));
+        std::string valLog;
+        EXPECT_TRUE(validateSpirv(reSpv, valLog)) << valLog;
+        std::string dis;
+        ASSERT_TRUE(disassembleSpirv(reSpv, dis));
+        EXPECT_NE(dis.find("DontInline"), std::string::npos) << dis;
+
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, ro, glsl));
+        std::string_view const glslSv(glsl.data(), glsl.size());
+        EXPECT_NE(glslSv.find("discard;"), std::string_view::npos) << glslSv;
+        std::string glslLog;
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment, glslSv, 300, &glslLog))
+                << glslLog << "\n" << glslSv;
+
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(view, 0u, ro, msl));
+        EXPECT_NE(std::string_view(msl.data(), msl.size()).find("discard_fragment();"),
+                std::string_view::npos);
+    }
+
+    // 4. Trivial single-block { OpKill } and { OpTerminateInvocation } helpers:
+    //    - PERFORMANCE collapses them to inline StmtDiscard in main (single-function, flags == 0).
+    //    - NONE keeps them as real helper functions called via StmtCall.
     auto checkTrivialDiscardHelper = [](bool useTerminate) {
         std::string const ext = useTerminate
                 ? "OpExtension \"SPV_KHR_terminate_invocation\"\n"
@@ -3020,26 +3276,67 @@ TEST_F(UirEncoderTest, RejectSurvivingFunctionCallsAndAcceptTrivialKillHelpers) 
                 "OpStore %out %c4\n"
                 "OpReturn\n"
                 "OpFunctionEnd\n";
-        EncodedUirPackage enc{};
-        std::string err;
-        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
-                MaterialBuilder::Optimization::NONE, enc, err,
-                false, filair::API_OPENGL | filair::API_VULKAN)) << err;
-        filair::UirPackageView view;
-        ASSERT_TRUE(view.parse(enc.uirBytes.data(), enc.uirBytes.size()));
-        IrScanSummary const scan = scanEntryIr(view, 0u);
-        EXPECT_FALSE(scan.streamDesync);
-        EXPECT_GE(scan.discardCount, 1u);
 
-        filair::RehydrateOptions ro{};
-        std::vector<uint32_t> reSpv;
-        ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, ro, reSpv));
-        std::string valLog;
-        EXPECT_TRUE(validateSpirv(reSpv, valLog)) << valLog;
-        filair::TextBuffer glsl;
-        ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, ro, glsl));
-        EXPECT_NE(std::string_view(glsl.data(), glsl.size()).find("discard;"),
-                std::string_view::npos);
+        {
+            EncodedUirPackage encPerf{};
+            std::string err;
+            ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                    MaterialBuilder::Optimization::PERFORMANCE, encPerf, err,
+                    false, filair::API_OPENGL | filair::API_VULKAN)) << err;
+            filair::UirPackageView view;
+            ASSERT_TRUE(view.parse(encPerf.uirBytes.data(), encPerf.uirBytes.size()));
+            EXPECT_FALSE(view.hasFuncExt());
+            EXPECT_EQ(view.header()->flags, 0u);
+            EXPECT_EQ(view.uniqueFuncCount(), 1u);
+            IrScanSummary const scan = scanEntryIr(view, 0u);
+            EXPECT_FALSE(scan.streamDesync);
+            EXPECT_GE(scan.discardCount, 1u);
+            EXPECT_EQ(scan.callCount, 0u);
+
+            filair::RehydrateOptions ro{};
+            std::vector<uint32_t> reSpv;
+            ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, ro, reSpv));
+            std::string valLog;
+            EXPECT_TRUE(validateSpirv(reSpv, valLog)) << valLog;
+            filair::TextBuffer glsl;
+            ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, ro, glsl));
+            EXPECT_NE(std::string_view(glsl.data(), glsl.size()).find("discard;"),
+                    std::string_view::npos);
+        }
+
+        {
+            EncodedUirPackage encNone{};
+            std::string err;
+            ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                    MaterialBuilder::Optimization::NONE, encNone, err,
+                    false, filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+            filair::UirPackageView view;
+            ASSERT_TRUE(view.parse(encNone.uirBytes.data(), encNone.uirBytes.size()));
+            EXPECT_TRUE(view.hasFuncExt());
+            EXPECT_EQ(view.uniqueFuncCount(), 2u);
+            IrScanSummary const entryScan = scanEntryIr(view, 0u);
+            EXPECT_FALSE(entryScan.streamDesync);
+            ASSERT_EQ(entryScan.callCount, 1u);
+            EXPECT_EQ(entryScan.discardCount, 0u);
+            IrScanSummary const helperScan = scanFuncIr(
+                    view, static_cast<uint16_t>(entryScan.calls[0].funcId));
+            EXPECT_FALSE(helperScan.streamDesync);
+            EXPECT_EQ(helperScan.discardCount, 1u);
+
+            filair::RehydrateOptions ro{};
+            std::vector<uint32_t> reSpv;
+            ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, ro, reSpv));
+            std::string valLog;
+            EXPECT_TRUE(validateSpirv(reSpv, valLog)) << valLog;
+            filair::TextBuffer glsl;
+            ASSERT_TRUE(filair::rehydrateGlsl(view, 0u, ro, glsl));
+            EXPECT_NE(std::string_view(glsl.data(), glsl.size()).find("discard;"),
+                    std::string_view::npos);
+            filair::TextBuffer msl;
+            ASSERT_TRUE(filair::rehydrateMsl(view, 0u, ro, msl));
+            EXPECT_NE(std::string_view(msl.data(), msl.size()).find("discard_fragment();"),
+                    std::string_view::npos);
+        }
     };
     checkTrivialDiscardHelper(false);
     checkTrivialDiscardHelper(true);
@@ -4021,13 +4318,33 @@ TEST_F(UirEncoderTest, CalleeMergeReturnPassMergesCalleeWithoutWrappingMain) {
             MaterialBuilder::Optimization::NONE, enc, err)) << err;
     filair::UirPackageView view;
     ASSERT_TRUE(view.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+    EXPECT_TRUE(view.hasFuncExt());
+    EXPECT_EQ(view.uniqueFuncCount(), 2u);
     IrScanSummary const scan = scanEntryIr(view, 0u);
     EXPECT_FALSE(scan.streamDesync);
+    EXPECT_EQ(scan.callCount, 1u);
     EXPECT_EQ(scan.rootSwitchCount, 0u);
     EXPECT_EQ(scan.rootLoopCount, 0u);
     std::vector<uint32_t> reSpv;
     ASSERT_TRUE(filair::rehydrateSpirv(view, 0u, filair::RehydrateOptions{}, reSpv));
     EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+
+    // Under PERFORMANCE, CalleeMergeReturnPass + inlining still collapses into a single function
+    // without any switch/loop wrapper in main().
+    EncodedUirPackage encPerf{};
+    ASSERT_TRUE(encodeSingleSpirv(spvEncodable, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::PERFORMANCE, encPerf, err)) << err;
+    filair::UirPackageView viewPerf;
+    ASSERT_TRUE(viewPerf.parse(encPerf.uirBytes.data(), encPerf.uirBytes.size()));
+    EXPECT_FALSE(viewPerf.hasFuncExt());
+    EXPECT_EQ(viewPerf.uniqueFuncCount(), 1u);
+    IrScanSummary const scanPerf = scanEntryIr(viewPerf, 0u);
+    EXPECT_FALSE(scanPerf.streamDesync);
+    EXPECT_EQ(scanPerf.rootSwitchCount, 0u);
+    EXPECT_EQ(scanPerf.rootLoopCount, 0u);
+    std::vector<uint32_t> reSpvPerf;
+    ASSERT_TRUE(filair::rehydrateSpirv(viewPerf, 0u, filair::RehydrateOptions{}, reSpvPerf));
+    EXPECT_TRUE(validateSpirv(reSpvPerf, log)) << log;
 }
 
 TEST_F(UirEncoderTest, CalleeMergeReturnPassLoopFallbackAndExemption) {
@@ -6353,7 +6670,7 @@ TEST_F(UirEncoderTest, UnusedAndDeadBranchedFunctionScopeOpUndef) {
         verifyPrunedAndValid(deadBranchSpv, MaterialBuilder::Optimization::NONE, true);
     }
 
-    // (c) Dead function-scope OpUndef (scalar and non-builtin struct) inside an inlined helper
+    // (c) Dead function-scope OpUndef (scalar and non-builtin struct) inside an un-inlined helper
     //     callee succeeds and stays pruned under NONE.
     {
         std::string const inlinedCalleeSpv = R"(
@@ -7878,6 +8195,6603 @@ TEST_F(UirEncoderTest, RejectUnsupportedSubpassDataImageVariants) {
             "isampler2D", "int4 ", "isubpassInput_none");
     checkSingleSampleSubpass("%u32", "%v4u", MaterialBuilder::Optimization::NONE,
             "usampler2D", "uint4 ", "usubpassInput_none");
+}
+
+// ============================================================================
+// Milestone 2.5 Multi-Function / DontInline / Un-Inlined -g Tests
+// ============================================================================
+
+TEST_F(UirEncoderTest, MultiFunc_DebugUninlinedAndReleaseSingleFuncIdentity) {
+    static char const* const kMatSrc = R"(
+        float g_scale;
+        vec3 computeTint(vec3 base, float s) {
+            return base * s;
+        }
+        void material(inout MaterialInputs material) {
+            prepareMaterial(material);
+            g_scale = 0.5;
+            material.baseColor.rgb = computeTint(vec3(0.8, 0.4, 0.2), g_scale);
+        }
+    )";
+    auto buildMat = [&](MaterialBuilder::Optimization opt) -> Package {
+        MaterialBuilder b;
+        b.name("mf_debug_vs_opt")
+                .shading(Shading::UNLIT)
+                .featureLevel(FeatureLevel::FEATURE_LEVEL_0)
+                .platform(MaterialBuilder::Platform::MOBILE)
+                .targetApi(MaterialBuilder::TargetApi::OPENGL |
+                           MaterialBuilder::TargetApi::VULKAN |
+                           MaterialBuilder::TargetApi::METAL)
+                .optimization(opt)
+                .useUniversalIr(true)
+                .material(kMatSrc);
+        return b.build(*mJs);
+    };
+
+    for (auto const opt : {
+            MaterialBuilder::Optimization::NONE,
+            MaterialBuilder::Optimization::PREPROCESSOR }) {
+        Package const pkg = buildMat(opt);
+        ASSERT_TRUE(pkg.isValid());
+        ParsedUirChunks parsed;
+        extractAndVerifyUirChunks(pkg, /*expectSideband=*/true, parsed);
+        EXPECT_TRUE(parsed.view.hasFuncExt());
+        EXPECT_EQ(parsed.view.header()->flags, static_cast<uint16_t>(filair::HDR_HAS_FUNC_EXT));
+        EXPECT_GT(parsed.view.uniqueFuncCount(), parsed.view.entryCount());
+        bool foundPrivate = false;
+        for (uint32_t g = 0u; g < parsed.view.globalCount(); ++g) {
+            uint16_t const gid = static_cast<uint16_t>(g);
+            if (parsed.view.isGlobalPresent(gid) &&
+                    parsed.view.global(gid).storageClass ==
+                            static_cast<uint8_t>(spv::StorageClass::Private)) {
+                foundPrivate = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(foundPrivate);
+        validateGraphicsPackage(parsed.view, /*isPostProcess=*/false);
+    }
+
+    {
+        Package const pkg = buildMat(MaterialBuilder::Optimization::PERFORMANCE);
+        ASSERT_TRUE(pkg.isValid());
+        ParsedUirChunks parsed;
+        extractAndVerifyUirChunks(pkg, /*expectSideband=*/true, parsed);
+        EXPECT_FALSE(parsed.view.hasFuncExt());
+        EXPECT_EQ(parsed.view.header()->flags, 0u);
+        EXPECT_EQ(parsed.view.uniqueFuncCount(), parsed.view.entryCount());
+        uint64_t const expectedSecBytes =
+                uint64_t(parsed.view.uniqueFuncCount()) * sizeof(filair::FuncRecord) +
+                uint64_t(parsed.view.localVarCount()) * sizeof(filair::LocalVarDecl);
+        EXPECT_EQ(parsed.view.header()->sections[filair::SEC_FUNCS].countOrByteLen,
+                expectedSecBytes);
+        validateGraphicsPackage(parsed.view, /*isPostProcess=*/false);
+    }
+
+    // Single-function shader with Private global: NONE skips PrivateToLocalPass and keeps
+    // !hasFuncExt(); PERFORMANCE promotes Private to local/SSA and keeps !hasFuncExt().
+    std::string const singleFnPrivSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %in_f
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %in_f Location 1
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_i = OpTypePointer Input %f32
+        %ptr_p = OpTypePointer Private %f32
+        %out = OpVariable %ptr_o Output
+        %in_f = OpVariable %ptr_i Input
+        %priv = OpVariable %ptr_p Private
+        %main = OpFunction %void None %fn
+        %bb = OpLabel
+        %x = OpLoad %f32 %in_f
+        OpStore %priv %x
+        %y = OpLoad %f32 %priv
+        %c4 = OpCompositeConstruct %v4 %y %y %y %y
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )";
+    auto hasPrivateGlobal = [](filair::UirPackageView const& v) -> bool {
+        for (uint32_t g = 0u; g < v.globalCount(); ++g) {
+            uint16_t const gid = static_cast<uint16_t>(g);
+            if (v.isGlobalPresent(gid) &&
+                    v.global(gid).storageClass ==
+                            static_cast<uint8_t>(spv::StorageClass::Private)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(singleFnPrivSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_FALSE(v.hasFuncExt());
+        EXPECT_EQ(v.header()->flags, 0u);
+        EXPECT_TRUE(hasPrivateGlobal(v));
+    }
+    {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(singleFnPrivSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_FALSE(v.hasFuncExt());
+        EXPECT_EQ(v.header()->flags, 0u);
+        EXPECT_FALSE(hasPrivateGlobal(v));
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_UniformConstantSamplerParams) {
+    auto const twoSamplers = {
+        TestSamplerDesc{ "texA", 0u, SamplerType::SAMPLER_2D, DescriptorType::SAMPLER_2D_FLOAT },
+        TestSamplerDesc{ "texB", 1u, SamplerType::SAMPLER_2D, DescriptorType::SAMPLER_2D_FLOAT },
+    };
+    MaterialInfo const twoInfo = makeSamplerMaterialInfo(twoSamplers);
+    DescriptorSets const twoDescs = makeSamplerMetalDescs(twoSamplers);
+
+    // (a) Single-copy DontInline helper called with 2 distinct regular sampler2Ds (2,0) & (2,1).
+    std::string const twoCallSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %uv_in
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %uv_in Location 1
+        OpDecorate %s0 DescriptorSet 2
+        OpDecorate %s0 Binding 0
+        OpDecorate %s1 DescriptorSet 2
+        OpDecorate %s1 Binding 1
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v2 = OpTypeVector %f32 2
+        %v4 = OpTypeVector %f32 4
+        %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+        %si = OpTypeSampledImage %img
+        %ptr_uc = OpTypePointer UniformConstant %si
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_i = OpTypePointer Input %v2
+        %fn_main = OpTypeFunction %void
+        %fn_samp = OpTypeFunction %v4 %ptr_uc %v2
+        %s0 = OpVariable %ptr_uc UniformConstant
+        %s1 = OpVariable %ptr_uc UniformConstant
+        %out = OpVariable %ptr_o Output
+        %uv_in = OpVariable %ptr_i Input
+        %sampleIt = OpFunction %v4 DontInline %fn_samp
+        %ps = OpFunctionParameter %ptr_uc
+        %puv = OpFunctionParameter %v2
+        %sbb = OpLabel
+        %ld = OpLoad %si %ps
+        %r = OpImageSampleImplicitLod %v4 %ld %puv
+        OpReturnValue %r
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mbb = OpLabel
+        %uv = OpLoad %v2 %uv_in
+        %a = OpFunctionCall %v4 %sampleIt %s0 %uv
+        %b = OpFunctionCall %v4 %sampleIt %s1 %uv
+        %sum = OpFAdd %v4 %a %b
+        OpStore %out %sum
+        OpReturn
+        OpFunctionEnd
+    )";
+    for (auto const opt : {
+            MaterialBuilder::Optimization::PERFORMANCE,
+            MaterialBuilder::Optimization::NONE }) {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(twoCallSpv, ShaderStage::FRAGMENT, opt, enc, err,
+                /*emitMetalSideband=*/true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                twoDescs, &twoInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        EXPECT_TRUE(v.hasFuncExt());
+        ASSERT_EQ(v.uniqueFuncCount(), 2u); // Single copy!
+        IrScanSummary const eScan = scanEntryIr(v, 0u);
+        EXPECT_FALSE(eScan.streamDesync);
+        ASSERT_EQ(eScan.callCount, 2u);
+        EXPECT_EQ(eScan.calls[0].funcId, eScan.calls[1].funcId);
+        ASSERT_EQ(eScan.calls[0].ptrArgs.size(), 1u);
+        ASSERT_EQ(eScan.calls[1].ptrArgs.size(), 1u);
+        EXPECT_EQ(eScan.calls[0].ptrArgs[0] & 1u, 0u);
+        EXPECT_EQ(eScan.calls[1].ptrArgs[0] & 1u, 0u);
+        EXPECT_NE(eScan.calls[0].ptrArgs[0], eScan.calls[1].ptrArgs[0]);
+
+        uint16_t const hid = static_cast<uint16_t>(eScan.calls[0].funcId);
+        filair::FuncRecord const& hfr = v.func(hid);
+        EXPECT_NE(hfr.funcFlags & filair::FUNC_NOINLINE, 0u);
+        EXPECT_EQ(v.localVar(v.funcLocalVarStart(hid)).flags,
+                static_cast<uint8_t>(filair::LVF_PARAM_UC));
+        IrScanSummary const hScan = scanFuncIr(v, hid);
+        ASSERT_EQ(hScan.texOps.size(), 1u);
+        EXPECT_EQ(hScan.texOps[0].samplerGlobalIdx, filair::kSamplerParamFlag | 0u);
+
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glslEs;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glslEs));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glslEs.data(), glslEs.size()), 100, &log)) << log;
+        filair::RehydrateOptions roDk{};
+        roDk.forceDesktopGlsl = true;
+        filair::TextBuffer glslDk;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, roDk, glslDk));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glslDk.data(), glslDk.size()), 110, &log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+        std::string_view const mslSv(msl.data(), msl.size());
+        size_t const mainPos = mslSv.find("main0(");
+        ASSERT_NE(mainPos, std::string_view::npos) << mslSv;
+        std::string_view const helpers = mslSv.substr(0u, mainPos);
+        EXPECT_NE(helpers.find("texture2d<float> _l0, sampler _l0Smplr"),
+                std::string_view::npos) << helpers;
+        EXPECT_NE(helpers.find("static float4 _fn"), std::string_view::npos) << helpers;
+        EXPECT_EQ(helpers.find("noinline"), std::string_view::npos) << helpers;
+        EXPECT_EQ(helpers.find("spvDescriptorSet2"), std::string_view::npos) << helpers;
+    }
+
+    // (b) Transitive sampler forwarding depth 3 (main -> f1 -> f2 -> f3).
+    {
+        auto const oneSamp = {
+            TestSamplerDesc{ "texA", 0u, SamplerType::SAMPLER_2D, DescriptorType::SAMPLER_2D_FLOAT }
+        };
+        MaterialInfo const oneInfo = makeSamplerMaterialInfo(oneSamp);
+        DescriptorSets const oneDescs = makeSamplerMetalDescs(oneSamp);
+        std::string const fwdSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %uv_in
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %uv_in Location 1
+            OpDecorate %s0 DescriptorSet 2
+            OpDecorate %s0 Binding 0
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %v2
+            %fn_main = OpTypeFunction %void
+            %fn_s = OpTypeFunction %v4 %ptr_uc %v2
+            %s0 = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %uv_in = OpVariable %ptr_i Input
+            %f3 = OpFunction %v4 None %fn_s
+            %p3 = OpFunctionParameter %ptr_uc
+            %u3 = OpFunctionParameter %v2
+            %b3 = OpLabel
+            %l3 = OpLoad %si %p3
+            %r3 = OpImageSampleImplicitLod %v4 %l3 %u3
+            OpReturnValue %r3
+            OpFunctionEnd
+            %f2 = OpFunction %v4 None %fn_s
+            %p2 = OpFunctionParameter %ptr_uc
+            %u2 = OpFunctionParameter %v2
+            %b2 = OpLabel
+            %r2 = OpFunctionCall %v4 %f3 %p2 %u2
+            OpReturnValue %r2
+            OpFunctionEnd
+            %f1 = OpFunction %v4 None %fn_s
+            %p1 = OpFunctionParameter %ptr_uc
+            %u1 = OpFunctionParameter %v2
+            %b1 = OpLabel
+            %r1 = OpFunctionCall %v4 %f2 %p1 %u1
+            OpReturnValue %r1
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %uv = OpLoad %v2 %uv_in
+            %res = OpFunctionCall %v4 %f1 %s0 %uv
+            OpStore %out %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(fwdSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                oneDescs, &oneInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        ASSERT_EQ(v.uniqueFuncCount(), 4u);
+        IrScanSummary const sMain = scanEntryIr(v, 0u);
+        ASSERT_EQ(sMain.calls.size(), 1u);
+        IrScanSummary const sF1 = scanFuncIr(v, static_cast<uint16_t>(sMain.calls[0].funcId));
+        ASSERT_EQ(sF1.calls.size(), 1u);
+        EXPECT_EQ(sF1.calls[0].ptrArgs[0], (0u << 1u) | 1u);
+        IrScanSummary const sF2 = scanFuncIr(v, static_cast<uint16_t>(sF1.calls[0].funcId));
+        ASSERT_EQ(sF2.calls.size(), 1u);
+        EXPECT_EQ(sF2.calls[0].ptrArgs[0], (0u << 1u) | 1u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glsl.data(), glsl.size()), 100, &log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    }
+
+    // (c) ExprImageQuery (OpImageQuerySizeLod + OpImageQueryLevels) on sampler param.
+    {
+        auto const oneSamp = {
+            TestSamplerDesc{ "texA", 0u, SamplerType::SAMPLER_2D, DescriptorType::SAMPLER_2D_FLOAT }
+        };
+        MaterialInfo const oneInfo = makeSamplerMaterialInfo(oneSamp);
+        DescriptorSets const oneDescs = makeSamplerMetalDescs(oneSamp);
+        std::string const qSpv = R"(
+            OpCapability Shader
+            OpCapability ImageQuery
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %s0 DescriptorSet 2
+            OpDecorate %s0 Binding 0
+            %void = OpTypeVoid
+            %i32 = OpTypeInt 32 1
+            %f32 = OpTypeFloat 32
+            %iv2 = OpTypeVector %i32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %ptr_o = OpTypePointer Output %v4
+            %fn_main = OpTypeFunction %void
+            %fn_q = OpTypeFunction %i32 %ptr_uc
+            %s0 = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %i0 = OpConstant %i32 0
+            %qfn = OpFunction %i32 DontInline %fn_q
+            %ps = OpFunctionParameter %ptr_uc
+            %qb = OpLabel
+            %ls = OpLoad %si %ps
+            %im = OpImage %img %ls
+            %sz = OpImageQuerySizeLod %iv2 %im %i0
+            %lv = OpImageQueryLevels %i32 %im
+            %sx = OpCompositeExtract %i32 %sz 0
+            %sum = OpIAdd %i32 %sx %lv
+            OpReturnValue %sum
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %qv = OpFunctionCall %i32 %qfn %s0
+            %fv = OpConvertSToF %f32 %qv
+            %c4 = OpCompositeConstruct %v4 %fv %fv %fv %fv
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(qSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                oneDescs, &oneInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        EXPECT_NE(v.entry(0u).featureFlags & filair::FEAT_USES_IMAGE_QUERY, 0u);
+        IrScanSummary const es = scanEntryIr(v, 0u);
+        IrScanSummary const hs = scanFuncIr(v, static_cast<uint16_t>(es.calls[0].funcId));
+        ASSERT_EQ(hs.imageQueries.size(), 2u);
+        EXPECT_EQ(hs.imageQueries[0].samplerGlobalIdx, filair::kSamplerParamFlag | 0u);
+        EXPECT_EQ(hs.imageQueries[1].samplerGlobalIdx, filair::kSamplerParamFlag | 0u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glsl;
+        filair::RehydrateOptions roDk{};
+        roDk.forceDesktopGlsl = true;
+        roDk.es310 = true;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, roDk, glsl));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glsl.data(), glsl.size()), 110, &log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    }
+
+    // (d) Depth/shadow sampler2DShadow param -> MSL non-depth texture2d<float> + spvDepthCast.
+    {
+        auto const shadowSamp = {
+            TestSamplerDesc{ "shadowMap", 0u, SamplerType::SAMPLER_2D,
+                    DescriptorType::SAMPLER_2D_DEPTH, SamplerFormat::SHADOW, Precision::HIGH }
+        };
+        MaterialInfo const sInfo = makeSamplerMaterialInfo(shadowSamp);
+        DescriptorSets const sDescs = makeSamplerMetalDescs(shadowSamp);
+        std::string const depthSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %uv_in
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %uv_in Location 1
+            OpDecorate %sh DescriptorSet 2
+            OpDecorate %sh Binding 0
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 1 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %v2
+            %fn_main = OpTypeFunction %void
+            %fn_sh = OpTypeFunction %f32 %ptr_uc %v2
+            %sh = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %uv_in = OpVariable %ptr_i Input
+            %f0 = OpConstant %f32 0.0
+            %fhalf = OpConstant %f32 0.5
+            %sampleShadow = OpFunction %f32 DontInline %fn_sh
+            %ps = OpFunctionParameter %ptr_uc
+            %puv = OpFunctionParameter %v2
+            %sb = OpLabel
+            %ls = OpLoad %si %ps
+            %d = OpImageSampleDrefExplicitLod %f32 %ls %puv %fhalf Lod %f0
+            OpReturnValue %d
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %uv = OpLoad %v2 %uv_in
+            %dv = OpFunctionCall %f32 %sampleShadow %sh %uv
+            %c4 = OpCompositeConstruct %v4 %dv %dv %dv %dv
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(depthSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                sDescs, &sInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        EXPECT_NE(v.entry(0u).featureFlags & filair::FEAT_USES_DEPTH_CAST, 0u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glsl.data(), glsl.size()), 100, &log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+        std::string_view const mslSv(msl.data(), msl.size());
+        EXPECT_NE(mslSv.find("texture2d<float> _l0, sampler _l0Smplr"),
+                std::string_view::npos) << mslSv;
+        EXPECT_NE(mslSv.find("spvDepthCast(_l0)"), std::string_view::npos) << mslSv;
+    }
+
+    // (e) Sampler precision mismatch both ways (pRel/aHigh and pHigh/aRel): single copy!
+    for (bool const paramRelaxed : { true, false }) {
+        std::string const precDec = paramRelaxed
+                ? "OpDecorate %ps RelaxedPrecision\n"
+                : "OpDecorate %s0 RelaxedPrecision\n";
+        std::string const spv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out %uv_in\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "OpDecorate %uv_in Location 1\n"
+                "OpDecorate %s0 DescriptorSet 2\n"
+                "OpDecorate %s0 Binding 0\n"
+                "OpDecorate %s1 DescriptorSet 2\n"
+                "OpDecorate %s1 Binding 1\n" + precDec +
+                "%void = OpTypeVoid\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v2 = OpTypeVector %f32 2\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%img = OpTypeImage %f32 2D 0 0 0 1 Unknown\n"
+                "%si = OpTypeSampledImage %img\n"
+                "%ptr_uc = OpTypePointer UniformConstant %si\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%ptr_i = OpTypePointer Input %v2\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%fn_s = OpTypeFunction %v4 %ptr_uc %v2\n"
+                "%s0 = OpVariable %ptr_uc UniformConstant\n"
+                "%s1 = OpVariable %ptr_uc UniformConstant\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%uv_in = OpVariable %ptr_i Input\n"
+                "%h = OpFunction %v4 DontInline %fn_s\n"
+                "%ps = OpFunctionParameter %ptr_uc\n"
+                "%puv = OpFunctionParameter %v2\n"
+                "%hb = OpLabel\n"
+                "%ls = OpLoad %si %ps\n"
+                "%r = OpImageSampleImplicitLod %v4 %ls %puv\n"
+                "OpReturnValue %r\n"
+                "OpFunctionEnd\n"
+                "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n"
+                "%uv = OpLoad %v2 %uv_in\n"
+                "%a = OpFunctionCall %v4 %h %s0 %uv\n"
+                "%b = OpFunctionCall %v4 %h %s1 %uv\n"
+                "%sum = OpFAdd %v4 %a %b\n"
+                "OpStore %out %sum\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                twoDescs, &twoInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        for (bool const es310 : { false, true }) {
+            filair::RehydrateOptions ro{};
+            ro.es310 = es310;
+            filair::TextBuffer glsl;
+            ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, ro, glsl));
+            EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                    std::string_view(glsl.data(), glsl.size()), 100, &log))
+                    << "es310=" << es310 << " " << log;
+        }
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    }
+
+    // (f) Reject SubpassData UC param, storage-image UC param, OpImageRead on bare Image param,
+    //     bare Sampler in ExprTexOp/ExprImageQuery, bare Image in OpImageSampleImplicitLod &
+    //     OpImageQueryLod; accept bare Image in OpImageFetch & OpImageQuerySizeLod (Trap #19).
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpCapability InputAttachment
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %sp DescriptorSet 2
+        OpDecorate %sp Binding 0
+        OpDecorate %sp InputAttachmentIndex 0
+        %void = OpTypeVoid
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %iv2 = OpTypeVector %i32 2
+        %v4 = OpTypeVector %f32 4
+        %img = OpTypeImage %f32 SubpassData 0 0 0 2 Unknown
+        %ptr_uc = OpTypePointer UniformConstant %img
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %v4 %ptr_uc
+        %sp = OpVariable %ptr_uc UniformConstant
+        %out = OpVariable %ptr_o Output
+        %i0 = OpConstant %i32 0
+        %z2 = OpConstantComposite %iv2 %i0 %i0
+        %h = OpFunction %v4 DontInline %fn_h
+        %p = OpFunctionParameter %ptr_uc
+        %hb = OpLabel
+        %l = OpLoad %img %p
+        %r = OpImageRead %v4 %l %z2
+        OpReturnValue %r
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %v = OpFunctionCall %v4 %h %sp
+        OpStore %out %v
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "SubpassData");
+
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %st DescriptorSet 2
+        OpDecorate %st Binding 0
+        OpDecorate %st NonWritable
+        %void = OpTypeVoid
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %iv2 = OpTypeVector %i32 2
+        %v4 = OpTypeVector %f32 4
+        %img = OpTypeImage %f32 2D 0 0 0 2 Rgba8
+        %ptr_uc = OpTypePointer UniformConstant %img
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %v4 %ptr_uc
+        %st = OpVariable %ptr_uc UniformConstant
+        %out = OpVariable %ptr_o Output
+        %i0 = OpConstant %i32 0
+        %z2 = OpConstantComposite %iv2 %i0 %i0
+        %h = OpFunction %v4 DontInline %fn_h
+        %p = OpFunctionParameter %ptr_uc
+        %hb = OpLabel
+        %l = OpLoad %img %p
+        %r = OpImageRead %v4 %l %z2
+        OpReturnValue %r
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %v = OpFunctionCall %v4 %h %st
+        OpStore %out %v
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "storage-image");
+
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %im DescriptorSet 2
+        OpDecorate %im Binding 0
+        %void = OpTypeVoid
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %iv2 = OpTypeVector %i32 2
+        %v4 = OpTypeVector %f32 4
+        %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+        %ptr_uc = OpTypePointer UniformConstant %img
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %v4 %ptr_uc
+        %im = OpVariable %ptr_uc UniformConstant
+        %out = OpVariable %ptr_o Output
+        %i0 = OpConstant %i32 0
+        %z2 = OpConstantComposite %iv2 %i0 %i0
+        %h = OpFunction %v4 DontInline %fn_h
+        %p = OpFunctionParameter %ptr_uc
+        %hb = OpLabel
+        %l = OpLoad %img %p
+        %r = OpImageRead %v4 %l %z2
+        OpReturnValue %r
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %v = OpFunctionCall %v4 %h %im
+        OpStore %out %v
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "OpImageRead");
+
+    // Bare Sampler param used in OpImageFetch / OpImageQuerySizeLod rejected (Trap #19).
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %sm DescriptorSet 2
+        OpDecorate %sm Binding 0
+        %void = OpTypeVoid
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %iv2 = OpTypeVector %i32 2
+        %v4 = OpTypeVector %f32 4
+        %samp = OpTypeSampler
+        %ptr_uc = OpTypePointer UniformConstant %samp
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %v4 %ptr_uc
+        %sm = OpVariable %ptr_uc UniformConstant
+        %out = OpVariable %ptr_o Output
+        %i0 = OpConstant %i32 0
+        %z2 = OpConstantComposite %iv2 %i0 %i0
+        %h = OpFunction %v4 DontInline %fn_h
+        %p = OpFunctionParameter %ptr_uc
+        %hb = OpLabel
+        %l = OpLoad %samp %p
+        %r = OpImageFetch %v4 %l %z2 Lod %i0
+        OpReturnValue %r
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %v = OpFunctionCall %v4 %h %sm
+        OpStore %out %v
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "OpTypeImage");
+
+    // Bare Image param rejected in OpImageSampleImplicitLod and OpImageQueryLod (Trap #19).
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %im DescriptorSet 2
+        OpDecorate %im Binding 0
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v2 = OpTypeVector %f32 2
+        %v4 = OpTypeVector %f32 4
+        %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+        %ptr_uc = OpTypePointer UniformConstant %img
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %v4 %ptr_uc
+        %im = OpVariable %ptr_uc UniformConstant
+        %out = OpVariable %ptr_o Output
+        %f0 = OpConstant %f32 0.0
+        %uv0 = OpConstantComposite %v2 %f0 %f0
+        %h = OpFunction %v4 DontInline %fn_h
+        %p = OpFunctionParameter %ptr_uc
+        %hb = OpLabel
+        %l = OpLoad %img %p
+        %r = OpImageSampleImplicitLod %v4 %l %uv0
+        OpReturnValue %r
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %v = OpFunctionCall %v4 %h %im
+        OpStore %out %v
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "OpTypeSampledImage");
+
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpCapability ImageQuery
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %im DescriptorSet 2
+        OpDecorate %im Binding 0
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v2 = OpTypeVector %f32 2
+        %v4 = OpTypeVector %f32 4
+        %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+        %ptr_uc = OpTypePointer UniformConstant %img
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %v2 %ptr_uc
+        %im = OpVariable %ptr_uc UniformConstant
+        %out = OpVariable %ptr_o Output
+        %f0 = OpConstant %f32 0.0
+        %uv0 = OpConstantComposite %v2 %f0 %f0
+        %h = OpFunction %v2 DontInline %fn_h
+        %p = OpFunctionParameter %ptr_uc
+        %hb = OpLabel
+        %l = OpLoad %img %p
+        %r = OpImageQueryLod %v2 %l %uv0
+        OpReturnValue %r
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %v = OpFunctionCall %v2 %h %im
+        %x = OpCompositeExtract %f32 %v 0
+        %c4 = OpCompositeConstruct %v4 %x %x %x %x
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "SampledImage");
+
+    // Bare Image param ACCEPTED with OpImageFetch and OpImageQuerySizeLod (Trap #19).
+    {
+        std::string const bareImgOkSpv = R"(
+            OpCapability Shader
+            OpCapability ImageQuery
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %im DescriptorSet 2
+            OpDecorate %im Binding 0
+            %void = OpTypeVoid
+            %i32 = OpTypeInt 32 1
+            %f32 = OpTypeFloat 32
+            %iv2 = OpTypeVector %i32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %ptr_uc = OpTypePointer UniformConstant %img
+            %ptr_o = OpTypePointer Output %v4
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %v4 %ptr_uc
+            %im = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %i0 = OpConstant %i32 0
+            %h = OpFunction %v4 DontInline %fn_h
+            %p = OpFunctionParameter %ptr_uc
+            %hb = OpLabel
+            %l = OpLoad %img %p
+            %sz = OpImageQuerySizeLod %iv2 %l %i0
+            %r = OpImageFetch %v4 %l %sz Lod %i0
+            OpReturnValue %r
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %v = OpFunctionCall %v4 %h %im
+            OpStore %out %v
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(bareImgOkSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, false,
+                filair::API_VULKAN)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_ExternalSamplerCloner) {
+    auto const mixSamplers = {
+        TestSamplerDesc{ "regTex", 0u, SamplerType::SAMPLER_2D, DescriptorType::SAMPLER_2D_FLOAT },
+        TestSamplerDesc{ "extTex", 1u, SamplerType::SAMPLER_EXTERNAL,
+                DescriptorType::SAMPLER_EXTERNAL },
+    };
+    MaterialInfo const extInfo = makeSamplerMaterialInfo(mixSamplers);
+    DescriptorSets const extDescs = makeSamplerMetalDescs(mixSamplers);
+
+    // (a) External-only callee: tagged in-place (0 clones, uniqueFuncCount == 2).
+    {
+        std::string const extOnlySpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %uv_in
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %uv_in Location 1
+            OpDecorate %se DescriptorSet 2
+            OpDecorate %se Binding 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %v2
+            %fn_main = OpTypeFunction %void
+            %fn_s = OpTypeFunction %v4 %ptr_uc %v2
+            %se = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %uv_in = OpVariable %ptr_i Input
+            %h = OpFunction %v4 DontInline %fn_s
+            %ps = OpFunctionParameter %ptr_uc
+            %puv = OpFunctionParameter %v2
+            %hb = OpLabel
+            %ls = OpLoad %si %ps
+            %r = OpImageSampleImplicitLod %v4 %ls %puv
+            OpReturnValue %r
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %uv = OpLoad %v2 %uv_in
+            %v = OpFunctionCall %v4 %h %se %uv
+            OpStore %out %v
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(extOnlySpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                extDescs, &extInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        ASSERT_EQ(v.uniqueFuncCount(), 2u);
+        IrScanSummary const es = scanEntryIr(v, 0u);
+        uint16_t const hid = static_cast<uint16_t>(es.calls[0].funcId);
+        EXPECT_EQ(v.localVar(v.funcLocalVarStart(hid)).flags,
+                static_cast<uint8_t>(filair::LVF_PARAM_UC_EXT));
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glslEs;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glslEs));
+        std::string_view const esSv(glslEs.data(), glslEs.size());
+        EXPECT_NE(esSv.find("samplerExternalOES _l0"), std::string_view::npos) << esSv;
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment, esSv, 100, &log)) << log << "\n" << esSv;
+        filair::RehydrateOptions roDk{};
+        roDk.forceDesktopGlsl = true;
+        filair::TextBuffer glslDk;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, roDk, glslDk));
+        std::string_view const dkSv(glslDk.data(), glslDk.size());
+        EXPECT_NE(dkSv.find("sampler2D _l0"), std::string_view::npos) << dkSv;
+        EXPECT_EQ(dkSv.find("samplerExternalOES"), std::string_view::npos) << dkSv;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    }
+
+    // (b) Mixed regular (2,0) + external (2,1) DontInline callee -> 2 specializations (3 funcs).
+    std::string const mixedSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %uv_in
+        OpExecutionMode %main OriginUpperLeft
+        OpName %sampleMix "sampleMix"
+        OpDecorate %out Location 0
+        OpDecorate %uv_in Location 1
+        OpDecorate %sr DescriptorSet 2
+        OpDecorate %sr Binding 0
+        OpDecorate %se DescriptorSet 2
+        OpDecorate %se Binding 1
+        OpDecorate %r RelaxedPrecision
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v2 = OpTypeVector %f32 2
+        %v4 = OpTypeVector %f32 4
+        %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+        %si = OpTypeSampledImage %img
+        %ptr_uc = OpTypePointer UniformConstant %si
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_i = OpTypePointer Input %v2
+        %fn_main = OpTypeFunction %void
+        %fn_s = OpTypeFunction %v4 %ptr_uc %v2
+        %sr = OpVariable %ptr_uc UniformConstant
+        %se = OpVariable %ptr_uc UniformConstant
+        %out = OpVariable %ptr_o Output
+        %uv_in = OpVariable %ptr_i Input
+        %sampleMix = OpFunction %v4 DontInline %fn_s
+        %ps = OpFunctionParameter %ptr_uc
+        %puv = OpFunctionParameter %v2
+        %hb = OpLabel
+        %ls = OpLoad %si %ps
+        %r = OpImageSampleImplicitLod %v4 %ls %puv
+        OpReturnValue %r
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %uv = OpLoad %v2 %uv_in
+        %a = OpFunctionCall %v4 %sampleMix %sr %uv
+        %b = OpFunctionCall %v4 %sampleMix %se %uv
+        %sum = OpFAdd %v4 %a %b
+        OpStore %out %sum
+        OpReturn
+        OpFunctionEnd
+    )";
+    for (auto const opt : {
+            MaterialBuilder::Optimization::PERFORMANCE,
+            MaterialBuilder::Optimization::NONE }) {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(mixedSpv, ShaderStage::FRAGMENT, opt, enc, err, true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                extDescs, &extInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        ASSERT_EQ(v.uniqueFuncCount(), 3u);
+        IrScanSummary const es = scanEntryIr(v, 0u);
+        ASSERT_EQ(es.callCount, 2u);
+        uint16_t const f0 = static_cast<uint16_t>(es.calls[0].funcId);
+        uint16_t const f1 = static_cast<uint16_t>(es.calls[1].funcId);
+        EXPECT_NE(f0, f1);
+        EXPECT_NE(v.func(f0).funcFlags & filair::FUNC_NOINLINE, 0u);
+        EXPECT_NE(v.func(f1).funcFlags & filair::FUNC_NOINLINE, 0u);
+        uint8_t const fl0 = v.localVar(v.funcLocalVarStart(f0)).flags;
+        uint8_t const fl1 = v.localVar(v.funcLocalVarStart(f1)).flags;
+        EXPECT_EQ(fl0, static_cast<uint8_t>(filair::LVF_PARAM_UC));
+        EXPECT_EQ(fl1, static_cast<uint8_t>(filair::LVF_PARAM_UC_EXT));
+
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        std::string dis;
+        ASSERT_TRUE(disassembleSpirv(reSpv, dis));
+        EXPECT_EQ(countOccurrences(dis, "DontInline"), 2u) << dis;
+        filair::TextBuffer glslEs;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glslEs));
+        std::string_view const esSv(glslEs.data(), glslEs.size());
+        EXPECT_NE(esSv.find("sampler2D _l0"), std::string_view::npos) << esSv;
+        EXPECT_NE(esSv.find("samplerExternalOES _l0"), std::string_view::npos) << esSv;
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment, esSv, 100, &log)) << log;
+        filair::RehydrateOptions roDk{};
+        roDk.forceDesktopGlsl = true;
+        filair::TextBuffer glslDk;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, roDk, glslDk));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glslDk.data(), glslDk.size()), 110, &log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    }
+
+    // (c) Transitive external forwarding (main -> outer -> inner mixed -> 5 funcs) AND
+    //     0-UC-param intermediate caller (main -> bridge() -> leaf(ext) + main -> leaf(reg)).
+    {
+        std::string const transSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %uv_in
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %uv_in Location 1
+            OpDecorate %sr DescriptorSet 2
+            OpDecorate %sr Binding 0
+            OpDecorate %se DescriptorSet 2
+            OpDecorate %se Binding 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %v2
+            %fn_main = OpTypeFunction %void
+            %fn_s = OpTypeFunction %v4 %ptr_uc %v2
+            %sr = OpVariable %ptr_uc UniformConstant
+            %se = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %uv_in = OpVariable %ptr_i Input
+            %inner = OpFunction %v4 None %fn_s
+            %pi = OpFunctionParameter %ptr_uc
+            %ui = OpFunctionParameter %v2
+            %ib = OpLabel
+            %li = OpLoad %si %pi
+            %ri = OpImageSampleImplicitLod %v4 %li %ui
+            OpReturnValue %ri
+            OpFunctionEnd
+            %outer = OpFunction %v4 None %fn_s
+            %po = OpFunctionParameter %ptr_uc
+            %uo = OpFunctionParameter %v2
+            %ob = OpLabel
+            %cp = OpCopyObject %ptr_uc %po
+            %ro = OpFunctionCall %v4 %inner %cp %uo
+            OpReturnValue %ro
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %uv = OpLoad %v2 %uv_in
+            %a = OpFunctionCall %v4 %outer %sr %uv
+            %b = OpFunctionCall %v4 %outer %se %uv
+            %sum = OpFAdd %v4 %a %b
+            OpStore %out %sum
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(transSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                extDescs, &extInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 5u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glsl.data(), glsl.size()), 100, &log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    }
+    {
+        std::string const bridgeSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %uv_in
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %uv_in Location 1
+            OpDecorate %sr DescriptorSet 2
+            OpDecorate %sr Binding 0
+            OpDecorate %se DescriptorSet 2
+            OpDecorate %se Binding 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %v2
+            %fn_main = OpTypeFunction %void
+            %fn_b = OpTypeFunction %v4 %v2
+            %fn_s = OpTypeFunction %v4 %ptr_uc %v2
+            %sr = OpVariable %ptr_uc UniformConstant
+            %se = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %uv_in = OpVariable %ptr_i Input
+            %leaf = OpFunction %v4 None %fn_s
+            %pl = OpFunctionParameter %ptr_uc
+            %ul = OpFunctionParameter %v2
+            %lb = OpLabel
+            %ll = OpLoad %si %pl
+            %rl = OpImageSampleImplicitLod %v4 %ll %ul
+            OpReturnValue %rl
+            OpFunctionEnd
+            %bridge = OpFunction %v4 None %fn_b
+            %ub = OpFunctionParameter %v2
+            %bb = OpLabel
+            %rb = OpFunctionCall %v4 %leaf %se %ub
+            OpReturnValue %rb
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %uv = OpLoad %v2 %uv_in
+            %a = OpFunctionCall %v4 %leaf %sr %uv
+            %b = OpFunctionCall %v4 %bridge %uv
+            %sum = OpFAdd %v4 %a %b
+            OpStore %out %sum
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(bridgeSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                extDescs, &extInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 4u); // main, bridge, leaf(reg), leaf(ext)
+    }
+
+    // (d) Clone cap: 9-param helper called 258 times (257 clones > 256 limit) -> rejected.
+    {
+        std::string spv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out %uv_in\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "OpDecorate %uv_in Location 1\n"
+                "OpDecorate %sr DescriptorSet 2\n"
+                "OpDecorate %sr Binding 0\n"
+                "OpDecorate %se DescriptorSet 2\n"
+                "OpDecorate %se Binding 1\n"
+                "%void = OpTypeVoid\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v2 = OpTypeVector %f32 2\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%img = OpTypeImage %f32 2D 0 0 0 1 Unknown\n"
+                "%si = OpTypeSampledImage %img\n"
+                "%ptr_uc = OpTypePointer UniformConstant %si\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%ptr_i = OpTypePointer Input %v2\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%fn_h = OpTypeFunction %v4 %ptr_uc %ptr_uc %ptr_uc %ptr_uc %ptr_uc "
+                "%ptr_uc %ptr_uc %ptr_uc %ptr_uc %v2\n"
+                "%sr = OpVariable %ptr_uc UniformConstant\n"
+                "%se = OpVariable %ptr_uc UniformConstant\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%uv_in = OpVariable %ptr_i Input\n"
+                "%h = OpFunction %v4 None %fn_h\n";
+        for (uint32_t i = 0u; i < 9u; ++i) {
+            spv += "%p" + std::to_string(i) + " = OpFunctionParameter %ptr_uc\n";
+        }
+        spv += "%puv = OpFunctionParameter %v2\n"
+                "%hb = OpLabel\n"
+                "%ls = OpLoad %si %p0\n"
+                "%r = OpImageSampleImplicitLod %v4 %ls %puv\n"
+                "OpReturnValue %r\n"
+                "OpFunctionEnd\n"
+                "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n"
+                "%uv = OpLoad %v2 %uv_in\n";
+        for (uint32_t mask = 0u; mask < 258u; ++mask) {
+            spv += "%c" + std::to_string(mask) + " = OpFunctionCall %v4 %h";
+            for (uint32_t bit = 0u; bit < 9u; ++bit) {
+                spv += ((mask & (1u << bit)) != 0u) ? " %se" : " %sr";
+            }
+            spv += " %uv\n";
+        }
+        spv += "OpStore %out %c257\nOpReturn\nOpFunctionEnd\n";
+        expectEncodeFailure(spv, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                "clone limit (256)", false, filair::API_VULKAN, {}, &extInfo);
+    }
+
+    // (e) Unsupported sampler arg origin (OpAccessChain into OpTypeArray of sampler2D) fails
+    //     both with extInfo (Stage C) and without extInfo (Phase 3).
+    {
+        std::string const arrSampSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %uv_in
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %uv_in Location 1
+            OpDecorate %arr DescriptorSet 2
+            OpDecorate %arr Binding 0
+            OpDecorate %se DescriptorSet 2
+            OpDecorate %se Binding 1
+            %void = OpTypeVoid
+            %i32 = OpTypeInt 32 1
+            %u32 = OpTypeInt 32 0
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %u2 = OpConstant %u32 2
+            %i0 = OpConstant %i32 0
+            %arr_si = OpTypeArray %si %u2
+            %ptr_arr = OpTypePointer UniformConstant %arr_si
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %v2
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %v4 %ptr_uc %v2
+            %arr = OpVariable %ptr_arr UniformConstant
+            %se = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %uv_in = OpVariable %ptr_i Input
+            %h = OpFunction %v4 None %fn_h
+            %ps = OpFunctionParameter %ptr_uc
+            %puv = OpFunctionParameter %v2
+            %hb = OpLabel
+            %ls = OpLoad %si %ps
+            %r = OpImageSampleImplicitLod %v4 %ls %puv
+            OpReturnValue %r
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %uv = OpLoad %v2 %uv_in
+            %ac = OpAccessChain %ptr_uc %arr %i0
+            %v = OpFunctionCall %v4 %h %ac %uv
+            OpStore %out %v
+            OpReturn
+            OpFunctionEnd
+        )";
+        expectEncodeFailure(arrSampSpv, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                "unsupported UniformConstant argument origin", false, filair::API_VULKAN, {},
+                &extInfo);
+        expectEncodeFailure(arrSampSpv, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                "UniformConstant", false, filair::API_VULKAN);
+    }
+
+    // (f) Non-2D / depth / arrayed UC param called with external-tagged global -> rejected.
+    for (char const* imgLine : {
+            "%img = OpTypeImage %f32 3D 0 0 0 1 Unknown\n",
+            "%img = OpTypeImage %f32 2D 1 0 0 1 Unknown\n",
+            "%img = OpTypeImage %f32 2D 0 1 0 1 Unknown\n" }) {
+        std::string const badExtSpv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "OpDecorate %se DescriptorSet 2\n"
+                "OpDecorate %se Binding 1\n"
+                "%void = OpTypeVoid\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n" + std::string(imgLine) +
+                "%si = OpTypeSampledImage %img\n"
+                "%ptr_uc = OpTypePointer UniformConstant %si\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%fn_h = OpTypeFunction %v4 %ptr_uc\n"
+                "%se = OpVariable %ptr_uc UniformConstant\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%f1 = OpConstant %f32 1.0\n"
+                "%c4 = OpConstantComposite %v4 %f1 %f1 %f1 %f1\n"
+                "%h = OpFunction %v4 None %fn_h\n"
+                "%ps = OpFunctionParameter %ptr_uc\n"
+                "%hb = OpLabel\n"
+                "OpReturnValue %c4\n"
+                "OpFunctionEnd\n"
+                "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n"
+                "%v = OpFunctionCall %v4 %h %se\n"
+                "OpStore %out %v\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+        expectEncodeFailure(badExtSpv, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                "incompatible UniformConstant parameter", false, filair::API_VULKAN, {}, &extInfo);
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_SideEffectBarrierNoLoadFoldAcrossCall) {
+    // (a) Single-use local OpLoad before inout call must not fold past the call.
+    //     Initialize %loc in predecessor branches so %b2 has zero direct OpStore to %loc even
+    //     after -O CFG cleanup, isolating recordCallMutableLocalArgs -> writtenVarsInBb.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_fn = OpTypePointer Function %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_m = OpTypeFunction %void %ptr_fn
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %f0 = OpConstant %f32 0.0
+            %f1 = OpConstant %f32 1.0
+            %f9 = OpConstant %f32 9.0
+            %mut = OpFunction %void DontInline %fn_m
+            %p = OpFunctionParameter %ptr_fn
+            %hb = OpLabel
+            OpStore %p %f9
+            OpReturn
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %loc = OpVariable %ptr_fn Function
+            %iv = OpLoad %f32 %in_f
+            %cond = OpFOrdGreaterThan %bool %iv %f0
+            OpSelectionMerge %b2 None
+            OpBranchConditional %cond %t1 %t2
+            %t1 = OpLabel
+            OpStore %loc %iv
+            OpBranch %b2
+            %t2 = OpLabel
+            OpStore %loc %f1
+            OpBranch %b2
+            %b2 = OpLabel
+            %before = OpLoad %f32 %loc
+            %c = OpFunctionCall %void %mut %loc
+            %after = OpLoad %f32 %loc
+            %c4 = OpCompositeConstruct %v4 %before %after %f0 %f0
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        std::string_view const sv(glsl.data(), glsl.size());
+        size_t const mainPos = sv.find("void main()");
+        ASSERT_NE(mainPos, std::string_view::npos);
+        std::string_view const body = sv.substr(mainPos);
+        size_t const capPos = body.find("= _l0;");
+        size_t const callPos = body.find("_fn0(_l0);");
+        ASSERT_NE(capPos, std::string_view::npos) << body;
+        ASSERT_NE(callPos, std::string_view::npos) << body;
+        EXPECT_LT(capPos, callPos) << body;
+
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        std::string dis;
+        ASSERT_TRUE(disassembleSpirv(reSpv, dis));
+        size_t const mPos = dis.find("= OpFunction %void None");
+        ASSERT_NE(mPos, std::string::npos) << dis;
+        size_t const fnCallPos = dis.find("OpFunctionCall", mPos);
+        ASSERT_NE(fnCallPos, std::string::npos) << dis;
+        std::string_view const preCall = std::string_view(dis).substr(mPos, fnCallPos - mPos);
+        // Two folded input loads (branch condition + then-branch) plus pre-call local load in %b2.
+        EXPECT_EQ(countOccurrences(preCall, "OpLoad %float"), 3u) << dis;
+        size_t const mergeLblPos = preCall.rfind("= OpLabel");
+        ASSERT_NE(mergeLblPos, std::string_view::npos) << preCall;
+        std::string_view const mergePreCall = preCall.substr(mergeLblPos);
+        EXPECT_EQ(countOccurrences(mergePreCall, "OpStore "), 0u) << mergePreCall;
+        EXPECT_EQ(countOccurrences(mergePreCall, "OpLoad %float"), 1u) << mergePreCall;
+    }
+
+    // (b) Multi-use same-BB local OpLoad (useCount == 2) across inout call with zero direct
+    //     OpStore in %b2 (isolates isSameBbMultiUseLocalLoad's OpFunctionCall scan).
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_fn = OpTypePointer Function %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_m = OpTypeFunction %void %ptr_fn
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %f7 = OpConstant %f32 7.0
+            %mut = OpFunction %void DontInline %fn_m
+            %p = OpFunctionParameter %ptr_fn
+            %hb = OpLabel
+            OpStore %p %f7
+            OpReturn
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %loc = OpVariable %ptr_fn Function
+            %iv = OpLoad %f32 %in_f
+            OpStore %loc %iv
+            OpBranch %b2
+            %b2 = OpLabel
+            %before = OpLoad %f32 %loc
+            %c = OpFunctionCall %void %mut %loc
+            %s = OpFAdd %f32 %before %before
+            %c4 = OpCompositeConstruct %v4 %s %s %s %s
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        std::string_view const sv(glsl.data(), glsl.size());
+        std::string_view const body = sv.substr(sv.find("void main()"));
+        size_t const capPos = body.find("= _l0;");
+        size_t const callPos = body.find("_fn0(_l0);");
+        ASSERT_NE(capPos, std::string_view::npos) << body;
+        ASSERT_NE(callPos, std::string_view::npos) << body;
+        EXPECT_LT(capPos, callPos) << body;
+        EXPECT_EQ(body.find("_l0", callPos + 10u), std::string_view::npos) << body;
+    }
+
+    // (c) Single-use StorageClass::Private global OpLoad (useCount == 1) across callee mutating
+    //     that global, with zero direct OpStore in %b2 (isolates bbHasNonTrivialCall).
+    std::string const privSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %in_f
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %in_f Location 1
+        %void = OpTypeVoid
+        %bool = OpTypeBool
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_p = OpTypePointer Private %f32
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_i = OpTypePointer Input %f32
+        %fn_v = OpTypeFunction %void
+        %g = OpVariable %ptr_p Private
+        %out = OpVariable %ptr_o Output
+        %in_f = OpVariable %ptr_i Input
+        %f0 = OpConstant %f32 0.0
+        %f1 = OpConstant %f32 1.0
+        %f5 = OpConstant %f32 5.0
+        %clobber = OpFunction %void DontInline %fn_v
+        %hb = OpLabel
+        OpStore %g %f5
+        OpReturn
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_v
+        %mb = OpLabel
+        %iv = OpLoad %f32 %in_f
+        %cond = OpFOrdGreaterThan %bool %iv %f0
+        OpSelectionMerge %b2 None
+        OpBranchConditional %cond %t1 %t2
+        %t1 = OpLabel
+        OpStore %g %iv
+        OpBranch %b2
+        %t2 = OpLabel
+        OpStore %g %f1
+        OpBranch %b2
+        %b2 = OpLabel
+        %before = OpLoad %f32 %g
+        %c = OpFunctionCall %void %clobber
+        %c4 = OpCompositeConstruct %v4 %before %iv %iv %iv
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )";
+    for (auto const opt : {
+            MaterialBuilder::Optimization::NONE,
+            MaterialBuilder::Optimization::PERFORMANCE }) {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(privSpv, ShaderStage::FRAGMENT, opt, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        std::string_view const sv(glsl.data(), glsl.size());
+        std::string_view const body = sv.substr(sv.find("void main()"));
+        size_t const callPos = body.find("_fn0();");
+        size_t const capPos = body.find("= _g");
+        ASSERT_NE(callPos, std::string_view::npos) << body;
+        ASSERT_NE(capPos, std::string_view::npos) << body;
+        EXPECT_LT(capPos, callPos) << body;
+    }
+
+    // (d) Forwarded Function-ptr param written by inner callee -> outer gets LVF_PARAM_INOUT and
+    //     outer's pre-call load is not folded past the inner call.
+    {
+        std::string const fwdMutSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_fn = OpTypePointer Function %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_in = OpTypeFunction %void %ptr_fn
+            %fn_out = OpTypeFunction %f32 %ptr_fn
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %f3 = OpConstant %f32 3.0
+            %inner = OpFunction %void DontInline %fn_in
+            %pi = OpFunctionParameter %ptr_fn
+            %ib = OpLabel
+            OpStore %pi %f3
+            OpReturn
+            OpFunctionEnd
+            %outer = OpFunction %f32 DontInline %fn_out
+            %po = OpFunctionParameter %ptr_fn
+            %ob = OpLabel
+            %before = OpLoad %f32 %po
+            %ic = OpFunctionCall %void %inner %po
+            OpReturnValue %before
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %loc = OpVariable %ptr_fn Function
+            %iv = OpLoad %f32 %in_f
+            OpStore %loc %iv
+            %r = OpFunctionCall %f32 %outer %loc
+            %c4 = OpCompositeConstruct %v4 %r %r %r %r
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(fwdMutSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        IrScanSummary const es = scanEntryIr(v, 0u);
+        uint16_t const outerId = static_cast<uint16_t>(es.calls[0].funcId);
+        EXPECT_EQ(v.localVar(v.funcLocalVarStart(outerId)).flags,
+                static_cast<uint8_t>(filair::LVF_PARAM_INOUT));
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        std::string_view const sv(glsl.data(), glsl.size());
+        size_t const outerPos = sv.find("float _fn1(");
+        ASSERT_NE(outerPos, std::string_view::npos) << sv;
+        std::string_view const outerBody = sv.substr(outerPos, sv.find("void main()") - outerPos);
+        EXPECT_LT(outerBody.find("= _l0;"), outerBody.find("_fn0(_l0);")) << outerBody;
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_WriteOnlyParamEmittedAsInout) {
+    // (a) Partial struct-field write only -> LVF_PARAM_INOUT (not OUT).
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            %void = OpTypeVoid
+            %i32 = OpTypeInt 32 1
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %S = OpTypeStruct %f32 %f32
+            %ptr_s = OpTypePointer Function %S
+            %ptr_f = OpTypePointer Function %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %void %ptr_s
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %i0 = OpConstant %i32 0
+            %i1 = OpConstant %i32 1
+            %f2 = OpConstant %f32 2.0
+            %h = OpFunction %void DontInline %fn_h
+            %ps = OpFunctionParameter %ptr_s
+            %hb = OpLabel
+            %p0 = OpAccessChain %ptr_f %ps %i0
+            OpStore %p0 %f2
+            OpReturn
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %s = OpVariable %ptr_s Function
+            %iv = OpLoad %f32 %in_f
+            %m1 = OpAccessChain %ptr_f %s %i1
+            OpStore %m1 %iv
+            %c = OpFunctionCall %void %h %s
+            %a = OpLoad %f32 %m1
+            %c4 = OpCompositeConstruct %v4 %a %a %a %a
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        uint16_t const hid = static_cast<uint16_t>(scanEntryIr(v, 0u).calls[0].funcId);
+        EXPECT_EQ(v.localVar(v.funcLocalVarStart(hid)).flags,
+                static_cast<uint8_t>(filair::LVF_PARAM_INOUT));
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        EXPECT_NE(std::string_view(glsl.data(), glsl.size()).find("inout "),
+                std::string_view::npos);
+    }
+
+    // (b) Conditional write only -> LVF_PARAM_INOUT.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_f = OpTypePointer Function %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %void %ptr_f %bool
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %f0 = OpConstant %f32 0.0
+            %f1 = OpConstant %f32 1.0
+            %h = OpFunction %void DontInline %fn_h
+            %pf = OpFunctionParameter %ptr_f
+            %pc = OpFunctionParameter %bool
+            %hb = OpLabel
+            OpSelectionMerge %hm None
+            OpBranchConditional %pc %ht %hm
+            %ht = OpLabel
+            OpStore %pf %f1
+            OpBranch %hm
+            %hm = OpLabel
+            OpReturn
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %loc = OpVariable %ptr_f Function
+            %iv = OpLoad %f32 %in_f
+            OpStore %loc %iv
+            %cond = OpFOrdGreaterThan %bool %iv %f0
+            %c = OpFunctionCall %void %h %loc %cond
+            %rv = OpLoad %f32 %loc
+            %c4 = OpCompositeConstruct %v4 %rv %rv %rv %rv
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        uint16_t const hid = static_cast<uint16_t>(scanEntryIr(v, 0u).calls[0].funcId);
+        EXPECT_EQ(v.localVar(v.funcLocalVarStart(hid)).flags,
+                static_cast<uint8_t>(filair::LVF_PARAM_INOUT));
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        EXPECT_NE(std::string_view(glsl.data(), glsl.size()).find("inout "),
+                std::string_view::npos);
+    }
+
+    // (c) Read-only control -> LVF_PARAM_IN, GLSL `in `, MSL `thread const float&`.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_f = OpTypePointer Function %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %f32 %ptr_f
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %h = OpFunction %f32 DontInline %fn_h
+            %pf = OpFunctionParameter %ptr_f
+            %hb = OpLabel
+            %lv = OpLoad %f32 %pf
+            OpReturnValue %lv
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %loc = OpVariable %ptr_f Function
+            %iv = OpLoad %f32 %in_f
+            OpStore %loc %iv
+            %rv = OpFunctionCall %f32 %h %loc
+            %c4 = OpCompositeConstruct %v4 %rv %rv %rv %rv
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        uint16_t const hid = static_cast<uint16_t>(scanEntryIr(v, 0u).calls[0].funcId);
+        EXPECT_EQ(v.localVar(v.funcLocalVarStart(hid)).flags,
+                static_cast<uint8_t>(filair::LVF_PARAM_IN));
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        EXPECT_NE(std::string_view(glsl.data(), glsl.size()).find("in "),
+                std::string_view::npos);
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+        EXPECT_NE(std::string_view(msl.data(), msl.size()).find("thread const float&"),
+                std::string_view::npos);
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_ReturnPrecisionCastAndExplicit16) {
+    // (a) fnRel/vHigh: RelaxedPrecision function returning undecorated High32 float.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            OpDecorate %h RelaxedPrecision
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %f32 %f32
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %h = OpFunction %f32 DontInline %fn_h
+            %px = OpFunctionParameter %f32
+            %hb = OpLabel
+            OpReturnValue %px
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %x = OpLoad %f32 %in_f
+            %r = OpFunctionCall %f32 %h %x
+            %c4 = OpCompositeConstruct %v4 %r %r %r %r
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        uint16_t const hid = static_cast<uint16_t>(scanEntryIr(v, 0u).calls[0].funcId);
+        EXPECT_EQ(v.func(hid).retPrec(), filair::PrecisionClass::RelaxedKeep32OnMsl);
+        EXPECT_EQ(scanFuncIr(v, hid).widthCastCount, 0u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        std::string dis;
+        ASSERT_TRUE(disassembleSpirv(reSpv, dis));
+        EXPECT_NE(dis.find("RelaxedPrecision"), std::string::npos) << dis;
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        EXPECT_NE(std::string_view(glsl.data(), glsl.size()).find("mediump float _fn"),
+                std::string_view::npos);
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+        EXPECT_NE(std::string_view(msl.data(), msl.size()).find("static float _fn"),
+                std::string_view::npos);
+    }
+
+    // (b) fnRel/vHalf: RelaxedPrecision function returning RelaxedHalf16 OpFAdd -> ExprWidthCast.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            OpDecorate %h RelaxedPrecision
+            OpDecorate %sum RelaxedPrecision
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %f32 %f32
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %f1 = OpConstant %f32 1.0
+            %h = OpFunction %f32 DontInline %fn_h
+            %px = OpFunctionParameter %f32
+            %hb = OpLabel
+            %sum = OpFAdd %f32 %px %f1
+            OpReturnValue %sum
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %x = OpLoad %f32 %in_f
+            %r = OpFunctionCall %f32 %h %x
+            %c4 = OpCompositeConstruct %v4 %r %r %r %r
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        uint16_t const hid = static_cast<uint16_t>(scanEntryIr(v, 0u).calls[0].funcId);
+        EXPECT_EQ(v.func(hid).retPrec(), filair::PrecisionClass::RelaxedKeep32OnMsl);
+        EXPECT_GE(scanFuncIr(v, hid).widthCastCount, 1u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glsl.data(), glsl.size()), 100, &log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+        EXPECT_NE(std::string_view(msl.data(), msl.size()).find("float("),
+                std::string_view::npos);
+    }
+
+    // (c) Explicit16 (OpCapability Float16) DontInline helper f16(f16 val, ptr:Function f16 inout)
+    //     called with f16 local OpVariable (also exercises Survey-2 Trap #2).
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpCapability Float16
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            %void = OpTypeVoid
+            %f16 = OpTypeFloat 16
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_fn16 = OpTypePointer Function %f16
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %f16 %f16 %ptr_fn16
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %h = OpFunction %f16 DontInline %fn_h
+            %pval = OpFunctionParameter %f16
+            %pref = OpFunctionParameter %ptr_fn16
+            %hb = OpLabel
+            %cur = OpLoad %f16 %pref
+            %sum = OpFAdd %f16 %cur %pval
+            OpStore %pref %sum
+            OpReturnValue %sum
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %loc = OpVariable %ptr_fn16 Function
+            %iv = OpLoad %f32 %in_f
+            %iv16 = OpFConvert %f16 %iv
+            OpStore %loc %iv16
+            %r16 = OpFunctionCall %f16 %h %iv16 %loc
+            %r32 = OpFConvert %f32 %r16
+            %c4 = OpCompositeConstruct %v4 %r32 %r32 %r32 %r32
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        uint16_t const hid = static_cast<uint16_t>(scanEntryIr(v, 0u).calls[0].funcId);
+        uint32_t const hLv = v.funcLocalVarStart(hid);
+        EXPECT_EQ(v.func(hid).retPrec(), filair::PrecisionClass::Explicit16);
+        EXPECT_EQ(v.localVar(hLv + 0u).flags, static_cast<uint8_t>(filair::LVF_PARAM_VAL));
+        EXPECT_EQ(v.localVar(hLv + 0u).precClass,
+                static_cast<uint8_t>(filair::PrecisionClass::Explicit16));
+        EXPECT_EQ(v.localVar(hLv + 1u).flags, static_cast<uint8_t>(filair::LVF_PARAM_INOUT));
+        EXPECT_EQ(v.localVar(hLv + 1u).precClass,
+                static_cast<uint8_t>(filair::PrecisionClass::Explicit16));
+        uint16_t const eid = v.entry(0u).rootFuncId;
+        ASSERT_GE(v.func(eid).localVarCount, 1u);
+        EXPECT_EQ(v.localVar(v.funcLocalVarStart(eid)).precClass,
+                static_cast<uint8_t>(filair::PrecisionClass::Explicit16));
+
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        EXPECT_NE(std::string_view(glsl.data(), glsl.size()).find("float _fn"),
+                std::string_view::npos);
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+        std::string_view const mslSv(msl.data(), msl.size());
+        EXPECT_NE(mslSv.find("static half _fn"), std::string_view::npos) << mslSv;
+        EXPECT_NE(mslSv.find("half _l0"), std::string_view::npos) << mslSv;
+        EXPECT_NE(mslSv.find("thread half& _l1"), std::string_view::npos) << mslSv;
+        EXPECT_NE(mslSv.find("half _l0 = {};"), std::string_view::npos) << mslSv;
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_EarlyReturnValueAndUnreachableTail) {
+    auto checkCase = [](char const* label, std::string const& helperBody, bool expectUnreach) {
+        std::string const spv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out %in_i\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "OpDecorate %in_i Location 1\n"
+                "OpDecorate %in_i Flat\n"
+                "%void = OpTypeVoid\n"
+                "%bool = OpTypeBool\n"
+                "%i32 = OpTypeInt 32 1\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%ptr_i = OpTypePointer Input %i32\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%fn_h = OpTypeFunction %f32 %i32\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%in_i = OpVariable %ptr_i Input\n"
+                "%i0 = OpConstant %i32 0\n"
+                "%i1 = OpConstant %i32 1\n"
+                "%f1 = OpConstant %f32 1.0\n"
+                "%f2 = OpConstant %f32 2.0\n"
+                "%f3 = OpConstant %f32 3.0\n"
+                "%h = OpFunction %f32 DontInline %fn_h\n"
+                "%k = OpFunctionParameter %i32\n" + helperBody +
+                "OpFunctionEnd\n"
+                "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n"
+                "%iv = OpLoad %i32 %in_i\n"
+                "%r = OpFunctionCall %f32 %h %iv\n"
+                "%c4 = OpCompositeConstruct %v4 %r %r %r %r\n"
+                "OpStore %out %c4\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+        for (auto const opt : {
+                MaterialBuilder::Optimization::NONE,
+                MaterialBuilder::Optimization::PERFORMANCE }) {
+            EncodedUirPackage enc{};
+            std::string err;
+            ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT, opt, enc, err, false,
+                    filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL))
+                    << label << ": " << err;
+            filair::UirPackageView v;
+            ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+            uint16_t const hid = static_cast<uint16_t>(scanEntryIr(v, 0u).calls[0].funcId);
+            IrScanSummary const hs = scanFuncIr(v, hid);
+            EXPECT_FALSE(hs.streamDesync) << label;
+            EXPECT_GE(hs.returnValCount, 2u) << label;
+
+            std::vector<uint32_t> reSpv;
+            std::string log;
+            ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+            EXPECT_TRUE(validateSpirv(reSpv, log)) << label << ": " << log;
+            if (expectUnreach) {
+                std::string dis;
+                ASSERT_TRUE(disassembleSpirv(reSpv, dis));
+                EXPECT_NE(dis.find("OpUnreachable"), std::string::npos) << label << ": " << dis;
+            }
+            filair::TextBuffer glsl;
+            ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+            EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                    std::string_view(glsl.data(), glsl.size()), 100, &log))
+                    << label << ": " << log;
+            filair::TextBuffer msl;
+            ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+            if (expectUnreach) {
+                EXPECT_NE(std::string_view(msl.data(), msl.size()).find("return {};"),
+                        std::string_view::npos) << label;
+            }
+        }
+    };
+
+    // (a) Early OpReturnValue in if.
+    checkCase("if", R"(
+        %hb = OpLabel
+        %c = OpSGreaterThan %bool %k %i0
+        OpSelectionMerge %hm None
+        OpBranchConditional %c %ht %hm
+        %ht = OpLabel
+        OpReturnValue %f1
+        %hm = OpLabel
+        OpReturnValue %f2
+    )", false);
+
+    // (b) Early OpReturnValue in loop body.
+    checkCase("loop", R"(
+        %hb = OpLabel
+        OpBranch %lh
+        %lh = OpLabel
+        OpLoopMerge %lm %lc None
+        OpBranch %lb
+        %lb = OpLabel
+        %c = OpSGreaterThan %bool %k %i0
+        OpSelectionMerge %sm None
+        OpBranchConditional %c %st %sm
+        %st = OpLabel
+        OpReturnValue %f1
+        %sm = OpLabel
+        OpBranch %lm
+        %lc = OpLabel
+        OpBranch %lh
+        %lm = OpLabel
+        OpReturnValue %f2
+    )", false);
+
+    // (c) Early OpReturnValue in switch.
+    checkCase("switch", R"(
+        %hb = OpLabel
+        OpSelectionMerge %sm None
+        OpSwitch %k %sd 0 %sc0 1 %sc1
+        %sc0 = OpLabel
+        OpReturnValue %f1
+        %sc1 = OpLabel
+        OpReturnValue %f2
+        %sd = OpLabel
+        OpBranch %sm
+        %sm = OpLabel
+        OpReturnValue %f3
+    )", false);
+
+    // (d) OpUnreachable-tail non-void helper (if/else both return).
+    checkCase("unreachable_tail", R"(
+        %hb = OpLabel
+        %c = OpSGreaterThan %bool %k %i0
+        OpSelectionMerge %hm None
+        OpBranchConditional %c %ht %he
+        %ht = OpLabel
+        OpReturnValue %f1
+        %he = OpLabel
+        OpReturnValue %f2
+        %hm = OpLabel
+        OpUnreachable
+    )", true);
+}
+
+TEST_F(UirEncoderTest, MultiFunc_FunctionPtrAccessChainRejectionAndGlslInout) {
+    // (a) Raw interior OpAccessChain Function-pointer argument rejected (Q5).
+    std::string const interiorAcSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %S = OpTypeStruct %f32 %f32
+        %ptr_s = OpTypePointer Function %S
+        %ptr_f = OpTypePointer Function %f32
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %void %ptr_f
+        %out = OpVariable %ptr_o Output
+        %i0 = OpConstant %i32 0
+        %f1 = OpConstant %f32 1.0
+        %h = OpFunction %void DontInline %fn_h
+        %pf = OpFunctionParameter %ptr_f
+        %hb = OpLabel
+        OpStore %pf %f1
+        OpReturn
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %s = OpVariable %ptr_s Function
+        %ac = OpAccessChain %ptr_f %s %i0
+        %c = OpFunctionCall %void %h %ac
+        %v = OpLoad %f32 %ac
+        %c4 = OpCompositeConstruct %v4 %v %v %v %v
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )";
+    expectEncodeFailure(interiorAcSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::NONE, "memory object declaration");
+    expectEncodeFailure(interiorAcSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::PERFORMANCE, "memory object declaration");
+
+    // (b) Forwarded Function-pointer parameter (outer -> inner) succeeds on all backends.
+    {
+        std::string const fwdSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_f = OpTypePointer Function %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %void %ptr_f
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %f2 = OpConstant %f32 2.0
+            %inner = OpFunction %void DontInline %fn_h
+            %pi = OpFunctionParameter %ptr_f
+            %ib = OpLabel
+            %iv = OpLoad %f32 %pi
+            %m = OpFMul %f32 %iv %f2
+            OpStore %pi %m
+            OpReturn
+            OpFunctionEnd
+            %outer = OpFunction %void DontInline %fn_h
+            %po = OpFunctionParameter %ptr_f
+            %ob = OpLabel
+            %c = OpFunctionCall %void %inner %po
+            OpReturn
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %loc = OpVariable %ptr_f Function
+            %x = OpLoad %f32 %in_f
+            OpStore %loc %x
+            %cm = OpFunctionCall %void %outer %loc
+            %y = OpLoad %f32 %loc
+            %c4 = OpCompositeConstruct %v4 %y %y %y %y
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(fwdSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 3u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                std::string_view(glsl.data(), glsl.size()), 100, &log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    }
+
+    // (c) MaterialBuilder -g GLSL inout struct field, array element, Private global, & array param.
+    {
+        static char const* const kMatSrc = R"(
+            struct Foo { vec4 color; };
+            vec4 g_private;
+            void modify(inout vec4 v) { v = v * 0.5 + vec4(0.1); }
+            void modifyArr(inout vec4 a[2]) { a[0] += a[1]; }
+            void material(inout MaterialInputs material) {
+                prepareMaterial(material);
+                Foo f;
+                f.color = vec4(0.2, 0.4, 0.6, 1.0);
+                modify(f.color);
+                vec4 arr[2];
+                arr[0] = f.color;
+                arr[1] = vec4(0.1, 0.2, 0.3, 0.0);
+                int idx = int(clamp(getUV0().x, 0.0, 1.0));
+                modify(arr[idx]);
+                modifyArr(arr);
+                g_private = arr[0];
+                modify(g_private);
+                material.baseColor = g_private;
+            }
+        )";
+        MaterialBuilder b;
+        b.name("mf_glsl_inout")
+                .shading(Shading::UNLIT)
+                .featureLevel(FeatureLevel::FEATURE_LEVEL_1)
+                .require(VertexAttribute::UV0)
+                .platform(MaterialBuilder::Platform::MOBILE)
+                .targetApi(MaterialBuilder::TargetApi::OPENGL |
+                           MaterialBuilder::TargetApi::VULKAN |
+                           MaterialBuilder::TargetApi::METAL)
+                .optimization(MaterialBuilder::Optimization::NONE)
+                .useUniversalIr(true)
+                .material(kMatSrc);
+        Package const pkg = b.build(*mJs);
+        ASSERT_TRUE(pkg.isValid());
+        ParsedUirChunks parsed;
+        extractAndVerifyUirChunks(pkg, /*expectSideband=*/true, parsed);
+        int32_t const fsIdx = parsed.view.findEntry(1u, 0u, 1u);
+        ASSERT_GE(fsIdx, 0);
+        EXPECT_NE(parsed.view.entry(static_cast<uint32_t>(fsIdx)).featureFlags &
+                filair::FEAT_USES_UNSAFE_ARRAY, 0u);
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(parsed.view, static_cast<uint32_t>(fsIdx),
+                filair::RehydrateOptions{}, glsl));
+        EXPECT_NE(std::string_view(glsl.data(), glsl.size()).find("_l0[2]"),
+                std::string_view::npos) << std::string_view(glsl.data(), glsl.size());
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(parsed.view, static_cast<uint32_t>(fsIdx),
+                filair::RehydrateOptions{}, msl));
+        EXPECT_NE(std::string_view(msl.data(), msl.size()).find("spvUnsafeArray<float4, 2>&"),
+                std::string_view::npos) << std::string_view(msl.data(), msl.size());
+        validateGraphicsPackage(parsed.view, /*isPostProcess=*/false);
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_RejectInvalidCallGraphsAndParams) {
+    // (a) Mutual recursion a -> b -> a (names callee in both PERFORMANCE and NONE).
+    std::string const mutualSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %cond_in
+        OpExecutionMode %main OriginUpperLeft
+        OpName %fnA "fnA"
+        OpName %fnB "fnB"
+        OpDecorate %out Location 0
+        OpDecorate %cond_in Location 1
+        OpDecorate %cond_in Flat
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %i32 = OpTypeInt 32 1
+        %bool = OpTypeBool
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_i = OpTypePointer Input %i32
+        %out = OpVariable %ptr_o Output
+        %cond_in = OpVariable %ptr_i Input
+        %i0 = OpConstant %i32 0
+        %f1 = OpConstant %f32 1.0
+        %c4 = OpConstantComposite %v4 %f1 %f1 %f1 %f1
+        %fnA = OpFunction %void DontInline %fn
+        %ab = OpLabel
+        %cb = OpFunctionCall %void %fnB
+        OpReturn
+        OpFunctionEnd
+        %fnB = OpFunction %void DontInline %fn
+        %bb = OpLabel
+        %v = OpLoad %i32 %cond_in
+        %c = OpSGreaterThan %bool %v %i0
+        OpSelectionMerge %bm None
+        OpBranchConditional %c %bt %bm
+        %bt = OpLabel
+        %ca = OpFunctionCall %void %fnA
+        OpBranch %bm
+        %bm = OpLabel
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+        %main = OpFunction %void None %fn
+        %mb = OpLabel
+        %cm = OpFunctionCall %void %fnA
+        OpReturn
+        OpFunctionEnd
+    )";
+    expectEncodeFailure(mutualSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::PERFORMANCE, "recursive");
+    expectEncodeFailure(mutualSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::NONE, "'fnA'");
+
+    // (b) Declaration-only callee.
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpName %ext_fn "ext_fn"
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %out = OpVariable %ptr_o Output
+        %ext_fn = OpFunction %void None %fn
+        OpFunctionEnd
+        %main = OpFunction %void None %fn
+        %mb = OpLabel
+        %c = OpFunctionCall %void %ext_fn
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "Function declaration");
+
+    // (c) Unknown callee ID (patch assembled OpFunctionCall callee operand to unused ID < bound).
+    {
+        std::vector<uint32_t> bin;
+        std::string asmLog;
+        ASSERT_TRUE(assembleSpirv(R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            %void = OpTypeVoid
+            %fn = OpTypeFunction %void
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %out = OpVariable %ptr_o Output
+            %helper = OpFunction %void DontInline %fn
+            %hb = OpLabel
+            OpReturn
+            OpFunctionEnd
+            %main = OpFunction %void None %fn
+            %mb = OpLabel
+            %c = OpFunctionCall %void %helper
+            OpReturn
+            OpFunctionEnd
+        )", bin, asmLog)) << asmLog;
+        uint32_t const bogusId = bin[3];
+        bin[3] = bogusId + 1u; // Bump id_bound so bogusId is strictly in-bounds but undefined.
+        bool patched = false;
+        size_t pos = 5u;
+        while (pos < bin.size()) {
+            uint32_t const wc = bin[pos] >> 16u;
+            uint32_t const op = bin[pos] & 0xFFFFu;
+            ASSERT_GT(wc, 0u);
+            if (op == static_cast<uint32_t>(spv::Op::OpFunctionCall) && wc >= 4u) {
+                bin[pos + 3u] = bogusId;
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        ASSERT_TRUE(patched);
+        MaterialInfo info{};
+        InputEntry entry{};
+        entry.model = ShaderModel::MOBILE;
+        entry.stage = ShaderStage::FRAGMENT;
+        entry.spirv = std::move(bin);
+        EncodeOptions opts{};
+        opts.targetApiMask = filair::API_VULKAN;
+        opts.optimization = MaterialBuilder::Optimization::NONE;
+        EncodedUirPackage out{};
+        std::string err;
+        EXPECT_FALSE(encodeMaterialToUir(info, { std::move(entry) }, opts, out, err));
+        EXPECT_FALSE(err.empty());
+        EXPECT_TRUE(out.uirBytes.empty());
+    }
+
+    // (d) Direct call to entry point (%helper -> %main and %main -> %main).
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %out = OpVariable %ptr_o Output
+        %h = OpFunction %void DontInline %fn
+        %hb = OpLabel
+        %cm = OpFunctionCall %void %main
+        OpReturn
+        OpFunctionEnd
+        %main = OpFunction %void None %fn
+        %mb = OpLabel
+        %ch = OpFunctionCall %void %h
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "OpEntryPoint");
+
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %out = OpVariable %ptr_o Output
+        %main = OpFunction %void None %fn
+        %mb = OpLabel
+        %cm = OpFunctionCall %void %main
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "OpEntryPoint");
+
+    // (e) Call-depth diamond DAG: main -> f2 shortcut BEFORE main -> f1 -> f2 -> ... -> fN.
+    //     Depth 64 (64 call edges) succeeds; depth 65 (65 call edges) fails loudly.
+    auto makeDiamondChain = [](uint32_t chainLen) -> std::string {
+        std::string spv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "%void = OpTypeVoid\n"
+                "%fn = OpTypeFunction %void\n"
+                "%flt32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %flt32 4\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%flt1 = OpConstant %flt32 1.0\n"
+                "%const4 = OpConstantComposite %v4 %flt1 %flt1 %flt1 %flt1\n";
+        for (uint32_t i = chainLen; i >= 1u; --i) {
+            spv += "%f" + std::to_string(i) + " = OpFunction %void None %fn\n"
+                   "%b" + std::to_string(i) + " = OpLabel\n";
+            if (i == chainLen) {
+                spv += "OpStore %out %const4\n";
+            } else {
+                spv += "%c" + std::to_string(i) + " = OpFunctionCall %void %f" +
+                        std::to_string(i + 1u) + "\n";
+            }
+            spv += "OpReturn\nOpFunctionEnd\n";
+        }
+        spv += "%main = OpFunction %void None %fn\n"
+               "%mb = OpLabel\n"
+               "%s0 = OpFunctionCall %void %f2\n"
+               "%s1 = OpFunctionCall %void %f1\n"
+               "OpReturn\nOpFunctionEnd\n";
+        return spv;
+    };
+    {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(makeDiamondChain(64u), ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 65u);
+    }
+    expectEncodeFailure(makeDiamondChain(65u), ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::NONE, "depth exceeds maximum (64)");
+
+    // (f) 256 parameters (> 255 limit) rejected.
+    {
+        std::string spv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "%void = OpTypeVoid\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%fn_big = OpTypeFunction %void";
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            spv += " %f32";
+        }
+        spv += "\n%f0 = OpConstant %f32 0.0\n"
+               "%big = OpFunction %void None %fn_big\n";
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            spv += "%p" + std::to_string(i) + " = OpFunctionParameter %f32\n";
+        }
+        spv += "%hb = OpLabel\nOpReturn\nOpFunctionEnd\n"
+               "%main = OpFunction %void None %fn_main\n"
+               "%mb = OpLabel\n"
+               "%c = OpFunctionCall %void %big";
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            spv += " %f0";
+        }
+        spv += "\nOpReturn\nOpFunctionEnd\n";
+        expectEncodeFailure(spv, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                "more than 255 arguments");
+    }
+
+    // (g) Non-Function / non-UniformConstant pointer params (Private and Uniform) rejected.
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_p = OpTypePointer Private %f32
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %void %ptr_p
+        %pv = OpVariable %ptr_p Private
+        %out = OpVariable %ptr_o Output
+        %h = OpFunction %void None %fn_h
+        %pp = OpFunctionParameter %ptr_p
+        %hb = OpLabel
+        OpReturn
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %c = OpFunctionCall %void %h %pv
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "storage class");
+
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpMemberDecorate %ub 0 Offset 0
+        OpDecorate %ub Block
+        OpDecorate %uv DescriptorSet 0
+        OpDecorate %uv Binding 0
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ub = OpTypeStruct %f32
+        %ptr_u = OpTypePointer Uniform %ub
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %void %ptr_u
+        %uv = OpVariable %ptr_u Uniform
+        %out = OpVariable %ptr_o Output
+        %h = OpFunction %void None %fn_h
+        %pu = OpFunctionParameter %ptr_u
+        %hb = OpLabel
+        OpReturn
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %c = OpFunctionCall %void %h %uv
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "storage class");
+
+    // (h) Opaque by-value parameters (SampledImage / Image / Sampler) rejected.
+    for (char const* paramTy : { "%si", "%img", "%smp" }) {
+        std::string const spv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "OpDecorate %gv DescriptorSet 2\n"
+                "OpDecorate %gv Binding 0\n"
+                "%void = OpTypeVoid\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%img = OpTypeImage %f32 2D 0 0 0 1 Unknown\n"
+                "%si = OpTypeSampledImage %img\n"
+                "%smp = OpTypeSampler\n"
+                "%ptr_uc = OpTypePointer UniformConstant " + std::string(paramTy) + "\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%fn_h = OpTypeFunction %void " + std::string(paramTy) + "\n"
+                "%gv = OpVariable %ptr_uc UniformConstant\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%h = OpFunction %void None %fn_h\n"
+                "%p = OpFunctionParameter " + std::string(paramTy) + "\n"
+                "%hb = OpLabel\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n"
+                "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n"
+                "%lv = OpLoad " + std::string(paramTy) + " %gv\n"
+                "%c = OpFunctionCall %void %h %lv\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+        expectEncodeFailure(spv, ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                "opaque type");
+    }
+
+    // (i) Vertex callee executing OpKill rejected in both NONE and DontInline PERFORMANCE.
+    std::string const vsKillSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Vertex %main "main" %gl_PerVertex
+        OpMemberDecorate %pv_t 0 BuiltIn Position
+        OpDecorate %pv_t Block
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %pv_t = OpTypeStruct %v4
+        %ptr_pv = OpTypePointer Output %pv_t
+        %gl_PerVertex = OpVariable %ptr_pv Output
+        %bad = OpFunction %void DontInline %fn
+        %bb = OpLabel
+        OpKill
+        OpFunctionEnd
+        %main = OpFunction %void None %fn
+        %mb = OpLabel
+        %c = OpFunctionCall %void %bad
+        OpReturn
+        OpFunctionEnd
+    )";
+    expectEncodeFailure(vsKillSpv, ShaderStage::VERTEX, MaterialBuilder::Optimization::NONE,
+            "OpKill requires Fragment execution model");
+    expectEncodeFailure(vsKillSpv, ShaderStage::VERTEX, MaterialBuilder::Optimization::PERFORMANCE,
+            "OpKill requires Fragment execution model");
+}
+
+TEST_F(UirEncoderTest, MultiFunc_Trap1_ReturnValueInLoopContinueHoisted) {
+    auto verifyAll = [](char const* label, std::string const& spv) {
+        for (auto const opt : {
+                MaterialBuilder::Optimization::NONE,
+                MaterialBuilder::Optimization::PERFORMANCE }) {
+            EncodedUirPackage enc{};
+            std::string err;
+            ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT, opt, enc, err, false,
+                    filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL))
+                    << label << ": " << err;
+            filair::UirPackageView v;
+            ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+            std::vector<uint32_t> reSpv;
+            std::string log;
+            ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+            EXPECT_TRUE(validateSpirv(reSpv, log)) << label << ": " << log;
+            filair::TextBuffer glslEs;
+            ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glslEs));
+            EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                    std::string_view(glslEs.data(), glslEs.size()), 100, &log))
+                    << label << ": " << log;
+            filair::RehydrateOptions roDk{};
+            roDk.forceDesktopGlsl = true;
+            filair::TextBuffer glslDk;
+            ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, roDk, glslDk));
+            EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+                    std::string_view(glslDk.data(), glslDk.size()), 110, &log))
+                    << label << ": " << log;
+            filair::TextBuffer msl;
+            ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+        }
+    };
+
+    // (a) Direct OpReturnValue inside a continue construct violates SPIR-V 1.3 structural
+    //     post-dominance (continueConstructNeedsHoist keeps iop == OpReturnValue as defense in
+    //     depth alongside OpReturn); verify input SPIR-V 1.3 rejects it cleanly, and test a valid
+    //     non-void helper whose continue construct contains a conditional kill-helper call
+    //     (hoisted under PERFORMANCE) plus an early OpReturnValue in the loop body and at tail.
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %in_i
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %in_i Location 1
+        OpDecorate %in_i Flat
+        %void = OpTypeVoid
+        %bool = OpTypeBool
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_i = OpTypePointer Input %i32
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %f32 %i32
+        %out = OpVariable %ptr_o Output
+        %in_i = OpVariable %ptr_i Input
+        %i0 = OpConstant %i32 0
+        %i4 = OpConstant %i32 4
+        %f1 = OpConstant %f32 1.0
+        %f2 = OpConstant %f32 2.0
+        %h = OpFunction %f32 DontInline %fn_h
+        %n = OpFunctionParameter %i32
+        %hb = OpLabel
+        OpBranch %lh
+        %lh = OpLabel
+        OpLoopMerge %lm %lc None
+        OpBranch %lb
+        %lb = OpLabel
+        %cond = OpSLessThan %bool %n %i4
+        OpSelectionMerge %sm None
+        OpBranchConditional %cond %st %sm
+        %st = OpLabel
+        OpBranch %lm
+        %sm = OpLabel
+        OpBranch %lc
+        %lc = OpLabel
+        %cc = OpSGreaterThan %bool %n %i0
+        OpSelectionMerge %cm None
+        OpBranchConditional %cc %ct %cm
+        %ct = OpLabel
+        OpReturnValue %f1
+        %cm = OpLabel
+        OpBranch %lh
+        %lm = OpLabel
+        OpReturnValue %f2
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %iv = OpLoad %i32 %in_i
+        %r = OpFunctionCall %f32 %h %iv
+        %c4 = OpCompositeConstruct %v4 %r %r %r %r
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "not structurally post dominated");
+
+    verifyAll("nonvoid_helper_cont_hoist_with_early_ret", R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %in_i
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %in_i Location 1
+        OpDecorate %in_i Flat
+        %void = OpTypeVoid
+        %bool = OpTypeBool
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_i = OpTypePointer Input %i32
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %f32 %i32
+        %out = OpVariable %ptr_o Output
+        %in_i = OpVariable %ptr_i Input
+        %i0 = OpConstant %i32 0
+        %i1 = OpConstant %i32 1
+        %i4 = OpConstant %i32 4
+        %f1 = OpConstant %f32 1.0
+        %f2 = OpConstant %f32 2.0
+        %kill_fn = OpFunction %void None %fn_main
+        %kb = OpLabel
+        OpKill
+        OpFunctionEnd
+        %h = OpFunction %f32 DontInline %fn_h
+        %n = OpFunctionParameter %i32
+        %hb = OpLabel
+        OpBranch %lh
+        %lh = OpLabel
+        %i = OpPhi %i32 %i0 %hb %inext %cm
+        %cmp = OpSLessThan %bool %i %i4
+        OpLoopMerge %lm %lc None
+        OpBranchConditional %cmp %lb %lm
+        %lb = OpLabel
+        %early = OpIEqual %bool %n %i1
+        OpSelectionMerge %sm None
+        OpBranchConditional %early %st %sm
+        %st = OpLabel
+        OpReturnValue %f1
+        %sm = OpLabel
+        OpBranch %lc
+        %lc = OpLabel
+        %cc = OpSLessThan %bool %n %i0
+        OpSelectionMerge %cm None
+        OpBranchConditional %cc %ct %cm
+        %ct = OpLabel
+        %kc = OpFunctionCall %void %kill_fn
+        OpBranch %cm
+        %cm = OpLabel
+        %inext = OpIAdd %i32 %i %i1
+        OpBranch %lh
+        %lm = OpLabel
+        OpReturnValue %f2
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %iv = OpLoad %i32 %in_i
+        %r = OpFunctionCall %f32 %h %iv
+        %c4 = OpCompositeConstruct %v4 %r %r %r %r
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )");
+
+    // (b) Reachable continue construct calling a DontInline non-void helper (early OpReturnValue)
+    //     + do-while exit to %lm: exercises inLoopCont reset across calls in Phase 4 verifier.
+    verifyAll("call_ret_helper_in_cont", R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %in_i
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %in_i Location 1
+        OpDecorate %in_i Flat
+        %void = OpTypeVoid
+        %bool = OpTypeBool
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_i = OpTypePointer Input %i32
+        %fn_main = OpTypeFunction %void
+        %fn_step = OpTypeFunction %i32 %i32
+        %fn_h = OpTypeFunction %f32 %i32
+        %out = OpVariable %ptr_o Output
+        %in_i = OpVariable %ptr_i Input
+        %i0 = OpConstant %i32 0
+        %i1 = OpConstant %i32 1
+        %i4 = OpConstant %i32 4
+        %step = OpFunction %i32 DontInline %fn_step
+        %sx = OpFunctionParameter %i32
+        %sb = OpLabel
+        %sc = OpSLessThan %bool %sx %i0
+        OpSelectionMerge %ssm None
+        OpBranchConditional %sc %sst %ssm
+        %sst = OpLabel
+        OpReturnValue %i4
+        %ssm = OpLabel
+        %sn = OpIAdd %i32 %sx %i1
+        OpReturnValue %sn
+        OpFunctionEnd
+        %h = OpFunction %f32 DontInline %fn_h
+        %n = OpFunctionParameter %i32
+        %hb = OpLabel
+        OpBranch %lh
+        %lh = OpLabel
+        %i = OpPhi %i32 %i0 %hb %inext %lc
+        OpLoopMerge %lm %lc None
+        OpBranch %lb
+        %lb = OpLabel
+        OpBranch %lc
+        %lc = OpLabel
+        %inext = OpFunctionCall %i32 %step %i
+        %more = OpSLessThan %bool %inext %n
+        OpBranchConditional %more %lh %lm
+        %lm = OpLabel
+        %rf = OpConvertSToF %f32 %inext
+        OpReturnValue %rf
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %iv = OpLoad %i32 %in_i
+        %r = OpFunctionCall %f32 %h %iv
+        %c4 = OpCompositeConstruct %v4 %r %r %r %r
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )");
+}
+
+TEST_F(UirEncoderTest, MultiFunc_Trap4_ByValParamWidthCastUsedThreeTimesNotHoisted) {
+    // High32 LVF_PARAM_VAL %px feeds 4 distinct RelaxedPrecision OpFAdd ops (all in halfIds).
+    // Must NOT hoist a cast local (since emitHoistedCastStoresForDef never runs for params).
+    std::string const spv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %in_f
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %in_f Location 1
+        OpDecorate %a0 RelaxedPrecision
+        OpDecorate %a1 RelaxedPrecision
+        OpDecorate %a2 RelaxedPrecision
+        OpDecorate %a3 RelaxedPrecision
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_i = OpTypePointer Input %f32
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %v4 %f32
+        %out = OpVariable %ptr_o Output
+        %in_f = OpVariable %ptr_i Input
+        %c1 = OpConstant %f32 1.0
+        %c2 = OpConstant %f32 2.0
+        %c3 = OpConstant %f32 3.0
+        %c4 = OpConstant %f32 4.0
+        %h = OpFunction %v4 DontInline %fn_h
+        %px = OpFunctionParameter %f32
+        %hb = OpLabel
+        %a0 = OpFAdd %f32 %px %c1
+        %a1 = OpFAdd %f32 %px %c2
+        %a2 = OpFAdd %f32 %px %c3
+        %a3 = OpFAdd %f32 %px %c4
+        %res = OpCompositeConstruct %v4 %a0 %a1 %a2 %a3
+        OpReturnValue %res
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %x = OpLoad %f32 %in_f
+        %r = OpFunctionCall %v4 %h %x
+        OpStore %out %r
+        OpReturn
+        OpFunctionEnd
+    )";
+    EncodedUirPackage enc{};
+    std::string err;
+    ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+            filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+    EXPECT_GE(enc.stageBStats.halfOpCountAll, 4u);
+    filair::UirPackageView v;
+    ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+    uint16_t const hid = static_cast<uint16_t>(scanEntryIr(v, 0u).calls[0].funcId);
+    filair::FuncRecord const& hfr = v.func(hid);
+    EXPECT_EQ(hfr.localVarCount, hfr.paramCount); // Zero hoisted-cast local allocated!
+    EXPECT_GE(scanFuncIr(v, hid).widthCastCount, 4u);
+
+    std::vector<uint32_t> reSpv;
+    std::string log;
+    ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+    EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+    filair::TextBuffer glsl;
+    ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+    EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+            std::string_view(glsl.data(), glsl.size()), 100, &log)) << log;
+    filair::TextBuffer msl;
+    ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    EXPECT_EQ(std::string_view(msl.data(), msl.size()).find("_l1"), std::string_view::npos)
+            << std::string_view(msl.data(), msl.size());
+}
+
+TEST_F(UirEncoderTest, MultiFunc_Trap6_ExternalClonerCompactIdsRefreshUnderOpt) {
+    // (a) Vertex shader under PERFORMANCE combining DontInline mixed regular+external sampler
+    //     (triggers Stage C clone + EliminateDeadFunctionsPass + CompactIdsPass) AND
+    //     filament_uirClipSpaceFixup sentinel (uses OpImageSampleExplicitLod for SPIR-V 1.3 VS).
+    {
+        auto const vsSamplers = {
+            TestSamplerDesc{ "regTex", 0u, SamplerType::SAMPLER_2D,
+                    DescriptorType::SAMPLER_2D_FLOAT },
+            TestSamplerDesc{ "extTex", 1u, SamplerType::SAMPLER_EXTERNAL,
+                    DescriptorType::SAMPLER_EXTERNAL },
+        };
+        MaterialInfo const info = makeSamplerMaterialInfo(vsSamplers, ShaderStageFlags::VERTEX);
+        DescriptorSets descs = makeSamplerMetalDescs(vsSamplers, ShaderStageFlags::VERTEX);
+        size_t const perView = static_cast<size_t>(DescriptorSetBindingPoints::PER_VIEW);
+        descs[perView] = DescriptorSetInfo::with_capacity(1u);
+        DescriptorSetLayoutDescriptor uboLayout{};
+        uboLayout.type = DescriptorType::UNIFORM_BUFFER;
+        uboLayout.stageFlags = ShaderStageFlags::VERTEX;
+        uboLayout.binding = 0u;
+        descs[perView].emplace_back(utils::CString("FrameUniforms"), uboLayout, std::nullopt);
+
+        std::string const vsSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Vertex %main "main" %pos_in %gl_PerVertex
+            OpName %fixup "filament_uirClipSpaceFixup"
+            OpName %dead_fn "dead_fn"
+            OpName %sampleMix "sampleMix"
+            OpMemberDecorate %pv_t 0 BuiltIn Position
+            OpDecorate %pv_t Block
+            OpDecorate %pos_in Location 0
+            OpMemberDecorate %ubo_t 0 Offset 0
+            OpMemberDecorate %ubo_t 1 Offset 16
+            OpMemberDecorate %ubo_t 2 Offset 32
+            OpMemberDecorate %ubo_t 3 Offset 48
+            OpDecorate %ubo_t Block
+            OpDecorate %ubo_var DescriptorSet 0
+            OpDecorate %ubo_var Binding 0
+            OpDecorate %sr DescriptorSet 2
+            OpDecorate %sr Binding 0
+            OpDecorate %se DescriptorSet 2
+            OpDecorate %se Binding 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %i32 = OpTypeInt 32 1
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %pv_t = OpTypeStruct %v4
+            %ptr_pv = OpTypePointer Output %pv_t
+            %ptr_pv_f = OpTypePointer Output %v4
+            %ptr_in = OpTypePointer Input %v4
+            %ubo_t = OpTypeStruct %v4 %v4 %v4 %v2
+            %ptr_ubo = OpTypePointer Uniform %ubo_t
+            %ptr_ubo_v2 = OpTypePointer Uniform %v2
+            %fn_main = OpTypeFunction %void
+            %fn_fix = OpTypeFunction %v4 %v4 %v2
+            %fn_s = OpTypeFunction %v4 %ptr_uc %v2
+            %gl_PerVertex = OpVariable %ptr_pv Output
+            %pos_in = OpVariable %ptr_in Input
+            %ubo_var = OpVariable %ptr_ubo Uniform
+            %sr = OpVariable %ptr_uc UniformConstant
+            %se = OpVariable %ptr_uc UniformConstant
+            %i0 = OpConstant %i32 0
+            %i3 = OpConstant %i32 3
+            %f0 = OpConstant %f32 0.0
+            %uv0 = OpConstantComposite %v2 %f0 %f0
+            %dead_fn = OpFunction %void None %fn_main
+            %db = OpLabel
+            OpReturn
+            OpFunctionEnd
+            %fixup = OpFunction %v4 None %fn_fix
+            %p = OpFunctionParameter %v4
+            %cc = OpFunctionParameter %v2
+            %fbb = OpLabel
+            %py = OpCompositeExtract %f32 %p 1
+            %ny = OpFNegate %f32 %py
+            %r = OpCompositeInsert %v4 %ny %p 1
+            OpReturnValue %r
+            OpFunctionEnd
+            %sampleMix = OpFunction %v4 DontInline %fn_s
+            %ps = OpFunctionParameter %ptr_uc
+            %puv = OpFunctionParameter %v2
+            %sb = OpLabel
+            %ls = OpLoad %si %ps
+            %tx = OpImageSampleExplicitLod %v4 %ls %puv Lod %f0
+            OpReturnValue %tx
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %pos = OpLoad %v4 %pos_in
+            %a = OpFunctionCall %v4 %sampleMix %sr %uv0
+            %b = OpFunctionCall %v4 %sampleMix %se %uv0
+            %ab = OpFAdd %v4 %a %b
+            %p2 = OpFAdd %v4 %pos %ab
+            %cc_ptr = OpAccessChain %ptr_ubo_v2 %ubo_var %i3
+            %cc_val = OpLoad %v2 %cc_ptr
+            %fixed = OpFunctionCall %v4 %fixup %p2 %cc_val
+            %out_ptr = OpAccessChain %ptr_pv_f %gl_PerVertex %i0
+            OpStore %out_ptr %fixed
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(vsSpv, ShaderStage::VERTEX,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                descs, &info)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 3u);
+        IrScanSummary const es = scanEntryIr(v, 0u);
+        EXPECT_FALSE(es.streamDesync);
+        EXPECT_EQ(es.clipFixups.size(), 1u);
+        EXPECT_EQ(es.callCount, 2u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glslEs;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glslEs));
+        // ESSL 3.00 OES_EGL_image_external_essl3 omits textureLod(samplerExternalOES, ...), so
+        // parse desktop GLSL 410 where external samplers lower to sampler2D.
+        filair::RehydrateOptions roDk{};
+        roDk.forceDesktopGlsl = true;
+        filair::TextBuffer glslDk;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, roDk, glslDk));
+        EXPECT_TRUE(parseGlslSingleStage(EShLangVertex,
+                std::string_view(glslDk.data(), glslDk.size()), 110, &log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    }
+
+    // (b) Fragment shader under PERFORMANCE combining DontInline mixed regular+external sampler
+    //     AND non-DontInline trivial { OpKill } helper (WrapOpKill): kill helper stays collapsed
+    //     to inline StmtDiscard (uniqueFuncCount == 3, NOT 4).
+    {
+        auto const fsSamplers = {
+            TestSamplerDesc{ "regTex", 0u, SamplerType::SAMPLER_2D,
+                    DescriptorType::SAMPLER_2D_FLOAT },
+            TestSamplerDesc{ "extTex", 1u, SamplerType::SAMPLER_EXTERNAL,
+                    DescriptorType::SAMPLER_EXTERNAL },
+        };
+        MaterialInfo const info = makeSamplerMaterialInfo(fsSamplers);
+        DescriptorSets const descs = makeSamplerMetalDescs(fsSamplers);
+        std::string const fsSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %uv_in
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %uv_in Location 1
+            OpDecorate %sr DescriptorSet 2
+            OpDecorate %sr Binding 0
+            OpDecorate %se DescriptorSet 2
+            OpDecorate %se Binding 1
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %v2
+            %fn_main = OpTypeFunction %void
+            %fn_s = OpTypeFunction %v4 %ptr_uc %v2
+            %sr = OpVariable %ptr_uc UniformConstant
+            %se = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %uv_in = OpVariable %ptr_i Input
+            %f0 = OpConstant %f32 0.0
+            %kill_fn = OpFunction %void None %fn_main
+            %kb = OpLabel
+            OpKill
+            OpFunctionEnd
+            %sampleMix = OpFunction %v4 DontInline %fn_s
+            %ps = OpFunctionParameter %ptr_uc
+            %puv = OpFunctionParameter %v2
+            %sb = OpLabel
+            %ls = OpLoad %si %ps
+            %tx = OpImageSampleImplicitLod %v4 %ls %puv
+            OpReturnValue %tx
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %uv = OpLoad %v2 %uv_in
+            %u = OpCompositeExtract %f32 %uv 0
+            %cond = OpFOrdLessThan %bool %u %f0
+            OpSelectionMerge %sm None
+            OpBranchConditional %cond %st %sm
+            %st = OpLabel
+            %kc = OpFunctionCall %void %kill_fn
+            OpBranch %sm
+            %sm = OpLabel
+            %a = OpFunctionCall %v4 %sampleMix %sr %uv
+            %b = OpFunctionCall %v4 %sampleMix %se %uv
+            %sum = OpFAdd %v4 %a %b
+            OpStore %out %sum
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(fsSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                descs, &info)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 3u);
+        IrScanSummary const es = scanEntryIr(v, 0u);
+        EXPECT_FALSE(es.streamDesync);
+        EXPECT_GE(es.discardCount, 1u);
+        EXPECT_EQ(es.callCount, 2u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glslEs;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glslEs));
+        std::string_view const esSv(glslEs.data(), glslEs.size());
+        EXPECT_NE(esSv.find("samplerExternalOES"), std::string_view::npos) << esSv;
+        EXPECT_NE(esSv.find("discard;"), std::string_view::npos) << esSv;
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment, esSv, 100, &log)) << log;
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_Trap8_RelaxedCallDoesNotNarrowHighpClosureArg) {
+    // RelaxedPrecision OpFunctionCall must NOT propagate backward through hasAllUsersRelaxed
+    // (OpCompositeExtract -> OpCopyObject) or GLSLstd450UnpackHalf2x16 to highp parameter args.
+    std::string const spv = R"(
+        OpCapability Shader
+        %ext = OpExtInstImport "GLSL.std.450"
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %in_v2 %in_u
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %in_v2 Location 1
+        OpDecorate %in_u Location 2
+        OpDecorate %in_u Flat
+        OpDecorate %foo RelaxedPrecision
+        OpDecorate %foo2 RelaxedPrecision
+        OpDecorate %c1 RelaxedPrecision
+        OpDecorate %c2 RelaxedPrecision
+        %void = OpTypeVoid
+        %u32 = OpTypeInt 32 0
+        %f32 = OpTypeFloat 32
+        %v2 = OpTypeVector %f32 2
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_v2 = OpTypePointer Input %v2
+        %ptr_u = OpTypePointer Input %u32
+        %fn_main = OpTypeFunction %void
+        %fn_f1 = OpTypeFunction %f32 %f32
+        %fn_f2 = OpTypeFunction %f32 %v2
+        %out = OpVariable %ptr_o Output
+        %in_v2 = OpVariable %ptr_v2 Input
+        %in_u = OpVariable %ptr_u Input
+        %foo = OpFunction %f32 DontInline %fn_f1
+        %x = OpFunctionParameter %f32
+        %fb = OpLabel
+        OpReturnValue %x
+        OpFunctionEnd
+        %foo2 = OpFunction %f32 DontInline %fn_f2
+        %xy = OpFunctionParameter %v2
+        %fb2 = OpLabel
+        %x0 = OpCompositeExtract %f32 %xy 0
+        OpReturnValue %x0
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %v = OpLoad %v2 %in_v2
+        %ex = OpCompositeExtract %f32 %v 0
+        %ex_hi = OpCompositeExtract %f32 %v 1
+        %cp = OpCopyObject %f32 %ex
+        %c1 = OpFunctionCall %f32 %foo %cp
+        %u = OpLoad %u32 %in_u
+        %up = OpExtInst %v2 %ext UnpackHalf2x16 %u
+        %c2 = OpFunctionCall %f32 %foo2 %up
+        %c4 = OpCompositeConstruct %v4 %c1 %c2 %ex_hi %c2
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )";
+    EncodedUirPackage enc{};
+    std::string err;
+    ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+            filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+    EXPECT_EQ(enc.stageBStats.halfOpCountAll, 0u);
+    EXPECT_EQ(enc.stageBStats.promotedUnpackHalf2x16Count, 0u);
+    filair::UirPackageView v;
+    ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+    std::vector<uint32_t> reSpv;
+    std::string log;
+    ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+    EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+    filair::TextBuffer glsl;
+    ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+    EXPECT_TRUE(parseGlslSingleStage(EShLangFragment,
+            std::string_view(glsl.data(), glsl.size()), 100, &log)) << log;
+    filair::TextBuffer msl;
+    ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    EXPECT_EQ(std::string_view(msl.data(), msl.size()).find("half("), std::string_view::npos)
+            << std::string_view(msl.data(), msl.size());
+}
+
+TEST_F(UirEncoderTest, MultiFunc_Traps13To20_BoundaryAndDedupInvariants) {
+    // Trap #13: -O localRemap reverses declaration order of two locals passed to DontInline inout.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_v2
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_v2 Location 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %ptr_fn = OpTypePointer Function %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %v2
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %void %ptr_fn
+            %out = OpVariable %ptr_o Output
+            %in_v2 = OpVariable %ptr_i Input
+            %f10 = OpConstant %f32 10.0
+            %add10 = OpFunction %void DontInline %fn_h
+            %p = OpFunctionParameter %ptr_fn
+            %hb = OpLabel
+            %cur = OpLoad %f32 %p
+            %nxt = OpFAdd %f32 %cur %f10
+            OpStore %p %nxt
+            OpReturn
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %locA = OpVariable %ptr_fn Function
+            %locB = OpVariable %ptr_fn Function
+            %iv = OpLoad %v2 %in_v2
+            %ix = OpCompositeExtract %f32 %iv 0
+            %iy = OpCompositeExtract %f32 %iv 1
+            OpStore %locB %iy
+            %cB = OpFunctionCall %void %add10 %locB
+            OpStore %locA %ix
+            %cA = OpFunctionCall %void %add10 %locA
+            %rB = OpLoad %f32 %locB
+            %rA = OpLoad %f32 %locA
+            %c4 = OpCompositeConstruct %v4 %rB %rA %rB %rA
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        IrScanSummary const es = scanEntryIr(v, 0u);
+        ASSERT_EQ(es.calls.size(), 2u);
+        // First-touched local (locB) remaps to 0, second-touched (locA) remaps to 1.
+        EXPECT_EQ(es.calls[0].ptrArgs[0], 0u);
+        EXPECT_EQ(es.calls[1].ptrArgs[0], 1u);
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        std::string_view const sv(glsl.data(), glsl.size());
+        size_t const mainPos = sv.find("void main()");
+        std::string_view const body = sv.substr(mainPos);
+        EXPECT_LT(body.find("_l0 = "), body.find("_fn0(_l0);")) << body;
+        EXPECT_LT(body.find("_fn0(_l0);"), body.find("_l1 = ")) << body;
+        EXPECT_LT(body.find("_l1 = "), body.find("_fn0(_l1);")) << body;
+    }
+
+    // Trap #13 (non-entry companion): -O localRemap keeps parameter slots [0..fnParamCount) pinned
+    // while reordering body locals [fnParamCount..N) by first-touch order.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_v2
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_v2 Location 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %ptr_fn = OpTypePointer Function %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %v2
+            %fn_main = OpTypeFunction %void
+            %fn_add = OpTypeFunction %void %ptr_fn
+            %fn_wrap = OpTypeFunction %f32 %f32 %ptr_fn
+            %out = OpVariable %ptr_o Output
+            %in_v2 = OpVariable %ptr_i Input
+            %f10 = OpConstant %f32 10.0
+            %add10 = OpFunction %void DontInline %fn_add
+            %p = OpFunctionParameter %ptr_fn
+            %ab = OpLabel
+            %cur = OpLoad %f32 %p
+            %nxt = OpFAdd %f32 %cur %f10
+            OpStore %p %nxt
+            OpReturn
+            OpFunctionEnd
+            %wrap = OpFunction %f32 DontInline %fn_wrap
+            %p0 = OpFunctionParameter %f32
+            %p1 = OpFunctionParameter %ptr_fn
+            %wb = OpLabel
+            %locA = OpVariable %ptr_fn Function
+            %locB = OpVariable %ptr_fn Function
+            OpStore %locB %p0
+            %cB = OpFunctionCall %void %add10 %locB
+            %p1v = OpLoad %f32 %p1
+            OpStore %locA %p1v
+            %cA = OpFunctionCall %void %add10 %locA
+            %rB = OpLoad %f32 %locB
+            %rA = OpLoad %f32 %locA
+            OpStore %p1 %rA
+            OpReturnValue %rB
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %arg = OpVariable %ptr_fn Function
+            %iv = OpLoad %v2 %in_v2
+            %ix = OpCompositeExtract %f32 %iv 0
+            %iy = OpCompositeExtract %f32 %iv 1
+            OpStore %arg %iy
+            %res = OpFunctionCall %f32 %wrap %ix %arg
+            %mutY = OpLoad %f32 %arg
+            %c4 = OpCompositeConstruct %v4 %res %mutY %res %mutY
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        IrScanSummary const es = scanEntryIr(v, 0u);
+        ASSERT_EQ(es.calls.size(), 1u);
+        uint16_t const wrapId = static_cast<uint16_t>(es.calls[0].funcId);
+        filair::FuncRecord const& wfr = v.func(wrapId);
+        ASSERT_EQ(wfr.paramCount, 2u);
+        ASSERT_EQ(wfr.localVarCount, 4u);
+        uint32_t const wLvStart = v.funcLocalVarStart(wrapId);
+        EXPECT_EQ(v.localVar(wLvStart + 0u).flags, static_cast<uint8_t>(filair::LVF_PARAM_VAL));
+        EXPECT_EQ(v.localVar(wLvStart + 1u).flags, static_cast<uint8_t>(filair::LVF_PARAM_INOUT));
+        EXPECT_EQ(v.localVar(wLvStart + 2u).flags, static_cast<uint8_t>(filair::LVF_LOCAL));
+        EXPECT_EQ(v.localVar(wLvStart + 3u).flags, static_cast<uint8_t>(filair::LVF_LOCAL));
+        IrScanSummary const ws = scanFuncIr(v, wrapId);
+        ASSERT_EQ(ws.calls.size(), 2u);
+        // Body locals swap (locB -> slot 2, locA -> slot 3) while params stay pinned at [0..1].
+        EXPECT_EQ(ws.calls[0].ptrArgs[0], 2u);
+        EXPECT_EQ(ws.calls[1].ptrArgs[0], 3u);
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        std::string_view const sv(glsl.data(), glsl.size());
+        size_t const wPos = sv.find("float _fn1(highp float _l0, inout highp float _l1)");
+        ASSERT_NE(wPos, std::string_view::npos) << sv;
+        std::string_view const wBody = sv.substr(wPos, sv.find("void main()") - wPos);
+        size_t const l2Init = wBody.find("_l2 = _l0;");
+        size_t const callL2 = wBody.find("_fn0(_l2);");
+        size_t const l1Load = wBody.find("= _l1;");
+        size_t const l3Init = wBody.find("_l3 = ");
+        size_t const callL3 = wBody.find("_fn0(_l3);");
+        ASSERT_NE(l2Init, std::string_view::npos) << wBody;
+        ASSERT_NE(callL2, std::string_view::npos) << wBody;
+        ASSERT_NE(l1Load, std::string_view::npos) << wBody;
+        ASSERT_NE(l3Init, std::string_view::npos) << wBody;
+        ASSERT_NE(callL3, std::string_view::npos) << wBody;
+        EXPECT_LT(l2Init, callL2) << wBody;
+        EXPECT_LT(callL2, l1Load) << wBody;
+        EXPECT_LT(l1Load, l3Init) << wBody;
+        EXPECT_LT(l3Init, callL3) << wBody;
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+    }
+
+    // Trap #16: DontInline + RelaxedPrecision on main(), plus RelaxedPrecision on void callee.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %main RelaxedPrecision
+            OpDecorate %h RelaxedPrecision
+            OpDecorate %out Location 0
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %fn = OpTypeFunction %void
+            %out = OpVariable %ptr_o Output
+            %f1 = OpConstant %f32 1.0
+            %c4 = OpConstantComposite %v4 %f1 %f1 %f1 %f1
+            %h = OpFunction %void DontInline %fn
+            %hb = OpLabel
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+            %main = OpFunction %void DontInline %fn
+            %mb = OpLabel
+            %c = OpFunctionCall %void %h
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        filair::FuncRecord const& efr = v.func(v.entry(0u).rootFuncId);
+        EXPECT_EQ(efr.funcFlags, static_cast<uint8_t>(filair::FUNC_ENTRY));
+        EXPECT_EQ(efr.retPrec(), filair::PrecisionClass::High32);
+        uint16_t const hid = static_cast<uint16_t>(scanEntryIr(v, 0u).calls[0].funcId);
+        EXPECT_EQ(v.func(hid).retPrec(), filair::PrecisionClass::High32);
+    }
+
+    // Trap #17: Identical-body helpers differing only in highp vs mediump return stay distinct.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            OpDecorate %hMed RelaxedPrecision
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %f32 %f32
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %hHigh = OpFunction %f32 DontInline %fn_h
+            %x1 = OpFunctionParameter %f32
+            %b1 = OpLabel
+            OpReturnValue %x1
+            OpFunctionEnd
+            %hMed = OpFunction %f32 DontInline %fn_h
+            %x2 = OpFunctionParameter %f32
+            %b2 = OpLabel
+            OpReturnValue %x2
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %x = OpLoad %f32 %in_f
+            %r1 = OpFunctionCall %f32 %hHigh %x
+            %r2 = OpFunctionCall %f32 %hMed %x
+            %c4 = OpCompositeConstruct %v4 %r1 %r2 %r1 %r2
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 3u);
+    }
+
+    // Trap #18: OpFunction decorated RelaxedPrecision called by undecorated OpFunctionCall inside
+    // a loop continue block genuinely triggers promotedSsaToLocal with RelaxedKeep32OnMsl.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_f
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_f Location 1
+            OpDecorate %hMed RelaxedPrecision
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %i32 = OpTypeInt 32 1
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %f32 %f32
+            %out = OpVariable %ptr_o Output
+            %in_f = OpVariable %ptr_i Input
+            %i0 = OpConstant %i32 0
+            %i1 = OpConstant %i32 1
+            %i2 = OpConstant %i32 2
+            %f0 = OpConstant %f32 0.0
+            %hMed = OpFunction %f32 DontInline %fn_h
+            %px = OpFunctionParameter %f32
+            %hb = OpLabel
+            OpReturnValue %px
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %x = OpLoad %f32 %in_f
+            OpBranch %lhead
+            %lhead = OpLabel
+            %i = OpPhi %i32 %i0 %mb %inext %lcont
+            %acc = OpPhi %f32 %f0 %mb %sum %lcont
+            %cond = OpSLessThan %bool %i %i2
+            OpLoopMerge %lmerge %lcont None
+            OpBranchConditional %cond %lbody %lmerge
+            %lbody = OpLabel
+            OpBranch %lcont
+            %lcont = OpLabel
+            %r = OpFunctionCall %f32 %hMed %x
+            %sum = OpFAdd %f32 %r %r
+            %inext = OpIAdd %i32 %i %i1
+            OpBranch %lhead
+            %lmerge = OpLabel
+            %c4 = OpCompositeConstruct %v4 %acc %acc %acc %acc
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        uint16_t const rootFid = v.entry(0u).rootFuncId;
+        filair::FuncRecord const& rfr = v.func(rootFid);
+        uint32_t const lvStart = v.funcLocalVarStart(rootFid);
+        // Expect 5 locals in main: %i (int32 High32), %acc (float High32), and the 3 continue-BB
+        // promoted SSAs: %r (float RelaxedKeep32OnMsl via effectivePrecOf), %sum (float High32),
+        // and %inext (int32 High32).
+        EXPECT_EQ(rfr.localVarCount, 5u);
+        uint32_t promotedRelaxedFloats = 0u;
+        uint32_t highFloats = 0u;
+        for (uint32_t lv = 0u; lv < rfr.localVarCount; ++lv) {
+            filair::LocalVarDecl const& lvd = v.localVar(lvStart + lv);
+            if (lvd.flags == static_cast<uint8_t>(filair::LVF_LOCAL) &&
+                    lvd.valueTypeId == filair::TYPE_FLOAT) {
+                if (lvd.precClass == static_cast<uint8_t>(
+                        filair::PrecisionClass::RelaxedKeep32OnMsl)) {
+                    ++promotedRelaxedFloats;
+                } else if (lvd.precClass == static_cast<uint8_t>(
+                        filair::PrecisionClass::High32)) {
+                    ++highFloats;
+                }
+            }
+        }
+        EXPECT_EQ(promotedRelaxedFloats, 1u);
+        EXPECT_EQ(highFloats, 2u);
+        std::vector<uint32_t> reSpv;
+        std::string log;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, log)) << log;
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        std::string glslLog;
+        EXPECT_TRUE(parseGlslSingleStage(
+                EShLangFragment, std::string_view(glsl.data(), glsl.size()), 300, &glslLog))
+                << glslLog << "\n" << std::string_view(glsl.data(), glsl.size());
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+    }
+
+    // Trap #20a: Reject OpReturn in non-void helper.
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %f32
+        %out = OpVariable %ptr_o Output
+        %h = OpFunction %f32 None %fn_h
+        %hb = OpLabel
+        OpReturn
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %r = OpFunctionCall %f32 %h
+        %c4 = OpCompositeConstruct %v4 %r %r %r %r
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "void return type");
+
+    // Trap #20b: 0-use filament_uirClipSpaceFixup alongside multi-function helper succeeds.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Vertex %main "main" %pos_in %gl_PerVertex
+            OpName %fixup "filament_uirClipSpaceFixup"
+            OpMemberDecorate %pv_t 0 BuiltIn Position
+            OpDecorate %pv_t Block
+            OpDecorate %pos_in Location 0
+            OpMemberDecorate %ubo_t 0 Offset 0
+            OpDecorate %ubo_t Block
+            OpDecorate %ubo_var DescriptorSet 0
+            OpDecorate %ubo_var Binding 0
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %i32 = OpTypeInt 32 1
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %pv_t = OpTypeStruct %v4
+            %ptr_pv = OpTypePointer Output %pv_t
+            %ptr_pv_f = OpTypePointer Output %v4
+            %ptr_in = OpTypePointer Input %v4
+            %ubo_t = OpTypeStruct %v2
+            %ptr_ubo = OpTypePointer Uniform %ubo_t
+            %ptr_ubo_v2 = OpTypePointer Uniform %v2
+            %fn_main = OpTypeFunction %void
+            %fn_fix = OpTypeFunction %v4 %v4 %v2
+            %fn_id = OpTypeFunction %v4 %v4
+            %gl_PerVertex = OpVariable %ptr_pv Output
+            %pos_in = OpVariable %ptr_in Input
+            %ubo_var = OpVariable %ptr_ubo Uniform
+            %i0 = OpConstant %i32 0
+            %fixup = OpFunction %v4 None %fn_fix
+            %p = OpFunctionParameter %v4
+            %cc = OpFunctionParameter %v2
+            %fb = OpLabel
+            OpReturnValue %p
+            OpFunctionEnd
+            %idFn = OpFunction %v4 DontInline %fn_id
+            %px = OpFunctionParameter %v4
+            %ib = OpLabel
+            OpReturnValue %px
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %pos = OpLoad %v4 %pos_in
+            %cc_ptr = OpAccessChain %ptr_ubo_v2 %ubo_var %i0
+            %cc_val = OpLoad %v2 %cc_ptr
+            %unused_fix = OpFunctionCall %v4 %fixup %pos %cc_val
+            %res = OpFunctionCall %v4 %idFn %pos
+            %out_ptr = OpAccessChain %ptr_pv_f %gl_PerVertex %i0
+            OpStore %out_ptr %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::VERTEX,
+                MaterialBuilder::Optimization::NONE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        EXPECT_EQ(scanEntryIr(v, 0u).callCount, 1u);
+    }
+
+    // Trap #20f/20g: Spec-const-sized strided OpTypeArray return on OpUnreachable-tail callee
+    // lands in entrySpecConsts and sets FEAT_USES_UNSAFE_ARRAY (even with ArrayStride!).
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %scLen SpecId 7
+            OpDecorate %arr_t ArrayStride 16
+            %void = OpTypeVoid
+            %u32 = OpTypeInt 32 0
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %scLen = OpSpecConstant %u32 2
+            %arr_t = OpTypeArray %v4 %scLen
+            %ptr_o = OpTypePointer Output %v4
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %arr_t
+            %out = OpVariable %ptr_o Output
+            %f1 = OpConstant %f32 1.0
+            %c4 = OpConstantComposite %v4 %f1 %f1 %f1 %f1
+            %h = OpFunction %arr_t DontInline %fn_h
+            %hb = OpLabel
+            OpUnreachable
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %dead_call = OpFunctionCall %arr_t %h
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_NE(v.entry(0u).featureFlags & filair::FEAT_USES_UNSAFE_ARRAY, 0u);
+        EXPECT_EQ(v.entry(0u).specConstCount, 1u);
+    }
+
+    // Trap #20f (param): strided OpTypeArray parameter sets FEAT_USES_UNSAFE_ARRAY.
+    // Use OpUndef (which maps to ConstKind::Null without setting FEAT_USES_UNSAFE_ARRAY) instead
+    // of OpConstantComposite so this directly isolates parameter-slot array detection.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %arr_t ArrayStride 16
+            %void = OpTypeVoid
+            %u32 = OpTypeInt 32 0
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %u2 = OpConstant %u32 2
+            %arr_t = OpTypeArray %v4 %u2
+            %ptr_o = OpTypePointer Output %v4
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %v4 %arr_t
+            %out = OpVariable %ptr_o Output
+            %ua = OpUndef %arr_t
+            %h = OpFunction %v4 DontInline %fn_h
+            %pa = OpFunctionParameter %arr_t
+            %hb = OpLabel
+            %e0 = OpCompositeExtract %v4 %pa 0
+            OpReturnValue %e0
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %r = OpFunctionCall %v4 %h %ua
+            OpStore %out %r
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_NE(v.entry(0u).featureFlags & filair::FEAT_USES_UNSAFE_ARRAY, 0u);
+    }
+
+    // Trap #20c: cross-function OpVariable passed as Function-pointer argument is rejected.
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_fn = OpTypePointer Function %f32
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %void %ptr_fn
+        %out = OpVariable %ptr_o Output
+        %f1 = OpConstant %f32 1.0
+        %h = OpFunction %void DontInline %fn_h
+        %p = OpFunctionParameter %ptr_fn
+        %hb = OpLabel
+        %foreign = OpVariable %ptr_fn Function
+        OpStore %p %f1
+        OpReturn
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %c = OpFunctionCall %void %h %foreign
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "does not dominate");
+}
+
+TEST_F(UirEncoderTest, MultiFunc_DistinctSameTypePrivateAndWorkgroupGlobals) {
+    auto countGlobalsWithSc = [](filair::UirPackageView const& v,
+            spv::StorageClass sc) -> uint32_t {
+        uint32_t count = 0u;
+        for (uint32_t i = 0u; i < v.globalCount(); ++i) {
+            uint16_t const gid = static_cast<uint16_t>(i);
+            if (v.isGlobalPresent(gid) && v.global(gid).storageClass == static_cast<uint8_t>(sc)) {
+                ++count;
+            }
+        }
+        return count;
+    };
+
+    auto isSyntheticGlobalName = [](std::string_view tok) -> bool {
+        if (tok.size() < 3u || tok[0] != '_' || tok[1] != 'g') {
+            return false;
+        }
+        for (size_t i = 2u; i < tok.size(); ++i) {
+            if (tok[i] < '0' || tok[i] > '9') {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto extractLineLhs = [](std::string_view scope, std::string_view needle) -> std::string {
+        size_t const pos = scope.find(needle);
+        if (pos == std::string_view::npos) {
+            return {};
+        }
+        size_t lineStart = scope.rfind('\n', pos);
+        lineStart = (lineStart == std::string_view::npos) ? 0u : (lineStart + 1u);
+        while (lineStart < pos && (scope[lineStart] == ' ' || scope[lineStart] == '\t')) {
+            ++lineStart;
+        }
+        size_t const eqPos = scope.find(" = ", lineStart);
+        if (eqPos == std::string_view::npos || eqPos > pos) {
+            return {};
+        }
+        return std::string(scope.substr(lineStart, eqPos - lineStart));
+    };
+
+    auto findSpvConstId = [](std::string_view dis, std::string_view rhs) -> std::string {
+        size_t const pos = dis.find(rhs);
+        if (pos == std::string_view::npos) {
+            return {};
+        }
+        size_t lineStart = dis.rfind('\n', pos);
+        lineStart = (lineStart == std::string_view::npos) ? 0u : (lineStart + 1u);
+        while (lineStart < pos && dis[lineStart] == ' ') {
+            ++lineStart;
+        }
+        size_t const eqPos = dis.find(" = ", lineStart);
+        if (eqPos == std::string_view::npos || eqPos > pos) {
+            return {};
+        }
+        return std::string(dis.substr(lineStart, eqPos - lineStart));
+    };
+
+    auto findSpvStorePtr = [](std::string_view dis, std::string const& valId) -> std::string {
+        std::string const suffix = " " + valId + "\n";
+        size_t search = 0u;
+        while ((search = dis.find("OpStore ", search)) != std::string_view::npos) {
+            size_t const ptrStart = search + 8u;
+            size_t const sp = dis.find(' ', ptrStart);
+            if (sp != std::string_view::npos &&
+                    dis.substr(sp, suffix.size()) == suffix) {
+                return std::string(dis.substr(ptrStart, sp - ptrStart));
+            }
+            search = ptrStart;
+        }
+        return {};
+    };
+
+    // (a) -g (NONE) and (b) -O (PERFORMANCE with DontInline): 2 same-type Private float globals
+    // must receive 2 distinct GlobalIds across SEC_GLOBALS, GLSL, MSL, and SPIR-V.
+    auto checkTwoPrivateFloats = [&](MaterialBuilder::Optimization opt, char const* fnCtrl) {
+        std::string const spv = std::string(R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpName %g_alpha "g_alpha"
+            OpName %g_beta "g_beta"
+            OpDecorate %out Location 0
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %ptr_p = OpTypePointer Private %f32
+            %ptr_o = OpTypePointer Output %v4
+            %fn_v = OpTypeFunction %void
+            %g_alpha = OpVariable %ptr_p Private
+            %g_beta = OpVariable %ptr_p Private
+            %out = OpVariable %ptr_o Output
+            %f1 = OpConstant %f32 1.0
+            %f2 = OpConstant %f32 2.0
+            %set_both = OpFunction %void )") + fnCtrl + R"( %fn_v
+            %hb = OpLabel
+            OpStore %g_alpha %f1
+            OpStore %g_beta %f2
+            OpReturn
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_v
+            %mb = OpLabel
+            %c = OpFunctionCall %void %set_both
+            %a = OpLoad %f32 %g_alpha
+            %b = OpLoad %f32 %g_beta
+            %c4 = OpCompositeConstruct %v4 %a %b %a %b
+            OpStore %out %c4
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT, opt, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(countGlobalsWithSc(v, spv::StorageClass::Private), 2u);
+
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, filair::RehydrateOptions{}, glsl));
+        std::string_view const glslSv(glsl.data(), glsl.size());
+        std::string glslLog;
+        EXPECT_TRUE(parseGlslSingleStage(EShLangFragment, glslSv, 300, &glslLog))
+                << glslLog << "\n" << glslSv;
+        size_t const fnPos = glslSv.find("void _fn0()");
+        size_t const mainPos = glslSv.find("void main()");
+        ASSERT_NE(fnPos, std::string_view::npos) << glslSv;
+        ASSERT_NE(mainPos, std::string_view::npos) << glslSv;
+        std::string_view const fnBody = glslSv.substr(fnPos, mainPos - fnPos);
+        std::string const gLhs1 = extractLineLhs(fnBody, " = 1.0;");
+        std::string const gLhs2 = extractLineLhs(fnBody, " = 2.0;");
+        EXPECT_TRUE(isSyntheticGlobalName(gLhs1)) << fnBody;
+        EXPECT_TRUE(isSyntheticGlobalName(gLhs2)) << fnBody;
+        EXPECT_NE(gLhs1, gLhs2) << fnBody;
+
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, filair::RehydrateOptions{}, msl));
+        std::string_view const mslSv(msl.data(), msl.size());
+        size_t const mFnPos = mslSv.find("void _fn0(");
+        size_t const mMainPos = mslSv.find("main0(");
+        ASSERT_NE(mFnPos, std::string_view::npos) << mslSv;
+        ASSERT_NE(mMainPos, std::string_view::npos) << mslSv;
+        std::string_view const mFnBody = mslSv.substr(mFnPos, mMainPos - mFnPos);
+        std::string const mLhs1 = extractLineLhs(mFnBody, " = 1.0");
+        std::string const mLhs2 = extractLineLhs(mFnBody, " = 2.0");
+        EXPECT_TRUE(isSyntheticGlobalName(mLhs1)) << mFnBody;
+        EXPECT_TRUE(isSyntheticGlobalName(mLhs2)) << mFnBody;
+        EXPECT_NE(mLhs1, mLhs2) << mFnBody;
+        EXPECT_NE(mFnBody.find("thread float& " + mLhs1), std::string_view::npos) << mFnBody;
+        EXPECT_NE(mFnBody.find("thread float& " + mLhs2), std::string_view::npos) << mFnBody;
+
+        std::vector<uint32_t> reSpv;
+        std::string valLog;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, valLog)) << valLog;
+        std::string dis;
+        ASSERT_TRUE(disassembleSpirv(reSpv, dis));
+        EXPECT_EQ(countOccurrences(dis, "OpVariable %_ptr_Private_float Private"), 2u) << dis;
+        std::string const c1Id = findSpvConstId(dis, "= OpConstant %float 1\n");
+        std::string const c2Id = findSpvConstId(dis, "= OpConstant %float 2\n");
+        ASSERT_FALSE(c1Id.empty()) << dis;
+        ASSERT_FALSE(c2Id.empty()) << dis;
+        std::string const p1 = findSpvStorePtr(dis, c1Id);
+        std::string const p2 = findSpvStorePtr(dis, c2Id);
+        ASSERT_FALSE(p1.empty()) << dis;
+        ASSERT_FALSE(p2.empty()) << dis;
+        EXPECT_NE(p1, p2) << dis;
+    };
+    checkTwoPrivateFloats(MaterialBuilder::Optimization::NONE, "None");
+    checkTwoPrivateFloats(MaterialBuilder::Optimization::PERFORMANCE, "DontInline");
+
+    // (c) Compute shader with 2 same-type Workgroup float globals under both -g and -O.
+    std::string const wgSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint GLCompute %main "main"
+        OpExecutionMode %main LocalSize 1 1 1
+        OpName %wg_a "wg_a"
+        OpName %wg_b "wg_b"
+        OpMemberDecorate %ssbo_t 0 Offset 0
+        OpDecorate %ssbo_t Block
+        OpDecorate %ssbo DescriptorSet 0
+        OpDecorate %ssbo Binding 0
+        %void = OpTypeVoid
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %ssbo_t = OpTypeStruct %f32
+        %ptr_ssbo = OpTypePointer StorageBuffer %ssbo_t
+        %ptr_ssbo_f = OpTypePointer StorageBuffer %f32
+        %ptr_wg = OpTypePointer Workgroup %f32
+        %fn_v = OpTypeFunction %void
+        %ssbo = OpVariable %ptr_ssbo StorageBuffer
+        %wg_a = OpVariable %ptr_wg Workgroup
+        %wg_b = OpVariable %ptr_wg Workgroup
+        %i0 = OpConstant %i32 0
+        %f1 = OpConstant %f32 1.0
+        %f2 = OpConstant %f32 2.0
+        %main = OpFunction %void None %fn_v
+        %mb = OpLabel
+        OpStore %wg_a %f1
+        OpStore %wg_b %f2
+        %va = OpLoad %f32 %wg_a
+        %vb = OpLoad %f32 %wg_b
+        %sum = OpFAdd %f32 %va %vb
+        %dst = OpAccessChain %ptr_ssbo_f %ssbo %i0
+        OpStore %dst %sum
+        OpReturn
+        OpFunctionEnd
+    )";
+    for (auto const opt : {
+            MaterialBuilder::Optimization::NONE,
+            MaterialBuilder::Optimization::PERFORMANCE }) {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(wgSpv, ShaderStage::COMPUTE, opt, enc, err, false,
+                filair::API_VULKAN)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(countGlobalsWithSc(v, spv::StorageClass::Workgroup), 2u);
+        EXPECT_NE(v.entry(0u).featureFlags & filair::FEAT_COMPUTE_SHARED_MEM, 0u);
+        std::vector<uint32_t> reSpv;
+        std::string valLog;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, filair::RehydrateOptions{}, reSpv));
+        EXPECT_TRUE(validateSpirv(reSpv, valLog)) << valLog;
+        std::string dis;
+        ASSERT_TRUE(disassembleSpirv(reSpv, dis));
+        EXPECT_EQ(countOccurrences(dis, "OpVariable %_ptr_Workgroup_float Workgroup"), 2u) << dis;
+        std::string const c1Id = findSpvConstId(dis, "= OpConstant %float 1\n");
+        std::string const c2Id = findSpvConstId(dis, "= OpConstant %float 2\n");
+        ASSERT_FALSE(c1Id.empty()) << dis;
+        ASSERT_FALSE(c2Id.empty()) << dis;
+        std::string const p1 = findSpvStorePtr(dis, c1Id);
+        std::string const p2 = findSpvStorePtr(dis, c2Id);
+        ASSERT_FALSE(p1.empty()) << dis;
+        ASSERT_FALSE(p2.empty()) << dis;
+        EXPECT_NE(p1, p2) << dis;
+    }
+
+    // (d) funcDedupMap separation: two structurally identical helpers touching distinct same-type
+    // Private globals must stay 2 distinct FuncRecords (not falsely deduplicated into 1).
+    std::string const dedupSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out %in_v2
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %in_v2 Location 1
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v2 = OpTypeVector %f32 2
+        %v4 = OpTypeVector %f32 4
+        %ptr_p = OpTypePointer Private %f32
+        %ptr_o = OpTypePointer Output %v4
+        %ptr_i = OpTypePointer Input %v2
+        %fn_main = OpTypeFunction %void
+        %fn_r = OpTypeFunction %f32
+        %g1 = OpVariable %ptr_p Private
+        %g2 = OpVariable %ptr_p Private
+        %out = OpVariable %ptr_o Output
+        %in_v2 = OpVariable %ptr_i Input
+        %h_g1 = OpFunction %f32 DontInline %fn_r
+        %b1 = OpLabel
+        %v1 = OpLoad %f32 %g1
+        OpReturnValue %v1
+        OpFunctionEnd
+        %h_g2 = OpFunction %f32 DontInline %fn_r
+        %b2 = OpLabel
+        %v2l = OpLoad %f32 %g2
+        OpReturnValue %v2l
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %iv = OpLoad %v2 %in_v2
+        %ix = OpCompositeExtract %f32 %iv 0
+        %iy = OpCompositeExtract %f32 %iv 1
+        OpStore %g1 %ix
+        OpStore %g2 %iy
+        %r1 = OpFunctionCall %f32 %h_g1
+        %r2 = OpFunctionCall %f32 %h_g2
+        %c4 = OpCompositeConstruct %v4 %r1 %r2 %r1 %r2
+        OpStore %out %c4
+        OpReturn
+        OpFunctionEnd
+    )";
+    for (auto const opt : {
+            MaterialBuilder::Optimization::NONE,
+            MaterialBuilder::Optimization::PERFORMANCE }) {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(dedupSpv, ShaderStage::FRAGMENT, opt, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(countGlobalsWithSc(v, spv::StorageClass::Private), 2u);
+        EXPECT_EQ(v.uniqueFuncCount(), 3u);
+        IrScanSummary const es = scanEntryIr(v, 0u);
+        ASSERT_EQ(es.calls.size(), 2u);
+        EXPECT_NE(es.calls[0].funcId, es.calls[1].funcId);
+    }
+
+    // (e1) Cross-entry anonOrdinal sharing & determinism: 2 entries each declaring 2 Private float
+    // globals must share ordinals 0 and 1 (exact total 2 Private globals, not 4 and not 1).
+    {
+        auto makeEntrySpv = [](char const* swizzle) {
+            return std::string(R"(
+                OpCapability Shader
+                OpMemoryModel Logical GLSL450
+                OpEntryPoint Fragment %main "main" %out
+                OpExecutionMode %main OriginUpperLeft
+                OpDecorate %out Location 0
+                %void = OpTypeVoid
+                %f32 = OpTypeFloat 32
+                %v4 = OpTypeVector %f32 4
+                %ptr_p = OpTypePointer Private %f32
+                %ptr_o = OpTypePointer Output %v4
+                %fn_v = OpTypeFunction %void
+                %ga = OpVariable %ptr_p Private
+                %gb = OpVariable %ptr_p Private
+                %out = OpVariable %ptr_o Output
+                %f1 = OpConstant %f32 1.0
+                %f2 = OpConstant %f32 2.0
+                %init = OpFunction %void None %fn_v
+                %hb = OpLabel
+                OpStore %ga %f1
+                OpStore %gb %f2
+                OpReturn
+                OpFunctionEnd
+                %main = OpFunction %void None %fn_v
+                %mb = OpLabel
+                %c = OpFunctionCall %void %init
+                %a = OpLoad %f32 %ga
+                %b = OpLoad %f32 %gb
+                %c4 = OpCompositeConstruct %v4 )") + swizzle + R"(
+                OpStore %out %c4
+                OpReturn
+                OpFunctionEnd
+            )";
+        };
+        std::vector<uint32_t> bin0, bin1;
+        std::string asmLog;
+        ASSERT_TRUE(assembleSpirv(makeEntrySpv("%a %b %a %b"), bin0, asmLog)) << asmLog;
+        ASSERT_TRUE(assembleSpirv(makeEntrySpv("%b %a %b %a"), bin1, asmLog)) << asmLog;
+        auto encodeTwo = [&](EncodedUirPackage& out) {
+            MaterialInfo info{};
+            InputEntry e0{};
+            e0.model = ShaderModel::MOBILE;
+            e0.variant = Variant(0u);
+            e0.stage = ShaderStage::FRAGMENT;
+            e0.spirv = bin0;
+            InputEntry e1{};
+            e1.model = ShaderModel::MOBILE;
+            e1.variant = Variant(1u);
+            e1.stage = ShaderStage::FRAGMENT;
+            e1.spirv = bin1;
+            EncodeOptions opts{};
+            opts.targetApiMask = filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL;
+            opts.optimization = MaterialBuilder::Optimization::NONE;
+            opts.verifyRoundTrip = true;
+            std::string err;
+            ASSERT_TRUE(encodeMaterialToUir(info, { e0, e1 }, opts, out, err)) << err;
+        };
+        EncodedUirPackage encA{}, encB{};
+        encodeTwo(encA);
+        encodeTwo(encB);
+        EXPECT_EQ(encA.uirBytes, encB.uirBytes);
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(encA.uirBytes.data(), encA.uirBytes.size()));
+        EXPECT_EQ(countGlobalsWithSc(v, spv::StorageClass::Private), 2u);
+        for (uint32_t ei = 0u; ei < 2u; ++ei) {
+            filair::EntryRecord const& er = v.entry(ei);
+            std::set<uint16_t> entryPrivIds;
+            for (uint32_t k = 0u; k < er.ifaceCount; ++k) {
+                uint16_t const gid = v.ifaceGlobalId(er.ifaceStart + k);
+                if (v.global(gid).storageClass ==
+                        static_cast<uint8_t>(spv::StorageClass::Private)) {
+                    entryPrivIds.insert(gid);
+                }
+            }
+            EXPECT_EQ(entryPrivIds.size(), 2u) << "entry " << ei;
+        }
+    }
+
+    // (e2) Real MaterialBuilder -g surface regression (UNLIT & LIT): Private globals must not
+    // collapse to 1 per (type, precClass), initObjectUniforms must write ._f2, ._f3, ._f4 to 3
+    // distinct _g<id> variables (none matching the entry instance_index _g<id>), and LIT
+    // computeShadingParams must write shading_geometricNormal and shading_view to distinct _g<id>.
+    auto checkSurfaceMat = [&](char const* name, Shading shading, bool checkShadingParams) {
+        MaterialBuilder b;
+        b.name(name)
+                .shading(shading)
+                .platform(MaterialBuilder::Platform::MOBILE)
+                .targetApi(MaterialBuilder::TargetApi::OPENGL |
+                        MaterialBuilder::TargetApi::VULKAN |
+                        MaterialBuilder::TargetApi::METAL)
+                .variantFilter(kFilterAll)
+                .optimization(MaterialBuilder::Optimization::NONE)
+                .useUniversalIr(true, false)
+                .material(R"(
+                    void material(inout MaterialInputs material) {
+                        prepareMaterial(material);
+                        material.baseColor = vec4(0.8, 0.2, 0.1, 1.0);
+                    }
+                )");
+        Package const pkg = b.build(*mJs);
+        ASSERT_TRUE(pkg.isValid());
+        ParsedUirChunks parsed;
+        extractAndVerifyUirChunks(pkg, /*expectSideband=*/true, parsed);
+        EXPECT_GT(countGlobalsWithSc(parsed.view, spv::StorageClass::Private), 8u);
+        int32_t const fsIdx = parsed.view.findEntry(1u, 0u, 1u);
+        ASSERT_GE(fsIdx, 0);
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(
+                parsed.view, static_cast<uint32_t>(fsIdx), filair::RehydrateOptions{}, glsl));
+        std::string_view const sv(glsl.data(), glsl.size());
+
+        size_t const f2Pos = sv.find("]._f2;");
+        ASSERT_NE(f2Pos, std::string_view::npos) << sv;
+        size_t const fnStart = sv.rfind("void _fn", f2Pos);
+        size_t const fnEnd = sv.find("\n}\n", f2Pos);
+        ASSERT_NE(fnStart, std::string_view::npos) << sv;
+        ASSERT_NE(fnEnd, std::string_view::npos) << sv;
+        std::string_view const initBody = sv.substr(fnStart, fnEnd - fnStart);
+        size_t const loadPos = initBody.find("= _g");
+        ASSERT_NE(loadPos, std::string_view::npos) << initBody;
+        size_t const loadSemi = initBody.find(';', loadPos + 2u);
+        ASSERT_NE(loadSemi, std::string_view::npos) << initBody;
+        std::string const instIdxG(initBody.substr(loadPos + 2u, loadSemi - (loadPos + 2u)));
+        std::string const f2G = extractLineLhs(initBody, "]._f2;");
+        std::string const f3G = extractLineLhs(initBody, "]._f3;");
+        std::string const f4G = extractLineLhs(initBody, "]._f4;");
+        EXPECT_TRUE(isSyntheticGlobalName(instIdxG)) << initBody;
+        EXPECT_TRUE(isSyntheticGlobalName(f2G)) << initBody;
+        EXPECT_TRUE(isSyntheticGlobalName(f3G)) << initBody;
+        EXPECT_TRUE(isSyntheticGlobalName(f4G)) << initBody;
+        std::set<std::string> const objGlobals{ instIdxG, f2G, f3G, f4G };
+        EXPECT_EQ(objGlobals.size(), 4u) << initBody;
+
+        if (checkShadingParams) {
+            size_t const wnPos = sv.find("= vertex_worldNormal;");
+            ASSERT_NE(wnPos, std::string_view::npos) << sv;
+            size_t const spStart = sv.rfind("void _fn", wnPos);
+            size_t const spEnd = sv.find("\n}\n", wnPos);
+            ASSERT_NE(spStart, std::string_view::npos) << sv;
+            ASSERT_NE(spEnd, std::string_view::npos) << sv;
+            std::string_view const spBody = sv.substr(spStart, spEnd - spStart);
+            std::string const n1 = extractLineLhs(spBody, " = normalize(");
+            size_t const firstNorm = spBody.find(" = normalize(");
+            ASSERT_NE(firstNorm, std::string_view::npos) << spBody;
+            std::string const n2 = extractLineLhs(spBody.substr(firstNorm + 13u), " = normalize(");
+            EXPECT_TRUE(isSyntheticGlobalName(n1)) << spBody;
+            EXPECT_TRUE(isSyntheticGlobalName(n2)) << spBody;
+            EXPECT_NE(n1, n2) << spBody;
+        }
+    };
+    checkSurfaceMat("uir_priv_unlit_g", Shading::UNLIT, /*checkShadingParams=*/false);
+    checkSurfaceMat("uir_priv_lit_g", Shading::LIT, /*checkShadingParams=*/true);
+}
+
+TEST_F(UirEncoderTest, MultiFunc_RejectWritableAliasingFuncPtrArgs) {
+    // M-A1: Reject aliasing Function-pointer OpFunctionCall arguments whenever either callee
+    // parameter is writable (LVF_PARAM_OUT / LVF_PARAM_INOUT), while allowing read-only IN+IN
+    // aliasing and distinct writable arguments.
+    auto makeAliasSpv = [](char const* fnCtrl, char const* calleeBody, char const* callArgs,
+            bool useForwarded = false) {
+        std::string spv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "%void = OpTypeVoid\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%ptr_f = OpTypePointer Function %f32\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%fn_f = OpTypeFunction %f32 %ptr_f %ptr_f\n"
+                "%fn_g = OpTypeFunction %f32 %ptr_f\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%c1 = OpConstant %f32 1.0\n"
+                "%c2 = OpConstant %f32 2.0\n"
+                "%c10 = OpConstant %f32 10.0\n"
+                "%c99 = OpConstant %f32 99.0\n"
+                "%f = OpFunction %f32 " + std::string(fnCtrl) + " %fn_f\n"
+                "%p0 = OpFunctionParameter %ptr_f\n"
+                "%p1 = OpFunctionParameter %ptr_f\n"
+                "%fb = OpLabel\n" + std::string(calleeBody) +
+                "OpFunctionEnd\n";
+        if (useForwarded) {
+            spv += "%g = OpFunction %f32 " + std::string(fnCtrl) + " %fn_g\n"
+                    "%ga = OpFunctionParameter %ptr_f\n"
+                    "%gb = OpLabel\n"
+                    "%gr = OpFunctionCall %f32 %f %ga %ga\n"
+                    "OpReturnValue %gr\n"
+                    "OpFunctionEnd\n";
+        }
+        spv += "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n"
+                "%lx = OpVariable %ptr_f Function\n"
+                "%ly = OpVariable %ptr_f Function\n"
+                "OpStore %lx %c1\n"
+                "OpStore %ly %c2\n"
+                "%lx_copy = OpCopyObject %ptr_f %lx\n";
+        if (useForwarded) {
+            spv += "%r = OpFunctionCall %f32 %g %lx\n";
+        } else {
+            spv += "%r = OpFunctionCall %f32 %f " + std::string(callArgs) + "\n";
+        }
+        spv += "%res = OpCompositeConstruct %v4 %r %r %r %c1\n"
+                "OpStore %out %res\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+        return spv;
+    };
+
+    char const* const inThenInout =
+            "%v0 = OpLoad %f32 %p0\n"
+            "OpStore %p1 %c99\n"
+            "%s = OpFAdd %f32 %v0 %c10\n"
+            "OpReturnValue %s\n";
+    char const* const inoutThenIn =
+            "OpStore %p0 %c99\n"
+            "%v1 = OpLoad %f32 %p1\n"
+            "%s = OpFAdd %f32 %v1 %c10\n"
+            "OpReturnValue %s\n";
+    char const* const bothInout =
+            "OpStore %p0 %c10\n"
+            "OpStore %p1 %c99\n"
+            "%v0 = OpLoad %f32 %p0\n"
+            "OpReturnValue %v0\n";
+    char const* const bothIn =
+            "%v0 = OpLoad %f32 %p0\n"
+            "%v1 = OpLoad %f32 %p1\n"
+            "%s = OpFAdd %f32 %v0 %v1\n"
+            "OpReturnValue %s\n";
+
+    // Reject IN+INOUT under both -g (NONE) and -O (PERFORMANCE) DontInline.
+    expectEncodeFailure(makeAliasSpv("None", inThenInout, "%lx %lx"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "aliasing Function-pointer arguments");
+    expectEncodeFailure(makeAliasSpv("DontInline", inThenInout, "%lx %lx"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::PERFORMANCE,
+            "aliasing Function-pointer arguments");
+    // Reject reversed INOUT+IN and INOUT+INOUT.
+    expectEncodeFailure(makeAliasSpv("None", inoutThenIn, "%lx %lx"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "aliasing Function-pointer arguments");
+    expectEncodeFailure(makeAliasSpv("None", bothInout, "%lx %lx"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "aliasing Function-pointer arguments");
+    // OpCopyObject-wrapped Function-pointer arg is rejected upfront by SPIR-V 1.3 validation.
+    expectEncodeFailure(makeAliasSpv("None", inThenInout, "%lx %lx_copy"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "must be a memory object declaration");
+    // Reject cross-BB multi-use load folded past conditional store to aliasing param.
+    expectEncodeFailure(R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        %void = OpTypeVoid
+        %bool = OpTypeBool
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %ptr_f = OpTypePointer Function %f32
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_f = OpTypeFunction %f32 %ptr_f %ptr_f
+        %out = OpVariable %ptr_o Output
+        %c0 = OpConstant %f32 0.0
+        %c1 = OpConstant %f32 1.0
+        %c99 = OpConstant %f32 99.0
+        %f = OpFunction %f32 DontInline %fn_f
+        %p0 = OpFunctionParameter %ptr_f
+        %p1 = OpFunctionParameter %ptr_f
+        %fb = OpLabel
+        %v0 = OpLoad %f32 %p0
+        %gt = OpFOrdGreaterThan %bool %v0 %c0
+        OpSelectionMerge %fm None
+        OpBranchConditional %gt %ft %fm
+        %ft = OpLabel
+        OpStore %p1 %c99
+        OpBranch %fm
+        %fm = OpLabel
+        %sum = OpFAdd %f32 %v0 %v0
+        OpReturnValue %sum
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %lx = OpVariable %ptr_f Function
+        OpStore %lx %c1
+        %r = OpFunctionCall %f32 %f %lx %lx
+        %res = OpCompositeConstruct %v4 %r %r %r %c1
+        OpStore %out %res
+        OpReturn
+        OpFunctionEnd
+    )", ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "aliasing Function-pointer arguments");
+    // Reject forwarded g(a) -> f(a, a) under both NONE and DontInline PERFORMANCE.
+    expectEncodeFailure(makeAliasSpv("None", inThenInout, "", /*useForwarded=*/true),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "aliasing Function-pointer arguments");
+    expectEncodeFailure(makeAliasSpv("DontInline", inThenInout, "", /*useForwarded=*/true),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::PERFORMANCE,
+            "aliasing Function-pointer arguments");
+
+    // Positive controls: read-only IN+IN aliasing and distinct IN+INOUT locals succeed.
+    {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(makeAliasSpv("None", bothIn, "%lx %lx"),
+                ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        filair::TextBuffer glsl;
+        EXPECT_TRUE(filair::rehydrateGlsl(v, 0u, {}, glsl));
+        filair::TextBuffer msl;
+        EXPECT_TRUE(filair::rehydrateMsl(v, 0u, {}, msl));
+        std::vector<uint32_t> spv;
+        EXPECT_TRUE(filair::rehydrateSpirv(v, 0u, {}, spv));
+    }
+    {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(makeAliasSpv("None", inThenInout, "%lx %ly"),
+                ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, enc, err)) << err;
+    }
+
+    // Compact 3-arg f(x, y, x) rejects for both (IN, INOUT, INOUT) and (IN, IN, INOUT).
+    auto makeAlias3Spv = [](char const* body) {
+        return std::string(
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "%void = OpTypeVoid\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%ptr_f = OpTypePointer Function %f32\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%fn_f = OpTypeFunction %f32 %ptr_f %ptr_f %ptr_f\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%c1 = OpConstant %f32 1.0\n"
+                "%c2 = OpConstant %f32 2.0\n"
+                "%c9 = OpConstant %f32 9.0\n"
+                "%f = OpFunction %f32 DontInline %fn_f\n"
+                "%p0 = OpFunctionParameter %ptr_f\n"
+                "%p1 = OpFunctionParameter %ptr_f\n"
+                "%p2 = OpFunctionParameter %ptr_f\n"
+                "%fb = OpLabel\n") + body +
+                "OpFunctionEnd\n"
+                "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n"
+                "%lx = OpVariable %ptr_f Function\n"
+                "%ly = OpVariable %ptr_f Function\n"
+                "OpStore %lx %c1\n"
+                "OpStore %ly %c2\n"
+                "%r = OpFunctionCall %f32 %f %lx %ly %lx\n"
+                "%res = OpCompositeConstruct %v4 %r %r %r %c1\n"
+                "OpStore %out %res\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+    };
+    expectEncodeFailure(makeAlias3Spv(
+            "%a = OpLoad %f32 %p0\nOpStore %p1 %c9\nOpStore %p2 %c9\nOpReturnValue %a\n"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "aliasing Function-pointer arguments");
+    expectEncodeFailure(makeAlias3Spv(
+            "%a = OpLoad %f32 %p0\n%b = OpLoad %f32 %p1\nOpStore %p2 %c9\n"
+            "%s = OpFAdd %f32 %a %b\nOpReturnValue %s\n"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "aliasing Function-pointer arguments");
+
+    // Positive control: forwarded LVF_PARAM_UC param 0 encodes raw == (0 << 1) | 1 == 1, which
+    // must NOT collide with writable Function-pointer localIdx == 1 in the same call.
+    {
+        auto const sDesc = {
+            TestSamplerDesc{ "tex0", 0u, SamplerType::SAMPLER_2D,
+                    DescriptorType::SAMPLER_2D_FLOAT },
+        };
+        MaterialInfo const info = makeSamplerMaterialInfo(sDesc);
+        DescriptorSets const mDescs = makeSamplerMetalDescs(sDesc);
+        std::string const mixedSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %sm DescriptorSet 2
+            OpDecorate %sm Binding 0
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %ptr_f = OpTypePointer Function %f32
+            %ptr_o = OpTypePointer Output %v4
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %v4 %ptr_uc %ptr_f
+            %sm = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %c0 = OpConstant %f32 0.0
+            %c1 = OpConstant %f32 1.0
+            %uv0 = OpConstantComposite %v2 %c0 %c0
+            %h = OpFunction %v4 DontInline %fn_h
+            %hp0 = OpFunctionParameter %ptr_uc
+            %hp1 = OpFunctionParameter %ptr_f
+            %hb = OpLabel
+            %ls = OpLoad %si %hp0
+            %t = OpImageSampleImplicitLod %v4 %ls %uv0
+            %tx = OpCompositeExtract %f32 %t 0
+            %old = OpLoad %f32 %hp1
+            %nv = OpFAdd %f32 %old %tx
+            OpStore %hp1 %nv
+            OpReturnValue %t
+            OpFunctionEnd
+            %g = OpFunction %v4 DontInline %fn_h
+            %gp0 = OpFunctionParameter %ptr_uc
+            %gp1 = OpFunctionParameter %ptr_f
+            %gb = OpLabel
+            %r = OpFunctionCall %v4 %h %gp0 %gp1
+            OpReturnValue %r
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %lx = OpVariable %ptr_f Function
+            OpStore %lx %c1
+            %rv = OpFunctionCall %v4 %g %sm %lx
+            %xv = OpLoad %f32 %lx
+            %res = OpCompositeInsert %v4 %xv %rv 3
+            OpStore %out %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(mixedSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, /*emitMetalSideband=*/true,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL,
+                mDescs, &info)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 3u);
+        filair::TextBuffer glsl, msl;
+        std::vector<uint32_t> spv;
+        EXPECT_TRUE(filair::rehydrateGlsl(v, 0u, {}, glsl));
+        EXPECT_TRUE(filair::rehydrateMsl(v, 0u, {}, msl));
+        EXPECT_TRUE(filair::rehydrateSpirv(v, 0u, {}, spv));
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_RejectBareSamplerUcParam) {
+    // M-A2: Reject unused valid bare OpTypeSampler LVF_PARAM_UC parameter (separate
+    // OpSampledImage is unsupported in irVersion = 1, and GLSL cannot emit bare sampler params).
+    std::string const bareSamplerParamSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %sm DescriptorSet 2
+        OpDecorate %sm Binding 0
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %samp = OpTypeSampler
+        %ptr_uc = OpTypePointer UniformConstant %samp
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %v4 %ptr_uc
+        %sm = OpVariable %ptr_uc UniformConstant
+        %out = OpVariable %ptr_o Output
+        %c1 = OpConstant %f32 1.0
+        %v1 = OpConstantComposite %v4 %c1 %c1 %c1 %c1
+        %h = OpFunction %v4 DontInline %fn_h
+        %p = OpFunctionParameter %ptr_uc
+        %hb = OpLabel
+        OpReturnValue %v1
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %r = OpFunctionCall %v4 %h %sm
+        OpStore %out %r
+        OpReturn
+        OpFunctionEnd
+    )";
+    for (uint16_t const apiMask : {
+            uint16_t(filair::API_OPENGL),
+            uint16_t(filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL),
+            uint16_t(filair::API_VULKAN) }) {
+        expectEncodeFailure(bareSamplerParamSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, "bare OpTypeSampler", false, apiMask);
+    }
+
+    // Positive control: single-function unused module-scope OpTypeSampler global still succeeds.
+    std::string const singleFnSamplerSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %sm DescriptorSet 2
+        OpDecorate %sm Binding 0
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %samp = OpTypeSampler
+        %ptr_uc = OpTypePointer UniformConstant %samp
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %sm = OpVariable %ptr_uc UniformConstant
+        %out = OpVariable %ptr_o Output
+        %c1 = OpConstant %f32 1.0
+        %v1 = OpConstantComposite %v4 %c1 %c1 %c1 %c1
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        OpStore %out %v1
+        OpReturn
+        OpFunctionEnd
+    )";
+    EncodedUirPackage enc{};
+    std::string err;
+    ASSERT_TRUE(encodeSingleSpirv(singleFnSamplerSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::NONE, enc, err, false, filair::API_OPENGL)) << err;
+    filair::UirPackageView v;
+    ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+    filair::TextBuffer glsl;
+    EXPECT_TRUE(filair::rehydrateGlsl(v, 0u, {}, glsl));
+}
+
+TEST_F(UirEncoderTest, MultiFunc_RejectBlockStructInCalleeSignature) {
+    // M-A3: Reject Block-decorated UBO structs (and arrays thereof) plus gl_PerVertex structs in
+    // callee return, by-value parameter, and Function-pointer parameter signatures.
+    std::string const uboBlkByValSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpMemberDecorate %blk 0 Offset 0
+        OpDecorate %blk Block
+        OpDecorate %u DescriptorSet 0
+        OpDecorate %u Binding 0
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %blk = OpTypeStruct %f32
+        %ptr_u = OpTypePointer Uniform %blk
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %blk %blk
+        %u = OpVariable %ptr_u Uniform
+        %out = OpVariable %ptr_o Output
+        %h = OpFunction %blk None %fn_h
+        %p = OpFunctionParameter %blk
+        %hb = OpLabel
+        OpReturnValue %p
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %lv = OpLoad %blk %u
+        %rv = OpFunctionCall %blk %h %lv
+        %x = OpCompositeExtract %f32 %rv 0
+        %c = OpCompositeConstruct %v4 %x %x %x %x
+        OpStore %out %c
+        OpReturn
+        OpFunctionEnd
+    )";
+    expectEncodeFailure(uboBlkByValSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::NONE, "callee return type");
+
+    std::string const uboBlkParamOnlySpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpMemberDecorate %blk 0 Offset 0
+        OpDecorate %blk Block
+        OpDecorate %u DescriptorSet 0
+        OpDecorate %u Binding 0
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %blk = OpTypeStruct %f32
+        %ptr_u = OpTypePointer Uniform %blk
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %f32 %blk
+        %u = OpVariable %ptr_u Uniform
+        %out = OpVariable %ptr_o Output
+        %h = OpFunction %f32 None %fn_h
+        %p = OpFunctionParameter %blk
+        %hb = OpLabel
+        %x = OpCompositeExtract %f32 %p 0
+        OpReturnValue %x
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %lv = OpLoad %blk %u
+        %r = OpFunctionCall %f32 %h %lv
+        %c = OpCompositeConstruct %v4 %r %r %r %r
+        OpStore %out %c
+        OpReturn
+        OpFunctionEnd
+    )";
+    expectEncodeFailure(uboBlkParamOnlySpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::NONE, "by-value function parameter");
+
+    std::string const uboBlkPtrSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpMemberDecorate %blk 0 Offset 0
+        OpDecorate %blk Block
+        OpDecorate %u DescriptorSet 0
+        OpDecorate %u Binding 0
+        %void = OpTypeVoid
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %blk = OpTypeStruct %f32
+        %ptr_u = OpTypePointer Uniform %blk
+        %ptr_f = OpTypePointer Function %blk
+        %ptr_ff = OpTypePointer Function %f32
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %f32 %ptr_f
+        %u = OpVariable %ptr_u Uniform
+        %out = OpVariable %ptr_o Output
+        %i0 = OpConstant %i32 0
+        %h = OpFunction %f32 None %fn_h
+        %p = OpFunctionParameter %ptr_f
+        %hb = OpLabel
+        %ep = OpAccessChain %ptr_ff %p %i0
+        %x = OpLoad %f32 %ep
+        OpReturnValue %x
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %tmp = OpVariable %ptr_f Function
+        %lv = OpLoad %blk %u
+        OpStore %tmp %lv
+        %r = OpFunctionCall %f32 %h %tmp
+        %c = OpCompositeConstruct %v4 %r %r %r %r
+        OpStore %out %c
+        OpReturn
+        OpFunctionEnd
+    )";
+    expectEncodeFailure(uboBlkPtrSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::NONE, "Function-pointer parameter");
+
+    std::string const uboBlkArrPtrSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpMemberDecorate %blk 0 Offset 0
+        OpDecorate %blk Block
+        OpDecorate %u DescriptorSet 0
+        OpDecorate %u Binding 0
+        %void = OpTypeVoid
+        %u32 = OpTypeInt 32 0
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %u2 = OpConstant %u32 2
+        %i0 = OpConstant %i32 0
+        %blk = OpTypeStruct %f32
+        %arr = OpTypeArray %blk %u2
+        %ptr_u = OpTypePointer Uniform %blk
+        %ptr_fa = OpTypePointer Function %arr
+        %ptr_ff = OpTypePointer Function %f32
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %f32 %ptr_fa
+        %u = OpVariable %ptr_u Uniform
+        %out = OpVariable %ptr_o Output
+        %h = OpFunction %f32 None %fn_h
+        %p = OpFunctionParameter %ptr_fa
+        %hb = OpLabel
+        %ep = OpAccessChain %ptr_ff %p %i0 %i0
+        %x = OpLoad %f32 %ep
+        OpReturnValue %x
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %tmp = OpVariable %ptr_fa Function
+        %lv = OpLoad %blk %u
+        %ac = OpCompositeConstruct %arr %lv %lv
+        OpStore %tmp %ac
+        %r = OpFunctionCall %f32 %h %tmp
+        %c = OpCompositeConstruct %v4 %r %r %r %r
+        OpStore %out %c
+        OpReturn
+        OpFunctionEnd
+    )";
+    expectEncodeFailure(uboBlkArrPtrSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::NONE, "Function-pointer parameter");
+
+    std::string const glPerVertexSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Vertex %main "main" %pv
+        OpMemberDecorate %pv_t 0 BuiltIn Position
+        OpDecorate %pv_t Block
+        %void = OpTypeVoid
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %pv_t = OpTypeStruct %v4
+        %ptr_o = OpTypePointer Output %pv_t
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %pv_t %pv_t
+        %pv = OpVariable %ptr_o Output
+        %c0 = OpConstant %f32 0.0
+        %c1 = OpConstant %f32 1.0
+        %pos = OpConstantComposite %v4 %c0 %c0 %c0 %c1
+        %h = OpFunction %pv_t None %fn_h
+        %p = OpFunctionParameter %pv_t
+        %hb = OpLabel
+        OpReturnValue %p
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %s = OpCompositeConstruct %pv_t %pos
+        %r = OpFunctionCall %pv_t %h %s
+        OpStore %pv %r
+        OpReturn
+        OpFunctionEnd
+    )";
+    expectEncodeFailure(glPerVertexSpv, ShaderStage::VERTEX,
+            MaterialBuilder::Optimization::NONE, "callee return type");
+
+    // R2-A3: Non-Block wrapper OpTypeStruct containing a Block-decorated struct (directly,
+    // inside a member OpTypeArray, inside an outer OpTypeArray, or wrapping an SSBO Block).
+    auto makeWrappedBlkSpv = [](char const* blkSc, char const* extraTypes, char const* fnSig,
+            char const* calleeHdr, char const* calleeBody, char const* mainBody) {
+        return std::string(
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "OpMemberDecorate %blk 0 Offset 0\n"
+                "OpDecorate %blk Block\n"
+                "OpDecorate %u DescriptorSet 0\n"
+                "OpDecorate %u Binding 0\n"
+                "%void = OpTypeVoid\n"
+                "%u32 = OpTypeInt 32 0\n"
+                "%i32 = OpTypeInt 32 1\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%u2 = OpConstant %u32 2\n"
+                "%i0 = OpConstant %i32 0\n"
+                "%c1 = OpConstant %f32 1.0\n"
+                "%blk = OpTypeStruct %f32\n"
+                "%ptr_u = OpTypePointer ") + blkSc + " %blk\n" +
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%ptr_ff = OpTypePointer Function %f32\n" +
+                extraTypes +
+                "%fn_main = OpTypeFunction %void\n" +
+                fnSig +
+                "%u = OpVariable %ptr_u " + blkSc + "\n"
+                "%out = OpVariable %ptr_o Output\n" +
+                calleeHdr + calleeBody +
+                "OpFunctionEnd\n"
+                "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n" + mainBody +
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+    };
+    // Wrapper struct %wrap = OpTypeStruct %blk returned & passed by value.
+    expectEncodeFailure(makeWrappedBlkSpv("Uniform",
+            "%wrap = OpTypeStruct %blk\n",
+            "%fn_h = OpTypeFunction %wrap %wrap\n",
+            "%h = OpFunction %wrap None %fn_h\n%p = OpFunctionParameter %wrap\n%hb = OpLabel\n",
+            "OpReturnValue %p\n",
+            "%lv = OpLoad %blk %u\n%w = OpCompositeConstruct %wrap %lv\n"
+            "%rv = OpFunctionCall %wrap %h %w\n%x = OpCompositeExtract %f32 %rv 0 0\n"
+            "%c = OpCompositeConstruct %v4 %x %x %x %x\nOpStore %out %c\n"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "callee return type");
+    // Wrapper struct %wrap passed via Function pointer.
+    expectEncodeFailure(makeWrappedBlkSpv("Uniform",
+            "%wrap = OpTypeStruct %blk\n%ptr_fw = OpTypePointer Function %wrap\n",
+            "%fn_h = OpTypeFunction %f32 %ptr_fw\n",
+            "%h = OpFunction %f32 None %fn_h\n%p = OpFunctionParameter %ptr_fw\n%hb = OpLabel\n",
+            "%ep = OpAccessChain %ptr_ff %p %i0 %i0\n%x = OpLoad %f32 %ep\nOpReturnValue %x\n",
+            "%tmp = OpVariable %ptr_fw Function\n%lv = OpLoad %blk %u\n"
+            "%w = OpCompositeConstruct %wrap %lv\nOpStore %tmp %w\n"
+            "%r = OpFunctionCall %f32 %h %tmp\n"
+            "%c = OpCompositeConstruct %v4 %r %r %r %r\nOpStore %out %c\n"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "Function-pointer parameter");
+    // OpTypeStruct %f32 (OpTypeArray %blk 2).
+    expectEncodeFailure(makeWrappedBlkSpv("Uniform",
+            "%barr = OpTypeArray %blk %u2\n%wrap = OpTypeStruct %f32 %barr\n",
+            "%fn_h = OpTypeFunction %f32 %wrap\n",
+            "%h = OpFunction %f32 None %fn_h\n%p = OpFunctionParameter %wrap\n%hb = OpLabel\n",
+            "%x = OpCompositeExtract %f32 %p 0\nOpReturnValue %x\n",
+            "%lv = OpLoad %blk %u\n%ba = OpCompositeConstruct %barr %lv %lv\n"
+            "%w = OpCompositeConstruct %wrap %c1 %ba\n%r = OpFunctionCall %f32 %h %w\n"
+            "%c = OpCompositeConstruct %v4 %r %r %r %r\nOpStore %out %c\n"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "by-value function parameter");
+    // OpTypeArray %wrap 2.
+    expectEncodeFailure(makeWrappedBlkSpv("Uniform",
+            "%wrap = OpTypeStruct %blk\n%warr = OpTypeArray %wrap %u2\n"
+            "%ptr_fwa = OpTypePointer Function %warr\n",
+            "%fn_h = OpTypeFunction %f32 %ptr_fwa\n",
+            "%h = OpFunction %f32 None %fn_h\n%p = OpFunctionParameter %ptr_fwa\n%hb = OpLabel\n",
+            "%ep = OpAccessChain %ptr_ff %p %i0 %i0 %i0\n%x = OpLoad %f32 %ep\nOpReturnValue %x\n",
+            "%tmp = OpVariable %ptr_fwa Function\n%lv = OpLoad %blk %u\n"
+            "%w = OpCompositeConstruct %wrap %lv\n%wa = OpCompositeConstruct %warr %w %w\n"
+            "OpStore %tmp %wa\n%r = OpFunctionCall %f32 %h %tmp\n"
+            "%c = OpCompositeConstruct %v4 %r %r %r %r\nOpStore %out %c\n"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "Function-pointer parameter");
+    // OpTypeStruct wrapping a StorageBuffer Block struct.
+    expectEncodeFailure(makeWrappedBlkSpv("StorageBuffer",
+            "%wrap = OpTypeStruct %blk\n",
+            "%fn_h = OpTypeFunction %f32 %wrap\n",
+            "%h = OpFunction %f32 None %fn_h\n%p = OpFunctionParameter %wrap\n%hb = OpLabel\n",
+            "%x = OpCompositeExtract %f32 %p 0 0\nOpReturnValue %x\n",
+            "%lv = OpLoad %blk %u\n%w = OpCompositeConstruct %wrap %lv\n"
+            "%r = OpFunctionCall %f32 %h %w\n"
+            "%c = OpCompositeConstruct %v4 %r %r %r %r\nOpStore %out %c\n"),
+            ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+            "by-value function parameter");
+
+    // Positive control: nested non-Block struct (with a UBO Block present in module) passes.
+    {
+        std::string const nestedNonBlkSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpMemberDecorate %blk 0 Offset 0
+            OpDecorate %blk Block
+            OpDecorate %u DescriptorSet 0
+            OpDecorate %u Binding 0
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %blk = OpTypeStruct %f32
+            %inner = OpTypeStruct %f32
+            %outer = OpTypeStruct %inner
+            %ptr_u = OpTypePointer Uniform %blk
+            %ptr_o = OpTypePointer Output %v4
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %outer %outer
+            %u = OpVariable %ptr_u Uniform
+            %out = OpVariable %ptr_o Output
+            %c1 = OpConstant %f32 1.0
+            %h = OpFunction %outer None %fn_h
+            %p = OpFunctionParameter %outer
+            %hb = OpLabel
+            OpReturnValue %p
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %in = OpCompositeConstruct %inner %c1
+            %ow = OpCompositeConstruct %outer %in
+            %r = OpFunctionCall %outer %h %ow
+            %x = OpCompositeExtract %f32 %r 0 0
+            %v = OpCompositeConstruct %v4 %x %x %x %c1
+            OpStore %out %v
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage nEnc{};
+        std::string nErr;
+        ASSERT_TRUE(encodeSingleSpirv(nestedNonBlkSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, nEnc, nErr, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << nErr;
+    }
+
+    // Positive control: non-Block struct containing an ArrayStride-decorated array passes.
+    std::string const nonBlockArrStructSpv = R"(
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Fragment %main "main" %out
+        OpExecutionMode %main OriginUpperLeft
+        OpDecorate %out Location 0
+        OpDecorate %arr ArrayStride 4
+        %void = OpTypeVoid
+        %u32 = OpTypeInt 32 0
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %u2 = OpConstant %u32 2
+        %arr = OpTypeArray %f32 %u2
+        %st = OpTypeStruct %arr
+        %ptr_o = OpTypePointer Output %v4
+        %fn_main = OpTypeFunction %void
+        %fn_h = OpTypeFunction %st %st
+        %out = OpVariable %ptr_o Output
+        %c1 = OpConstant %f32 1.0
+        %c2 = OpConstant %f32 2.0
+        %h = OpFunction %st None %fn_h
+        %p = OpFunctionParameter %st
+        %hb = OpLabel
+        OpReturnValue %p
+        OpFunctionEnd
+        %main = OpFunction %void None %fn_main
+        %mb = OpLabel
+        %a = OpCompositeConstruct %arr %c1 %c2
+        %s = OpCompositeConstruct %st %a
+        %r = OpFunctionCall %st %h %s
+        %x = OpCompositeExtract %f32 %r 0 0
+        %y = OpCompositeExtract %f32 %r 0 1
+        %v = OpCompositeConstruct %v4 %x %y %c1 %c1
+        OpStore %out %v
+        OpReturn
+        OpFunctionEnd
+    )";
+    EncodedUirPackage enc{};
+    std::string err;
+    ASSERT_TRUE(encodeSingleSpirv(nonBlockArrStructSpv, ShaderStage::FRAGMENT,
+            MaterialBuilder::Optimization::NONE, enc, err, false,
+            filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+    filair::UirPackageView v;
+    ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+    EXPECT_NE(v.entry(0u).featureFlags & filair::FEAT_USES_UNSAFE_ARRAY, 0u);
+    filair::TextBuffer glsl;
+    ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, {}, glsl));
+    std::vector<uint32_t> spv;
+    ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, {}, spv));
+    filair::TextBuffer msl;
+    ASSERT_TRUE(filair::rehydrateMsl(v, 0u, {}, msl));
+}
+
+TEST_F(UirEncoderTest, MultiFunc_StageAOptModesDualPrecAndClonerGroupDec) {
+    // (a) Stage A flattens OpGroupDecorate RelaxedPrecision before Stage C external-sampler
+    // cloning, preserving the decoration on both specializations.
+    {
+        auto const mixSamplers = {
+            TestSamplerDesc{ "regTex", 0u, SamplerType::SAMPLER_2D,
+                    DescriptorType::SAMPLER_2D_FLOAT },
+            TestSamplerDesc{ "extTex", 1u, SamplerType::SAMPLER_EXTERNAL,
+                    DescriptorType::SAMPLER_EXTERNAL },
+        };
+        MaterialInfo const extInfo = makeSamplerMaterialInfo(mixSamplers);
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %uv_in
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %uv_in Location 1
+            OpDecorate %sr DescriptorSet 2
+            OpDecorate %sr Binding 0
+            OpDecorate %se DescriptorSet 2
+            OpDecorate %se Binding 1
+            OpDecorate %grp RelaxedPrecision
+            %grp = OpDecorationGroup
+            OpGroupDecorate %grp %sample %scaled
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %v2
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %v4 %ptr_uc %v2
+            %sr = OpVariable %ptr_uc UniformConstant
+            %se = OpVariable %ptr_uc UniformConstant
+            %out = OpVariable %ptr_o Output
+            %uv_in = OpVariable %ptr_i Input
+            %half = OpConstant %f32 0.5
+            %h = OpFunction %v4 None %fn_h
+            %ps = OpFunctionParameter %ptr_uc
+            %puv = OpFunctionParameter %v2
+            %hb = OpLabel
+            %ls = OpLoad %si %ps
+            %sample = OpImageSampleImplicitLod %v4 %ls %puv
+            %scaled = OpVectorTimesScalar %v4 %sample %half
+            OpReturnValue %scaled
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %uv = OpLoad %v2 %uv_in
+            %a = OpFunctionCall %v4 %h %sr %uv
+            %b = OpFunctionCall %v4 %h %se %uv
+            %s = OpFAdd %v4 %a %b
+            OpStore %out %s
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN, {}, &extInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 3u);
+        std::vector<uint32_t> reSpv;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, {}, reSpv));
+        std::string disasm;
+        ASSERT_TRUE(disassembleSpirv(reSpv, disasm));
+        // Collect all RelaxedPrecision-decorated SSA IDs and verify both cloned helpers keep them.
+        std::set<std::string> relaxedIds;
+        uint32_t helpersWithRelaxed = 0u;
+        int curFnIdx = -1;
+        bool curFnHasRelaxed = false;
+        size_t pos = 0u;
+        while (pos < disasm.size()) {
+            const size_t nl = disasm.find('\n', pos);
+            const std::string line = (nl == std::string::npos)
+                    ? disasm.substr(pos) : disasm.substr(pos, nl - pos);
+            pos = (nl == std::string::npos) ? disasm.size() : (nl + 1u);
+            const size_t decPos = line.find("OpDecorate %");
+            if (decPos != std::string::npos &&
+                    line.find("RelaxedPrecision", decPos) != std::string::npos) {
+                const size_t idStart = decPos + 11u;
+                const size_t idEnd = line.find(' ', idStart);
+                if (idEnd != std::string::npos) {
+                    relaxedIds.insert(line.substr(idStart, idEnd - idStart));
+                }
+            }
+            if (line.find("= OpFunction ") != std::string::npos) {
+                ++curFnIdx;
+                curFnHasRelaxed = false;
+            } else if (line.find("OpFunctionEnd") != std::string::npos) {
+                // Non-entry cloned helpers precede entry (indices 0 and 1).
+                if (curFnIdx >= 0 && curFnIdx < 2 && curFnHasRelaxed) {
+                    ++helpersWithRelaxed;
+                }
+            } else if (curFnIdx >= 0 && curFnIdx < 2) {
+                const size_t eqPos = line.find(" = ");
+                if (eqPos != std::string::npos) {
+                    const size_t pctPos = line.find('%');
+                    if (pctPos != std::string::npos && pctPos < eqPos) {
+                        const std::string defId = line.substr(pctPos, eqPos - pctPos);
+                        if (relaxedIds.count(defId) != 0u) {
+                            curFnHasRelaxed = true;
+                        }
+                    }
+                }
+            }
+        }
+        EXPECT_GE(relaxedIds.size(), 4u) << disasm;
+        EXPECT_EQ(helpersWithRelaxed, 2u) << disasm;
+    }
+
+    // (b) -O DontInline coexisting with MergeReturnFallback (inlined loop early-return callee).
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_n
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_n Location 1
+            OpDecorate %in_n Flat
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %i32 = OpTypeInt 32 1
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %fn_main = OpTypeFunction %void
+            %fn_loop = OpTypeFunction %f32 %i32
+            %fn_keep = OpTypeFunction %f32 %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %i32
+            %out = OpVariable %ptr_o Output
+            %in_n = OpVariable %ptr_i Input
+            %i0 = OpConstant %i32 0
+            %i1 = OpConstant %i32 1
+            %i4 = OpConstant %i32 4
+            %f1 = OpConstant %f32 1.0
+            %f2 = OpConstant %f32 2.0
+            %loop_fn = OpFunction %f32 None %fn_loop
+            %n = OpFunctionParameter %i32
+            %le = OpLabel
+            OpBranch %hdr
+            %hdr = OpLabel
+            %iv = OpPhi %i32 %i0 %le %inext %cont
+            %lt = OpSLessThan %bool %iv %i4
+            OpLoopMerge %lmerge %cont None
+            OpBranchConditional %lt %body %lmerge
+            %body = OpLabel
+            %eq = OpIEqual %bool %iv %n
+            OpSelectionMerge %smerge None
+            OpBranchConditional %eq %early %smerge
+            %early = OpLabel
+            OpReturnValue %f1
+            %smerge = OpLabel
+            OpBranch %cont
+            %cont = OpLabel
+            %inext = OpIAdd %i32 %iv %i1
+            OpBranch %hdr
+            %lmerge = OpLabel
+            OpReturnValue %f2
+            OpFunctionEnd
+            %keep_fn = OpFunction %f32 DontInline %fn_keep
+            %kx = OpFunctionParameter %f32
+            %kb = OpLabel
+            %kr = OpFAdd %f32 %kx %f1
+            OpReturnValue %kr
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %nv = OpLoad %i32 %in_n
+            %lv = OpFunctionCall %f32 %loop_fn %nv
+            %kv = OpFunctionCall %f32 %keep_fn %lv
+            %c = OpCompositeConstruct %v4 %kv %kv %kv %f1
+            OpStore %out %c
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_TRUE(v.hasFuncExt());
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+    }
+
+    // (c) -O DontInline non-void helper with conditional OpKill (MSL emits trailing return {};).
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_x
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_x Location 1
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %f32 %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %out = OpVariable %ptr_o Output
+            %in_x = OpVariable %ptr_i Input
+            %f0 = OpConstant %f32 0.0
+            %f1 = OpConstant %f32 1.0
+            %h = OpFunction %f32 DontInline %fn_h
+            %px = OpFunctionParameter %f32
+            %hb = OpLabel
+            %lt = OpFOrdLessThan %bool %px %f0
+            OpSelectionMerge %hm None
+            OpBranchConditional %lt %hk %hr
+            %hk = OpLabel
+            OpKill
+            %hr = OpLabel
+            %v = OpFAdd %f32 %px %f1
+            OpReturnValue %v
+            %hm = OpLabel
+            OpUnreachable
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %x = OpLoad %f32 %in_x
+            %r = OpFunctionCall %f32 %h %x
+            %c = OpCompositeConstruct %v4 %r %r %r %f1
+            OpStore %out %c
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, {}, msl));
+        EXPECT_NE(std::string_view(msl.data(), msl.size()).find("return {};"),
+                std::string_view::npos) << msl.c_str();
+    }
+
+    // (d) Optimization::SIZE behaves as optimized (inlines non-DontInline helper, flags == 0).
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_x
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_x Location 1
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %f32 %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %out = OpVariable %ptr_o Output
+            %in_x = OpVariable %ptr_i Input
+            %f1 = OpConstant %f32 1.0
+            %h = OpFunction %f32 None %fn_h
+            %px = OpFunctionParameter %f32
+            %hb = OpLabel
+            %r = OpFAdd %f32 %px %f1
+            OpReturnValue %r
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %x = OpLoad %f32 %in_x
+            %mr = OpFunctionCall %f32 %h %x
+            %c = OpCompositeConstruct %v4 %mr %mr %mr %f1
+            OpStore %out %c
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::SIZE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_FALSE(v.hasFuncExt());
+        EXPECT_EQ(v.uniqueFuncCount(), 1u);
+    }
+
+    // (e) DualPrecision hoistedCastLocal on a 3x-used RelaxedPrecision ExprCall.
+    {
+        std::string const spv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_x
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_x Location 1
+            OpDecorate %h RelaxedPrecision
+            OpDecorate %c RelaxedPrecision
+            OpDecorate %a1 RelaxedPrecision
+            OpDecorate %a2 RelaxedPrecision
+            OpDecorate %a3 RelaxedPrecision
+            %void = OpTypeVoid
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %fn_main = OpTypeFunction %void
+            %fn_h = OpTypeFunction %f32 %f32
+            %ptr_o = OpTypePointer Output %v4
+            %ptr_i = OpTypePointer Input %f32
+            %out = OpVariable %ptr_o Output
+            %in_x = OpVariable %ptr_i Input
+            %f1 = OpConstant %f32 1.0
+            %f2 = OpConstant %f32 2.0
+            %h = OpFunction %f32 DontInline %fn_h
+            %px = OpFunctionParameter %f32
+            %hb = OpLabel
+            %r = OpFAdd %f32 %px %f1
+            OpReturnValue %r
+            OpFunctionEnd
+            %main = OpFunction %void None %fn_main
+            %mb = OpLabel
+            %x = OpLoad %f32 %in_x
+            %c = OpFunctionCall %f32 %h %x
+            %a1 = OpFMul %f32 %c %c
+            %a2 = OpFAdd %f32 %a1 %c
+            %a3 = OpFMul %f32 %a2 %f2
+            %res = OpCompositeConstruct %v4 %a1 %a2 %a3 %f1
+            OpStore %out %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false,
+                filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        filair::TextBuffer msl;
+        ASSERT_TRUE(filair::rehydrateMsl(v, 0u, {}, msl));
+        EXPECT_NE(std::string_view(msl.data(), msl.size()).find("half("),
+                std::string_view::npos) << msl.c_str();
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_ExactNumericBoundaries) {
+    // (a) Exact 255 unused parameters PASS under -O DontInline.
+    {
+        std::string spv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "%void = OpTypeVoid\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%ptr_f = OpTypePointer Function %f32\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%fn_h = OpTypeFunction %f32";
+        for (uint32_t i = 0u; i < 255u; ++i) {
+            spv += (i % 2u == 0u) ? " %f32" : " %ptr_f";
+        }
+        spv += "\n%out = OpVariable %ptr_o Output\n"
+                "%c1 = OpConstant %f32 1.0\n"
+                "%h = OpFunction %f32 DontInline %fn_h\n";
+        for (uint32_t i = 0u; i < 255u; ++i) {
+            spv += "%p" + std::to_string(i) + " = OpFunctionParameter " +
+                    ((i % 2u == 0u) ? "%f32\n" : "%ptr_f\n");
+        }
+        spv += "%hb = OpLabel\nOpReturnValue %c1\nOpFunctionEnd\n"
+                "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n"
+                "%lx = OpVariable %ptr_f Function\n"
+                "OpStore %lx %c1\n"
+                "%r = OpFunctionCall %f32 %h";
+        for (uint32_t i = 0u; i < 255u; ++i) {
+            spv += (i % 2u == 0u) ? " %c1" : " %lx";
+        }
+        spv += "\n%v = OpCompositeConstruct %v4 %r %r %r %c1\n"
+                "OpStore %out %v\nOpReturn\nOpFunctionEnd\n";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        uint32_t maxParams = 0u;
+        for (uint16_t fid = 0u; fid < v.uniqueFuncCount(); ++fid) {
+            maxParams = std::max<uint32_t>(maxParams, v.func(fid).paramCount);
+        }
+        EXPECT_EQ(maxParams, 255u);
+    }
+
+    // (b) Exact 256 external-sampler clones (257 distinct masks on 9-param helper) PASS.
+    {
+        auto const mixSamplers = {
+            TestSamplerDesc{ "regTex", 0u, SamplerType::SAMPLER_2D,
+                    DescriptorType::SAMPLER_2D_FLOAT },
+            TestSamplerDesc{ "extTex", 1u, SamplerType::SAMPLER_EXTERNAL,
+                    DescriptorType::SAMPLER_EXTERNAL },
+        };
+        MaterialInfo const extInfo = makeSamplerMaterialInfo(mixSamplers);
+        std::string spv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out %uv_in\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "OpDecorate %uv_in Location 1\n"
+                "OpDecorate %sr DescriptorSet 2\n"
+                "OpDecorate %sr Binding 0\n"
+                "OpDecorate %se DescriptorSet 2\n"
+                "OpDecorate %se Binding 1\n"
+                "%void = OpTypeVoid\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v2 = OpTypeVector %f32 2\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%img = OpTypeImage %f32 2D 0 0 0 1 Unknown\n"
+                "%si = OpTypeSampledImage %img\n"
+                "%ptr_uc = OpTypePointer UniformConstant %si\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%ptr_i = OpTypePointer Input %v2\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%fn_h = OpTypeFunction %v4 %ptr_uc %ptr_uc %ptr_uc %ptr_uc %ptr_uc "
+                "%ptr_uc %ptr_uc %ptr_uc %ptr_uc %v2\n"
+                "%sr = OpVariable %ptr_uc UniformConstant\n"
+                "%se = OpVariable %ptr_uc UniformConstant\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%uv_in = OpVariable %ptr_i Input\n"
+                "%h = OpFunction %v4 None %fn_h\n";
+        for (uint32_t i = 0u; i < 9u; ++i) {
+            spv += "%p" + std::to_string(i) + " = OpFunctionParameter %ptr_uc\n";
+        }
+        spv += "%puv = OpFunctionParameter %v2\n"
+                "%hb = OpLabel\n"
+                "%ls = OpLoad %si %p0\n"
+                "%r = OpImageSampleImplicitLod %v4 %ls %puv\n"
+                "OpReturnValue %r\n"
+                "OpFunctionEnd\n"
+                "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n"
+                "%uv = OpLoad %v2 %uv_in\n";
+        for (uint32_t mask = 0u; mask < 257u; ++mask) {
+            spv += "%c" + std::to_string(mask) + " = OpFunctionCall %v4 %h";
+            for (uint32_t bit = 0u; bit < 9u; ++bit) {
+                spv += ((mask & (1u << bit)) != 0u) ? " %se" : " %sr";
+            }
+            spv += " %uv\n";
+        }
+        spv += "OpStore %out %c256\nOpReturn\nOpFunctionEnd\n";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(spv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE, enc, err, false,
+                filair::API_VULKAN, {}, &extInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 258u); // main + 1 orig + 256 clones
+    }
+
+    // (c) Multi-entry localVarStartHi != 0 (> 65535 cumulative locals flips HDR_HAS_FUNC_EXT).
+    {
+        auto makeManyLocalsEntry = [](uint32_t count, float tag) {
+            std::string spv;
+            spv.reserve(count * 38u + 512u);
+            spv += "OpCapability Shader\n"
+                    "OpMemoryModel Logical GLSL450\n"
+                    "OpEntryPoint Fragment %main \"main\" %out\n"
+                    "OpExecutionMode %main OriginUpperLeft\n"
+                    "OpDecorate %out Location 0\n"
+                    "%void = OpTypeVoid\n"
+                    "%f32 = OpTypeFloat 32\n"
+                    "%v4 = OpTypeVector %f32 4\n"
+                    "%ptr_f = OpTypePointer Function %f32\n"
+                    "%ptr_o = OpTypePointer Output %v4\n"
+                    "%fn_main = OpTypeFunction %void\n"
+                    "%out = OpVariable %ptr_o Output\n"
+                    "%c = OpConstant %f32 " + std::to_string(tag) + "\n"
+                    "%main = OpFunction %void None %fn_main\n"
+                    "%mb = OpLabel\n";
+            for (uint32_t i = 0u; i < count; ++i) {
+                spv += "%l" + std::to_string(i) + " = OpVariable %ptr_f Function\n";
+            }
+            for (uint32_t i = 0u; i < count; ++i) {
+                spv += "OpStore %l" + std::to_string(i) + " %c\n";
+            }
+            spv += "%v0 = OpLoad %f32 %l0\n"
+                    "%res = OpCompositeConstruct %v4 %v0 %v0 %v0 %c\n"
+                    "OpStore %out %res\nOpReturn\nOpFunctionEnd\n";
+            std::vector<uint32_t> bin;
+            std::string log;
+            EXPECT_TRUE(assembleSpirv(spv, bin, log)) << log;
+            return bin;
+        };
+        std::vector<InputEntry> entries;
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            InputEntry ie{};
+            ie.model = ShaderModel::MOBILE;
+            ie.variant = Variant(e);
+            ie.stage = ShaderStage::FRAGMENT;
+            ie.spirv = makeManyLocalsEntry(24000u, float(e + 1u));
+            entries.push_back(std::move(ie));
+        }
+        MaterialInfo info{};
+        EncodeOptions opts{};
+        opts.targetApiMask = filair::API_VULKAN;
+        opts.optimization = MaterialBuilder::Optimization::NONE;
+        opts.verifyRoundTrip = true;
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeMaterialToUir(info, entries, opts, enc, err)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_TRUE(v.hasFuncExt());
+        bool sawHi = false;
+        for (uint16_t fid = 0u; fid < v.uniqueFuncCount(); ++fid) {
+            if (v.funcExt(fid) != nullptr && v.funcExt(fid)->localVarStartHi != 0u) {
+                sawHi = true;
+                EXPECT_GE(v.funcLocalVarStart(fid), 65536u);
+            }
+        }
+        EXPECT_TRUE(sawHi);
+    }
+
+    // (d) Reachable non-entry function cap: 4096 PASS vs 4097 FAIL, plus post-Stage-C expansion
+    // past 4096 (4095 pre-Stage-C -> 4096 post-clone? 2 clones -> 4097 FAIL).
+    {
+        auto makeManyFuncsSpv = [](uint32_t helperCount, bool expandPastWithStageC) {
+            std::string spv;
+            spv.reserve(helperCount * 96u + 1024u);
+            spv += "OpCapability Shader\n"
+                    "OpMemoryModel Logical GLSL450\n"
+                    "OpEntryPoint Fragment %main \"main\" %out";
+            if (expandPastWithStageC) {
+                spv += " %uv_in";
+            }
+            spv += "\nOpExecutionMode %main OriginUpperLeft\n"
+                    "OpDecorate %out Location 0\n";
+            if (expandPastWithStageC) {
+                spv += "OpDecorate %uv_in Location 1\n"
+                        "OpDecorate %sr DescriptorSet 2\n"
+                        "OpDecorate %sr Binding 0\n"
+                        "OpDecorate %se DescriptorSet 2\n"
+                        "OpDecorate %se Binding 1\n";
+            }
+            spv += "%void = OpTypeVoid\n"
+                    "%f32 = OpTypeFloat 32\n"
+                    "%v4 = OpTypeVector %f32 4\n"
+                    "%ptr_o = OpTypePointer Output %v4\n"
+                    "%fn_main = OpTypeFunction %void\n"
+                    "%out = OpVariable %ptr_o Output\n"
+                    "%c1 = OpConstant %f32 1.0\n"
+                    "%v1 = OpConstantComposite %v4 %c1 %c1 %c1 %c1\n";
+            if (expandPastWithStageC) {
+                spv += "%v2 = OpTypeVector %f32 2\n"
+                        "%img = OpTypeImage %f32 2D 0 0 0 1 Unknown\n"
+                        "%si = OpTypeSampledImage %img\n"
+                        "%ptr_uc = OpTypePointer UniformConstant %si\n"
+                        "%ptr_i = OpTypePointer Input %v2\n"
+                        "%fn_s = OpTypeFunction %v4 %ptr_uc %ptr_uc %v2\n"
+                        "%sr = OpVariable %ptr_uc UniformConstant\n"
+                        "%se = OpVariable %ptr_uc UniformConstant\n"
+                        "%uv_in = OpVariable %ptr_i Input\n"
+                        "%hs = OpFunction %v4 None %fn_s\n"
+                        "%ps0 = OpFunctionParameter %ptr_uc\n"
+                        "%ps1 = OpFunctionParameter %ptr_uc\n"
+                        "%puv = OpFunctionParameter %v2\n"
+                        "%hsb = OpLabel\n"
+                        "%ls = OpLoad %si %ps0\n"
+                        "%rs = OpImageSampleImplicitLod %v4 %ls %puv\n"
+                        "OpReturnValue %rs\n"
+                        "OpFunctionEnd\n";
+            }
+            uint32_t const leaves = expandPastWithStageC ? (helperCount - 1u) : helperCount;
+            for (uint32_t i = 0u; i < leaves; ++i) {
+                spv += "%h" + std::to_string(i) + " = OpFunction %void None %fn_main\n"
+                        "%b" + std::to_string(i) + " = OpLabel\nOpReturn\nOpFunctionEnd\n";
+            }
+            spv += "%main = OpFunction %void None %fn_main\n%mb = OpLabel\n";
+            for (uint32_t i = 0u; i < leaves; ++i) {
+                spv += "%k" + std::to_string(i) + " = OpFunctionCall %void %h" +
+                        std::to_string(i) + "\n";
+            }
+            if (expandPastWithStageC) {
+                spv += "%uv = OpLoad %v2 %uv_in\n"
+                        "%s0 = OpFunctionCall %v4 %hs %sr %sr %uv\n"
+                        "%s1 = OpFunctionCall %v4 %hs %sr %se %uv\n"
+                        "%s2 = OpFunctionCall %v4 %hs %se %sr %uv\n"
+                        "OpStore %out %s2\n";
+            } else {
+                spv += "OpStore %out %v1\n";
+            }
+            spv += "OpReturn\nOpFunctionEnd\n";
+            return spv;
+        };
+        {
+            EncodedUirPackage enc{};
+            std::string err;
+            ASSERT_TRUE(encodeSingleSpirv(makeManyFuncsSpv(4096u, false),
+                    ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, enc, err)) << err;
+        }
+        expectEncodeFailure(makeManyFuncsSpv(4097u, false),
+                ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "4096");
+        auto const mixSamplers = {
+            TestSamplerDesc{ "regTex", 0u, SamplerType::SAMPLER_2D,
+                    DescriptorType::SAMPLER_2D_FLOAT },
+            TestSamplerDesc{ "extTex", 1u, SamplerType::SAMPLER_EXTERNAL,
+                    DescriptorType::SAMPLER_EXTERNAL },
+        };
+        MaterialInfo const extInfo = makeSamplerMaterialInfo(mixSamplers);
+        expectEncodeFailure(makeManyFuncsSpv(4095u, true),
+                ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "4096",
+                false, filair::API_VULKAN, {}, &extInfo);
+    }
+
+    // (e) Per-function local variable cap: 65535 PASS vs 65536 FAIL.
+    // Split stores across runtime-guarded blocks so each block stays below the 65535 opcode limit.
+    {
+        auto makeLocalsSpv = [](uint32_t count) {
+            std::string spv;
+            spv.reserve(count * 56u + 1024u);
+            spv += "OpCapability Shader\n"
+                    "OpMemoryModel Logical GLSL450\n"
+                    "OpEntryPoint Fragment %main \"main\" %out %in_x\n"
+                    "OpExecutionMode %main OriginUpperLeft\n"
+                    "OpDecorate %out Location 0\n"
+                    "OpDecorate %in_x Location 1\n"
+                    "%void = OpTypeVoid\n"
+                    "%bool = OpTypeBool\n"
+                    "%f32 = OpTypeFloat 32\n"
+                    "%v4 = OpTypeVector %f32 4\n"
+                    "%ptr_f = OpTypePointer Function %f32\n"
+                    "%ptr_o = OpTypePointer Output %v4\n"
+                    "%ptr_i = OpTypePointer Input %f32\n"
+                    "%fn_main = OpTypeFunction %void\n"
+                    "%out = OpVariable %ptr_o Output\n"
+                    "%in_x = OpVariable %ptr_i Input\n"
+                    "%c0 = OpConstant %f32 0.0\n"
+                    "%c1 = OpConstant %f32 1.0\n"
+                    "%v1 = OpConstantComposite %v4 %c1 %c1 %c1 %c1\n"
+                    "%main = OpFunction %void None %fn_main\n"
+                    "%mb = OpLabel\n";
+            for (uint32_t i = 0u; i < count; ++i) {
+                spv += "%l" + std::to_string(i) + " = OpVariable %ptr_f Function\n";
+            }
+            spv += "%xv = OpLoad %f32 %in_x\n"
+                    "%cond = OpFOrdGreaterThan %bool %xv %c0\n";
+            constexpr uint32_t kChunk = 16000u;
+            uint32_t chunkIdx = 0u;
+            for (uint32_t base = 0u; base < count; base += kChunk, ++chunkIdx) {
+                const uint32_t end = std::min(count, base + kChunk);
+                const std::string cid = std::to_string(chunkIdx);
+                spv += "OpSelectionMerge %cm" + cid + " None\n"
+                        "OpBranchConditional %cond %ct" + cid + " %cm" + cid + "\n"
+                        "%ct" + cid + " = OpLabel\n";
+                for (uint32_t i = base; i < end; ++i) {
+                    spv += "OpStore %l" + std::to_string(i) + " %c1\n";
+                }
+                spv += "OpBranch %cm" + cid + "\n"
+                        "%cm" + cid + " = OpLabel\n";
+            }
+            spv += "OpStore %out %v1\nOpReturn\nOpFunctionEnd\n";
+            return spv;
+        };
+        {
+            EncodedUirPackage enc{};
+            std::string err;
+            ASSERT_TRUE(encodeSingleSpirv(makeLocalsSpv(65535u),
+                    ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, enc, err)) << err;
+        }
+        expectEncodeFailure(makeLocalsSpv(65536u),
+                ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, "65535");
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_PrivateToLocalSkippedWithSurvivingDontInline) {
+    // R2-A1: PrivateToLocalPass must be skipped under PERFORMANCE/SIZE when any defined non-entry
+    // function other than a trivial { OpKill } wrapper survives inlining, so callee-only Private
+    // globals preserve cross-call state across SPIR-V, GLSL, and MSL; single-function shaders
+    // (including ones with discard / WrapOpKill) must still run PrivateToLocalPass.
+    auto hasPrivateGlobal = [](filair::UirPackageView const& v) {
+        for (uint16_t gid = 0u; gid < v.globalCount(); ++gid) {
+            if (v.isGlobalPresent(gid) &&
+                    spv::StorageClass(v.global(gid).storageClass) == spv::StorageClass::Private) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto checkAllBackends = [](filair::UirPackageView const& v,
+            bool expectPriv, char const* label, bool checkMsl = true) {
+        std::vector<uint32_t> spv;
+        ASSERT_TRUE(filair::rehydrateSpirv(v, 0u, {}, spv)) << label;
+        std::string disasm;
+        ASSERT_TRUE(disassembleSpirv(spv, disasm)) << label;
+        if (expectPriv) {
+            EXPECT_NE(disasm.find(" Private"), std::string::npos) << label << "\n" << disasm;
+        } else {
+            EXPECT_EQ(disasm.find(" Private"), std::string::npos) << label << "\n" << disasm;
+        }
+        filair::TextBuffer glsl;
+        ASSERT_TRUE(filair::rehydrateGlsl(v, 0u, {}, glsl)) << label;
+        std::string const glslStr(glsl.data(), glsl.size());
+        if (expectPriv) {
+            EXPECT_EQ(glslStr.find("0.0 + _l1"), std::string::npos) << label << "\n" << glslStr;
+        }
+        if (checkMsl) {
+            filair::TextBuffer msl;
+            ASSERT_TRUE(filair::rehydrateMsl(v, 0u, {}, msl)) << label;
+            std::string const mslStr(msl.data(), msl.size());
+            if (expectPriv) {
+                EXPECT_EQ(mslStr.find("0.0f + _l1"), std::string::npos)
+                        << label << "\n" << mslStr;
+                EXPECT_NE(mslStr.find("thread "), std::string::npos)
+                        << label << "\n" << mslStr;
+            }
+        }
+    };
+
+    // (a) 2-call stateful step(bool, float) under PERFORMANCE, SIZE, NONE, PREPROCESSOR vs
+    // inlined None control under PERFORMANCE.
+    auto makeStepSpv = [](char const* fnCtrl) {
+        return std::string(
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "%void = OpTypeVoid\n"
+                "%bool = OpTypeBool\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%pp = OpTypePointer Private %f32\n"
+                "%po = OpTypePointer Output %v4\n"
+                "%fm = OpTypeFunction %void\n"
+                "%fs = OpTypeFunction %f32 %bool %f32\n"
+                "%gs = OpVariable %pp Private\n"
+                "%out = OpVariable %po Output\n"
+                "%t = OpConstantTrue %bool\n"
+                "%f = OpConstantFalse %bool\n"
+                "%c0 = OpConstant %f32 0.0\n"
+                "%c1 = OpConstant %f32 1.0\n"
+                "%c5 = OpConstant %f32 5.0\n"
+                "%c10 = OpConstant %f32 10.0\n"
+                "%step = OpFunction %f32 ") + fnCtrl + " %fs\n"
+                "%init = OpFunctionParameter %bool\n"
+                "%x = OpFunctionParameter %f32\n"
+                "%eb = OpLabel\n"
+                "OpSelectionMerge %m None\n"
+                "OpBranchConditional %init %bt %be\n"
+                "%bt = OpLabel\n"
+                "OpStore %gs %x\n"
+                "OpReturnValue %x\n"
+                "%be = OpLabel\n"
+                "%cur = OpLoad %f32 %gs\n"
+                "%sum = OpFAdd %f32 %cur %x\n"
+                "OpReturnValue %sum\n"
+                "%m = OpLabel\n"
+                "OpUnreachable\n"
+                "OpFunctionEnd\n"
+                "%main = OpFunction %void None %fm\n"
+                "%mb = OpLabel\n"
+                "%a = OpFunctionCall %f32 %step %t %c10\n"
+                "%b = OpFunctionCall %f32 %step %f %c5\n"
+                "%res = OpCompositeConstruct %v4 %a %b %c0 %c1\n"
+                "OpStore %out %res\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+    };
+    const uint16_t kAllApis = filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL;
+    for (auto const opt : {
+            MaterialBuilder::Optimization::PERFORMANCE,
+            MaterialBuilder::Optimization::SIZE,
+            MaterialBuilder::Optimization::NONE,
+            MaterialBuilder::Optimization::PREPROCESSOR }) {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(makeStepSpv("DontInline"), ShaderStage::FRAGMENT,
+                opt, enc, err, false, kAllApis)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        EXPECT_TRUE(hasPrivateGlobal(v));
+        checkAllBackends(v, true, "step_dontinline");
+    }
+    {
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(makeStepSpv("None"), ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false, kAllApis)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 1u);
+        EXPECT_EQ(v.header()->flags, 0u);
+        EXPECT_FALSE(hasPrivateGlobal(v));
+    }
+
+    // (b) Single static call site inside a loop (PERFORMANCE).
+    {
+        std::string const loopSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %i32 = OpTypeInt 32 1
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %pp = OpTypePointer Private %f32
+            %pf_i = OpTypePointer Function %i32
+            %pf_f = OpTypePointer Function %f32
+            %po = OpTypePointer Output %v4
+            %fm = OpTypeFunction %void
+            %fa = OpTypeFunction %f32 %bool %f32
+            %gs = OpVariable %pp Private
+            %out = OpVariable %po Output
+            %i0 = OpConstant %i32 0
+            %i1 = OpConstant %i32 1
+            %i4 = OpConstant %i32 4
+            %c0 = OpConstant %f32 0.0
+            %c1 = OpConstant %f32 1.0
+            %acc = OpFunction %f32 DontInline %fa
+            %init = OpFunctionParameter %bool
+            %x = OpFunctionParameter %f32
+            %ab = OpLabel
+            OpSelectionMerge %am None
+            OpBranchConditional %init %at %ae
+            %at = OpLabel
+            OpStore %gs %x
+            OpReturnValue %x
+            %ae = OpLabel
+            %cur = OpLoad %f32 %gs
+            %sum = OpFAdd %f32 %cur %x
+            OpReturnValue %sum
+            %am = OpLabel
+            OpUnreachable
+            OpFunctionEnd
+            %main = OpFunction %void None %fm
+            %mb = OpLabel
+            %li = OpVariable %pf_i Function
+            %lr = OpVariable %pf_f Function
+            OpStore %li %i0
+            OpStore %lr %c0
+            OpBranch %lh
+            %lh = OpLabel
+            OpLoopMerge %lm %lc None
+            OpBranch %lcond
+            %lcond = OpLabel
+            %iv = OpLoad %i32 %li
+            %lt = OpSLessThan %bool %iv %i4
+            OpBranchConditional %lt %lb %lm
+            %lb = OpLabel
+            %is0 = OpIEqual %bool %iv %i0
+            %fv = OpConvertSToF %f32 %iv
+            %arg = OpFAdd %f32 %fv %c1
+            %rv = OpFunctionCall %f32 %acc %is0 %arg
+            OpStore %lr %rv
+            OpBranch %lc
+            %lc = OpLabel
+            %ni = OpIAdd %i32 %iv %i1
+            OpStore %li %ni
+            OpBranch %lh
+            %lm = OpLabel
+            %fin = OpLoad %f32 %lr
+            %res = OpCompositeConstruct %v4 %fin %fin %fin %c1
+            OpStore %out %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(loopSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false, kAllApis)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        EXPECT_TRUE(hasPrivateGlobal(v));
+        checkAllBackends(v, true, "loop_single_call_site");
+    }
+
+    // (c) Inlineable inner_set writing Private global inlined into DontInline outer (PERFORMANCE).
+    {
+        std::string const nestedInlineSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %pp = OpTypePointer Private %f32
+            %po = OpTypePointer Output %v4
+            %fm = OpTypeFunction %void
+            %fi = OpTypeFunction %void %f32
+            %fo = OpTypeFunction %f32 %bool %f32
+            %gs = OpVariable %pp Private
+            %out = OpVariable %po Output
+            %t = OpConstantTrue %bool
+            %f = OpConstantFalse %bool
+            %c0 = OpConstant %f32 0.0
+            %c1 = OpConstant %f32 1.0
+            %c5 = OpConstant %f32 5.0
+            %c10 = OpConstant %f32 10.0
+            %inner_set = OpFunction %void None %fi
+            %iv = OpFunctionParameter %f32
+            %ib = OpLabel
+            OpStore %gs %iv
+            OpReturn
+            OpFunctionEnd
+            %outer = OpFunction %f32 DontInline %fo
+            %init = OpFunctionParameter %bool
+            %x = OpFunctionParameter %f32
+            %ob = OpLabel
+            OpSelectionMerge %om None
+            OpBranchConditional %init %ot %oe
+            %ot = OpLabel
+            %ign = OpFunctionCall %void %inner_set %x
+            OpReturnValue %x
+            %oe = OpLabel
+            %cur = OpLoad %f32 %gs
+            %sum = OpFAdd %f32 %cur %x
+            OpReturnValue %sum
+            %om = OpLabel
+            OpUnreachable
+            OpFunctionEnd
+            %main = OpFunction %void None %fm
+            %mb = OpLabel
+            %a = OpFunctionCall %f32 %outer %t %c10
+            %b = OpFunctionCall %f32 %outer %f %c5
+            %res = OpCompositeConstruct %v4 %a %b %c0 %c1
+            OpStore %out %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(nestedInlineSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false, kAllApis)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        EXPECT_TRUE(hasPrivateGlobal(v));
+        checkAllBackends(v, true, "inner_inlined_into_dontinline");
+    }
+
+    // (d) VERTEX stage DontInline stateful helper (PERFORMANCE).
+    {
+        std::string const vsSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Vertex %main "main" %pos
+            OpDecorate %pos BuiltIn Position
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %pp = OpTypePointer Private %f32
+            %po = OpTypePointer Output %v4
+            %fm = OpTypeFunction %void
+            %fs = OpTypeFunction %f32 %bool %f32
+            %gs = OpVariable %pp Private
+            %pos = OpVariable %po Output
+            %t = OpConstantTrue %bool
+            %f = OpConstantFalse %bool
+            %c0 = OpConstant %f32 0.0
+            %c1 = OpConstant %f32 1.0
+            %c5 = OpConstant %f32 5.0
+            %c10 = OpConstant %f32 10.0
+            %step = OpFunction %f32 DontInline %fs
+            %init = OpFunctionParameter %bool
+            %x = OpFunctionParameter %f32
+            %eb = OpLabel
+            OpSelectionMerge %m None
+            OpBranchConditional %init %bt %be
+            %bt = OpLabel
+            OpStore %gs %x
+            OpReturnValue %x
+            %be = OpLabel
+            %cur = OpLoad %f32 %gs
+            %sum = OpFAdd %f32 %cur %x
+            OpReturnValue %sum
+            %m = OpLabel
+            OpUnreachable
+            OpFunctionEnd
+            %main = OpFunction %void None %fm
+            %mb = OpLabel
+            %a = OpFunctionCall %f32 %step %t %c10
+            %b = OpFunctionCall %f32 %step %f %c5
+            %res = OpCompositeConstruct %v4 %a %b %c0 %c1
+            OpStore %pos %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(vsSpv, ShaderStage::VERTEX,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false, kAllApis)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        EXPECT_TRUE(hasPrivateGlobal(v));
+        checkAllBackends(v, true, "vertex_stage_dontinline");
+    }
+
+    // (e) Runtime input argument (PERFORMANCE).
+    {
+        std::string const dynArgSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_x
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_x Location 1
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %pp = OpTypePointer Private %f32
+            %pi = OpTypePointer Input %f32
+            %po = OpTypePointer Output %v4
+            %fm = OpTypeFunction %void
+            %fs = OpTypeFunction %f32 %bool %f32
+            %gs = OpVariable %pp Private
+            %in_x = OpVariable %pi Input
+            %out = OpVariable %po Output
+            %t = OpConstantTrue %bool
+            %f = OpConstantFalse %bool
+            %c0 = OpConstant %f32 0.0
+            %c1 = OpConstant %f32 1.0
+            %c5 = OpConstant %f32 5.0
+            %step = OpFunction %f32 DontInline %fs
+            %init = OpFunctionParameter %bool
+            %x = OpFunctionParameter %f32
+            %eb = OpLabel
+            OpSelectionMerge %m None
+            OpBranchConditional %init %bt %be
+            %bt = OpLabel
+            OpStore %gs %x
+            OpReturnValue %x
+            %be = OpLabel
+            %cur = OpLoad %f32 %gs
+            %sum = OpFAdd %f32 %cur %x
+            OpReturnValue %sum
+            %m = OpLabel
+            OpUnreachable
+            OpFunctionEnd
+            %main = OpFunction %void None %fm
+            %mb = OpLabel
+            %iv = OpLoad %f32 %in_x
+            %a = OpFunctionCall %f32 %step %t %iv
+            %b = OpFunctionCall %f32 %step %f %c5
+            %res = OpCompositeConstruct %v4 %a %b %c0 %c1
+            OpStore %out %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(dynArgSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false, kAllApis)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        EXPECT_TRUE(hasPrivateGlobal(v));
+        checkAllBackends(v, true, "runtime_input_arg");
+    }
+
+    // (f) Private struct and Private array accessed via OpAccessChain (PERFORMANCE).
+    for (int isArr = 0; isArr < 2; ++isArr) {
+        std::string const aggDecl = isArr
+                ? "%agg = OpTypeArray %f32 %u2\n"
+                : "%agg = OpTypeStruct %f32 %f32\n";
+        std::string const aggSpv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "%void = OpTypeVoid\n"
+                "%bool = OpTypeBool\n"
+                "%u32 = OpTypeInt 32 0\n"
+                "%i32 = OpTypeInt 32 1\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n"
+                "%u2 = OpConstant %u32 2\n"
+                "%i0 = OpConstant %i32 0\n" + aggDecl +
+                "%pp_agg = OpTypePointer Private %agg\n"
+                "%pp_f = OpTypePointer Private %f32\n"
+                "%po = OpTypePointer Output %v4\n"
+                "%fm = OpTypeFunction %void\n"
+                "%fs = OpTypeFunction %f32 %bool %f32\n"
+                "%gs = OpVariable %pp_agg Private\n"
+                "%out = OpVariable %po Output\n"
+                "%t = OpConstantTrue %bool\n"
+                "%f = OpConstantFalse %bool\n"
+                "%c0 = OpConstant %f32 0.0\n"
+                "%c1 = OpConstant %f32 1.0\n"
+                "%c5 = OpConstant %f32 5.0\n"
+                "%c10 = OpConstant %f32 10.0\n"
+                "%step = OpFunction %f32 DontInline %fs\n"
+                "%init = OpFunctionParameter %bool\n"
+                "%x = OpFunctionParameter %f32\n"
+                "%eb = OpLabel\n"
+                "%ep = OpAccessChain %pp_f %gs %i0\n"
+                "OpSelectionMerge %m None\n"
+                "OpBranchConditional %init %bt %be\n"
+                "%bt = OpLabel\n"
+                "OpStore %ep %x\n"
+                "OpReturnValue %x\n"
+                "%be = OpLabel\n"
+                "%cur = OpLoad %f32 %ep\n"
+                "%sum = OpFAdd %f32 %cur %x\n"
+                "OpReturnValue %sum\n"
+                "%m = OpLabel\n"
+                "OpUnreachable\n"
+                "OpFunctionEnd\n"
+                "%main = OpFunction %void None %fm\n"
+                "%mb = OpLabel\n"
+                "%a = OpFunctionCall %f32 %step %t %c10\n"
+                "%b = OpFunctionCall %f32 %step %f %c5\n"
+                "%res = OpCompositeConstruct %v4 %a %b %c0 %c1\n"
+                "OpStore %out %res\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(aggSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false, kAllApis)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 2u);
+        EXPECT_TRUE(hasPrivateGlobal(v));
+        checkAllBackends(v, true, isArr ? "priv_array" : "priv_struct");
+    }
+
+    // (g) ExternalSamplerCloner + DontInline -O with callee-only Private global (fns == 3).
+    {
+        auto const mixSamplers = {
+            TestSamplerDesc{ "regTex", 0u, SamplerType::SAMPLER_2D,
+                    DescriptorType::SAMPLER_2D_FLOAT },
+            TestSamplerDesc{ "extTex", 1u, SamplerType::SAMPLER_EXTERNAL,
+                    DescriptorType::SAMPLER_EXTERNAL },
+        };
+        MaterialInfo const extInfo = makeSamplerMaterialInfo(mixSamplers);
+        DescriptorSets const extDescs = makeSamplerMetalDescs(mixSamplers);
+        std::string const extPrivSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %sr DescriptorSet 2
+            OpDecorate %sr Binding 0
+            OpDecorate %se DescriptorSet 2
+            OpDecorate %se Binding 1
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %f32 = OpTypeFloat 32
+            %v2 = OpTypeVector %f32 2
+            %v4 = OpTypeVector %f32 4
+            %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+            %si = OpTypeSampledImage %img
+            %ptr_uc = OpTypePointer UniformConstant %si
+            %pp = OpTypePointer Private %f32
+            %po = OpTypePointer Output %v4
+            %fm = OpTypeFunction %void
+            %fh = OpTypeFunction %f32 %ptr_uc %bool
+            %sr = OpVariable %ptr_uc UniformConstant
+            %se = OpVariable %ptr_uc UniformConstant
+            %gs = OpVariable %pp Private
+            %out = OpVariable %po Output
+            %t = OpConstantTrue %bool
+            %f = OpConstantFalse %bool
+            %c0 = OpConstant %f32 0.0
+            %c1 = OpConstant %f32 1.0
+            %uv0 = OpConstantComposite %v2 %c0 %c0
+            %h = OpFunction %f32 DontInline %fh
+            %ps = OpFunctionParameter %ptr_uc
+            %init = OpFunctionParameter %bool
+            %hb = OpLabel
+            %ls = OpLoad %si %ps
+            %tx = OpImageSampleImplicitLod %v4 %ls %uv0
+            %x = OpCompositeExtract %f32 %tx 0
+            OpSelectionMerge %hm None
+            OpBranchConditional %init %ht %he
+            %ht = OpLabel
+            OpStore %gs %x
+            OpReturnValue %x
+            %he = OpLabel
+            %cur = OpLoad %f32 %gs
+            %sum = OpFAdd %f32 %cur %x
+            OpReturnValue %sum
+            %hm = OpLabel
+            OpUnreachable
+            OpFunctionEnd
+            %main = OpFunction %void None %fm
+            %mb = OpLabel
+            %a = OpFunctionCall %f32 %h %sr %t
+            %b = OpFunctionCall %f32 %h %se %f
+            %res = OpCompositeConstruct %v4 %a %b %c0 %c1
+            OpStore %out %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(extPrivSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, /*emitMetalSideband=*/true,
+                kAllApis, extDescs, &extInfo)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 3u);
+        EXPECT_TRUE(hasPrivateGlobal(v));
+        checkAllBackends(v, true, "ext_cloner_dontinline_priv");
+    }
+
+    // (h) Single-function -O shader WITH discard (OpKill -> WrapOpKill trivial kill helper) and
+    // a Private global: PrivateToLocalPass MUST still run and eliminate the Private global.
+    {
+        std::string const killPrivSpv = R"(
+            OpCapability Shader
+            OpMemoryModel Logical GLSL450
+            OpEntryPoint Fragment %main "main" %out %in_x
+            OpExecutionMode %main OriginUpperLeft
+            OpDecorate %out Location 0
+            OpDecorate %in_x Location 1
+            %void = OpTypeVoid
+            %bool = OpTypeBool
+            %f32 = OpTypeFloat 32
+            %v4 = OpTypeVector %f32 4
+            %pp = OpTypePointer Private %f32
+            %pi = OpTypePointer Input %f32
+            %po = OpTypePointer Output %v4
+            %fm = OpTypeFunction %void
+            %gs = OpVariable %pp Private
+            %in_x = OpVariable %pi Input
+            %out = OpVariable %po Output
+            %c0 = OpConstant %f32 0.0
+            %c1 = OpConstant %f32 1.0
+            %main = OpFunction %void None %fm
+            %mb = OpLabel
+            %x = OpLoad %f32 %in_x
+            OpStore %gs %x
+            %lt = OpFOrdLessThan %bool %x %c0
+            OpSelectionMerge %m None
+            OpBranchConditional %lt %kt %m
+            %kt = OpLabel
+            OpKill
+            %m = OpLabel
+            %v = OpLoad %f32 %gs
+            %res = OpCompositeConstruct %v4 %v %v %v %c1
+            OpStore %out %res
+            OpReturn
+            OpFunctionEnd
+        )";
+        EncodedUirPackage enc{};
+        std::string err;
+        ASSERT_TRUE(encodeSingleSpirv(killPrivSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::PERFORMANCE, enc, err, false, kAllApis)) << err;
+        filair::UirPackageView v;
+        ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size()));
+        EXPECT_EQ(v.uniqueFuncCount(), 1u);
+        EXPECT_EQ(v.header()->flags, 0u);
+        EXPECT_FALSE(hasPrivateGlobal(v));
+        checkAllBackends(v, false, "single_fn_kill_priv_demoted");
+    }
+}
+
+TEST_F(UirEncoderTest, MultiFunc_RejectUnsupportedUcImageParamShapes) {
+    // R2-A2: Reject non-external OpTypeImage and OpTypeSampledImage LVF_PARAM_UC parameters whose
+    // dimension or arrayed/MS flags are unsupported across UirToGlsl + UirToMsl, while accepting
+    // all supported shapes (2D, 2D depth, 2D arr, 2D ms, 2D ms arr, 3D, Cube, Cube arr, i32, u32).
+    const uint16_t kAllApis = filair::API_OPENGL | filair::API_VULKAN | filair::API_METAL;
+    auto makeUcShapeSpv = [](char const* extraCap, char const* elemDecl, char const* imgDecl,
+            bool wrappedSampledImage) {
+        std::string spv = "OpCapability Shader\n";
+        if (extraCap && extraCap[0] != '\0') {
+            spv += std::string("OpCapability ") + extraCap + "\n";
+        }
+        spv += "OpMemoryModel Logical GLSL450\n"
+               "OpEntryPoint Fragment %main \"main\" %out\n"
+               "OpExecutionMode %main OriginUpperLeft\n"
+               "OpDecorate %out Location 0\n"
+               "OpDecorate %sm DescriptorSet 2\n"
+               "OpDecorate %sm Binding 0\n"
+               "%void = OpTypeVoid\n"
+               "%f32 = OpTypeFloat 32\n"
+               "%v4 = OpTypeVector %f32 4\n" +
+               std::string(elemDecl) +
+               "%img = " + imgDecl + "\n";
+        char const* ptName = "%img";
+        if (wrappedSampledImage) {
+            spv += "%si = OpTypeSampledImage %img\n";
+            ptName = "%si";
+        }
+        spv += std::string("%ptr_uc = OpTypePointer UniformConstant ") + ptName + "\n"
+               "%ptr_o = OpTypePointer Output %v4\n"
+               "%fn_main = OpTypeFunction %void\n"
+               "%fn_h = OpTypeFunction %v4 %ptr_uc\n"
+               "%sm = OpVariable %ptr_uc UniformConstant\n"
+               "%out = OpVariable %ptr_o Output\n"
+               "%c1 = OpConstant %f32 1.0\n"
+               "%v1 = OpConstantComposite %v4 %c1 %c1 %c1 %c1\n"
+               "%h = OpFunction %v4 DontInline %fn_h\n"
+               "%p = OpFunctionParameter %ptr_uc\n"
+               "%hb = OpLabel\n"
+               "OpReturnValue %v1\n"
+               "OpFunctionEnd\n"
+               "%main = OpFunction %void None %fn_main\n"
+               "%mb = OpLabel\n"
+               "%r = OpFunctionCall %v4 %h %sm\n"
+               "OpStore %out %r\n"
+               "OpReturn\n"
+               "OpFunctionEnd\n";
+        return spv;
+    };
+
+    struct BadShape {
+        char const* cap;
+        char const* imgDecl;
+    };
+    const BadShape kBadShapes[] = {
+        { "Sampled1D",     "OpTypeImage %f32 1D 0 0 0 1 Unknown" },
+        { "SampledBuffer", "OpTypeImage %f32 Buffer 0 0 0 1 Unknown" },
+        { "SampledRect",   "OpTypeImage %f32 Rect 0 0 0 1 Unknown" },
+        { "",              "OpTypeImage %f32 3D 0 1 0 1 Unknown" },
+        { "",              "OpTypeImage %f32 3D 0 0 1 1 Unknown" },
+        { "",              "OpTypeImage %f32 Cube 0 0 1 1 Unknown" },
+    };
+    for (const BadShape& bs : kBadShapes) {
+        for (bool wrapped : { false, true }) {
+            expectEncodeFailure(makeUcShapeSpv(bs.cap, "", bs.imgDecl, wrapped),
+                    ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                    "unsupported image dimension or flags", false, kAllApis);
+        }
+    }
+
+    struct GoodShape {
+        char const* cap;
+        char const* elemDecl;
+        char const* imgDecl;
+        SamplerType st;
+        DescriptorType dt;
+        SamplerFormat fmt;
+        bool ms;
+    };
+    const GoodShape kGoodShapes[] = {
+        { "", "", "OpTypeImage %f32 2D 0 0 0 1 Unknown",
+          SamplerType::SAMPLER_2D, DescriptorType::SAMPLER_2D_FLOAT,
+          SamplerFormat::FLOAT, false },
+        { "", "", "OpTypeImage %f32 2D 1 0 0 1 Unknown",
+          SamplerType::SAMPLER_2D, DescriptorType::SAMPLER_2D_DEPTH,
+          SamplerFormat::SHADOW, false },
+        { "", "", "OpTypeImage %f32 2D 0 1 0 1 Unknown",
+          SamplerType::SAMPLER_2D_ARRAY, DescriptorType::SAMPLER_2D_ARRAY_FLOAT,
+          SamplerFormat::FLOAT, false },
+        { "", "", "OpTypeImage %f32 2D 0 0 1 1 Unknown",
+          SamplerType::SAMPLER_2D, DescriptorType::SAMPLER_2D_MS_FLOAT,
+          SamplerFormat::FLOAT, true },
+        { "", "", "OpTypeImage %f32 2D 0 1 1 1 Unknown",
+          SamplerType::SAMPLER_2D_ARRAY, DescriptorType::SAMPLER_2D_MS_ARRAY_FLOAT,
+          SamplerFormat::FLOAT, true },
+        { "", "", "OpTypeImage %f32 3D 0 0 0 1 Unknown",
+          SamplerType::SAMPLER_3D, DescriptorType::SAMPLER_3D_FLOAT,
+          SamplerFormat::FLOAT, false },
+        { "", "", "OpTypeImage %f32 Cube 0 0 0 1 Unknown",
+          SamplerType::SAMPLER_CUBEMAP, DescriptorType::SAMPLER_CUBE_FLOAT,
+          SamplerFormat::FLOAT, false },
+        { "SampledCubeArray", "", "OpTypeImage %f32 Cube 0 1 0 1 Unknown",
+          SamplerType::SAMPLER_CUBEMAP_ARRAY, DescriptorType::SAMPLER_CUBE_ARRAY_FLOAT,
+          SamplerFormat::FLOAT, false },
+        { "", "%i32 = OpTypeInt 32 1\n", "OpTypeImage %i32 2D 0 0 0 1 Unknown",
+          SamplerType::SAMPLER_2D, DescriptorType::SAMPLER_2D_INT,
+          SamplerFormat::INT, false },
+        { "", "%u32 = OpTypeInt 32 0\n", "OpTypeImage %u32 2D 0 0 0 1 Unknown",
+          SamplerType::SAMPLER_2D, DescriptorType::SAMPLER_2D_UINT,
+          SamplerFormat::UINT, false },
+    };
+    for (const GoodShape& gs : kGoodShapes) {
+        auto const sDesc = {
+            TestSamplerDesc{ "sm", 0u, gs.st, gs.dt, gs.fmt, Precision::MEDIUM, gs.ms },
+        };
+        MaterialInfo const info = makeSamplerMaterialInfo(sDesc);
+        DescriptorSets const mDescs = makeSamplerMetalDescs(sDesc);
+        for (bool wrapped : { false, true }) {
+            EncodedUirPackage enc{};
+            std::string err;
+            ASSERT_TRUE(encodeSingleSpirv(
+                    makeUcShapeSpv(gs.cap, gs.elemDecl, gs.imgDecl, wrapped),
+                    ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE, enc, err,
+                    /*emitMetalSideband=*/true, kAllApis, mDescs, &info))
+                    << gs.imgDecl << " wrapped=" << wrapped << " err=" << err;
+            filair::UirPackageView v;
+            ASSERT_TRUE(v.parse(enc.uirBytes.data(), enc.uirBytes.size(),
+                    enc.sidebandBytes.data(), enc.sidebandBytes.size()));
+            EXPECT_EQ(v.uniqueFuncCount(), 2u);
+            filair::TextBuffer glsl, msl;
+            std::vector<uint32_t> spv;
+            EXPECT_TRUE(filair::rehydrateGlsl(v, 0u, {}, glsl)) << gs.imgDecl;
+            EXPECT_TRUE(filair::rehydrateMsl(v, 0u, {}, msl)) << gs.imgDecl;
+            EXPECT_TRUE(filair::rehydrateSpirv(v, 0u, {}, spv)) << gs.imgDecl;
+        }
+    }
+
+    // Reject depth OpTypeImage with non-float (i32/u32) sampled type (both global and UC param).
+    for (char const* elemDecl : { "%i32 = OpTypeInt 32 1\n", "%u32 = OpTypeInt 32 0\n" }) {
+        char const* elemRef = (elemDecl[1] == 'i') ? "%i32" : "%u32";
+        std::string const imgDecl = std::string("OpTypeImage ") + elemRef + " 2D 1 0 0 1 Unknown";
+        for (bool wrapped : { false, true }) {
+            expectEncodeFailure(makeUcShapeSpv("", elemDecl, imgDecl.c_str(), wrapped),
+                    ShaderStage::FRAGMENT, MaterialBuilder::Optimization::NONE,
+                    "depth OpTypeImage must have float sampled type", false, kAllApis);
+        }
+        std::string const globalSpv =
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint Fragment %main \"main\" %out\n"
+                "OpExecutionMode %main OriginUpperLeft\n"
+                "OpDecorate %out Location 0\n"
+                "OpDecorate %sm DescriptorSet 2\n"
+                "OpDecorate %sm Binding 0\n"
+                "%void = OpTypeVoid\n"
+                "%f32 = OpTypeFloat 32\n"
+                "%v4 = OpTypeVector %f32 4\n" +
+                std::string(elemDecl) +
+                "%img = " + imgDecl + "\n"
+                "%si = OpTypeSampledImage %img\n"
+                "%ptr_uc = OpTypePointer UniformConstant %si\n"
+                "%ptr_o = OpTypePointer Output %v4\n"
+                "%fn_main = OpTypeFunction %void\n"
+                "%sm = OpVariable %ptr_uc UniformConstant\n"
+                "%out = OpVariable %ptr_o Output\n"
+                "%c1 = OpConstant %f32 1.0\n"
+                "%v1 = OpConstantComposite %v4 %c1 %c1 %c1 %c1\n"
+                "%main = OpFunction %void None %fn_main\n"
+                "%mb = OpLabel\n"
+                "OpStore %out %v1\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+        expectEncodeFailure(globalSpv, ShaderStage::FRAGMENT,
+                MaterialBuilder::Optimization::NONE,
+                "depth OpTypeImage must have float sampled type", false, kAllApis);
+    }
 }
 
 } // namespace

@@ -117,10 +117,12 @@ bool UirPackageView::parse(const uint8_t* data, size_t size,
     }
 
     const auto* hdr = reinterpret_cast<const UirHeader*>(data);
-    if (hdr->magic != UIR_MAGIC || hdr->irVersion != UIR_VERSION) {
+    if (hdr->magic != UIR_MAGIC || hdr->irVersion != UIR_VERSION ||
+            (uint32_t(hdr->flags) & ~uint32_t(HDR_HAS_FUNC_EXT)) != 0u) {
         return false;
     }
-    if (hdr->typeCount < kMaterialTypeBase || hdr->typeCount > 0xFFFFu ||
+    if (hdr->uniqueFuncCount > 0xFFFFu ||
+            hdr->typeCount < kMaterialTypeBase || hdr->typeCount > 0xFFFFu ||
             hdr->constCount < kBuiltinConstCount || hdr->constCount > 0xFFFFu ||
             hdr->globalCount < kMaterialGlobalBase || hdr->globalCount > 0xFFFFu) {
         return false;
@@ -248,17 +250,41 @@ bool UirPackageView::parse(const uint8_t* data, size_t size,
                 : nullptr;
     }
 
-    // SEC_FUNCS: FuncRecord[uniqueFuncCount] + LocalVarDecl[]
+    // SEC_FUNCS: FuncRecord[uniqueFuncCount] + LocalVarDecl[] (or when HDR_HAS_FUNC_EXT is set,
+    //            [uint32_t lvCnt] + FuncRecord[] + LocalVarDecl[] + FuncExtMeta[]).
+    const bool hasExt = (hdr->flags & HDR_HAS_FUNC_EXT) != 0u;
     {
         const uint32_t funcBytes = hdr->sections[SEC_FUNCS].countOrByteLen;
-        if (uint64_t(funcBytes) < uint64_t(hdr->uniqueFuncCount) * sizeof(FuncRecord)) {
-            goto fail;
+        const uint8_t* const fbase = data + hdr->sections[SEC_FUNCS].byteOffset;
+        if (hasExt) {
+            if (funcBytes < 4u) {
+                goto fail;
+            }
+            uint32_t lvCnt = 0u;
+            std::memcpy(&lvCnt, fbase, 4);
+            const uint64_t need = 4ull +
+                    uint64_t(hdr->uniqueFuncCount) *
+                            (sizeof(FuncRecord) + sizeof(FuncExtMeta)) +
+                    uint64_t(lvCnt) * sizeof(LocalVarDecl);
+            if (need > funcBytes) {
+                goto fail;
+            }
+            mFuncs = reinterpret_cast<const FuncRecord*>(fbase + 4);
+            mLocalVarCount = lvCnt;
+            mLocalVars = reinterpret_cast<const LocalVarDecl*>(mFuncs + hdr->uniqueFuncCount);
+            mFuncExt = hdr->uniqueFuncCount
+                    ? reinterpret_cast<const FuncExtMeta*>(mLocalVars + lvCnt)
+                    : nullptr;
+        } else {
+            const uint64_t funcRecBytes = uint64_t(hdr->uniqueFuncCount) * sizeof(FuncRecord);
+            if (funcRecBytes > funcBytes) {
+                goto fail;
+            }
+            mFuncs = reinterpret_cast<const FuncRecord*>(fbase);
+            mLocalVarCount = uint32_t(
+                    (funcBytes - uint32_t(funcRecBytes)) / sizeof(LocalVarDecl));
+            mLocalVars = reinterpret_cast<const LocalVarDecl*>(mFuncs + hdr->uniqueFuncCount);
         }
-        mFuncs = reinterpret_cast<const FuncRecord*>(data + hdr->sections[SEC_FUNCS].byteOffset);
-        mLocalVarCount = uint32_t(
-                (funcBytes - hdr->uniqueFuncCount * uint32_t(sizeof(FuncRecord))) /
-                sizeof(LocalVarDecl));
-        mLocalVars = reinterpret_cast<const LocalVarDecl*>(mFuncs + hdr->uniqueFuncCount);
     }
 
     // SEC_BLOCKS
@@ -614,18 +640,130 @@ bool UirPackageView::parse(const uint8_t* data, size_t size,
         }
     }
 
+    static constexpr uint32_t kMaxTotalFuncParamRefs = 131072u;
+    static constexpr uint32_t kNonValueKinds =
+            (1u << uint32_t(TypeKind::Pointer)) |
+            (1u << uint32_t(TypeKind::Image)) |
+            (1u << uint32_t(TypeKind::Sampler)) |
+            (1u << uint32_t(TypeKind::SampledImage)) |
+            (1u << uint32_t(TypeKind::RuntimeArray));
+    static constexpr uint32_t kNonValueOrVoidKinds =
+            kNonValueKinds | (1u << uint32_t(TypeKind::Void));
+
+    uint32_t totalParamRefs = 0u;
     for (uint32_t i = 0; i < hdr->uniqueFuncCount; ++i) {
         const FuncRecord& fr = mFuncs[i];
-        if (!isTypePresent(fr.retTypeId) || fr.rootBlockId >= mBlockCount ||
-                uint64_t(fr.localVarStart) + fr.localVarCount > mLocalVarCount) {
+        if (!isTypePresent(fr.retTypeId) || (fr.funcFlags & 0xE0u) != 0u) {
             goto fail;
+        }
+        if (fr.retTypeId != TYPE_VOID &&
+                ((1u << type(fr.retTypeId).kind) & kNonValueOrVoidKinds) != 0u) {
+            goto fail;
+        }
+        if (!hasExt && (fr.paramCount != 0u ||
+                (fr.funcFlags & (FUNC_NOINLINE | FUNC_EXTERNAL_IMPORT |
+                        FUNC_RET_PREC_MASK)) != 0u)) {
+            goto fail;
+        }
+        if ((fr.funcFlags & FUNC_ENTRY) != 0u) {
+            if (fr.retTypeId != TYPE_VOID || fr.paramCount != 0u ||
+                    fr.retPrec() != PrecisionClass::High32 ||
+                    (fr.funcFlags & (FUNC_NOINLINE | FUNC_EXTERNAL_IMPORT)) != 0u) {
+                goto fail;
+            }
+        }
+        if ((fr.funcFlags & FUNC_EXTERNAL_IMPORT) != 0u) {
+            if (fr.localVarCount != fr.paramCount) {
+                goto fail;
+            }
+        } else if (fr.rootBlockId >= mBlockCount || fr.paramCount > fr.localVarCount) {
+            goto fail;
+        }
+        const uint32_t lvStart = funcLocalVarStart(uint16_t(i));
+        if (uint64_t(lvStart) + fr.localVarCount > mLocalVarCount) {
+            goto fail;
+        }
+        if (mFuncExt != nullptr &&
+                uint64_t(mFuncExt[i].ifaceStart) + mFuncExt[i].ifaceCount > mIfaceGlobalCount) {
+            goto fail;
+        }
+        if (fr.paramCount > 0u) {
+            if (fr.paramCount > kMaxTotalFuncParamRefs - totalParamRefs) {
+                goto fail;
+            }
+            totalParamRefs += fr.paramCount;
+            for (uint32_t p = 0u; p < fr.paramCount; ++p) {
+                if (mLocalVars[lvStart + p].flags < LVF_PARAM_VAL) {
+                    goto fail;
+                }
+            }
         }
     }
 
     for (uint32_t i = 0; i < mLocalVarCount; ++i) {
-        if (!isValidPtrType(*this, mLocalVars[i].valueTypeId, mLocalVars[i].ptrTypeId,
-                uint8_t(spv::StorageClass::Function), true)) {
+        const LocalVarDecl& lvd = mLocalVars[i];
+        if (!hasExt && lvd.flags != LVF_LOCAL) {
             goto fail;
+        }
+        if (lvd.flags != LVF_LOCAL && lvd.precClass > uint8_t(PrecisionClass::Explicit16)) {
+            goto fail;
+        }
+        switch (lvd.flags) {
+            case LVF_LOCAL:
+                if (!isValidPtrType(*this, lvd.valueTypeId, lvd.ptrTypeId,
+                        uint8_t(spv::StorageClass::Function), true)) {
+                    goto fail;
+                }
+                break;
+            case LVF_PARAM_VAL: {
+                const TypeRecord* const vtr = tryGetType(*this, lvd.valueTypeId);
+                if (lvd.ptrTypeId != 0u || vtr == nullptr ||
+                        ((1u << vtr->kind) & kNonValueOrVoidKinds) != 0u) {
+                    goto fail;
+                }
+                break;
+            }
+            case LVF_PARAM_IN:
+            case LVF_PARAM_OUT:
+            case LVF_PARAM_INOUT:
+                if (!isValidPtrType(*this, lvd.valueTypeId, lvd.ptrTypeId,
+                        uint8_t(spv::StorageClass::Function), true) ||
+                        ((1u << type(lvd.valueTypeId).kind) & kNonValueKinds) != 0u) {
+                    goto fail;
+                }
+                break;
+            case LVF_PARAM_UC:
+            case LVF_PARAM_UC_EXT: {
+                if (!isValidPtrType(*this, lvd.valueTypeId, lvd.ptrTypeId,
+                        uint8_t(spv::StorageClass::UniformConstant), true)) {
+                    goto fail;
+                }
+                const TypeRecord& vtr = type(lvd.valueTypeId);
+                const TypeKind vk = TypeKind(vtr.kind);
+                if (vk == TypeKind::Sampler) {
+                    if (lvd.flags == LVF_PARAM_UC_EXT) {
+                        goto fail;
+                    }
+                } else if (vk == TypeKind::SampledImage || vk == TypeKind::Image) {
+                    const TypeRecord* const img = (vk == TypeKind::SampledImage)
+                            ? tryGetType(*this, vtr.subTypeId) : &vtr;
+                    if (img == nullptr || TypeKind(img->kind) != TypeKind::Image ||
+                            (img->flags & (TF_IMAGE_SUBPASS | TF_IMAGE_STORAGE)) != 0u ||
+                            spv::Dim(img->widthOrDim) == spv::Dim::SubpassData) {
+                        goto fail;
+                    }
+                    if (lvd.flags == LVF_PARAM_UC_EXT &&
+                            (spv::Dim(img->widthOrDim) != spv::Dim::Dim2D ||
+                                    img->rowsOrFmt != 0u || img->flags != TF_NONE)) {
+                        goto fail;
+                    }
+                } else {
+                    goto fail;
+                }
+                break;
+            }
+            default:
+                goto fail;
         }
     }
 
@@ -1023,16 +1161,9 @@ void skipExprSubtree(const uint8_t*& opP, const uint8_t* opEnd,
             }
             case IrOp::ExprTexOp: {
                 (void)skipUlebs(tagP, tagEnd, 1u);
-                const auto imgOp = spv::Op(skipUlebs(opndP, opndEnd, 1u));
+                const uint32_t imgOp = skipUlebs(opndP, opndEnd, 1u);
                 const uint32_t extraCnt = skipUlebs(opndP, opndEnd, 4u);
-                const bool hasDrefOrGather =
-                        (imgOp == spv::Op::OpImageSampleDrefImplicitLod ||
-                                imgOp == spv::Op::OpImageSampleDrefExplicitLod ||
-                                imgOp == spv::Op::OpImageSampleProjDrefImplicitLod ||
-                                imgOp == spv::Op::OpImageSampleProjDrefExplicitLod ||
-                                imgOp == spv::Op::OpImageGather ||
-                                imgOp == spv::Op::OpImageDrefGather);
-                add = 1ull + (hasDrefOrGather ? 1ull : 0ull) + uint64_t(extraCnt);
+                add = 1ull + (texOpHasDrefOrGather(imgOp) ? 1ull : 0ull) + uint64_t(extraCnt);
                 break;
             }
             case IrOp::ExprImageQuery:
@@ -1061,6 +1192,25 @@ void skipExprSubtree(const uint8_t*& opP, const uint8_t* opEnd,
                 (void)skipUlebs(tagP, tagEnd, 1u);
                 add = skipUlebs(opndP, opndEnd, 4u);
                 break;
+            case IrOp::ExprCall: {
+                bool lebFail = false;
+                (void)readUlebChecked(opndP, opndEnd, lebFail); // funcId
+                const uint32_t ptrCnt = readUlebChecked(opndP, opndEnd, lebFail);
+                const uint32_t valCnt = readUlebChecked(opndP, opndEnd, lebFail);
+                if (FILAIR_UNLIKELY(lebFail || ptrCnt > 255u || valCnt > 255u)) {
+                    opP = opEnd;
+                    return;
+                }
+                for (uint32_t i = 0u; i < ptrCnt && !lebFail; ++i) {
+                    (void)readUlebChecked(opndP, opndEnd, lebFail);
+                }
+                if (FILAIR_UNLIKELY(lebFail)) {
+                    opP = opEnd;
+                    return;
+                }
+                add = valCnt;
+                break;
+            }
             default:
                 opP = opEnd;
                 return;

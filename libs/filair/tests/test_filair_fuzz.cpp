@@ -231,13 +231,50 @@ public:
 
     uint16_t addLocal(uint16_t valTy) {
         const uint16_t idx = uint16_t(mLocals.size());
-        mLocals.push_back({ valTy, addPtr(spv::StorageClass::Function, valTy), 0u, { 0, 0, 0 } });
+        mLocals.push_back({
+            valTy, addPtr(spv::StorageClass::Function, valTy), 0u, LVF_LOCAL, { 0, 0 }
+        });
+        return idx;
+    }
+
+    uint16_t addParamOrLocal(uint16_t valTy, LocalVarFlags flags,
+            PrecisionClass pc = PrecisionClass::High32) {
+        const uint16_t idx = uint16_t(mLocals.size());
+        uint16_t ptrTy = 0u;
+        if (flags == LVF_PARAM_UC || flags == LVF_PARAM_UC_EXT) {
+            ptrTy = addPtr(spv::StorageClass::UniformConstant, valTy);
+        } else if (flags != LVF_PARAM_VAL) {
+            ptrTy = addPtr(spv::StorageClass::Function, valTy);
+        }
+        mLocals.push_back({ valTy, ptrTy, uint8_t(pc), uint8_t(flags), { 0, 0 } });
         return idx;
     }
 
     uint16_t addFunc(uint32_t rootB, uint16_t lvStart = 0u, uint16_t lvCnt = 0u) {
         const uint16_t id = uint16_t(mFuncs.size());
         mFuncs.push_back({ TYPE_VOID, 0u, FUNC_ENTRY, lvStart, lvCnt, rootB, 0u });
+        return id;
+    }
+
+    uint16_t addHelperFunc(uint32_t rootB, uint16_t retTy, uint8_t paramCnt, uint16_t lvStart,
+            uint16_t lvCnt, uint8_t funcFlags = FUNC_NONE,
+            PrecisionClass retPrec = PrecisionClass::High32, uint32_t ifaceStart = 0u,
+            uint16_t ifaceCount = 0u) {
+        mHeaderFlags = uint16_t(mHeaderFlags | HDR_HAS_FUNC_EXT);
+        const uint16_t id = uint16_t(mFuncs.size());
+        FuncRecord fr{};
+        fr.retTypeId = retTy;
+        fr.paramCount = paramCnt;
+        fr.funcFlags = funcFlags;
+        fr.setRetPrec(retPrec);
+        fr.localVarStart = lvStart;
+        fr.localVarCount = lvCnt;
+        fr.rootBlockId = rootB;
+        mFuncs.push_back(fr);
+        if (mFuncExt.size() < id) {
+            mFuncExt.resize(id, FuncExtMeta{ 0u, 0u, 0u });
+        }
+        mFuncExt.push_back({ ifaceStart, ifaceCount, 0u });
         return id;
     }
 
@@ -295,6 +332,24 @@ public:
     }
     void uleb(uint32_t v) { writeUleb(mOpnds, v); }
     void sleb(int32_t v) { writeSleb(mOpnds, v); }
+    void stmtCall(uint16_t fnId, std::initializer_list<uint32_t> ptrArgs, uint8_t valCnt) {
+        op(IrOp::StmtCall);
+        uleb(fnId);
+        uleb(uint32_t(ptrArgs.size()));
+        uleb(valCnt);
+        for (uint32_t a : ptrArgs) {
+            uleb(a);
+        }
+    }
+    void exprCall(uint16_t fnId, std::initializer_list<uint32_t> ptrArgs, uint8_t valCnt) {
+        op(IrOp::ExprCall);
+        uleb(fnId);
+        uleb(uint32_t(ptrArgs.size()));
+        uleb(valCnt);
+        for (uint32_t a : ptrArgs) {
+            uleb(a);
+        }
+    }
 
     FuzzSeed finalize(bool computeOnly = false) const {
         std::vector<uint8_t> out(sizeof(UirHeader), 0u);
@@ -311,6 +366,7 @@ public:
         UirHeader hdr{};
         hdr.magic = UIR_MAGIC;
         hdr.irVersion = UIR_VERSION;
+        hdr.flags = mHeaderFlags;
         hdr.supportedApiMask = API_OPENGL | API_VULKAN | API_METAL;
         hdr.shaderModelMask = 0x3u;
         hdr.entryCount = uint32_t(mEntries.size());
@@ -384,8 +440,20 @@ public:
 
         alignTo(4u);
         const uint32_t fs = uint32_t(out.size());
-        put(mFuncs.data(), mFuncs.size() * sizeof(FuncRecord));
-        put(mLocals.data(), mLocals.size() * sizeof(LocalVarDecl));
+        if ((mHeaderFlags & HDR_HAS_FUNC_EXT) != 0u) {
+            const uint32_t lvCnt = uint32_t(mLocals.size());
+            put(&lvCnt, sizeof(lvCnt));
+            put(mFuncs.data(), mFuncs.size() * sizeof(FuncRecord));
+            put(mLocals.data(), mLocals.size() * sizeof(LocalVarDecl));
+            std::vector<FuncExtMeta> paddedExt = mFuncExt;
+            if (paddedExt.size() < mFuncs.size()) {
+                paddedExt.resize(mFuncs.size(), FuncExtMeta{ 0u, 0u, 0u });
+            }
+            put(paddedExt.data(), mFuncs.size() * sizeof(FuncExtMeta));
+        } else {
+            put(mFuncs.data(), mFuncs.size() * sizeof(FuncRecord));
+            put(mLocals.data(), mLocals.size() * sizeof(LocalVarDecl));
+        }
         hdr.sections[SEC_FUNCS] = { fs, uint32_t(out.size() - fs) };
 
         alignTo(4u);
@@ -434,8 +502,10 @@ private:
     std::vector<uint16_t> mIface;
     std::vector<EntryRecord> mEntries;
     std::vector<ComputeEntryMeta> mComputeMeta;
+    uint16_t mHeaderFlags = HDR_NONE;
     std::vector<FuncRecord> mFuncs;
     std::vector<LocalVarDecl> mLocals;
+    std::vector<FuncExtMeta> mFuncExt;
     std::vector<RawBlockRecord> mBlocks;
     RawBlockRecord mCurBlock = {};
     std::vector<uint8_t> mOps;
@@ -797,8 +867,235 @@ FuzzSeed makeSeed5() {
     return b.finalize();
 }
 
+// Seed 6: Mobile FS multi-function (HDR_HAS_FUNC_EXT) with LVF_PARAM_UC & LVF_PARAM_UC_EXT,
+// transitive UC forwarding, ExprTexOp & ExprImageQuery with kSamplerParamFlag, VAL/IN/INOUT
+// params, FUNC_NOINLINE, RelaxedKeep32OnMsl return, early StmtReturnVal, Private/Input/Output
+// globals, FuncExtMeta slices, and MAT_UIRS profile.
+FuzzSeed makeSeed6() {
+    FuzzSeedBuilder b;
+    const uint16_t inUv = b.addIoGlobal(spv::StorageClass::Input, TYPE_VEC2, 0u, GF_NONE, "uv");
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+    const uint16_t tRegNm = b.addString("tReg");
+    const uint16_t tExtNm = b.addString("tExt");
+    const uint16_t gReg = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+            2u, 0u, "tReg");
+    const uint16_t gExt = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+            2u, 1u, "tExt", GF_EXTERNAL_2D);
+    GlobalRecord privRec{};
+    privRec.storageClass = uint8_t(spv::StorageClass::Private);
+    privRec.valueTypeId = TYPE_FLOAT;
+    privRec.ptrTypeId = b.addPtr(spv::StorageClass::Private, TYPE_FLOAT);
+    const uint16_t gPriv = b.addGlobal(privRec);
+
+    // fLeaf (fn0, FUNC_NOINLINE): (UC sampler2D, IN float, INOUT float, VAL vec2) -> vec4 (rel)
+    const uint16_t lv0 = b.addParamOrLocal(TYPE_SIMG_2D, LVF_PARAM_UC,
+            PrecisionClass::RelaxedKeep32OnMsl);
+    b.addParamOrLocal(TYPE_FLOAT, LVF_PARAM_IN);
+    b.addParamOrLocal(TYPE_FLOAT, LVF_PARAM_INOUT);
+    b.addParamOrLocal(TYPE_VEC2, LVF_PARAM_VAL);
+    const uint32_t bEarly = b.beginBlock();
+    b.op(IrOp::StmtReturnVal);
+    b.op(IrOp::ExprConst); b.uleb(CONST_VEC4_1 << 1u);
+    b.endBlock();
+    const uint32_t bLeaf = b.beginBlock();
+    b.op(IrOp::StmtStoreLocal); b.uleb(2u);
+    b.op(IrOp::ExprSpvBinary); b.uleb(uint32_t(BOP_FADD) << 2u);
+    b.op(IrOp::ExprLoadLocal); b.uleb(1u << 2u);
+    b.op(IrOp::ExprLoadGlobal); b.uleb(gPriv << 2u);
+    b.op(IrOp::StmtLet);
+    b.op(IrOp::ExprImageQuery); b.tag(TYPE_IVEC2);
+    b.uleb(uint32_t(spv::Op::OpImageQuerySizeLod));
+    b.uleb(kSamplerParamFlag | 0u); b.uleb(TYPE_IMG_2D); b.uleb(1u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_I0 << 1u);
+    b.op(IrOp::StmtIfElse); b.uleb(bEarly + 1u); b.uleb(0u);
+    b.op(IrOp::ExprSpvBinary); b.uleb(uint32_t(BOP_SLT) << 2u);
+    b.op(IrOp::ExprExtract); b.uleb(1u << 2u); b.uleb(0u);
+    b.op(IrOp::ExprLocalLet); b.uleb(0u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_I0 << 1u);
+    b.op(IrOp::StmtReturnVal);
+    b.op(IrOp::ExprTexOp); b.tag(TYPE_VEC4, PrecisionClass::RelaxedKeep32OnMsl);
+    b.uleb(uint32_t(spv::Op::OpImageSampleImplicitLod)); b.uleb(0u);
+    b.uleb(kSamplerParamFlag | 0u); b.uleb(TYPE_IMG_2D); b.uleb(0u);
+    b.op(IrOp::ExprLoadLocal); b.uleb(3u << 2u);
+    b.endBlock();
+    const uint32_t privSlice = b.addIface({ gPriv });
+    const uint16_t fLeaf = b.addHelperFunc(bLeaf, TYPE_VEC4, 4u, lv0, 4u, FUNC_NOINLINE,
+            PrecisionClass::RelaxedKeep32OnMsl, privSlice, 1u);
+
+    // fFwd (fn1): forwards UC sampler2D + IN/INOUT + VAL to fLeaf
+    const uint16_t lv1 = b.addParamOrLocal(TYPE_SIMG_2D, LVF_PARAM_UC);
+    b.addParamOrLocal(TYPE_FLOAT, LVF_PARAM_IN);
+    b.addParamOrLocal(TYPE_FLOAT, LVF_PARAM_INOUT);
+    b.addParamOrLocal(TYPE_VEC2, LVF_PARAM_VAL);
+    const uint32_t bFwd = b.beginBlock();
+    b.op(IrOp::StmtReturnVal);
+    b.exprCall(fLeaf, { (0u << 1u) | 1u, 1u, 2u }, 1u);
+    b.op(IrOp::ExprLoadLocal); b.uleb(3u << 2u);
+    b.endBlock();
+    const uint16_t fFwd = b.addHelperFunc(bFwd, TYPE_VEC4, 4u, lv1, 4u, FUNC_NONE,
+            PrecisionClass::RelaxedKeep32OnMsl, privSlice, 1u);
+
+    // fExt (fn2): LVF_PARAM_UC_EXT external 2D sampler
+    const uint16_t lv2 = b.addParamOrLocal(TYPE_SIMG_2D, LVF_PARAM_UC_EXT,
+            PrecisionClass::RelaxedKeep32OnMsl);
+    b.addParamOrLocal(TYPE_VEC2, LVF_PARAM_VAL);
+    const uint32_t bExt = b.beginBlock();
+    b.op(IrOp::StmtReturnVal);
+    b.op(IrOp::ExprTexOp); b.tag(TYPE_VEC4);
+    b.uleb(uint32_t(spv::Op::OpImageSampleImplicitLod)); b.uleb(0u);
+    b.uleb(kSamplerParamFlag | 0u); b.uleb(TYPE_IMG_2D); b.uleb(0u);
+    b.op(IrOp::ExprLoadLocal); b.uleb(1u << 2u);
+    b.endBlock();
+    const uint16_t fExt = b.addHelperFunc(bExt, TYPE_VEC4, 2u, lv2, 2u);
+
+    const uint16_t eLv = b.addParamOrLocal(TYPE_FLOAT, LVF_LOCAL);
+    b.addParamOrLocal(TYPE_FLOAT, LVF_LOCAL);
+    const uint32_t bRoot = b.beginBlock();
+    b.op(IrOp::StmtStoreGlobal); b.uleb(gPriv);
+    b.op(IrOp::ExprConst); b.uleb(CONST_F0P5 << 1u);
+    b.op(IrOp::StmtStoreLocal); b.uleb(0u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_F1 << 1u);
+    b.op(IrOp::StmtStoreLocal); b.uleb(1u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_F2 << 1u);
+    b.op(IrOp::StmtStoreGlobal); b.uleb(outC);
+    b.op(IrOp::ExprSpvBinary); b.uleb(uint32_t(BOP_FADD) << 2u);
+    b.exprCall(fFwd, { uint32_t(gReg) << 1u, 0u, 1u }, 1u);
+    b.op(IrOp::ExprLoadGlobal); b.uleb(inUv << 2u);
+    b.exprCall(fExt, { uint32_t(gExt) << 1u }, 1u);
+    b.op(IrOp::ExprLoadGlobal); b.uleb(inUv << 2u);
+    b.endBlock();
+    const uint16_t fEntry = b.addFunc(bRoot, eLv, 2u);
+    const uint8_t prof = b.addMslProfile({
+        { 2u, 0u, 0x03u, 2u, tRegNm, 0u },
+        { 2u, 1u, 0x03u, 6u, tExtNm, 0u },
+    });
+    b.addEntry(1u, 1u, 0u, fEntry, b.addIface({ inUv, outC, gReg, gExt, gPriv }), 5u,
+            FEAT_USES_IMAGE_QUERY, 0xFFFFu, prof);
+    return b.finalize();
+}
+
+// Seed 7: Desktop FS multi-function (HDR_HAS_FUNC_EXT) with diamond DAG, out-of-order funcId
+// (callee > caller), non-void struct return, OpUnreachable-tail helper, StmtCall discarding a
+// non-void return, SPEC_ID_EMULATE_TEXTURE_GATHER branch pruning, UBO + Private + MAT_UIRS
+// profile, and an unreachable FUNC_EXTERNAL_IMPORT record.
+FuzzSeed makeSeed7() {
+    FuzzSeedBuilder b;
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "o");
+    const uint16_t uboTyNm = b.addString("ParamsUbo");
+    const uint16_t uboNm = b.addString("paramsUbo");
+    const uint16_t uF0 = b.addField(TYPE_VEC4, 0u);
+    const uint16_t uboTy = b.addStruct(TF_IS_BLOCK, uF0, 1u, uboTyNm);
+    const uint16_t gUbo = b.addSetBndGlobal(spv::StorageClass::Uniform, uboTy, 0u, 0u,
+            "paramsUbo");
+    const uint16_t texNm = b.addString("tex0");
+    const uint16_t gTex = b.addSetBndGlobal(spv::StorageClass::UniformConstant, TYPE_SIMG_2D,
+            2u, 0u, "tex0");
+    GlobalRecord privRec{};
+    privRec.storageClass = uint8_t(spv::StorageClass::Private);
+    privRec.valueTypeId = TYPE_FLOAT;
+    privRec.ptrTypeId = b.addPtr(spv::StorageClass::Private, TYPE_FLOAT);
+    const uint16_t gPriv = b.addGlobal(privRec);
+
+    const uint16_t stF0 = b.addField(TYPE_VEC4, 0u);
+    const uint16_t stTy = b.addStruct(TF_NONE, stF0, 1u);
+    const uint16_t cEmul = b.addSpecBool(SPEC_ID_EMULATE_TEXTURE_GATHER, false);
+
+    // Func IDs (out-of-order DAG: 0=entry, 1=midA->3, 2=midB->3, 3=leafStruct,
+    // 4=emul, 5=gather, 6=unreachable FUNC_EXTERNAL_IMPORT)
+    const uint32_t bEntry = b.beginBlock();
+    b.stmtCall(1u, {}, 0u); // discard non-void struct return
+    b.op(IrOp::StmtLet);
+    b.exprCall(1u, {}, 0u);
+    b.op(IrOp::StmtLet);
+    b.exprCall(2u, {}, 0u);
+    b.op(IrOp::StmtStoreGlobal); b.uleb(outC);
+    b.op(IrOp::ExprSpvBinary); b.uleb(uint32_t(BOP_FADD) << 2u);
+    b.op(IrOp::ExprExtract); b.uleb(1u << 2u); b.uleb(0u);
+    b.op(IrOp::ExprLocalLet); b.uleb(1u);
+    b.op(IrOp::ExprSpvBinary); b.uleb(uint32_t(BOP_FADD) << 2u);
+    b.op(IrOp::ExprExtract); b.uleb(1u << 2u); b.uleb(0u);
+    b.op(IrOp::ExprLocalLet); b.uleb(0u);
+    b.op(IrOp::ExprSelect); b.tag(TYPE_VEC4);
+    b.op(IrOp::ExprConst); b.uleb(cEmul << 1u);
+    b.exprCall(4u, { uint32_t(gTex) << 1u }, 0u);
+    b.exprCall(5u, { uint32_t(gTex) << 1u }, 0u);
+    b.endBlock();
+
+    const uint32_t bMidA = b.beginBlock();
+    b.op(IrOp::StmtReturnVal);
+    b.exprCall(3u, {}, 1u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_TRUE << 1u);
+    b.endBlock();
+
+    const uint32_t bMidB = b.beginBlock();
+    b.op(IrOp::StmtReturnVal);
+    b.exprCall(3u, {}, 1u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_FALSE << 1u);
+    b.endBlock();
+
+    // OpUnreachable-tail struct-returning helper (if/else both return)
+    const uint16_t lvLeaf = b.addParamOrLocal(TYPE_BOOL, LVF_PARAM_VAL);
+    const uint32_t bT = b.beginBlock();
+    b.op(IrOp::StmtReturnVal);
+    b.op(IrOp::ExprConstruct); b.tag(stTy); b.uleb(1u);
+    b.op(IrOp::ExprLoadChainGlobal); b.uleb(gUbo); b.uleb(1u << 2u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_I0 << 1u);
+    b.endBlock();
+    const uint32_t bF = b.beginBlock();
+    b.op(IrOp::StmtStoreGlobal); b.uleb(gPriv);
+    b.op(IrOp::ExprConst); b.uleb(CONST_F1 << 1u);
+    b.op(IrOp::StmtReturnVal);
+    b.op(IrOp::ExprConstruct); b.tag(stTy); b.uleb(1u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_VEC4_0001 << 1u);
+    b.endBlock();
+    const uint32_t bLeaf = b.beginBlock();
+    b.op(IrOp::StmtIfElse); b.uleb(bT + 1u); b.uleb(bF + 1u);
+    b.op(IrOp::ExprLoadLocal); b.uleb(0u << 2u);
+    b.endBlock();
+
+    const uint16_t lvEmul = b.addParamOrLocal(TYPE_SIMG_2D, LVF_PARAM_UC);
+    const uint32_t bEmul = b.beginBlock();
+    b.op(IrOp::StmtReturnVal);
+    b.op(IrOp::ExprTexOp); b.tag(TYPE_VEC4);
+    b.uleb(uint32_t(spv::Op::OpImageSampleImplicitLod)); b.uleb(0u);
+    b.uleb(kSamplerParamFlag | 0u); b.uleb(TYPE_IMG_2D); b.uleb(0u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_VEC2_0 << 1u);
+    b.endBlock();
+
+    const uint16_t lvGath = b.addParamOrLocal(TYPE_SIMG_2D, LVF_PARAM_UC);
+    const uint32_t bGath = b.beginBlock();
+    b.op(IrOp::StmtReturnVal);
+    b.op(IrOp::ExprTexOp); b.tag(TYPE_VEC4);
+    b.uleb(uint32_t(spv::Op::OpImageGather)); b.uleb(0u);
+    b.uleb(kSamplerParamFlag | 0u); b.uleb(TYPE_IMG_2D); b.uleb(0u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_VEC2_0 << 1u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_I0 << 1u);
+    b.endBlock();
+
+    const uint32_t upSlice = b.addIface({ gUbo, gPriv });
+    const uint16_t f0 = b.addFunc(bEntry);
+    b.addHelperFunc(bMidA, stTy, 0u, 0u, 0u, FUNC_NONE, PrecisionClass::High32, upSlice, 2u);
+    b.addHelperFunc(bMidB, stTy, 0u, 0u, 0u, FUNC_NONE, PrecisionClass::High32, upSlice, 2u);
+    b.addHelperFunc(bLeaf, stTy, 1u, lvLeaf, 1u, FUNC_NONE, PrecisionClass::High32, upSlice, 2u);
+    b.addHelperFunc(bEmul, TYPE_VEC4, 1u, lvEmul, 1u);
+    b.addHelperFunc(bGath, TYPE_VEC4, 1u, lvGath, 1u);
+    // Unreachable FUNC_EXTERNAL_IMPORT with opaque rootBlockId so fuzz mutations exercise imports.
+    b.addHelperFunc(0x12345678u, TYPE_VOID, 0u, 0u, 0u, FUNC_EXTERNAL_IMPORT);
+
+    const uint8_t prof = b.addMslProfile({
+        { 0u, 0u, 0x03u, 0u, uboNm, uboTyNm },
+        { 2u, 0u, 0x03u, 2u, texNm, 0u },
+    });
+    b.addEntry(2u, 1u, 0u, f0, b.addIface({ outC, gUbo, gTex, gPriv }), 4u,
+            FEAT_NONE, 0xFFFFu, prof);
+    return b.finalize();
+}
+
 std::vector<FuzzSeed> buildAllSeeds() {
-    return { makeSeed0(), makeSeed1(), makeSeed2(), makeSeed3(), makeSeed4(), makeSeed5() };
+    return {
+        makeSeed0(), makeSeed1(), makeSeed2(), makeSeed3(),
+        makeSeed4(), makeSeed5(), makeSeed6(), makeSeed7(),
+    };
 }
 
 TEST(FilairFuzzTest, ValidSeedsAllModesAndBackends) {
@@ -866,7 +1163,9 @@ TEST(FilairFuzzTest, ValidSeedsAllModesAndBackends) {
 TEST(FilairFuzzTest, MalformedWire20kIterations) {
     const std::vector<FuzzSeed> seeds = buildAllSeeds();
 
-    // Capture pre-fuzz golden outputs for Seeds 0..3 for post-fuzz recovery check.
+    // Capture pre-fuzz golden outputs for Seeds 0..3, 6, 7 for post-fuzz recovery check.
+    constexpr size_t kGoldenSeeds[] = { 0u, 1u, 2u, 3u, 6u, 7u };
+    constexpr size_t kNumGoldens = sizeof(kGoldenSeeds) / sizeof(kGoldenSeeds[0]);
 #if defined(FILAIR_ENABLE_GLSL) || defined(FILAIR_ENABLE_MSL) || defined(FILAIR_ENABLE_SPIRV)
     struct GoldenEntry {
 #if defined(FILAIR_ENABLE_GLSL)
@@ -879,10 +1178,11 @@ TEST(FilairFuzzTest, MalformedWire20kIterations) {
         std::vector<uint32_t> spv;
 #endif
     };
-    GoldenEntry goldens[4];
+    GoldenEntry goldens[kNumGoldens];
 #endif
     AlignedSlice mainSlice, sbSlice;
-    for (size_t s = 0u; s < 4u; ++s) {
+    for (size_t g = 0u; g < kNumGoldens; ++g) {
+        const size_t s = kGoldenSeeds[g];
         buildAlignedSlice(seeds[s].mainBytes, 8u, 0u, 0x00u, mainSlice);
         const bool hasSb = !seeds[s].sidebandBytes.empty();
         if (hasSb) {
@@ -893,16 +1193,16 @@ TEST(FilairFuzzTest, MalformedWire20kIterations) {
                 hasSb ? sbSlice.data() : nullptr, hasSb ? sbSlice.size() : 0u));
 #if defined(FILAIR_ENABLE_GLSL)
         if (!seeds[s].hasComputeOnly) {
-            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, goldens[s].glsl));
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, goldens[g].glsl));
         }
 #endif
 #if defined(FILAIR_ENABLE_MSL)
         if (!seeds[s].hasComputeOnly) {
-            ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, goldens[s].msl));
+            ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, goldens[g].msl));
         }
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
-        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, goldens[s].spv));
+        ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, goldens[g].spv));
 #endif
     }
 
@@ -1072,7 +1372,8 @@ TEST(FilairFuzzTest, MalformedWire20kIterations) {
     EXPECT_GT(fuzzAccepted, 2000u);
 
     // Post-fuzz golden recovery across all enabled backends (proves zero scratch corruption!)
-    for (size_t s = 0u; s < 4u; ++s) {
+    for (size_t g = 0u; g < kNumGoldens; ++g) {
+        const size_t s = kGoldenSeeds[g];
         buildAlignedSlice(seeds[s].mainBytes, 8u, 0u, 0x00u, mainSlice);
         const bool hasSb = !seeds[s].sidebandBytes.empty();
         if (hasSb) {
@@ -1084,20 +1385,20 @@ TEST(FilairFuzzTest, MalformedWire20kIterations) {
 #if defined(FILAIR_ENABLE_GLSL)
         if (!seeds[s].hasComputeOnly) {
             ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, outTxt));
-            ASSERT_EQ(outTxt.size(), goldens[s].glsl.size());
-            EXPECT_EQ(std::memcmp(outTxt.data(), goldens[s].glsl.data(), outTxt.size()), 0);
+            ASSERT_EQ(outTxt.size(), goldens[g].glsl.size());
+            EXPECT_EQ(std::memcmp(outTxt.data(), goldens[g].glsl.data(), outTxt.size()), 0);
         }
 #endif
 #if defined(FILAIR_ENABLE_MSL)
         if (!seeds[s].hasComputeOnly) {
             ASSERT_TRUE(rehydrateMsl(pkg, 0u, {}, outTxt));
-            ASSERT_EQ(outTxt.size(), goldens[s].msl.size());
-            EXPECT_EQ(std::memcmp(outTxt.data(), goldens[s].msl.data(), outTxt.size()), 0);
+            ASSERT_EQ(outTxt.size(), goldens[g].msl.size());
+            EXPECT_EQ(std::memcmp(outTxt.data(), goldens[g].msl.data(), outTxt.size()), 0);
         }
 #endif
 #if defined(FILAIR_ENABLE_SPIRV)
         ASSERT_TRUE(rehydrateSpirv(pkg, 0u, {}, outSpv));
-        EXPECT_EQ(outSpv, goldens[s].spv);
+        EXPECT_EQ(outSpv, goldens[g].spv);
 #endif
     }
 }

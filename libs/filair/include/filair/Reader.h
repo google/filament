@@ -77,6 +77,9 @@ public:
     const UirHeader* header() const noexcept { return mHeader; }
     uint32_t entryCount() const noexcept { return mHeader ? mHeader->entryCount : 0u; }
     uint32_t uniqueFuncCount() const noexcept { return mHeader ? mHeader->uniqueFuncCount : 0u; }
+    bool hasFuncExt() const noexcept {
+        return mHeader != nullptr && (mHeader->flags & HDR_HAS_FUNC_EXT) != 0u;
+    }
     const EntryRecord& entry(uint32_t idx) const noexcept { return mEntries[idx]; }
     int32_t findEntry(uint8_t model, uint8_t variant, uint8_t stage) const noexcept;
 
@@ -171,6 +174,7 @@ public:
         return mStoredGlobals[idx];
     }
     uint16_t ifaceGlobalId(uint32_t idx) const noexcept { return mIfaceGlobals[idx]; }
+    uint32_t ifaceGlobalCount() const noexcept { return mIfaceGlobalCount; }
 
     // i-th spec-constant ConstId of entry `e` (i < e.specConstCount). parse() does not inspect
     // the list; this accessor validates on read and returns kInvalidConstId if the element lies
@@ -188,6 +192,14 @@ public:
     }
 
     const FuncRecord& func(uint16_t id) const noexcept { return mFuncs[id]; }
+    uint32_t funcLocalVarStart(uint16_t funcId) const noexcept {
+        return uint32_t(mFuncs[funcId].localVarStart) |
+                (mFuncExt ? (uint32_t(mFuncExt[funcId].localVarStartHi) << 16u) : 0u);
+    }
+    const FuncExtMeta* funcExt(uint16_t funcId) const noexcept {
+        return mFuncExt ? &mFuncExt[funcId] : nullptr;
+    }
+    uint32_t localVarCount() const noexcept { return mLocalVarCount; }
     const LocalVarDecl& localVar(uint32_t idx) const noexcept { return mLocalVars[idx]; }
 
     struct BlockView {
@@ -213,6 +225,7 @@ public:
             mOperands + nextOpnd,
         };
     }
+    uint32_t blockCount() const noexcept { return mBlockCount; }
 
     uint32_t mslProfileCount() const noexcept { return mMslProfileCount; }
     MslProfileSlice mslProfile(uint32_t profIdx) const noexcept {
@@ -269,6 +282,7 @@ private:
     const FuncRecord*        mFuncs = nullptr;
     const LocalVarDecl*      mLocalVars = nullptr;
     uint32_t                 mLocalVarCount = 0;
+    const FuncExtMeta*       mFuncExt = nullptr;
     const RawBlockRecord*    mBlocks = nullptr;
     uint32_t                 mBlockCount = 0;
     const uint8_t*           mOpcodes = nullptr;
