@@ -156,23 +156,6 @@ struct DynamicSpecConstKey {
                !Variant::isValidDepthVariant(variant) && !Variant::isSSRVariant(variant);
     }
 
-    static constexpr bool isValidProgramSpecKey(Variant const variant,
-            DynamicSpecConstKey const specKey, MaterialDomain const materialDomain,
-            bool const isLit) noexcept {
-        return (!specKey.hasDynamicLighting() ||
-                       canSupportDynamicLighting(variant, materialDomain, isLit)) &&
-               (!specKey.hasExtraDirectionalLights() ||
-                       (specKey.hasDirectionalLighting() &&
-                               canSupportExtraDirectionalLights(
-                                       variant, materialDomain, isLit))) &&
-               (!specKey.hasDirectionalLighting() ||
-                       canSupportDirectionalLighting(variant, materialDomain, isLit)) &&
-               (!specKey.hasFog() ||
-                       canSupportFog(variant, materialDomain, isLit)) &&
-               (!specKey.hasShadowReceiver() ||
-                       canSupportShadowReceiver(variant, materialDomain, isLit));
-    }
-
     // Clears the specKey bits that are meaningless for this kind of program, based only on the
     // variant, material domain and lighting model (e.g. no fog on depth/SSR variants).
     // This doesn't know about a specific material: when one is available, use

@@ -16,6 +16,7 @@
 
 #include "DynamicSpecConstKey.h"
 #include "LocalProgramCache.h"
+#include "ProgramSlotMap.h"
 
 #include "details/Material.h"
 #include "details/View.h"
@@ -200,14 +201,14 @@ protected:
     // The color programs `material` was drawn with: a program slot stays empty until a draw call
     // needs it.
     static ColorPrograms getColorPrograms(Material const* const material) {
-        LocalProgramCache::Programs const programs =
-                downcast(material)->getPrograms().getPrograms();
+        FMaterial const* const fmaterial = downcast(material);
+        LocalProgramCache::Programs const programs = fmaterial->getPrograms().getPrograms();
+        ProgramSlotMap const& slotMap = fmaterial->getDefinition().getProgramSlotMap();
         ColorPrograms result;
         for (Variant const variant : VariantUtils::getLitVariants()) {
             for (DynamicSpecConstKey const specKey : DynamicSpecConstKey::getValidKeys(
                          variant, MaterialDomain::SURFACE, true)) {
-                if (programs[LocalProgramCache::mapCacheEntryKey(
-                            variant, specKey, programs.size())]) {
+                if (programs[slotMap.map(variant, specKey)]) {
                     result.emplace_back(variant.key, specKey.hasShadowReceiver());
                 }
             }
