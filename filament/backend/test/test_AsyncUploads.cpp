@@ -26,6 +26,7 @@
 #include <backend/CallbackHandler.h>
 #include <backend/PixelBufferDescriptor.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -1076,6 +1077,114 @@ TEST_F(BackendTest, CanceledQueuedAsyncUploadReleasesBufferThroughHandler) {
     EXPECT_TRUE(uploads.indexRelease.throughHandler) << "updateIndexBufferAsync";
     EXPECT_TRUE(uploads.bufferRelease.throughHandler) << "updateBufferObjectAsync";
     EXPECT_TRUE(uploads.imageRelease.throughHandler) << "update3DImageAsync";
+}
+
+TEST_F(BackendTest, AsyncUploadThenGenerateMipmaps) {
+    SKIP_IF(Backend::VULKAN, "the test harness does not enable asynchronous mode for Vulkan");
+
+    constexpr uint32_t kSize = 16;
+    constexpr uint8_t kLevels = 4;
+    constexpr uint32_t kRed = 0xFF0000FFu;
+    constexpr uint32_t kGreen = 0xFF00FF00u;
+    constexpr uint32_t kBlue = 0xFFFF0000u;
+
+    auto& api = getDriverApi();
+    auto swapChain = addCleanup(createSwapChain());
+    api.makeCurrent(swapChain, swapChain);
+
+    std::atomic<std::thread::id> workerId{};
+    bool probeDone = false;
+    api.queueCommandAsync([&workerId] { workerId = std::this_thread::get_id(); }, nullptr,
+            signalCallback, &probeDone);
+    for (int attempts = 0; !probeDone && attempts < 1000; ++attempts) {
+        api.skipFrame();
+        executeCommands();
+        getDriver().purge();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!probeDone) {
+        flushAndWait();
+        FAIL() << "async probe timed out";
+    }
+    bool const hasWorkerThread = workerId.load() != std::this_thread::get_id();
+
+    auto waitFor = [&](const bool& flag) {
+        int attempts = 0;
+        while (!flag && attempts < 1000) {
+            if (!hasWorkerThread) {
+                api.skipFrame();
+                executeCommands();
+            }
+            getDriver().purge();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            attempts++;
+        }
+        EXPECT_TRUE(flag);
+    };
+
+    auto makeSolidImage = [](uint32_t const rgba) {
+        size_t const count = size_t(kSize) * kSize;
+        auto* data = static_cast<uint32_t*>(malloc(count * sizeof(uint32_t)));
+        std::fill_n(data, count, rgba);
+        return PixelBufferDescriptor(data, count * sizeof(uint32_t), PixelDataFormat::RGBA,
+                PixelDataType::UBYTE, [](void* buffer, size_t, void*) { free(buffer); });
+    };
+
+    bool created = false;
+    TextureUsage const usage = TextureUsage::DEFAULT | TextureUsage::GEN_MIPMAPPABLE |
+            TextureUsage::COLOR_ATTACHMENT | TextureUsage::BLIT_SRC;
+    TextureHandle const th = addCleanup(api.createTextureAsync(SamplerType::SAMPLER_2D, kLevels,
+            TextureFormat::RGBA8, 1, kSize, kSize, 1, usage, nullptr, signalCallback, &created));
+    executeCommands();
+    waitFor(created);
+    if (!created) {
+        flushAndWait();
+        return;
+    }
+
+    // Two uploads in one batch make the second worker fence replace the first before the backend runs.
+    bool upload1Done = false;
+    bool upload2Done = false;
+    api.update3DImageAsync(th, 0, 0, 0, 0, kSize, kSize, 1, makeSolidImage(kRed), nullptr,
+            signalCallback, &upload1Done);
+    api.update3DImageAsync(th, 0, 0, 0, 0, kSize, kSize, 1, makeSolidImage(kGreen), nullptr,
+            signalCallback, &upload2Done);
+    executeCommands();
+    waitFor(upload1Done);
+    waitFor(upload2Done);
+
+    api.generateMipmaps(th);
+
+    auto readMipAndCheck = [&](uint8_t const level, uint32_t const expected) {
+        uint32_t const mipSize = kSize >> level;
+        std::vector<uint32_t> pixels(size_t(mipSize) * mipSize, 0u);
+        bool readDone = false;
+        api.readTexture(th, level, 0, 0, 0, mipSize, mipSize,
+                PixelBufferDescriptor(pixels.data(), pixels.size() * sizeof(uint32_t),
+                        PixelDataFormat::RGBA, PixelDataType::UBYTE,
+                        [](void*, size_t, void* user) { *static_cast<bool*>(user) = true; },
+                        &readDone));
+        flushAndWait();
+        EXPECT_TRUE(readDone);
+        for (uint32_t const px : pixels) {
+            if (px != expected) {
+                EXPECT_EQ(expected, px) << "mip level " << +level;
+                break;
+            }
+        }
+    };
+
+    readMipAndCheck(1, kGreen);
+    readMipAndCheck(3, kGreen);
+
+    // Same-batch finish() must wait on drained worker GPU work before generateMipmaps() runs.
+    bool upload3Done = false;
+    api.update3DImageAsync(th, 0, 0, 0, 0, kSize, kSize, 1, makeSolidImage(kBlue), nullptr,
+            signalCallback, &upload3Done);
+    api.finish();
+    api.generateMipmaps(th);
+    readMipAndCheck(1, kBlue);
+    waitFor(upload3Done);
 }
 
 } // namespace test
