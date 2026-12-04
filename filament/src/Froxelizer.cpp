@@ -627,11 +627,16 @@ std::pair<size_t, size_t> Froxelizer::clipToIndices(float2 const& clip) const no
 
 void Froxelizer::commit(DriverApi& driverApi, LinearAllocatorArena& arena) {
     assert_invariant(mFroxelsBuffer && mRecordsBuffer);
-    // send data to GPU
-    driverApi.updateBufferObject(mFroxelsBuffer,
+    // Send data to GPU. Both buffers are rewritten from offset 0 every frame, and the bytes past
+    // mFroxelBufferEntryCount (left over by the 16-entry alignment rounding) are never read, so
+    // their previous contents are dead. Orphan them: no GPU work can be using the fresh storage,
+    // so the updates need no synchronization.
+    driverApi.resetBufferObject(mFroxelsBuffer);
+    driverApi.updateBufferObjectUnsynchronized(mFroxelsBuffer,
             { mFroxelBufferUser.data(), mFroxelBufferEntryCount * sizeof(FroxelEntry) }, 0);
 
-    driverApi.updateBufferObject(mRecordsBuffer,
+    driverApi.resetBufferObject(mRecordsBuffer);
+    driverApi.updateBufferObjectUnsynchronized(mRecordsBuffer,
             { mRecordBufferUser.data(), mFroxelRecordBufferEntryCount }, 0);
 
     arena.free(mLightRecords.data(), mLightRecords.sizeInBytes());
