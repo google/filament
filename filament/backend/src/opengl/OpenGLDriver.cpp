@@ -387,8 +387,9 @@ Dispatcher OpenGLDriver::getDispatcher() const noexcept {
 }
 
 void OpenGLDriver::execute(std::function<void(void)> const& fn) {
+    // Async uploads run on a shared worker context, so every batch must see their writes.
     waitIfWorkerSyncPending();
-    fn();
+    DriverBase::execute(fn);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -437,12 +438,7 @@ void OpenGLDriver::terminate() {
 
     // wait for the GPU again because JobWorker might have queued more work.
     glFinish();
-    deleteLastWorkerSync();
-#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
-    assert_invariant(mPendingWorkerSync.load(std::memory_order_relaxed) == nullptr);
-    assert_invariant(mLastWorkerSync == nullptr);
-#endif
-    assert_invariant(!mPendingWorkerRebind.load(std::memory_order_relaxed));
+    mWorkerSync.terminate();
 
     mContext.destroyState(mBackendState);
     mBackendState = nullptr;
@@ -461,72 +457,18 @@ utils::FixedCapacityVector<ShaderLanguage> OpenGLDriver::getShaderLanguages(
 void OpenGLDriver::syncIfSharedContext() noexcept {
     // Amortization runs on the backend context and needs no cross-context sync.
     if (&getWorkerState() != &getBackendState()) {
-#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
-        if (UTILS_LIKELY(mContext.hasFences())) {
-            GLsync const sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            if (UTILS_LIKELY(sync)) {
-                // The GL spec requires flushing the fence before another context waits on it.
-                glFlush();
-                GLsync const prev = mPendingWorkerSync.exchange(sync, std::memory_order_release);
-                if (prev) {
-                    glDeleteSync(prev);
-                }
-                CHECK_GL_ERROR()
-                return;
-            }
-            CHECK_GL_ERROR()
-        }
-#endif
-        // ES2 or fence allocation failure falls back to finishing on the worker context.
-        glFinish();
-        mPendingWorkerRebind.store(true, std::memory_order_release);
+        mWorkerSync.signal(mContext.hasFences());
     }
 }
 
 void OpenGLDriver::waitIfWorkerSyncPending() noexcept {
-    bool needsRebind = false;
-#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
-    if (UTILS_UNLIKELY(mPendingWorkerSync.load(std::memory_order_relaxed) != nullptr)) {
-        if (GLsync const incoming = mPendingWorkerSync.exchange(nullptr, std::memory_order_acquire)) {
-            if (mLastWorkerSync) {
-                glDeleteSync(mLastWorkerSync);
-            }
-            mLastWorkerSync = incoming;
-            mLastWorkerSyncWaitedMask = 0;
-        }
-    }
-    if (UTILS_UNLIKELY(mLastWorkerSync != nullptr)) {
-        auto& gl = getBackendState();
-        uint8_t const contextBit = uint8_t(1u << gl.contextIndex);
-        if (!(mLastWorkerSyncWaitedMask & contextBit)) {
-            glWaitSync(mLastWorkerSync, 0, GL_TIMEOUT_IGNORED);
-            mLastWorkerSyncWaitedMask |= contextBit;
-            needsRebind = true;
-            CHECK_GL_ERROR()
-        }
-    }
-#endif
-    if (UTILS_UNLIKELY(mPendingWorkerRebind.load(std::memory_order_relaxed))) {
-        mPendingWorkerRebind.exchange(false, std::memory_order_acquire);
-        needsRebind = true;
-    }
-    if (UTILS_UNLIKELY(needsRebind)) {
+    if (UTILS_UNLIKELY(mWorkerSync.wait())) {
         getBackendState().rebindSharedObjects();
         decltype(mInvalidDescriptorSetBindings) allSets;
         allSets.setValue((1 << MAX_DESCRIPTOR_SET_COUNT) - 1);
         mInvalidDescriptorSetBindings |= allSets;
         CHECK_GL_ERROR()
     }
-}
-
-void OpenGLDriver::deleteLastWorkerSync() noexcept {
-#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
-    if (mLastWorkerSync) {
-        glDeleteSync(mLastWorkerSync);
-        mLastWorkerSync = nullptr;
-        mLastWorkerSyncWaitedMask = 0;
-    }
-#endif
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3424,10 +3366,8 @@ void OpenGLDriver::makeCurrent(Handle<HwSwapChain> schDraw, Handle<HwSwapChain> 
 
                 // OpenGL context has changed, resynchronize the state with the cache
                 getBackendState().synchronizeStateAndCache(index);
-#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
-                // PlatformEGL recreates the protected context on each switch, so clear its wait bit.
-                mLastWorkerSyncWaitedMask &= ~uint8_t(1u << index);
-#endif
+                // PlatformEGL recreates the protected context on each switch.
+                mWorkerSync.onContextChanged();
                 waitIfWorkerSyncPending();
                 DLOG(INFO) << "*** OpenGL context change : " << (index ? "protected" : "default");
             });
@@ -4781,7 +4721,6 @@ void OpenGLDriver::finish(int) {
     }
     waitIfWorkerSyncPending();
     glFinish();
-    deleteLastWorkerSync();
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
     executeGpuCommandsCompleteOps(true);
     assert_invariant(mGpuCommandCompleteOps.empty());
