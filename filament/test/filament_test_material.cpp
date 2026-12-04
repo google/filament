@@ -862,6 +862,12 @@ static void checkResolveProgram(MaterialDefinition const& definition, FEngine co
             ASSERT_EQ(resolved.specKey.key & ~specKey.key, 0)
                     << "variant=" << v << " specKey=" << k;
 
+            // Must not keep a bit the material-independent rules reject.
+            DynamicSpecConstKey const generic = DynamicSpecConstKey::filterProgramSpecKey(
+                    resolved.variant, specKey, definition.materialDomain, definition.isVariantLit);
+            ASSERT_EQ(resolved.specKey.key & ~generic.key, 0)
+                    << "variant=" << v << " specKey=" << k;
+
             auto const again = definition.resolveProgram(resolved.variant, resolved.specKey);
             ASSERT_EQ(again.variant, resolved.variant) << "variant=" << v << " specKey=" << k;
             ASSERT_EQ(again.specKey, resolved.specKey) << "variant=" << v << " specKey=" << k;
@@ -934,6 +940,7 @@ TEST(Material, ResolveProgramIsIdempotentAndValid) {
             SCOPED_TRACE("without S2D programs");
             auto& mutableDefinition = const_cast<MaterialDefinition&>(definition);
             mutableDefinition.hasShadowSampler2DVariant = false;
+            mutableDefinition.updateProgramKeyMasks();
 
             checkResolveProgram(definition, fengine);
 
@@ -951,6 +958,7 @@ TEST(Material, ResolveProgramIsIdempotentAndValid) {
                     depthMoments);
 
             mutableDefinition.hasShadowSampler2DVariant = true;
+            mutableDefinition.updateProgramKeyMasks();
         }
 
         engine->destroy(material);

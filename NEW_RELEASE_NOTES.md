@@ -16,3 +16,6 @@ appropriate header in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
 - filamentapp: `HeadlessDisplayManager` now waits before retrying a declined frame, so headless
   runs are no longer dominated by retries of skipped frames
 - filamat: convert SRE (shadow receiver) variant into a specialization constant. [⚠️ **Recompile Materials**]
+- materials: `variantFilter: [vsm]` now keeps the color pass shaders. In `VSM`, `DPCF` and `PCSS`
+  views these materials are drawn without received shadows instead of failing with a missing
+  variant

@@ -39,7 +39,10 @@
 
 #include <tsl/robin_set.h>
 
+#include <array>
 #include <mutex>
+
+#include <stddef.h>
 
 namespace filament {
 
@@ -205,16 +208,24 @@ struct MaterialDefinition {
         DynamicSpecConstKey specKey;
     };
 
-    ProgramKey resolveProgram(Variant variant, DynamicSpecConstKey specKey) const noexcept {
-        variant = Variant::filterVariant(variant, isVariantLit);
-        // Fall back to the regular program without shadows if S2D shaders are missing (ESSL 1.0).
-        if (UTILS_UNLIKELY(isShadowSampler2DVariant(variant) && !isShadowSampler2DSupported())) {
-            variant.setShadowSampler2D(false);
-            specKey.setShadowReceiver(false);
-        }
-        specKey = filterProgramSpecKey(variant, specKey);
-        return { variant, specKey };
+    // Variant and specKey bits this material supports for one kind of variant.
+    struct ProgramKeyMask {
+        Variant::type_t variant;
+        DynamicSpecConstKey::type_t specKey;
+    };
+
+    // Maps the program key requested by a view and a renderable to the program this material
+    // has for it. Only clears bits.
+    ProgramKey resolveProgram(Variant const variant,
+            DynamicSpecConstKey const specKey) const noexcept {
+        ProgramKeyMask const mask = programKeyMasks[getProgramKeyMaskIndex(variant)];
+        return { variant & mask.variant, filterProgramSpecKey(specKey, mask) };
     }
+
+    // Rebuilds programKeyMasks. The constructor calls it. Call it again after changing
+    // materialDomain, isVariantLit, variantFilterMask or hasShadowSampler2DVariant (only tests
+    // do), otherwise resolveProgram() and isValidProgram() keep using the old masks.
+    void updateProgramKeyMasks() noexcept;
 
     backend::DescriptorSetLayout const& getPerViewDescriptorSetLayoutDescription(
             Variant const variant, bool useS2dDescriptorSetLayout) const noexcept;
@@ -263,6 +274,10 @@ struct MaterialDefinition {
     bool specularAntiAliasing = false;
     bool instanced = false;
 
+    // Indexed by getProgramKeyMaskIndex(). Derived from the fields above, see
+    // updateProgramKeyMasks().
+    std::array<ProgramKeyMask, 3> programKeyMasks = {};
+
     SamplerInterfaceBlock samplerInterfaceBlock;
     BufferInterfaceBlock uniformInterfaceBlock;
     SubpassInfo subpassInfo;
@@ -308,26 +323,32 @@ private:
     // Only called when the material.check_device_sampler_limits feature flag is set.
     bool checkSamplerLimits(FEngine& engine) const noexcept;
 
+    // Returns the programKeyMasks index for a requested variant:
+    //   0: depth and SSR variants
+    //   1: standard variants
+    //   2: standard variants with S2D
+    // ANDing the requested key with that mask gives the program this material has for it,
+    // see resolveProgram(). Branch-free because it runs per primitive.
+    static constexpr size_t getProgramKeyMaskIndex(Variant const variant) noexcept {
+        return size_t(Variant::isValidStandardVariant(variant)) *
+               (1 + size_t(Variant::isShadowSampler2DVariant(variant)));
+    }
+
+    static constexpr DynamicSpecConstKey filterProgramSpecKey(DynamicSpecConstKey specKey,
+            ProgramKeyMask const mask) noexcept {
+        using Key = DynamicSpecConstKey;
+        static_assert(Key::DIRECTIONAL_LIGHTING >> 1 == Key::EXTRA_DIRECTIONAL_LIGHTS);
+        specKey = specKey & mask.specKey;
+        // Extra directional lights need directional lighting.
+        return specKey & Key::type_t(~Key::EXTRA_DIRECTIONAL_LIGHTS |
+                ((specKey.key & Key::DIRECTIONAL_LIGHTING) >> 1));
+    }
+
     // Clears specKey bits unsupported by this material. Must only clear bits
     // (assumed by isValidProgram()).
     DynamicSpecConstKey filterProgramSpecKey(Variant const variant,
-            DynamicSpecConstKey specKey) const noexcept {
-        specKey = DynamicSpecConstKey::filterProgramSpecKey(
-                variant, specKey, materialDomain, isVariantLit);
-
-        if (UTILS_UNLIKELY(!isFogSupported())) {
-            specKey.setFog(false);
-        }
-
-        if (UTILS_UNLIKELY(!isShadowReceiverSupported())) {
-            specKey.setShadowReceiver(false);
-        }
-
-        // S2D programs compiled with variantFilter: [vsm] have no shadowing code.
-        if (UTILS_UNLIKELY(isShadowSampler2DVariant(variant) && !isVsmSupported())) {
-            specKey.setShadowReceiver(false);
-        }
-        return specKey;
+            DynamicSpecConstKey const specKey) const noexcept {
+        return filterProgramSpecKey(specKey, programKeyMasks[getProgramKeyMaskIndex(variant)]);
     }
 
     void processMain();

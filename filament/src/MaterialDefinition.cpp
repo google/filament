@@ -370,6 +370,41 @@ MaterialDefinition::MaterialDefinition(FEngine& engine,
     hasShadowSampler2DVariant = hasSurfaceVariants() &&
             mMaterialParser->hasShader(engine.getShaderModel(),
                     Variant{ Variant::S2D }, ShaderStage::FRAGMENT);
+
+    updateProgramKeyMasks();
+}
+
+void MaterialDefinition::updateProgramKeyMasks() noexcept {
+    using Key = DynamicSpecConstKey;
+    bool const isSurface = hasSurfaceVariants();
+    bool const isLit = isSurface && isVariantLit;
+
+    Key::type_t specKey = 0;
+    if (isSurface && isFogSupported()) {
+        specKey |= Key::FOG;
+    }
+    if (isLit) {
+        specKey |= Key::DYNAMIC_LIGHTING | Key::DIRECTIONAL_LIGHTING |
+                   Key::EXTRA_DIRECTIONAL_LIGHTS;
+    }
+    Key::type_t const shadowReceiver =
+            isLit && isShadowReceiverSupported() ? Key::SHADOW_RECEIVER : Key::type_t(0);
+
+    // SRE is a spec constant, and unlit materials have no lighting variants.
+    Variant::type_t const variant =
+            isVariantLit ? Variant::type_t(~Variant::SRE) : Variant::UNLIT_MASK;
+
+    // Depth and SSR variants keep their variant and take no dynamic spec constants.
+    programKeyMasks[0] = { Variant::type_t(~0u), 0 };
+    programKeyMasks[1] = { variant, Key::type_t(specKey | shadowReceiver) };
+    programKeyMasks[2] = programKeyMasks[1];
+    if (!isShadowSampler2DSupported()) {
+        // Fall back to the regular program without shadows (ESSL 1.0).
+        programKeyMasks[2] = { Variant::type_t(variant & ~Variant::S2D), specKey };
+    } else if (!isVsmSupported()) {
+        // S2D programs compiled with variantFilter: [vsm] have no shadowing code.
+        programKeyMasks[2].specKey = specKey;
+    }
 }
 
 void MaterialDefinition::processMain() {
@@ -834,8 +869,8 @@ Handle<HwProgram> MaterialDefinition::compileProgram(
 
     if (engine.getBackend() == Backend::VULKAN) {
         // Set descriptor sets for the program.
-        // Note: right now, we're going to assume VSM is disabled. In the future, we
-        // may want to provide both to the backend, so that both can be built.
+        // Lit programs are drawn with the layout matching their S2D bit. Unlit programs have
+        // no S2D bit and get the PCF layout; Vulkan doesn't distinguish the two.
         pb.descriptorLayout(+DescriptorSetBindingPoints::PER_VIEW,
                 getPerViewDescriptorSetLayoutDescription(
                         specialization.variant,
