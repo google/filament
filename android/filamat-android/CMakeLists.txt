@@ -36,6 +36,10 @@ add_library(filabridge STATIC IMPORTED)
 set_target_properties(filabridge PROPERTIES IMPORTED_LOCATION
         ${FILAMENT_DIR}/lib/${ANDROID_ABI}/libfilabridge.a)
 
+add_library(filair STATIC IMPORTED)
+set_target_properties(filair PROPERTIES IMPORTED_LOCATION
+        ${FILAMENT_DIR}/lib/${ANDROID_ABI}/libfilair.a)
+
 add_library(smol-v STATIC IMPORTED)
 set_target_properties(smol-v PROPERTIES IMPORTED_LOCATION
         ${FILAMENT_DIR}/lib/${ANDROID_ABI}/libsmol-v.a)
@@ -64,6 +68,7 @@ target_include_directories(filamat-jni PRIVATE ${FILAMAT_INCLUDE_DIRS})
 target_link_libraries(filamat-jni
         ${FILAMAT_FLAVOR}
         filabridge
+        filair
         shaders
         utils
         perfetto

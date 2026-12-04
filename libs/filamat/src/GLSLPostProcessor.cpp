@@ -265,7 +265,7 @@ static void prettyPrintDescriptorSetInfoVector(DescriptorSets const& sets) noexc
     }
 }
 
-static void collectDescriptorSets(const GLSLPostProcessor::Config& config, DescriptorSets& sets) {
+void collectDescriptorSets(const GLSLPostProcessor::Config& config, DescriptorSets& sets) {
     auto perViewDescriptors = DescriptorSetInfo::with_capacity(MAX_DESCRIPTOR_COUNT);
     collectDescriptorsForSet(DescriptorSetBindingPoints::PER_VIEW, config, perViewDescriptors);
     sets[+DescriptorSetBindingPoints::PER_VIEW] = std::move(perViewDescriptors);
@@ -805,6 +805,137 @@ bool GLSLPostProcessor::process(const std::string& inputShader, Config const& co
             LOG(INFO) << *internalConfig.glslOutput;
         }
     }
+    return true;
+}
+
+bool GLSLPostProcessor::compileToRawSpirv(const std::string& inputShader, Config const& config,
+        SpirvBlob& outSpirv) const {
+    outSpirv.clear();
+
+    if (config.targetLanguage != MaterialBuilder::TargetLanguage::SPIRV) {
+        LOG(ERROR) << "compileToRawSpirv requires TargetLanguage::SPIRV.";
+        return false;
+    }
+    if (config.targetApi != MaterialBuilder::TargetApi::OPENGL &&
+            config.targetApi != MaterialBuilder::TargetApi::VULKAN &&
+            config.targetApi != MaterialBuilder::TargetApi::METAL &&
+            config.targetApi != MaterialBuilder::TargetApi::WEBGPU) {
+        LOG(ERROR) << "compileToRawSpirv requires a single resolved TargetApi.";
+        return false;
+    }
+
+    EShLanguage shLang = EShLangFragment;
+    switch (config.shaderType) {
+        case ShaderStage::VERTEX:
+            shLang = EShLangVertex;
+            break;
+        case ShaderStage::FRAGMENT:
+            shLang = EShLangFragment;
+            break;
+        case ShaderStage::COMPUTE:
+            shLang = EShLangCompute;
+            break;
+    }
+
+    TProgram program;
+    TShader tShader(shLang);
+
+    // The cleaner must be declared after TProgram and TShader so it is destroyed first while
+    // their glslang thread-pool allocators are still alive (prevents ASan use-after-free).
+    // Do not insert any early return between this line and tShader.parse().
+    GLSLangCleaner const cleaner;
+
+    const char* shaderCString = inputShader.c_str();
+    tShader.setStrings(&shaderCString, 1);
+
+    // This allows shaders to query if they will be run through glslang (and suppresses
+    // GL_EXT_clip_cull_distance for mobile instanced stereo in favor of
+    // filament_gl_ClipDistance).
+    tShader.setPreamble("#define FILAMENT_GLSLANG\n");
+
+    int const langVersion = GLSLTools::getGlslDefaultVersion(config.shaderModel);
+    GLSLTools::prepareShaderParser(config.targetApi, config.targetLanguage, tShader,
+            shLang, langVersion);
+
+    EShMessages msg = GLSLTools::glslangFlagsFromTargetApi(config.targetApi,
+            config.targetLanguage);
+    if (config.hasFramebufferFetch) {
+        using Type = std::underlying_type_t<EShMessages>;
+        msg = EShMessages(Type(msg) | Type(EShMsgVulkanRules));
+    }
+
+    bool const ok = tShader.parse(&DefaultTBuiltInResource, langVersion, false, msg);
+    if (!ok) {
+        LOG(ERROR) << tShader.getInfoLog();
+        return false;
+    }
+
+    // Add texture lod bias uniformly for both optimized and debug (-g / NONE / PREPROCESSOR)
+    // surface fragment shaders.
+    if (config.shaderType == ShaderStage::FRAGMENT &&
+            config.domain == MaterialDomain::SURFACE) {
+        GLSLTools::textureLodBias(tShader);
+    }
+
+    program.addShader(&tShader);
+    // Even though we only have a single shader stage, linking is still necessary to finalize
+    // SPIR-V types.
+    bool const linkOk = program.link(msg);
+    if (!linkOk) {
+        LOG(ERROR) << program.getInfoLog();
+        return false;
+    }
+
+    const TIntermediate* intermediate = program.getIntermediate(shLang);
+    if (!intermediate) {
+        LOG(ERROR) << "Failed to retrieve linked glslang intermediate for SPIR-V emission.";
+        return false;
+    }
+
+    SpvOptions options;
+    options.generateDebugInfo = false;
+    options.stripDebugInfo = false;
+    options.disableOptimizer = true;
+    GlslangToSpv(*intermediate, outSpirv, &options);
+    if (outSpirv.empty()) {
+        LOG(ERROR) << "GlslangToSpv produced an empty SPIR-V module.";
+        return false;
+    }
+
+    if (config.usesClipDistance) {
+        // Must match the SPIR-V version configured in GLSLTools::prepareShaderParser.
+        // Default Disassemble options (NO_HEADER | FRIENDLY_NAMES) are required so
+        // filament_gl_ClipDistance disassembles as %filament_gl_ClipDistance while
+        // preserving all OpName/OpMemberName instructions across re-assembly.
+        SpirvTools tools(SPV_ENV_UNIVERSAL_1_3);
+        tools.SetMessageConsumer([](spv_message_level_t level, const char* source,
+                const spv_position_t& position, const char* message) {
+            if (filterSpvOptimizerMessage(level)) {
+                LOG(ERROR) << stringifySpvOptimizerMessage(level, source, position, message);
+            }
+        });
+        std::string disassembly;
+        if (!tools.Disassemble(outSpirv, &disassembly)) {
+            LOG(ERROR) << "Failed to disassemble SPIR-V for ClipDistance fixup.";
+            outSpirv.clear();
+            return false;
+        }
+        if (filamat::fixupClipDistance(disassembly)) {
+            SpirvBlob fixed;
+            if (!tools.Assemble(disassembly, &fixed)) {
+                LOG(ERROR) << "Failed to re-assemble SPIR-V after ClipDistance fixup.";
+                outSpirv.clear();
+                return false;
+            }
+            if (!tools.Validate(fixed)) {
+                LOG(ERROR) << "SPIR-V validation failed after ClipDistance fixup.";
+                outSpirv.clear();
+                return false;
+            }
+            outSpirv = std::move(fixed);
+        }
+    }
+
     return true;
 }
 

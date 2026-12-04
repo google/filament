@@ -43,6 +43,8 @@ using namespace filament;
 namespace matc {
 
 static constexpr const char* OPTSTR = "hLxo:f:dm:a:l:p:D:T:P:OSEr:vV:gtwF1RW:A:i";
+static constexpr int OPT_UNIVERSAL_IR = 256;
+static constexpr int OPT_NO_LEGACY = 257;
 static const utils::getopt::option OPTIONS[] = {
         { "help",                           utils::getopt::no_argument, nullptr, 'h' },
         { "license",                        utils::getopt::no_argument, nullptr, 'L' },
@@ -74,6 +76,8 @@ static const utils::getopt::option OPTIONS[] = {
         { "include-source-mat",             utils::getopt::no_argument, nullptr, 'm' },
         { "api-level",                utils::getopt::required_argument, nullptr, 'A' },
         { "api-level-info",                 utils::getopt::no_argument, nullptr, 'i' },
+        { "universal-ir",                   utils::getopt::no_argument, nullptr, OPT_UNIVERSAL_IR },
+        { "no-legacy",                      utils::getopt::no_argument, nullptr, OPT_NO_LEGACY },
         { nullptr, 0, nullptr, 0 }  // termination of the utils::getopt::option list
 };
 
@@ -193,6 +197,12 @@ static void usage(char* name) {
             "       Print generated shaders for debugging\n\n"
             "   --save-raw-variants, -R\n"
             "       Write the raw generated GLSL for each variant to a text file in the current directory.\n\n"
+            "   --universal-ir\n"
+            "       Emit the experimental MAT_UIR universal shader IR chunk\n"
+            "       (and MAT_UIRS for Metal) alongside legacy shader chunks.\n\n"
+            "   --no-legacy\n"
+            "       With --universal-ir, omit legacy GLSL/SPIR-V/MSL chunks\n"
+            "       (retains WGSL and Feature Level 0 ESSL 1.0 when requested).\n\n"
     );
     const std::string from("MATC");
     for (size_t pos = usage.find(from); pos != std::string::npos; pos = usage.find(from, pos)) {
@@ -443,7 +453,18 @@ bool CommandlineConfig::parse() {
                         << "unstable MATC API level: " << UNSTABLE_MATERIAL_API_LEVEL << std::endl;
                 // exit to avoid subsequent error spew such as "Missing input filename" etc.
                 exit(0);
+            case OPT_UNIVERSAL_IR:
+                mUseUniversalIr = true;
+                break;
+            case OPT_NO_LEGACY:
+                mNoLegacyShaders = true;
+                break;
         }
+    }
+
+    if (mNoLegacyShaders && !mUseUniversalIr) {
+        std::cerr << "--no-legacy requires --universal-ir." << std::endl;
+        return false;
     }
 
     if (mArgc - utils::getopt::optind > 1) {

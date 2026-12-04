@@ -159,6 +159,8 @@ public:
     bool getInsertLineDirectiveChecks() const noexcept { return mInsertLineDirectiveChecks; }
     bool getIncludeSourceMaterial() const noexcept { return mIncludeSourceMaterial; }
     uint32_t getApiLevelOverride() const noexcept { return mApiLevelOverride; }
+    bool useUniversalIr() const noexcept { return mUseUniversalIr; }
+    bool noLegacyShaders() const noexcept { return mNoLegacyShaders; }
 
 protected:
     bool mDebug = false;
@@ -185,6 +187,8 @@ protected:
     // Overrides the apiLevel to compile the material. If 0 (the default), compiles with the apiLevel defined in the
     // .mat file. If the .mat file does not specify an apiLevel, defaults to 1.
     uint32_t mApiLevelOverride = 0;
+    bool mUseUniversalIr = false;
+    bool mNoLegacyShaders = false;
 };
 
 } // namespace matp
