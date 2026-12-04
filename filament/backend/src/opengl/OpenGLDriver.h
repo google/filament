@@ -253,7 +253,7 @@ private:
     void syncIfSharedContext() noexcept;
 
     // Call only from the backend thread.
-    void waitPendingWorkerSync() noexcept;
+    void waitIfWorkerSyncPending() noexcept;
     void deleteLastWorkerSync() noexcept;
 
     ShaderCompilerService& getShaderCompilerService() noexcept {

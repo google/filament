@@ -79,7 +79,7 @@ void OpenGLState::unbindEverything() noexcept {
 
 void OpenGLState::rebindSharedObjects() noexcept {
     // Re-attach currently bound shared objects after a cross-context wait so GL propagates
-    // writes made on the worker context (GL 4.5 5.3.2 / GLES 3.0 5.1.3).
+    // writes made on the worker context (GL 4.5 5.3 / GLES 3.0 D.3).
     for (GLuint unit = 0; unit < MAX_TEXTURE_UNIT_COUNT; unit++) {
         if (state.textures.units[unit].id) {
             activeTexture(unit);

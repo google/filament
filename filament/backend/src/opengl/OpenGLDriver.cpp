@@ -387,7 +387,7 @@ Dispatcher OpenGLDriver::getDispatcher() const noexcept {
 }
 
 void OpenGLDriver::execute(std::function<void(void)> const& fn) {
-    waitPendingWorkerSync();
+    waitIfWorkerSyncPending();
     fn();
 }
 
@@ -433,7 +433,7 @@ void OpenGLDriver::terminate() {
         stopServiceThread();
     }
 
-    waitPendingWorkerSync();
+    waitIfWorkerSyncPending();
 
     // wait for the GPU again because JobWorker might have queued more work.
     glFinish();
@@ -483,7 +483,7 @@ void OpenGLDriver::syncIfSharedContext() noexcept {
     }
 }
 
-void OpenGLDriver::waitPendingWorkerSync() noexcept {
+void OpenGLDriver::waitIfWorkerSyncPending() noexcept {
     bool needsRebind = false;
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
     if (UTILS_UNLIKELY(mPendingWorkerSync.load(std::memory_order_relaxed) != nullptr)) {
@@ -3428,7 +3428,7 @@ void OpenGLDriver::makeCurrent(Handle<HwSwapChain> schDraw, Handle<HwSwapChain> 
                 // PlatformEGL recreates the protected context on each switch, so clear its wait bit.
                 mLastWorkerSyncWaitedMask &= ~uint8_t(1u << index);
 #endif
-                waitPendingWorkerSync();
+                waitIfWorkerSyncPending();
                 DLOG(INFO) << "*** OpenGL context change : " << (index ? "protected" : "default");
             });
 
@@ -4779,7 +4779,7 @@ void OpenGLDriver::finish(int) {
     if (getJobWorker()) {
         getJobWorker()->drain();
     }
-    waitPendingWorkerSync();
+    waitIfWorkerSyncPending();
     glFinish();
     deleteLastWorkerSync();
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
