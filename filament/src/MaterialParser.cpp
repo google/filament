@@ -593,6 +593,46 @@ constexpr bool isValidPrecision(uint8_t const value) noexcept {
     return false;
 }
 
+constexpr bool isValidSamplerType(uint8_t const value) noexcept {
+    switch (SamplerType(value)) {
+        case SamplerType::SAMPLER_2D:
+        case SamplerType::SAMPLER_2D_ARRAY:
+        case SamplerType::SAMPLER_CUBEMAP:
+        case SamplerType::SAMPLER_EXTERNAL:
+        case SamplerType::SAMPLER_3D:
+        case SamplerType::SAMPLER_CUBEMAP_ARRAY:
+            return true;
+    }
+    return false;
+}
+
+constexpr bool isValidSamplerFormat(uint8_t const value) noexcept {
+    switch (SamplerFormat(value)) {
+        case SamplerFormat::INT:
+        case SamplerFormat::UINT:
+        case SamplerFormat::FLOAT:
+        case SamplerFormat::SHADOW:
+            return true;
+    }
+    return false;
+}
+
+constexpr bool isValidSamplerTypeAndFormat(
+        SamplerType const type, SamplerFormat const format) noexcept {
+    switch (type) {
+        case SamplerType::SAMPLER_2D:
+        case SamplerType::SAMPLER_2D_ARRAY:
+        case SamplerType::SAMPLER_CUBEMAP:
+        case SamplerType::SAMPLER_CUBEMAP_ARRAY:
+            return true;
+        case SamplerType::SAMPLER_3D:
+            return format != SamplerFormat::SHADOW;
+        case SamplerType::SAMPLER_EXTERNAL:
+            return format == SamplerFormat::FLOAT;
+    }
+    return false;
+}
+
 constexpr bool isValidDescriptorType(uint8_t const value) noexcept {
     switch (DescriptorType(value)) {
         case DescriptorType::SAMPLER_2D_FLOAT:
@@ -722,7 +762,14 @@ bool ChunkSamplerInterfaceBlock::unflatten(Unflattener& unflattener,
     if (!unflattener.read(&numFields)) {
         return false;
     }
+    if (UTILS_UNLIKELY(numFields > MAX_DESCRIPTOR_COUNT)) {
+        return false;
+    }
+    if (UTILS_UNLIKELY(numFields > 0 && name.empty())) {
+        return false;
+    }
 
+    bitset64 seenBindings;
     for (uint64_t i = 0; i < numFields; i++) {
         static_assert(sizeof(descriptor_binding_t) == sizeof(uint8_t));
         CString fieldName;
@@ -734,7 +781,7 @@ bool ChunkSamplerInterfaceBlock::unflatten(Unflattener& unflattener,
         bool fieldMultisample = false;
         CString fieldTransformName;
 
-        if (!unflattener.read(&fieldName)) {
+        if (!unflattener.read(&fieldName) || fieldName.empty()) {
             return false;
         }
 
@@ -745,16 +792,31 @@ bool ChunkSamplerInterfaceBlock::unflatten(Unflattener& unflattener,
         if (fieldBinding >= MAX_DESCRIPTOR_COUNT) {
             return false;
         }
+        if (seenBindings[fieldBinding]) {
+            return false;
+        }
+        seenBindings.set(fieldBinding);
 
         if (!unflattener.read(&fieldType)) {
+            return false;
+        }
+        if (UTILS_UNLIKELY(!isValidSamplerType(fieldType))) {
             return false;
         }
 
         if (!unflattener.read(&fieldFormat)) {
             return false;
         }
+        if (UTILS_UNLIKELY(!isValidSamplerFormat(fieldFormat) ||
+                !isValidSamplerTypeAndFormat(
+                        SamplerType(fieldType), SamplerFormat(fieldFormat)))) {
+            return false;
+        }
 
         if (!unflattener.read(&fieldPrecision)) {
+            return false;
+        }
+        if (UTILS_UNLIKELY(!isValidPrecision(fieldPrecision))) {
             return false;
         }
 

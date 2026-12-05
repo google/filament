@@ -24,6 +24,9 @@
 #include "details/Material.h"
 #include "details/View.h"
 
+#include "ds/DescriptorSet.h"
+#include "ds/DescriptorSetLayout.h"
+
 #include "generated/resources/materials.h"
 
 #include <filament/Engine.h>
@@ -31,6 +34,8 @@
 #include <filament/MaterialInstance.h>
 
 #include <filamat/MaterialBuilder.h>
+
+#include <utils/Panic.h>
 
 #include <gtest/gtest.h>
 
@@ -1406,6 +1411,148 @@ TEST(Material, RejectMismatchedDescriptorBindingsAndLayout) {
                 nullptr);
     }
 
+    Engine::destroy(engine);
+}
+
+TEST(Material, RejectMismatchedSamplerInterfaceBlockAndLayout) {
+    Engine* engine = Engine::create(Engine::Backend::NOOP);
+    ASSERT_NE(engine, nullptr);
+
+    filamat::MaterialBuilder builder;
+    builder.init();
+    builder.name("SibMismatchTest");
+    builder.shading(Shading::UNLIT);
+    builder.parameter("tex", filamat::MaterialBuilder::SamplerType::SAMPLER_2D,
+            filamat::MaterialBuilder::SamplerFormat::FLOAT);
+    filamat::Package const pkg = builder.build(engine->getJobSystem());
+    ASSERT_TRUE(pkg.isValid());
+
+    Material* validMaterial =
+            Material::Builder().package(pkg.getData(), pkg.getSize()).build(*engine);
+    ASSERT_NE(validMaterial, nullptr);
+    engine->destroy(validMaterial);
+
+    auto const getChunkSpan = [](std::vector<uint8_t>& bytes, filamat::ChunkType const type)
+            -> std::pair<uint8_t*, uint8_t*> {
+        filaflat::ChunkContainer cc(bytes.data(), bytes.size());
+        if (!cc.parse() || !cc.hasChunk(type)) {
+            return { nullptr, nullptr };
+        }
+        auto const [start, end] = cc.getChunkRange(type);
+        return { bytes.data() + (start - bytes.data()), bytes.data() + (end - bytes.data()) };
+    };
+
+    // Tail of the single MAT_SIB field is binding, type, format, precision, filterable,
+    // multisample, and empty transformName NUL terminator.
+    constexpr ptrdiff_t kSibBindingOffset = -7;
+    constexpr ptrdiff_t kSibTypeOffset = -6;
+
+    // MAT_DSLI and MAT_DBDI declare only binding 0, while MAT_SIB points at an unmapped binding.
+    for (uint8_t const badBinding : { uint8_t(50), uint8_t(200) }) {
+        std::vector<uint8_t> mutated(pkg.getData(), pkg.getData() + pkg.getSize());
+        auto const [dsliStart, dsliEnd] =
+                getChunkSpan(mutated, filamat::MaterialDescriptorSetLayoutInfo);
+        auto const [dbdiStart, dbdiEnd] =
+                getChunkSpan(mutated, filamat::MaterialDescriptorBindingsInfo);
+        auto const [sibStart, sibEnd] =
+                getChunkSpan(mutated, filamat::MaterialSib);
+        ASSERT_NE(dsliStart, nullptr);
+        ASSERT_NE(dbdiStart, nullptr);
+        ASSERT_NE(sibStart, nullptr);
+        ASSERT_EQ(sibEnd[kSibBindingOffset], 1u);
+        dsliStart[0] = 1;
+        dbdiStart[0] = 1;
+        sibEnd[kSibBindingOffset] = badBinding;
+        EXPECT_EQ(Material::Builder().package(mutated.data(), mutated.size()).build(*engine),
+                nullptr) << "binding=" << +badBinding;
+    }
+
+    // MAT_SIB sampler binding collides with the UBO at binding 0.
+    {
+        std::vector<uint8_t> mutated(pkg.getData(), pkg.getData() + pkg.getSize());
+        auto const [sibStart, sibEnd] = getChunkSpan(mutated, filamat::MaterialSib);
+        ASSERT_NE(sibStart, nullptr);
+        ASSERT_EQ(sibEnd[kSibBindingOffset], 1u);
+        sibEnd[kSibBindingOffset] = 0;
+        EXPECT_EQ(Material::Builder().package(mutated.data(), mutated.size()).build(*engine),
+                nullptr);
+    }
+
+    // MAT_SIB sampler type disagrees with MAT_DSLI for binding 1.
+    {
+        std::vector<uint8_t> mutated(pkg.getData(), pkg.getData() + pkg.getSize());
+        auto const [sibStart, sibEnd] = getChunkSpan(mutated, filamat::MaterialSib);
+        ASSERT_NE(sibStart, nullptr);
+        ASSERT_EQ(sibEnd[kSibTypeOffset], uint8_t(backend::SamplerType::SAMPLER_2D));
+        sibEnd[kSibTypeOffset] = uint8_t(backend::SamplerType::SAMPLER_3D);
+        EXPECT_EQ(Material::Builder().package(mutated.data(), mutated.size()).build(*engine),
+                nullptr);
+    }
+
+    Engine::destroy(engine);
+}
+
+TEST(Material, DescriptorSetBoundsCheck) {
+    Engine* engine = Engine::create(Engine::Backend::NOOP);
+    ASSERT_NE(engine, nullptr);
+
+    FEngine& fengine = downcast(*engine);
+    auto& factory = fengine.getDescriptorSetLayoutFactory();
+    auto& driver = fengine.getDriverApi();
+
+    filament::DescriptorSetLayout smallLayout(factory, driver, backend::DescriptorSetLayout{
+        utils::StaticString("small"),
+        {
+            { backend::DescriptorType::UNIFORM_BUFFER,
+              backend::ShaderStageFlags::FRAGMENT, 0 },
+        }
+    });
+    filament::DescriptorSetLayout largerLayout(factory, driver, backend::DescriptorSetLayout{
+        utils::StaticString("larger"),
+        {
+            { backend::DescriptorType::UNIFORM_BUFFER,
+              backend::ShaderStageFlags::FRAGMENT, 0 },
+            { backend::DescriptorType::SAMPLER_2D_FLOAT,
+              backend::ShaderStageFlags::FRAGMENT, 1 },
+        }
+    });
+
+#if GTEST_HAS_EXCEPTIONS
+#define EXPECT_DS_PRECONDITION(stmt)                                                   \
+    do {                                                                               \
+        bool threw = false;                                                            \
+        try {                                                                          \
+            stmt;                                                                      \
+        } catch (utils::PreconditionPanic const& e) {                                  \
+            threw = true;                                                              \
+            EXPECT_NE(std::strstr(e.getReason(), "out of bounds"), nullptr)            \
+                    << "reason=" << e.getReason();                                     \
+        }                                                                              \
+        EXPECT_TRUE(threw);                                                            \
+    } while (false)
+#else
+#define EXPECT_DS_PRECONDITION(stmt) EXPECT_DEATH(stmt, "out of bounds")
+#endif
+
+    // Default-constructed DescriptorSet has an empty vector even if the layout is valid.
+    {
+        DescriptorSet emptySet;
+        EXPECT_DS_PRECONDITION(emptySet.setBuffer(largerLayout, 0, {}, 0, 16));
+        EXPECT_DS_PRECONDITION(emptySet.setSampler(largerLayout, 1, {}, {}));
+    }
+
+    // DescriptorSet sized for smallLayout (1 slot) must reject bindings past its vector size.
+    {
+        DescriptorSet smallSet("small", smallLayout);
+        EXPECT_DS_PRECONDITION(smallSet.setSampler(largerLayout, 1, {}, {}));
+        EXPECT_DS_PRECONDITION(smallSet.setSampler(smallLayout, 200, {}, {}));
+        EXPECT_DS_PRECONDITION(smallSet.setBuffer(smallLayout, 200, {}, 0, 16));
+    }
+
+#undef EXPECT_DS_PRECONDITION
+
+    largerLayout.terminate(factory, driver);
+    smallLayout.terminate(factory, driver);
     Engine::destroy(engine);
 }
 
