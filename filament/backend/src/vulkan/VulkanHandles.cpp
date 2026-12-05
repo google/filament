@@ -271,7 +271,8 @@ VulkanRenderTarget::VulkanRenderTarget()
       mOffscreen(false),
       mProtected(false),
       mInfo(std::make_unique<Auxiliary>()) {
-    mInfo->rpkey.samples = mInfo->fbkey.samples = 1;
+    mInfo->baseRpKey.samples = 1;
+    mInfo->fbkey.layers = 1;
 }
 
 VulkanRenderTarget::~VulkanRenderTarget() = default;
@@ -290,10 +291,10 @@ void VulkanRenderTarget::bindSwapChain(fvkmemory::resource_ptr<VulkanSwapChain> 
     mInfo->attachments.push_back(color);
 
     auto& fbkey = mInfo->fbkey;
-    auto& rpkey = mInfo->rpkey;
+    auto& baseRpKey = mInfo->baseRpKey;
 
-    rpkey.colorFormat[0] = color.getFormat();
-    rpkey.viewCount = color.layerCount;
+    baseRpKey.colorFormat[0] = color.getFormat();
+    baseRpKey.viewCount = color.layerCount;
     fbkey.width = width;
     fbkey.height = height;
     fbkey.color[0] = color.getImageView();
@@ -304,18 +305,22 @@ void VulkanRenderTarget::bindSwapChain(fvkmemory::resource_ptr<VulkanSwapChain> 
         mInfo->attachments.push_back(depth);
         mInfo->depthStencilIndex = 1;
 
-        rpkey.depthStencilFormat = depth.getFormat();
+        baseRpKey.depthStencilFormat = depth.getFormat();
         fbkey.depthStencil = depth.getImageView();
     } else {
-        rpkey.depthStencilFormat = VK_FORMAT_UNDEFINED;
+        baseRpKey.depthStencilFormat = VK_FORMAT_UNDEFINED;
         fbkey.depthStencil = VK_NULL_HANDLE;
     }
+    assert_invariant(baseRpKey.subpassMask == Auxiliary::SUBPASS_MASK_NONE);
+    mInfo->compatibleRenderPassHashes[Auxiliary::SUBPASS_MASK_NONE] =
+            VulkanFboCache::hashCompatibleRenderPass(baseRpKey);
     mInfo->colors.set(0);
 }
 
 void VulkanRenderTarget::releaseSwapchain() {
     mInfo->colors = {};
     mInfo->attachments.clear();
+    mInfo->compatibleRenderPassHashes.fill(0);
 }
 
 VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physicalDevice,
@@ -335,18 +340,18 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
     samples = fvkutils::reduceSampleCount(samples,
             limits.framebufferDepthSampleCounts & limits.framebufferColorSampleCounts);
 
-    auto& rpkey = mInfo->rpkey;
-    rpkey.samples = samples;
-    rpkey.depthStencilFormat = depthStencil.getFormat();
+    auto& baseRpKey = mInfo->baseRpKey;
+    baseRpKey.samples = samples;
+    baseRpKey.depthStencilFormat = depthStencil.getFormat();
     // TODO: This specifies the multiview view count, but we could have a case where the viewcount
     // and the layercount are not necessarily the same (imagine rendering to a layer of a 2D array
     // but not in the multiview context.)
-    rpkey.viewCount = layerCount;
+    baseRpKey.viewCount = layerCount;
 
     auto& fbkey = mInfo->fbkey;
     fbkey.width = width;
     fbkey.height = height;
-    fbkey.samples = samples;
+    fbkey.layers = 1;
 
     std::vector<VulkanAttachment>& attachments = mInfo->attachments;
     std::vector<VulkanAttachment> msaaAttachments;
@@ -355,7 +360,7 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
         VulkanAttachment& attachment = color[index];
         auto texture = attachment.texture;
         if (!texture) {
-            rpkey.colorFormat[index] = VK_FORMAT_UNDEFINED;
+            baseRpKey.colorFormat[index] = VK_FORMAT_UNDEFINED;
             continue;
         }
 
@@ -371,7 +376,7 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                         VulkanRenderTarget::ColorClearKind::SignedInt :
                         VulkanRenderTarget::ColorClearKind::Float;
 
-        rpkey.colorFormat[index] = attachment.getFormat();
+        baseRpKey.colorFormat[index] = attachment.getFormat();
         fbkey.color[index] = attachment.getImageView();
         fbkey.resolve[index] = VK_NULL_HANDLE;
 
@@ -382,10 +387,10 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                         allocator, commands, resourceManager, texture->levels, samples, stagePool,
                         smallImagePool);
                 if (msaaTexture && msaaTexture->isTransientAttachment()) {
-                    rpkey.usesLazilyAllocatedMemory |= (1 << index);
+                    mInfo->usesLazilyAllocatedMemory |= (1 << index);
                 }
                 if (attachment.texture->samples == 1) {
-                    rpkey.needsResolveMask |= (1 << index);
+                    baseRpKey.needsResolveMask |= (1 << index);
                 }
                 msaaAttachment = {
                     .texture = msaaTexture,
@@ -434,6 +439,14 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
             }
         }
     }
+
+    for (uint8_t const subpassMask :
+            { Auxiliary::SUBPASS_MASK_NONE, Auxiliary::SUBPASS_MASK_COLOR0 }) {
+        baseRpKey.subpassMask = subpassMask;
+        mInfo->compatibleRenderPassHashes[subpassMask] =
+                VulkanFboCache::hashCompatibleRenderPass(baseRpKey);
+    }
+    baseRpKey.subpassMask = Auxiliary::SUBPASS_MASK_NONE;
 }
 
 void VulkanRenderTarget::transformClientRectToPlatform(VkRect2D* bounds) const {
@@ -463,7 +476,7 @@ uint8_t VulkanRenderTarget::getColorTargetCount(const VulkanRenderPassContext& p
 
 void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& commands) {
     auto& attachments = mInfo->attachments;
-    auto samples = mInfo->fbkey.samples;
+    auto samples = mInfo->baseRpKey.samples;
     auto barrier = [&commands](VulkanAttachment& attachment, VulkanLayout const layout) {
         auto tex = attachment.texture;
         auto const& range = attachment.getSubresourceRange();

@@ -309,22 +309,33 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
 
     inline VulkanAttachment& getDepthStencil() const {
         assert_invariant(hasDepthStencil());
-        if (mInfo->fbkey.samples == 1) {
+        if (mInfo->baseRpKey.samples == 1) {
             return mInfo->attachments[mInfo->depthStencilIndex];
         }
         return mInfo->attachments[mInfo->msaaDepthStencilIndex];
     }
 
-    inline VulkanFboCache::RenderPassKey const& getRenderPassKey() const {
-        return mInfo->rpkey;
+    inline VulkanFboCache::CompatibleRenderPassKey getBaseRenderPassKey(
+            uint16_t subpassMask) const noexcept {
+        assert_invariant(subpassMask < Auxiliary::SUBPASS_MASK_COUNT);
+        VulkanFboCache::CompatibleRenderPassKey key = mInfo->baseRpKey;
+        key.subpassMask = uint8_t(subpassMask);
+        return key;
     }
 
-    inline VulkanFboCache::FboKey const& getFboKey() const {
-        return mInfo->fbkey;
+    inline uint8_t getUsesLazilyAllocatedMemory() const noexcept {
+        return mInfo->usesLazilyAllocatedMemory;
+    }
+
+    inline VulkanFboCache::FboKey getFboKey(uint16_t subpassMask) const noexcept {
+        assert_invariant(subpassMask < Auxiliary::SUBPASS_MASK_COUNT);
+        VulkanFboCache::FboKey key = mInfo->fbkey;
+        key.compatibleRenderPassHash = mInfo->compatibleRenderPassHashes[subpassMask];
+        return key;
     }
 
     inline uint8_t getSamples() const {
-        return mInfo->fbkey.samples;
+        return mInfo->baseRpKey.samples;
     }
 
     uint8_t getColorTargetCount(VulkanRenderPassContext const& pass) const;
@@ -357,15 +368,21 @@ private:
 
     struct Auxiliary {
         static constexpr int8_t UNDEFINED_INDEX = -1;
+        static constexpr uint8_t SUBPASS_MASK_NONE = 0;
+        static constexpr uint8_t SUBPASS_MASK_COLOR0 = 1;
+        static constexpr size_t SUBPASS_MASK_COUNT = 2;
 
         explicit Auxiliary() noexcept = default;
 
-        VulkanFboCache::RenderPassKey rpkey = {};
+        VulkanFboCache::CompatibleRenderPassKey baseRpKey = {};
         VulkanFboCache::FboKey fbkey = {};
+        // Precomputed hashes of baseRpKey indexed by subpassMask (NONE or COLOR0 input).
+        std::array<uint64_t, SUBPASS_MASK_COUNT> compatibleRenderPassHashes = {};
         std::vector<VulkanAttachment> attachments;
         // Parallel to attachments[0..colors.count()-1]: cached clear-kind per color attachment.
         std::array<ColorClearKind, MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT> colorClearKinds = {};
         utils::bitset32 colors;
+        uint8_t usesLazilyAllocatedMemory = 0;
         int8_t depthStencilIndex = UNDEFINED_INDEX;
         int8_t msaaDepthStencilIndex = UNDEFINED_INDEX;
         int8_t msaaIndex = UNDEFINED_INDEX;

@@ -2410,21 +2410,23 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     // Create the VkRenderPass or fetch it from cache.
 
-    VulkanFboCache::RenderPassKey rpkey = rt->getRenderPassKey();
-    rpkey.clear = clearVal;
-    rpkey.discardStart = discardStart;
-    rpkey.discardEnd = discardEndVal;
-    rpkey.initialDepthStencilLayout = currentDepthStencilLayout;
-    rpkey.subpassMask = uint8_t(params.subpassMask);
+    VulkanFboCache::RenderPassKey const rpkey {
+        .base = rt->getBaseRenderPassKey(params.subpassMask),
+        .clear = clearVal,
+        .discardStart = discardStart,
+        .discardEnd = discardEndVal,
+        .initialDepthStencilLayout = currentDepthStencilLayout,
+        .usesLazilyAllocatedMemory = rt->getUsesLazilyAllocatedMemory(),
+    };
 
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass =
             mFramebufferCache.getRenderPass(rpkey, &mResourceManager);
     mPipelineCache.bindRenderPass(renderPass, 0);
 
     // Create the VkFramebuffer or fetch it from cache.
-    VulkanFboCache::FboKey fbkey = rt->getFboKey();
-    fbkey.renderPass = renderPass->getVkRenderPass();
-    fbkey.layers = 1;
+    VulkanFboCache::FboKey const fbkey = rt->getFboKey(params.subpassMask);
+    assert_invariant(fbkey.compatibleRenderPassHash ==
+            VulkanFboCache::hashCompatibleRenderPass(rpkey.base));
 
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
@@ -2437,11 +2439,13 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
             // Cached framebuffers retain the render target to keep their VkImageView cache keys
             // valid. Swapchain framebuffers are uncached and cleared when attachments change, so
             // they do not need a render target reference.
-            vkfb = mFramebufferCache.createFramebuffer(fbkey, &mResourceManager, {});
+            vkfb = mFramebufferCache.createFramebuffer(fbkey, renderPass->getVkRenderPass(),
+                    &mResourceManager, {});
             swapchain->setCurrentFramebuffer(vkfb);
         }
     } else {
-        vkfb = mFramebufferCache.getFramebuffer(fbkey, &mResourceManager, rt);
+        vkfb = mFramebufferCache.getFramebuffer(fbkey, renderPass->getVkRenderPass(),
+                &mResourceManager, rt);
     }
 
     // Assign a label to the framebuffer for debugging purposes.
@@ -2516,7 +2520,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         }
         // Resolve attachments are not cleared but still have entries in the list, so skip over them.
         for (int i = 0; i < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; i++) {
-            if (rpkey.needsResolveMask & (1u << i)) {
+            if (rpkey.base.needsResolveMask & (1u << i)) {
                 renderPassInfo.clearValueCount++;
             }
         }
