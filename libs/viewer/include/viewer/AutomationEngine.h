@@ -18,6 +18,15 @@
 #define VIEWER_AUTOMATION_ENGINE_H
 
 #include <viewer/AutomationSpec.h>
+#include <viewer/Settings.h>
+
+#include <utils/compiler.h>
+#include <utils/Entity.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
 
 namespace filament {
 
@@ -258,6 +267,7 @@ public:
     size_t currentTest() const { return mCurrentTest; }
     size_t testCount() const { return mSpec->size(); }
     bool isBatchModeEnabled() const { return mBatchModeEnabled; }
+    bool hasCustomLights() const { return !mCustomLights.empty(); }
     const char* getStatusMessage() const;
     ~AutomationEngine();
 
@@ -281,9 +291,9 @@ private:
     ColorGradingSettings mColorGradingSettings = {};
     std::vector<utils::Entity> mCustomLights;
 
-    size_t mCurrentTest;
-    float mElapsedTime;
-    int mElapsedFrames;
+    size_t mCurrentTest = 0;
+    float mElapsedTime = 0.0f;
+    int mElapsedFrames = 0;
     bool mIsRunning = false;
     bool mBatchModeEnabled = false;
     bool mRequestStart = false;
