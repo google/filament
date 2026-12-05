@@ -65,6 +65,27 @@ pod 'Filament', '~> 1.81.1'
 - [Material Properties](https://google.github.io/filament/notes/material_properties.html), a reference
   sheet for the standard material model.
 
+## Testing and validation
+
+Desktop builds include tests and samples by default. After building, run the relevant test binaries
+directly from the build tree. For example, a Release build produces:
+
+```shell
+out/cmake-release/filament/test/test_material_parser
+```
+
+Additional unit and backend suites are driven by `test/filament-unit-test/test.sh` and
+`test/backend/test.sh`; see those scripts for their expected build configuration and backend tools.
+
+For rendering changes, build and run `gltf_viewer` on a representative glTF asset, for example:
+
+```shell
+out/cmake-release/samples/gltf_viewer <model.glb>
+```
+
+Check the rendered result for visual regressions and try the relevant backends with `-a opengl` or
+`-a vulkan` where available.
+
 ## Examples
 
 ![Night scene](docs/images/samples/example_bistro1.jpg)
