@@ -96,6 +96,7 @@ public:
         using duration_ns = int64_t;
         static constexpr time_point_ns INVALID = -1;    //!< value not supported
         static constexpr time_point_ns PENDING = -2;    //!< value not yet available
+        static constexpr time_point_ns INITIAL = -3;    //!< caller-side state before the first result
         uint32_t frameId;                   //!< monotonically increasing frame identifier
         duration_ns gpuFrameDuration;       //!< frame duration on the GPU in nanosecond [ns]
         duration_ns denoisedGpuFrameDuration; //!< denoised frame duration on the GPU in [ns]
