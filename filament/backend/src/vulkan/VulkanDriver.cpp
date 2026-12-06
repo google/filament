@@ -2421,12 +2421,12 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass =
             mFramebufferCache.getRenderPass(rpkey, &mResourceManager);
-    mPipelineCache.bindRenderPass(renderPass, 0);
 
     // Create the VkFramebuffer or fetch it from cache.
     VulkanFboCache::FboKey const fbkey = rt->getFboKey(params.subpassMask);
     assert_invariant(fbkey.compatibleRenderPassHash ==
             VulkanFboCache::hashCompatibleRenderPass(rpkey.base));
+    mPipelineCache.bindRenderPass(renderPass->getVkRenderPass(), fbkey.compatibleRenderPassHash, 0);
 
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
@@ -2592,7 +2592,8 @@ void VulkanDriver::nextSubpass(int) {
     vkCmdNextSubpass(mCurrentRenderPass.commandBuffer->buffer(),
             VK_SUBPASS_CONTENTS_INLINE);
 
-    mPipelineCache.bindRenderPass(mCurrentRenderPass.renderPass,
+    mPipelineCache.bindRenderPass(mCurrentRenderPass.renderPass->getVkRenderPass(),
+            renderTarget->getCompatibleRenderPassHash(mCurrentRenderPass.params.subpassMask),
             ++mCurrentRenderPass.currentSubpass);
 
     if (mCurrentRenderPass.params.subpassMask & 0x1) {

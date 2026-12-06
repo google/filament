@@ -327,10 +327,14 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return mInfo->usesLazilyAllocatedMemory;
     }
 
-    inline VulkanFboCache::FboKey getFboKey(uint16_t subpassMask) const noexcept {
+    inline uint64_t getCompatibleRenderPassHash(uint16_t subpassMask) const noexcept {
         assert_invariant(subpassMask < Auxiliary::SUBPASS_MASK_COUNT);
+        return mInfo->compatibleRenderPassHashes[subpassMask];
+    }
+
+    inline VulkanFboCache::FboKey getFboKey(uint16_t subpassMask) const noexcept {
         VulkanFboCache::FboKey key = mInfo->fbkey;
-        key.compatibleRenderPassHash = mInfo->compatibleRenderPassHashes[subpassMask];
+        key.compatibleRenderPassHash = getCompatibleRenderPassHash(subpassMask);
         return key;
     }
 
