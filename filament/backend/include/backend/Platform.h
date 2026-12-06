@@ -246,12 +246,13 @@ public:
          */
         NONE,
         /**
-         * Stereoscopic rendering is performed using instanced rendering technique.
+         * @deprecated Instanced stereo is no longer supported. Use MULTIVIEW instead.
          */
         INSTANCED,
         /**
          * Stereoscopic rendering is performed using the multiview feature from the graphics
-         * backend.
+         * backend. Requires building Filament with FILAMENT_ENABLE_MULTIVIEW, otherwise the
+         * Engine falls back to NONE.
          */
         MULTIVIEW,
     };

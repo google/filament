@@ -163,12 +163,8 @@ RenderPass::RenderPass(FEngine const& engine, backend::DriverApi& driver,
             sortCommands(commandBegin, commandEnd));
 
     if (engine.isAutomaticInstancingEnabled()) {
-        int32_t stereoscopicEyeCount = 1;
-        if (builder.mFlags & IS_INSTANCED_STEREOSCOPIC) {
-            stereoscopicEyeCount *= engine.getConfig().stereoscopicEyeCount;
-        }
         commandEnd = resize(builder.mArena,
-                instanceify(commandBegin, commandEnd, stereoscopicEyeCount));
+                instanceify(commandBegin, commandEnd));
     }
 
     // these are `const` from this point on...
@@ -216,16 +212,14 @@ void RenderPass::appendCommands(FEngine const& engine, backend::DriverApi& drive
     Command* curr = commands.data();
     size_t const commandCount = commands.size();
 
-    auto stereoscopicEyeCount = engine.getConfig().stereoscopicEyeCount;
-
     auto work = [commandTypeFlags, curr, &soa,
                  variant, specKey, renderFlags, visibilityMask,
-                 cameraPosition, cameraForwardVector, stereoscopicEyeCount]
+                 cameraPosition, cameraForwardVector]
             (uint32_t const startIndex, uint32_t const indexCount) {
         generateCommands(commandTypeFlags, curr,
                 soa, { startIndex, startIndex + indexCount },
                 variant, specKey, renderFlags, visibilityMask,
-                cameraPosition, cameraForwardVector, stereoscopicEyeCount);
+                cameraPosition, cameraForwardVector);
     };
 
     if (visibleRenderables.size() <= JOBS_PARALLEL_FOR_COMMANDS_COUNT) {
@@ -288,8 +282,7 @@ RenderPass::Command* RenderPass::sortCommands(
 }
 
 RenderPass::Command* RenderPass::instanceify(
-        Command* curr, Command* const last,
-        int32_t const eyeCount) const noexcept {
+        Command* curr, Command* const last) const noexcept {
     FILAMENT_TRACING_NAME(FILAMENT_TRACING_CATEGORY_FILAMENT, "instanceify");
 
     // instanceify works by scanning the **sorted** command stream, looking for repeat draw
@@ -334,7 +327,7 @@ RenderPass::Command* RenderPass::instanceify(
                lhs.info.dynamicSpecConstKey == rhs.info.dynamicSpecConstKey;
     };
 
-    auto processor = [eyeCount, count,
+    auto processor = [count,
             &instancedPrimitiveOffset, &drawCallsSavedCount, &instancedIndices,
             &descriptorSetPatch = mInstancingDescriptorSetPatch]
             (Command* const dst, Command* const begin, Command* const end) mutable {
@@ -352,7 +345,7 @@ RenderPass::Command* RenderPass::instanceify(
         }
 
         // Modify the command at its final destination
-        dst->info.instanceCount = instanceCount * eyeCount;
+        dst->info.instanceCount = instanceCount;
         dst->info.index = instancedPrimitiveOffset;
         dst->info.dsh = {}; // this will be filled up in finalize
         descriptorSetPatch.push_back(dst); // Store the stable iterator
@@ -525,8 +518,7 @@ void RenderPass::generateCommands(CommandTypeFlags commandTypeFlags, Command* co
         FScene::RenderableSoa const& soa, Range<uint32_t> const range,
         Variant const variant, DynamicSpecConstKey const specKey, RenderFlags const renderFlags,
         FScene::VisibleMaskType const visibilityMask,
-        float3 const cameraPosition, float3 const cameraForward,
-        uint8_t instancedStereoEyeCount) noexcept {
+        float3 const cameraPosition, float3 const cameraForward) noexcept {
 
     FILAMENT_TRACING_CALL(FILAMENT_TRACING_CATEGORY_FILAMENT);
 
@@ -558,14 +550,12 @@ void RenderPass::generateCommands(CommandTypeFlags commandTypeFlags, Command* co
         case CommandTypeFlags::COLOR:
             curr = generateCommandsImpl<CommandTypeFlags::COLOR>(commandTypeFlags, curr,
                     soa, range,
-                    variant, specKey, renderFlags, visibilityMask, cameraPosition, cameraForward,
-                    instancedStereoEyeCount);
+                    variant, specKey, renderFlags, visibilityMask, cameraPosition, cameraForward);
             break;
         case CommandTypeFlags::DEPTH:
             curr = generateCommandsImpl<CommandTypeFlags::DEPTH>(commandTypeFlags, curr,
                     soa, range,
-                    variant, specKey, renderFlags, visibilityMask, cameraPosition, cameraForward,
-                    instancedStereoEyeCount);
+                    variant, specKey, renderFlags, visibilityMask, cameraPosition, cameraForward);
             break;
         default:
             // we should never end-up here
@@ -588,7 +578,7 @@ RenderPass::Command* RenderPass::generateCommandsImpl(CommandTypeFlags extraFlag
         Command* UTILS_RESTRICT curr,
         FScene::RenderableSoa const& UTILS_RESTRICT soa, Range<uint32_t> range,
         Variant const variant, DynamicSpecConstKey const specKey, RenderFlags renderFlags, FScene::VisibleMaskType visibilityMask,
-        float3 cameraPosition, float3 cameraForward, uint8_t instancedStereoEyeCount) noexcept {
+        float3 cameraPosition, float3 cameraForward) noexcept {
 
     constexpr bool isColorPass  = bool(commandTypeFlags & CommandTypeFlags::COLOR);
     constexpr bool isDepthPass  = bool(commandTypeFlags & CommandTypeFlags::DEPTH);
@@ -622,9 +612,6 @@ RenderPass::Command* RenderPass::generateCommandsImpl(CommandTypeFlags extraFlag
 
     bool const viewInverseFrontFaces =
             renderFlags & HAS_INVERSE_FRONT_FACES;
-
-    bool const hasInstancedStereo =
-            renderFlags & IS_INSTANCED_STEREOSCOPIC;
 
     bool const hasDepthClamp =
             renderFlags & HAS_DEPTH_CLAMP;
@@ -733,13 +720,6 @@ RenderPass::Command* RenderPass::generateCommandsImpl(CommandTypeFlags extraFlag
         cmd.info.instanceCount = soaInstanceInfo[i].count;
         cmd.info.hasMorphing = bool(morphing.handle);
         cmd.info.hasSkinning = bool(skinning.handle);
-
-        // soaInstanceInfo[i].count is the number of instances the user has requested, either for
-        // manual or hybrid instancing. Instanced stereo multiplies the number of instances by the
-        // eye count.
-        if (hasInstancedStereo) {
-            cmd.info.instanceCount *= instancedStereoEyeCount;
-        }
 
         // soaDescriptorSet[i] is either populated with a common descriptor-set or truly with
         // a per-renderable one, depending on for e.g. skinning/morphing/instancing.

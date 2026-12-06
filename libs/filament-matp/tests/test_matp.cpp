@@ -484,6 +484,58 @@ TEST_F(MaterialLexer, MaterialParserInvalidApiLevelFailsToCompile) {
     filamat::MaterialBuilder::shutdown();
 }
 
+TEST_F(MaterialLexer, MaterialParserRejectsInstancedStereoscopicType) {
+    matp::MaterialParser parser;
+    filamat::MaterialBuilder::init();
+    filamat::MaterialBuilder builder;
+
+    static std::string source(R"(
+        material {
+            name: "test",
+            shadingModel: unlit,
+            stereoscopicType: instanced
+        }
+    )");
+
+    ssize_t size = source.size();
+    auto buffer = std::make_unique<char[]>(size);
+    std::memcpy(buffer.get(), source.data(), size);
+    std::unique_ptr<const char[]> constBuffer(buffer.release());
+
+    MockConfig config;
+
+    utils::Status result = parser.parse(builder, config, size, constBuffer);
+    EXPECT_EQ(result.getCode(), utils::StatusCode::INVALID_ARGUMENT);
+
+    filamat::MaterialBuilder::shutdown();
+}
+
+TEST_F(MaterialLexer, MaterialParserAcceptsMultiviewStereoscopicType) {
+    matp::MaterialParser parser;
+    filamat::MaterialBuilder::init();
+    filamat::MaterialBuilder builder;
+
+    static std::string source(R"(
+        material {
+            name: "test",
+            shadingModel: unlit,
+            stereoscopicType: multiview
+        }
+    )");
+
+    ssize_t size = source.size();
+    auto buffer = std::make_unique<char[]>(size);
+    std::memcpy(buffer.get(), source.data(), size);
+    std::unique_ptr<const char[]> constBuffer(buffer.release());
+
+    MockConfig config;
+
+    utils::Status result = parser.parse(builder, config, size, constBuffer);
+    EXPECT_EQ(result.getCode(), utils::StatusCode::OK);
+
+    filamat::MaterialBuilder::shutdown();
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

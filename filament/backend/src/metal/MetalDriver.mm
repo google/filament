@@ -129,7 +129,6 @@ MetalDriver::MetalDriver(PlatformMetal* platform,
                   (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features
                                                              .backend.disable_heap_handle_tags
                                                    : false)),
-          mStereoscopicType(driverConfig.stereoscopicType),
           mAsynchronousMode(driverConfig.asynchronousMode) {
     mContext->driver = this;
     mContext->driverLifetimeTracker = std::make_shared<DriverLifetimeTracker>(this);
@@ -1517,15 +1516,8 @@ bool MetalDriver::isProtectedContentSupported() {
 
 
 bool MetalDriver::isStereoSupported() {
-    switch (mStereoscopicType) {
-        case backend::StereoscopicType::INSTANCED:
-            return true;
-        case backend::StereoscopicType::MULTIVIEW:
-            // TODO: implement multiview feature in Metal.
-            return false;
-        case backend::StereoscopicType::NONE:
-            return false;
-    }
+    // Multiview is not supported on Metal yet.
+    return false;
 }
 
 bool MetalDriver::isParallelShaderCompileSupported() {

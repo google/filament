@@ -169,7 +169,6 @@ private:
     void readTextureCommon(id<MTLTexture> srcTexture, uint8_t level, uint16_t layer, uint32_t x,
             uint32_t y, uint32_t width, uint32_t height, PixelBufferDescriptor&& data);
 
-    backend::StereoscopicType const mStereoscopicType;
     backend::AsynchronousMode const mAsynchronousMode;
 
     JobQueue::Ptr mJobQueue;

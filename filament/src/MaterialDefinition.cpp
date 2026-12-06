@@ -244,8 +244,7 @@ std::unique_ptr<MaterialDefinition> MaterialDefinition::create(FEngine& engine,
             !(variantFilterMask & UserVariantFilterMask(UserVariantFilterBit::STE));
     if (materialDomain == MaterialDomain::SURFACE && hasStereoVariants) {
         StereoscopicType const engineStereoscopicType = engine.getConfig().stereoscopicType;
-        // Default materials are always compiled with either 'instanced' or 'multiview'.
-        // So, we only verify compatibility if the engine is set up for stereo.
+        // Default materials use multiview, so only check compatibility when stereo is enabled.
         if (engineStereoscopicType != StereoscopicType::NONE) {
             StereoscopicType materialStereoscopicType = StereoscopicType::NONE;
             parser->getStereoscopicType(&materialStereoscopicType);
