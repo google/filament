@@ -526,7 +526,8 @@ utils::Status MaterialParser::parse(filamat::MaterialBuilder& builder,
             .printShaders(config.printShaders())
             .saveRawVariants(config.saveRawVariants())
             .generateDebugInfo(config.isDebug())
-            .variantFilter(config.getVariantFilter() | builder.getVariantFilter());
+            .variantFilter(config.getVariantFilter() | builder.getVariantFilter())
+            .useUniversalIr(config.useUniversalIr(), !config.noLegacyShaders());
 
     for (const auto& define : config.getDefines()) {
         builder.shaderDefine(define.first.c_str(), define.second.c_str());

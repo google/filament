@@ -159,29 +159,35 @@ io::sstream& CodeGenerator::generateCommonProlog(io::sstream& out, ShaderStage c
             break;
     }
 
-    switch (mTargetApi) {
-        case TargetApi::OPENGL:
-            switch (mShaderModel) {
-                case ShaderModel::MOBILE:
-                    out << "#define TARGET_GLES_ENVIRONMENT\n";
-                    break;
-                case ShaderModel::DESKTOP:
-                    out << "#define TARGET_GL_ENVIRONMENT\n";
-                    break;
-            }
-            break;
-        case TargetApi::VULKAN:
-            out << "#define TARGET_VULKAN_ENVIRONMENT\n";
-            break;
-        case TargetApi::METAL:
-            out << "#define TARGET_METAL_ENVIRONMENT\n";
-            break;
-        case TargetApi::WEBGPU:
-            out << "#define TARGET_WEBGPU_ENVIRONMENT\n";
-            break;
-        case TargetApi::ALL:
-            // invalid should never happen
-            break;
+    if (mUniversalIr) {
+        // Emit bare FILAMENT_MAT_UIR (never `0`) before SHADERS_COMMON_DEFINES_GLSL_DATA and
+        // suppress all TARGET_*_ENVIRONMENT macros so shaders stay backend-neutral.
+        out << "#define FILAMENT_MAT_UIR\n";
+    } else {
+        switch (mTargetApi) {
+            case TargetApi::OPENGL:
+                switch (mShaderModel) {
+                    case ShaderModel::MOBILE:
+                        out << "#define TARGET_GLES_ENVIRONMENT\n";
+                        break;
+                    case ShaderModel::DESKTOP:
+                        out << "#define TARGET_GL_ENVIRONMENT\n";
+                        break;
+                }
+                break;
+            case TargetApi::VULKAN:
+                out << "#define TARGET_VULKAN_ENVIRONMENT\n";
+                break;
+            case TargetApi::METAL:
+                out << "#define TARGET_METAL_ENVIRONMENT\n";
+                break;
+            case TargetApi::WEBGPU:
+                out << "#define TARGET_WEBGPU_ENVIRONMENT\n";
+                break;
+            case TargetApi::ALL:
+                // invalid should never happen
+                break;
+        }
     }
 
     switch (mTargetLanguage) {
@@ -516,7 +522,8 @@ io::sstream& CodeGenerator::generateOutput(io::sstream& out, ShaderStage const s
         const CString& name, size_t const index,
         MaterialBuilder::VariableQualifier const qualifier,
         MaterialBuilder::Precision const precision,
-        MaterialBuilder::OutputType outputType) const {
+        MaterialBuilder::OutputType outputType,
+        bool const widenFloat3) const {
     if (name.empty() || stage == ShaderStage::VERTEX) {
         return out;
     }
@@ -543,7 +550,8 @@ io::sstream& CodeGenerator::generateOutput(io::sstream& out, ShaderStage const s
     // components.
     //
     // Meanwhile, ESSL 1.0 must always write to gl_FragColor, a vec4.
-    if (mTargetApi == TargetApi::METAL || mTargetApi == TargetApi::WEBGPU ||
+    // Canonical universal IR post-process shaders also widen float3 so Metal/WebGPU stay valid.
+    if (widenFloat3 || mTargetApi == TargetApi::METAL || mTargetApi == TargetApi::WEBGPU ||
             mFeatureLevel == FeatureLevel::FEATURE_LEVEL_0) {
         if (outputType == MaterialBuilder::OutputType::FLOAT3) {
             outputType = MaterialBuilder::OutputType::FLOAT4;
@@ -951,7 +959,6 @@ io::sstream& CodeGenerator::generatePushConstants(io::sstream& out,
     if (UTILS_UNLIKELY(pushConstants.empty())) {
         return out;
     }
-    static constexpr char const* STRUCT_NAME = "Constants";
 
     auto const getType = [](ConstantType const& type) {
         switch (type) {
@@ -966,9 +973,9 @@ io::sstream& CodeGenerator::generatePushConstants(io::sstream& out,
     bool const outputSpirv =
             mTargetLanguage == TargetLanguage::SPIRV && mTargetApi != TargetApi::OPENGL;
     if (outputSpirv) {
-        out << "layout(push_constant) uniform " << STRUCT_NAME << " {\n";
+        out << "layout(push_constant) uniform " << PUSH_CONSTANT_STRUCT_NAME << " {\n";
     } else {
-        out << "struct " << STRUCT_NAME << " {\n";
+        out << "struct " << PUSH_CONSTANT_STRUCT_NAME << " {\n";
     }
 
     for (auto const& constant: pushConstants) {
@@ -984,8 +991,8 @@ io::sstream& CodeGenerator::generatePushConstants(io::sstream& out,
         out << "} " << PUSH_CONSTANT_STRUCT_VAR_NAME << ";\n";
     } else {
         out << "};\n";
-        out << "LAYOUT_LOCATION(" << static_cast<int>(layoutLocation) << ") uniform " << STRUCT_NAME
-            << " " << PUSH_CONSTANT_STRUCT_VAR_NAME << ";\n";
+        out << "LAYOUT_LOCATION(" << static_cast<int>(layoutLocation) << ") uniform "
+            << PUSH_CONSTANT_STRUCT_NAME << " " << PUSH_CONSTANT_STRUCT_VAR_NAME << ";\n";
     }
     return out;
 }

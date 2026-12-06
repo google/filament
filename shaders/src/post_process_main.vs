@@ -13,6 +13,9 @@ void main() {
     // (vertex domain) GL convention to inverted DX convention
     inputs.position.z = inputs.position.z * -0.5 + 0.5;
 
+#if defined(FILAMENT_MAT_UIR)
+    inputs.position = filament_uirClipSpaceFixup(inputs.position, frameUniforms.clipControl);
+#else
 #if defined(TARGET_VULKAN_ENVIRONMENT)
     // In Vulkan, clip space is Y-down. In OpenGL, WebGPU and Metal, clip space is Y-up.
     inputs.position.y = -inputs.position.y;
@@ -24,6 +27,7 @@ void main() {
     // (We don't use a dot() here because it works around a spirv-opt optimization that in turn
     //  causes a crash on PowerVR, see #5118)
     inputs.position.z = inputs.position.z * frameUniforms.clipControl.x + inputs.position.w * frameUniforms.clipControl.y;
+#endif
 #endif
 
     // Handle user-defined interpolated attributes

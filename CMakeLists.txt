@@ -765,6 +765,11 @@ else()
     set(MATC_BASE_FLAGS ${MATC_BASE_FLAGS} -V motionVectors)
 endif()
 
+option(FILAMENT_USE_UNIVERSAL_IR "Compile built-in materials with MAT_UIR" OFF)
+if (FILAMENT_USE_UNIVERSAL_IR)
+    set(MATC_BASE_FLAGS ${MATC_BASE_FLAGS} --universal-ir)
+endif()
+
 # ==================================================================================================
 # Distribution
 # ==================================================================================================
@@ -990,6 +995,10 @@ add_subdirectory(${EXTERNAL}/civetweb/tnt)
 add_subdirectory(${EXTERNAL}/imgui/tnt)
 add_subdirectory(${EXTERNAL}/robin-map/tnt)
 add_subdirectory(${EXTERNAL}/smol-v/tnt)
+set(SPIRV_HEADERS_SKIP_EXAMPLES ON)
+add_subdirectory(${EXTERNAL}/spirv-headers)
+# filair depends on header-only SPIRV-Headers.
+add_subdirectory(${LIBRARIES}/filair)
 add_subdirectory(${EXTERNAL}/benchmark/tnt)
 add_subdirectory(${EXTERNAL}/meshoptimizer/tnt)
 add_subdirectory(${EXTERNAL}/mikktspace)
@@ -1036,8 +1045,6 @@ endif()
 if (FILAMENT_SUPPORTS_VULKAN)
     add_subdirectory(${LIBRARIES}/bluevk)
     add_subdirectory(${EXTERNAL}/vkmemalloc/tnt)
-    set(SPIRV_HEADERS_SKIP_EXAMPLES ON)
-    add_subdirectory(${EXTERNAL}/spirv-headers)
 endif()
 
 if (FILAMENT_SUPPORTS_WEBGPU AND NOT WASM)
