@@ -23,6 +23,9 @@ on:
   release:
     types: [created]
 
+permissions:
+  contents: read
+
 jobs:
   build-linux:
     name: build-linux
@@ -233,9 +236,10 @@ jobs:
     # Depends on the the Android build for the Android binaries.
     # Depends on the Mac, Linux, and Windows builds for host tools.
     needs: [build-mac, build-linux, build-windows, build-android]
-    if: github.event_name == 'release' || github.event.inputs.platform == 'android'
+    if: github.repository == 'google/filament' && (github.event_name == 'release' || github.event.inputs.platform == 'android')
     permissions:
-      contents: write
+      contents: read
+      id-token: write
     steps:
       - name: Decide Git ref
         id: git_ref
@@ -255,27 +259,97 @@ jobs:
       - uses: ./.github/actions/linux-prereq
       - name: Download Android Release
         run: |
-          gh release download ${TAG} \
-            --repo ${{ github.repository }} \
+          gh release download "${TAG}" \
+            --repo "${GH_REPO}" \
             --pattern 'filament-*-android-native.tgz'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.git_ref.outputs.tag }}
       - name: Unzip Android Release
         run: |
           mkdir -p out/android-release
-          tar -xzvf filament-${TAG}-android-native.tgz -C out/android-release/
+          tar -xzvf "filament-${TAG}-android-native.tgz" -C out/android-release/
         env:
           TAG: ${{ steps.git_ref.outputs.tag }}
-      - name: Publish To Sonatype
-        run: |
-          cd android
-          ./gradlew publishToSonatype closeAndReleaseSonatypeStagingRepository
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Clear stale Artifact Registry versions (version-scoped)
+        shell: bash
         env:
-          ORG_GRADLE_PROJECT_sonatypeUsername: ${{ secrets.SONATYPE_USERNAME }}
-          ORG_GRADLE_PROJECT_sonatypePassword: ${{ secrets.SONATYPE_PASSWORD }}
+          AR_PROJECT: "oss-exit-gate-prod"
+          AR_LOCATION: "us"
+          AR_REPO: "filament--mavencentral"
+          PKG_NAMESPACE: "com.google.android.filament"
+        run: |
+          set -euo pipefail
+          RELEASE_VERSION="$(grep '^VERSION_NAME=' android/gradle.properties | cut -d= -f2- | tr -d '[:space:]')"
+          packages_json="$(gcloud artifacts packages list \
+            --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+            --format=json)"
+          for artifact in \
+            cmgen \
+            filamat-android \
+            filament-android \
+            filament-utils-android \
+            gltfio-android \
+            matc; do
+            ar_pkg="${PKG_NAMESPACE}:${artifact}"
+            existing_pkg="$(printf '%s' "${packages_json}" | jq -r --arg pkg "${ar_pkg}" \
+              '.[] | select(.name == $pkg or (.name | endswith("/packages/" + $pkg))) | .name')"
+            if [ -n "${existing_pkg}" ]; then
+              existing_ver="$(gcloud artifacts versions list \
+                --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+                --package="${ar_pkg}" --format=json | jq -r --arg ver "${RELEASE_VERSION}" \
+                  '.[] | select(.name == $ver or (.name | endswith("/versions/" + $ver))) | .name')"
+              if [ -n "${existing_ver}" ]; then
+                gcloud artifacts versions delete "${RELEASE_VERSION}" \
+                  --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+                  --package="${ar_pkg}" --quiet
+              fi
+            fi
+          done
+      - name: Stage signed artifacts to OSS Exit Gate Artifact Registry
+        shell: bash
+        env:
+          ORG_GRADLE_PROJECT_RELEASE_REPOSITORY_URL: "https://us-maven.pkg.dev/oss-exit-gate-prod/filament--mavencentral"
+          ORG_GRADLE_PROJECT_SONATYPE_NEXUS_USERNAME: "oauth2accesstoken"
           ORG_GRADLE_PROJECT_signingKey: ${{ secrets.MAVEN_SIGNING_KEY }}
           ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TOKEN="$(gcloud auth print-access-token)"
+          echo "::add-mask::${TOKEN}"
+          cd android
+          ORG_GRADLE_PROJECT_SONATYPE_NEXUS_PASSWORD="${TOKEN}" \
+            ./gradlew publishAllPublicationsToMavenRepository
+          unset TOKEN
+      - name: Upload OSS Exit Gate release manifest
+        shell: bash
+        env:
+          PKG_NAMESPACE: "com.google.android.filament"
+          MANIFEST_BUCKET: "gs://oss-exit-gate-prod-projects-bucket/filament/mavencentral/manifests"
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          RELEASE_VERSION="$(grep '^VERSION_NAME=' android/gradle.properties | cut -d= -f2- | tr -d '[:space:]')"
+          umask 077
+          manifest="${RUNNER_TEMP}/manifest-filament-${RELEASE_VERSION}-${RUN_ID}-${RUN_ATTEMPT}.json"
+          trap 'rm -f "${manifest}"' EXIT
+          jq -n \
+            --arg ns "${PKG_NAMESPACE}" \
+            --arg ver "${RELEASE_VERSION}" \
+            --argjson artifacts '["cmgen","filamat-android","filament-android","filament-utils-android","gltfio-android","matc"]' \
+            '{publish_all: false, publishing_groups: [{namespace: $ns, packages: ($artifacts | map({name: ., version: $ver}))}]}' \
+            > "${manifest}"
+          unset CLOUDSDK_CORE_PROJECT
+          gcloud storage cp --if-generation-match=0 "${manifest}" \
+            "${MANIFEST_BUCKET}/manifest-filament-${RELEASE_VERSION}-${RUN_ID}-${RUN_ATTEMPT}.json"
 
   build-ios:
     name: build-ios
