@@ -48,6 +48,7 @@ class FilamentLibraryPlugin : Plugin<Project> {
         val matdbg = providers.gradleProperty("com.google.android.filament.matdbg").isPresent
         val matnopt = providers.gradleProperty("com.google.android.filament.matnopt").isPresent
         val mutexdebug = providers.gradleProperty("com.google.android.filament.mutexdebug").isPresent
+        val universalIr = providers.gradleProperty("com.google.android.filament.universal-ir").isPresent
 
         val configuredAbis = providers.gradleProperty("com.google.android.filament.abis").get().split(",")
         val abis = if (configuredAbis.contains("all")) {
@@ -68,7 +69,8 @@ class FilamentLibraryPlugin : Plugin<Project> {
             "-DFILAMENT_ENABLE_FGVIEWER=${if (fgviewer) "ON" else "OFF"}",
             "-DFILAMENT_ENABLE_MATDBG=${if (matdbg) "ON" else "OFF"}",
             "-DFILAMENT_DISABLE_MATOPT=${if (matnopt) "ON" else "OFF"}",
-            "-DFILAMENT_DEBUG_MUTEX=${if (mutexdebug) "ON" else "OFF"}"
+            "-DFILAMENT_DEBUG_MUTEX=${if (mutexdebug) "ON" else "OFF"}",
+            "-DFILAMENT_SUPPORTS_UNIVERSAL_IR=${if (universalIr) "ON" else "OFF"}"
         )
 
         val cppFlags = listOf(

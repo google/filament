@@ -919,6 +919,7 @@ Program MaterialDefinition::getProgramWithVariants(FEngine const& engine,
 
     auto const fetchStage = [sm](MaterialParser const& p, Variant const v,
             ShaderStage const stage, Program& prog) -> bool {
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
         if (p.hasUniversalIr()) {
             Program::StageIrRef ir;
             if (p.getShaderIr(ir, sm, v, stage) && bool(ir)) {
@@ -927,6 +928,7 @@ Program MaterialDefinition::getProgramWithVariants(FEngine const& engine,
             }
             return false;
         }
+#endif
         filaflat::ShaderContent blob;
         if (p.getShader(blob, sm, v, stage) && !blob.empty()) {
             prog.shader(stage, std::move(blob));

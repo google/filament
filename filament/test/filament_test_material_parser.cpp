@@ -32,9 +32,15 @@
 #include <backend/DriverEnums.h>
 #include <backend/Program.h>
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Format.h>
+#endif
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Reader.h>
+#endif
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Rehydrate.h>
+#endif
 
 #include <utils/CString.h>
 #include <utils/FixedCapacityVector.h>
@@ -442,6 +448,7 @@ TEST(MaterialParser, EmptyMaterialSourceFrame) {
     }
 }
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 namespace {
 
 constexpr const char* kRedFrag = R"(
@@ -1672,6 +1679,7 @@ TEST_F(MaterialParserUirTest, LegacyRepeatedParseIdempotencyAndFailedRetry) {
         EXPECT_FALSE(shader.empty());
     }
 }
+#endif // FILAMENT_SUPPORTS_UNIVERSAL_IR
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

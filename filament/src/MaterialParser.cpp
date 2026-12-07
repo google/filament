@@ -35,8 +35,12 @@
 #include <backend/DriverEnums.h>
 #include <backend/Program.h>
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Format.h>
+#endif
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Reader.h>
+#endif
 
 #include <utils/bitset.h>
 #include <utils/compiler.h>
@@ -89,6 +93,7 @@ constexpr std::pair<ChunkType, ChunkType> shaderLanguageToTags(ShaderLanguage co
 
 // ------------------------------------------------------------------------------------------------
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 static_assert(uint8_t(ShaderModel::MOBILE) == 1u,
         "ShaderModel::MOBILE must match filair::EntryRecord::shaderModel");
 static_assert(uint8_t(ShaderModel::DESKTOP) == 2u,
@@ -177,6 +182,7 @@ struct MaterialParser::MaterialParserDetails::SharedUirPackage {
         return idx;
     }
 };
+#endif
 
 MaterialParser::MaterialParserDetails::MaterialParserDetails(
         FixedCapacityVector<ShaderLanguage> preferredLanguages, const void* data,
@@ -283,9 +289,15 @@ bool MaterialParser::parseChunkContainer() noexcept {
 }
 
 MaterialParser::ParseResult MaterialParser::parse() noexcept {
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
     if (mImpl.mUirPackage || mImpl.mChosenLanguage != ShaderLanguage::UNSPECIFIED) {
         return ParseResult::SUCCESS;
     }
+#else
+    if (mImpl.mChosenLanguage != ShaderLanguage::UNSPECIFIED) {
+        return ParseResult::SUCCESS;
+    }
+#endif
     if (UTILS_UNLIKELY(mImpl.mManagedBuffer.data() == nullptr ||
             mImpl.mManagedBuffer.size() == 0)) {
         return ParseResult::ERROR_OTHER;
@@ -296,12 +308,15 @@ MaterialParser::ParseResult MaterialParser::parse() noexcept {
         return ParseResult::ERROR_OTHER;
     }
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
     ChunkContainer::ChunkDesc uirDesc{};
     bool const hasUirChunk = cc.hasChunk(ChunkType::MaterialUir, &uirDesc);
     bool uirParsed = false;
     filair::UirPackageView uirView;
+#endif
 
     for (auto const language : mImpl.mPreferredLanguages) {
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
         uint16_t const apiBit = uirApiMaskForLanguage(language);
         if (apiBit != 0u && hasUirChunk) {
             if (!uirParsed) {
@@ -331,6 +346,7 @@ MaterialParser::ParseResult MaterialParser::parse() noexcept {
                 return ParseResult::SUCCESS;
             }
         }
+#endif
 
         if (language == ShaderLanguage::UNSPECIFIED) {
             continue;
@@ -687,15 +703,21 @@ bool MaterialParser::getReflectionMode(ReflectionMode* value) const noexcept {
 }
 
 bool MaterialParser::hasUniversalIr() const noexcept {
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
     return mImpl.mUirPackage != nullptr;
+#else
+    return false;
+#endif
 }
 
 bool MaterialParser::getShader(ShaderContent& shader,
         ShaderModel const shaderModel, Variant const variant,
         ShaderStage const stage) const noexcept {
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
     if (UTILS_UNLIKELY(mImpl.mUirPackage != nullptr)) {
         return false;
     }
+#endif
     return mImpl.mMaterialChunk->getShader(shader,
             mImpl.mBlobDictionary, shaderModel, variant, stage);
 }
@@ -704,6 +726,7 @@ bool MaterialParser::getShaderIr(Program::StageIrRef& outIr,
         ShaderModel const shaderModel, Variant const variant,
         ShaderStage const stage) const noexcept {
     outIr = {};
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
     if (!mImpl.mUirPackage) {
         return false;
     }
@@ -724,13 +747,21 @@ bool MaterialParser::getShaderIr(Program::StageIrRef& outIr,
     outIr.entryIndex = entryIndex;
     outIr.contentHash64 = hash;
     return true;
+#else
+    (void)shaderModel;
+    (void)variant;
+    (void)stage;
+    return false;
+#endif
 }
 
 bool MaterialParser::hasShader(ShaderModel const model,
         Variant const variant, ShaderStage const stage) const noexcept {
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
     if (mImpl.mUirPackage) {
         return mImpl.mUirPackage->findEntry(model, variant, stage) >= 0;
     }
+#endif
     return mImpl.mMaterialChunk->hasShader(model, variant, stage);
 }
 

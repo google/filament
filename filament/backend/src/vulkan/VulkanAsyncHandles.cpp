@@ -31,13 +31,13 @@
 #undef Bool
 #endif
 
-#if defined(FILAIR_ENABLE_SPIRV)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
 #include <filair/Format.h>
 #endif
-#if defined(FILAIR_ENABLE_SPIRV)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
 #include <filair/Reader.h>
 #endif
-#if defined(FILAIR_ENABLE_SPIRV)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
 #include <filair/Rehydrate.h>
 #endif
 
@@ -154,7 +154,7 @@ VulkanProgram::VulkanProgram(VulkanContext const& context, VkDevice device,
             static_cast<ShaderStage>(1) == ShaderStage::FRAGMENT &&
             MAX_SHADER_MODULES == 2);
 
-#if defined(FILAIR_ENABLE_SPIRV)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
     bool uirOptsPrepared = false;
     filair::RehydrateOptions uirOpts{};
     filair::SpecConstOverride stackOverrides[64]{};
@@ -198,7 +198,7 @@ VulkanProgram::VulkanProgram(VulkanContext const& context, VkDevice device,
 #endif
 
     for (size_t i = 0; i < MAX_SHADER_MODULES; i++) {
-#if defined(FILAIR_ENABLE_SPIRV)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
         struct SpirvScratchGuard {
             std::vector<uint32_t>* buf = nullptr;
             ~SpirvScratchGuard() noexcept {
@@ -216,7 +216,7 @@ VulkanProgram::VulkanProgram(VulkanContext const& context, VkDevice device,
         size_t dataSize = 0;
 
         if (irSources[i]) {
-#if defined(FILAIR_ENABLE_SPIRV)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
             prepareUirOpts();
             static thread_local std::vector<uint32_t> sSpirvOut;
             spirvScratchGuard.buf = &sSpirvOut;

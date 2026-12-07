@@ -765,9 +765,31 @@ else()
     set(MATC_BASE_FLAGS ${MATC_BASE_FLAGS} -V motionVectors)
 endif()
 
+if (IS_HOST_PLATFORM)
+    option(FILAMENT_SUPPORTS_UNIVERSAL_IR "Enable runtime MAT_UIR shader loading" ON)
+else()
+    option(FILAMENT_SUPPORTS_UNIVERSAL_IR "Enable runtime MAT_UIR shader loading" OFF)
+endif()
+
 option(FILAMENT_USE_UNIVERSAL_IR "Compile built-in materials with MAT_UIR" OFF)
+option(FILAMENT_UNIVERSAL_IR_NO_LEGACY
+        "Omit legacy shader chunks when compiling built-in materials with MAT_UIR" OFF)
+if (FILAMENT_UNIVERSAL_IR_NO_LEGACY AND NOT FILAMENT_USE_UNIVERSAL_IR)
+    message(FATAL_ERROR
+            "FILAMENT_UNIVERSAL_IR_NO_LEGACY=ON requires FILAMENT_USE_UNIVERSAL_IR=ON.")
+endif()
 if (FILAMENT_USE_UNIVERSAL_IR)
     set(MATC_BASE_FLAGS ${MATC_BASE_FLAGS} --universal-ir)
+    if (FILAMENT_UNIVERSAL_IR_NO_LEGACY)
+        set(MATC_BASE_FLAGS ${MATC_BASE_FLAGS} --no-legacy)
+    endif()
+    set(FILAMENT_SUPPORTS_UNIVERSAL_IR ON)
+endif()
+
+if (FILAMENT_SUPPORTS_UNIVERSAL_IR)
+    add_definitions(-DFILAMENT_SUPPORTS_UNIVERSAL_IR=1)
+else()
+    add_definitions(-DFILAMENT_SUPPORTS_UNIVERSAL_IR=0)
 endif()
 
 # ==================================================================================================

@@ -19,8 +19,12 @@
 #include <backend/DriverEnums.h>
 #include <backend/Program.h>
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Format.h>
+#endif
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Reader.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -194,6 +198,7 @@ TEST(BlobCacheKeyTest, ProgramIdTracksContent) {
     EXPECT_NE(base, BlobCacheKey::computeProgramId(makeProgram(FS, VS)));
 }
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 namespace {
 
 // Minimal zero-dependency builder producing valid 8-byte-aligned filair::UirPackageView payloads
@@ -1689,5 +1694,6 @@ TEST(BlobCacheKeyTest, MixedStageScannerHandlesUndefAndVaryingRedefinition) {
 #undef FILAMENT_TEST_HAS_TSAN
 #undef FILAMENT_TEST_HAS_MSAN
 #undef FILAMENT_TEST_HAS_UBSAN
+#endif // FILAMENT_SUPPORTS_UNIVERSAL_IR
 
 } // namespace filament::backend

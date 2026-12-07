@@ -174,18 +174,24 @@ private:
     private:
         friend class MaterialParser;
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
         struct SharedUirPackage;
+#endif
 
         class ManagedBuffer {
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
             friend class MaterialParser;
+#endif
             void* mStart = nullptr;
             size_t mSize = 0;
             bool mOwnsBuffer = true;
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
             bool releaseOwnership() noexcept {
                 bool const owned = mOwnsBuffer;
                 mOwnsBuffer = false;
                 return owned;
             }
+#endif
         public:
             explicit ManagedBuffer(const void* start, size_t size, bool copyPayload = true);
             ~ManagedBuffer() noexcept;
@@ -197,9 +203,11 @@ private:
             size_t size() const noexcept { return mSize; }
         };
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
         // Declared FIRST so it is destroyed LAST (after mBlobDictionary, mMaterialChunk,
         // mChunkContainer, and mManagedBuffer), keeping the buffer alive until all views drop.
         std::shared_ptr<const SharedUirPackage> mUirPackage;
+#endif
         ManagedBuffer mManagedBuffer;
         filaflat::ChunkContainer mChunkContainer;
         utils::FixedCapacityVector<backend::ShaderLanguage> mPreferredLanguages;

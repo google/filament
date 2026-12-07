@@ -71,7 +71,9 @@
 #include <backend/Platform.h>
 #include <backend/Program.h>
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Reader.h>
+#endif
 
 #include <utils/Entity.h>
 #include <utils/EntityManager.h>
@@ -150,6 +152,7 @@ Material* buildUnlitMaterial(Engine& engine, BlendingMode const blending,
 // Parameters: (enable_program_cache feature flag, whether to duplicate the instance).
 class SpecializedInstanceLifetimeTest : public testing::TestWithParam<std::tuple<bool, bool>> {};
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #if defined(FILAIR_ENABLE_GLSL) || defined(FILAIR_ENABLE_SPIRV)
 
 struct MaterialBuilderScope {
@@ -478,6 +481,7 @@ constexpr math::float3 kUnitQuadVertices[4] = {
 };
 
 #endif
+#endif // FILAMENT_SUPPORTS_UNIVERSAL_IR
 
 } // anonymous namespace
 
@@ -2425,6 +2429,7 @@ TEST(Material, MisalignedStaticMaterialBufferAndDuplicatePendingSpecConstants) {
     engine->destroy(mat);
 }
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #if defined(FILAMENT_SUPPORTS_OPENGL) && !defined(FILAMENT_USE_EXTERNAL_GLES3) && \
         defined(FILAIR_ENABLE_GLSL)
 TEST(Material, UirOpenGLBlobCacheWarmZeroRehydrationAndSpecConstFiltering) {
@@ -3528,6 +3533,7 @@ TEST(Material, UirVulkanEndToEndRenderingAndSpecConstFolding) {
     }
 }
 #endif
+#endif // FILAMENT_SUPPORTS_UNIVERSAL_IR
 
 INSTANTIATE_TEST_SUITE_P(MaterialInstanceTest, SpecializedInstanceLifetimeTest,
         testing::Combine(testing::Bool(), testing::Bool()),

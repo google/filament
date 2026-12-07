@@ -28,13 +28,13 @@
 #include <backend/DriverEnums.h>
 #include <backend/Program.h>
 
-#if defined(FILAIR_ENABLE_GLSL)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_GLSL)
 #include <filair/Format.h>
 #endif
-#if defined(FILAIR_ENABLE_GLSL)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_GLSL)
 #include <filair/Reader.h>
 #endif
-#if defined(FILAIR_ENABLE_GLSL)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_GLSL)
 #include <filair/Rehydrate.h>
 #endif
 
@@ -840,7 +840,7 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
         }
     };
 
-#if defined(FILAIR_ENABLE_GLSL)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_GLSL)
     // Compute before the stage loop so `shadersSource` is still intact (not mutated in-place or
     // moved into `token->shaderSourceCode` under debug builds), matching OpenGLBlobCache::retrieve.
     uint64_t const staticTargetFlags = OpenGLBlobCache::computeStaticTargetFlags(context);
@@ -915,7 +915,7 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
         }
 
         if (shadersIr[i]) {
-#if defined(FILAIR_ENABLE_GLSL)
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_GLSL)
             prepareUirOpts();
             static thread_local filair::TextBuffer sGlslOut;
             auto const& ir = shadersIr[i];

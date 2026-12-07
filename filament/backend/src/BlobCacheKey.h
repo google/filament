@@ -38,6 +38,7 @@ public:
      */
     static uint64_t computeProgramId(Program const& program) noexcept;
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
     /**
      * Computes an identifier from `program`'s stages (Universal IR and/or legacy shader blobs)
      * and backend `targetFlags`. Delegates to computeProgramId(program) when
@@ -52,6 +53,7 @@ public:
      * for legacy, mixed-stage, or out-of-range programs.
      */
     static BlobCacheKey create(Program const& program, uint64_t targetFlags);
+#endif
 
     BlobCacheKey() noexcept;
     BlobCacheKey(uint64_t id, SpecializationConstants const& specConstants);

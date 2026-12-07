@@ -18,8 +18,12 @@
 
 #include <backend/Program.h>
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Format.h>
+#endif
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Reader.h>
+#endif
 
 #include <utils/algorithm.h>
 #include <utils/Hash.h>
@@ -38,6 +42,7 @@ namespace filament::backend {
 
 namespace {
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 // Domain-separation seed distinguishing UIR / mixed-stage IDs from legacy computeProgramId().
 constexpr uint64_t UIR_PROGRAM_ID_SEED = 0x554952424C4F4231ull; // "UIRBLOB1"
 
@@ -60,6 +65,7 @@ uint64_t splitMix64(uint64_t x) noexcept {
 uint64_t mix64(uint64_t const h, uint64_t const v) noexcept {
     return splitMix64(h ^ splitMix64(v));
 }
+#endif
 
 uint32_t encodeSpecConstantValue(Program::SpecializationConstant const& sc) noexcept {
     uint32_t encoded = 0;
@@ -93,6 +99,7 @@ uint64_t BlobCacheKey::computeProgramId(Program const& program) noexcept {
     return h;
 }
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 uint64_t BlobCacheKey::computeProgramId(Program const& program,
         uint64_t const targetFlags) noexcept {
     if (!program.hasShaderIr()) {
@@ -116,6 +123,7 @@ uint64_t BlobCacheKey::computeProgramId(Program const& program,
     }
     return h;
 }
+#endif
 
 struct BlobCacheKey::Key {
     // The key is hashed/compared as raw bytes by the platform blob cache, so its
@@ -157,6 +165,7 @@ BlobCacheKey::BlobCacheKey(uint64_t id,
     }
 }
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 BlobCacheKey BlobCacheKey::create(Program const& program, uint64_t const targetFlags) {
     uint64_t const id = computeProgramId(program, targetFlags);
     auto const& specConstants = program.getSpecializationConstants();
@@ -231,6 +240,7 @@ BlobCacheKey BlobCacheKey::create(Program const& program, uint64_t const targetF
     }
     return key;
 }
+#endif
 
 BlobCacheKey::BlobCacheKey(BlobCacheKey&& rhs) noexcept
         : mData(std::move(rhs.mData)), mSize(rhs.mSize) {

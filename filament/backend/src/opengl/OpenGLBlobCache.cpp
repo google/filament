@@ -22,8 +22,12 @@
 #include <backend/Platform.h>
 #include <backend/Program.h>
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Format.h>
+#endif
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 #include <filair/Reader.h>
+#endif
 
 #include <private/utils/Tracing.h>
 
@@ -42,6 +46,7 @@
 
 namespace filament::backend {
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 namespace {
 
 bool isGlslIdentStart(char const c) noexcept {
@@ -683,12 +688,14 @@ bool shouldOmitVaryingLocationsForMixedStage(bool const isDesktopGl, bool const 
     }
     return !legacyHasVaryingLocations;
 }
+#endif
 
 struct OpenGLBlobCache::Blob {
     GLenum format;
     char data[];
 };
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 uint64_t OpenGLBlobCache::computeStaticTargetFlags(OpenGLContext const& gl) noexcept {
     bool const isDesktopGl = (gl.getShaderModel() == ShaderModel::DESKTOP);
     bool const useModernVer = isDesktopGl
@@ -731,6 +738,7 @@ bool OpenGLBlobCache::extractPowerVrWorkaround(
     }
     return false;
 }
+#endif
 
 uint8_t OpenGLBlobCache::extractMultiviewViewCount(
         BlobCacheKey::SpecializationConstants const& specConstants) noexcept {
@@ -747,16 +755,18 @@ uint8_t OpenGLBlobCache::extractMultiviewViewCount(
     return 2u;
 }
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 bool OpenGLBlobCache::shouldOmitVaryingLocations(bool const isDesktopGl, bool const useModernVer,
         Program::ShaderSource const& shadersSource,
         Program::ShaderIrSources const& shadersIr) noexcept {
     return shouldOmitVaryingLocationsForMixedStage(
             isDesktopGl, useModernVer, shadersSource, shadersIr);
 }
+#endif
 
 OpenGLBlobCache::OpenGLBlobCache(OpenGLContext& gl) noexcept
     : mCachingSupported(gl.gets.num_program_binary_formats >= 1)
-#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && !defined(FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2)
       , mGlTargetFlags(computeStaticTargetFlags(gl))
 #endif
 {
@@ -773,6 +783,7 @@ GLuint OpenGLBlobCache::retrieve(BlobCacheKey* outKey, Platform& platform,
     GLuint programId = 0;
 
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
     uint64_t effectiveFlags = mGlTargetFlags;
     if (program.hasShaderIr()) {
         auto const& specConstants = program.getSpecializationConstants();
@@ -803,6 +814,10 @@ GLuint OpenGLBlobCache::retrieve(BlobCacheKey* outKey, Platform& platform,
     }
 
     BlobCacheKey key = BlobCacheKey::create(program, effectiveFlags);
+#else
+    BlobCacheKey key{ BlobCacheKey::computeProgramId(program),
+            program.getSpecializationConstants() };
+#endif
 
     // FIXME: use a static buffer to avoid systematic allocation
     // always attempt with 64 KiB

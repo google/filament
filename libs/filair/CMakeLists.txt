@@ -102,6 +102,10 @@ if (MSVC)
     target_compile_options(${TARGET} PRIVATE /W4)
 else()
     target_compile_options(${TARGET} PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+    if (NOT IS_HOST_PLATFORM AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(${TARGET} PRIVATE
+                $<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Oz>)
+    endif()
 endif()
 
 if (FILAIR_ENABLE_GLSL)

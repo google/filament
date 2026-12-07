@@ -29,15 +29,18 @@ namespace filament::backend {
 class Platform;
 class OpenGLContext;
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
 // Returns true when a mixed-stage (UIR + legacy GLSL) graphics program requires UIR inter-stage
 // varyings to omit `layout(location = N)` so they match the companion legacy stage by name.
 // Returns false immediately with zero byte scanning for pure-UIR and pure-legacy programs.
 bool shouldOmitVaryingLocationsForMixedStage(bool isDesktopGl, bool useModernVer,
         Program::ShaderSource const& shadersSource,
         Program::ShaderIrSources const& shadersIr) noexcept;
+#endif
 
 class OpenGLBlobCache {
 public:
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
     // Shared UIR GLSL target-flag layout (used by both OpenGLBlobCache and
     // ShaderCompilerService to guarantee cache-key / rehydration parity).
     static constexpr uint64_t kUirFlagDesktopGl             = 1ull << 0;
@@ -55,11 +58,14 @@ public:
     static uint64_t computeStaticTargetFlags(OpenGLContext const& gl) noexcept;
     static bool extractPowerVrWorkaround(
             BlobCacheKey::SpecializationConstants const& specConstants) noexcept;
+#endif
     static uint8_t extractMultiviewViewCount(
             BlobCacheKey::SpecializationConstants const& specConstants) noexcept;
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
     static bool shouldOmitVaryingLocations(bool isDesktopGl, bool useModernVer,
             Program::ShaderSource const& shadersSource,
             Program::ShaderIrSources const& shadersIr) noexcept;
+#endif
 
     explicit OpenGLBlobCache(OpenGLContext& gl) noexcept;
 
@@ -72,7 +78,7 @@ public:
 private:
     struct Blob;
     bool mCachingSupported = false;
-#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && !defined(FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2)
     uint64_t mGlTargetFlags = 0;
 #endif
 };
