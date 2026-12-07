@@ -35,9 +35,13 @@
 #include <backend/DriverEnums.h>
 #include <backend/Program.h>
 
+#include <filair/Format.h>
+#include <filair/Reader.h>
+
 #include <utils/bitset.h>
 #include <utils/compiler.h>
 #include <utils/CString.h>
+#include <utils/debug.h>
 #include <utils/FixedCapacityVector.h>
 #include <utils/Hash.h>
 
@@ -45,10 +49,14 @@
 
 #include <array>
 #include <atomic>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <tuple>
 #include <utility>
+#include <vector>
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,6 +89,95 @@ constexpr std::pair<ChunkType, ChunkType> shaderLanguageToTags(ShaderLanguage co
 
 // ------------------------------------------------------------------------------------------------
 
+static_assert(uint8_t(ShaderModel::MOBILE) == 1u,
+        "ShaderModel::MOBILE must match filair::EntryRecord::shaderModel");
+static_assert(uint8_t(ShaderModel::DESKTOP) == 2u,
+        "ShaderModel::DESKTOP must match filair::EntryRecord::shaderModel");
+static_assert(uint8_t(ShaderStage::VERTEX) == 0u,
+        "ShaderStage::VERTEX must match filair::EntryRecord::stage");
+static_assert(uint8_t(ShaderStage::FRAGMENT) == 1u,
+        "ShaderStage::FRAGMENT must match filair::EntryRecord::stage");
+static_assert(uint8_t(ShaderStage::COMPUTE) == 2u,
+        "ShaderStage::COMPUTE must match filair::EntryRecord::stage");
+static_assert(sizeof(Variant::type_t) == 1u,
+        "Variant::type_t must fit in filair::EntryRecord::variant");
+
+static uint16_t uirApiMaskForLanguage(ShaderLanguage const language) noexcept {
+#if defined(FILAIR_ENABLE_GLSL)
+    if (language == ShaderLanguage::ESSL3) {
+        return filair::API_OPENGL;
+    }
+#endif
+#if defined(FILAIR_ENABLE_SPIRV)
+    if (language == ShaderLanguage::SPIRV) {
+        return filair::API_VULKAN;
+    }
+#endif
+    (void)language;
+    return 0u;
+}
+
+static uint64_t fnv1a64(const uint8_t* data, size_t const size) noexcept {
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= uint64_t(data[i]);
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+static uint64_t splitMix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30u)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27u)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31u);
+}
+
+static uint64_t mix64(uint64_t const h, uint64_t const v) noexcept {
+    return splitMix64(h ^ splitMix64(v));
+}
+
+struct MaterialParser::MaterialParserDetails::SharedUirPackage {
+    void* data = nullptr;
+    size_t size = 0;
+    bool ownsBuffer = false;
+    filair::UirPackageView view;
+    uint64_t packageHash64 = 0;
+    uint16_t activeApiMask = 0;
+
+    SharedUirPackage(void* const data, size_t const size, bool const ownsBuffer,
+            filair::UirPackageView const& view, uint64_t const packageHash64,
+            uint16_t const activeApiMask) noexcept
+            : data(data),
+              size(size),
+              ownsBuffer(ownsBuffer),
+              view(view),
+              packageHash64(packageHash64),
+              activeApiMask(activeApiMask) {
+    }
+
+    ~SharedUirPackage() noexcept {
+        if (ownsBuffer) {
+            free(data);
+        }
+    }
+
+    SharedUirPackage(SharedUirPackage const&) = delete;
+    SharedUirPackage& operator=(SharedUirPackage const&) = delete;
+
+    int32_t findEntry(ShaderModel const model, Variant const variant,
+            ShaderStage const stage) const noexcept {
+        int32_t const idx = view.findEntry(uint8_t(model), variant.key, uint8_t(stage));
+        if (idx < 0) {
+            return -1;
+        }
+        if ((view.entry(uint32_t(idx)).supportedApiMask & activeApiMask) == 0u) {
+            return -1;
+        }
+        return idx;
+    }
+};
+
 MaterialParser::MaterialParserDetails::MaterialParserDetails(
         FixedCapacityVector<ShaderLanguage> preferredLanguages, const void* data,
         size_t const size, bool const copyPayload)
@@ -93,8 +190,10 @@ MaterialParser::MaterialParserDetails::MaterialParserDetails(
                               reinterpret_cast<uintptr_t>(data) % 8u != 0u)),
       mChunkContainer(mManagedBuffer.data(), mManagedBuffer.size()),
       mPreferredLanguages(std::move(preferredLanguages)),
-      mMaterialChunk(mChunkContainer) {
+      mMaterialChunk(std::in_place, mChunkContainer) {
 }
+
+MaterialParser::MaterialParserDetails::~MaterialParserDetails() noexcept = default;
 
 template<typename T>
 UTILS_NOINLINE
@@ -134,6 +233,13 @@ bool MaterialParser::operator==(MaterialParser const& rhs) const noexcept {
     if (mImpl.mManagedBuffer.size() != rhs.mImpl.mManagedBuffer.size()) {
         return false;
     }
+    if (mImpl.mManagedBuffer.size() == 0) {
+        return true;
+    }
+    if (UTILS_UNLIKELY(mImpl.mManagedBuffer.data() == nullptr ||
+            rhs.mImpl.mManagedBuffer.data() == nullptr)) {
+        return mImpl.mManagedBuffer.data() == rhs.mImpl.mManagedBuffer.data();
+    }
     std::optional<uint32_t> lhsCrc32 = getPrecomputedCrc32();
     if (lhsCrc32) {
         std::optional<uint32_t> rhsCrc32 = rhs.getPrecomputedCrc32();
@@ -158,6 +264,8 @@ MaterialParser::MaterialParser(FixedCapacityVector<ShaderLanguage> preferredLang
     : mImpl(std::move(preferredLanguages), data, size, copyPayload) {
 }
 
+MaterialParser::~MaterialParser() noexcept = default;
+
 ChunkContainer& MaterialParser::getChunkContainer() noexcept {
     return mImpl.mChunkContainer;
 }
@@ -167,42 +275,85 @@ ChunkContainer const& MaterialParser::getChunkContainer() const noexcept {
 }
 
 bool MaterialParser::parseChunkContainer() noexcept {
+    if (UTILS_UNLIKELY(mImpl.mManagedBuffer.data() == nullptr ||
+            mImpl.mManagedBuffer.size() == 0)) {
+        return false;
+    }
     return getChunkContainer().parse();
 }
 
 MaterialParser::ParseResult MaterialParser::parse() noexcept {
+    if (mImpl.mUirPackage || mImpl.mChosenLanguage != ShaderLanguage::UNSPECIFIED) {
+        return ParseResult::SUCCESS;
+    }
+    if (UTILS_UNLIKELY(mImpl.mManagedBuffer.data() == nullptr ||
+            mImpl.mManagedBuffer.size() == 0)) {
+        return ParseResult::ERROR_OTHER;
+    }
+
     ChunkContainer& cc = getChunkContainer();
     if (UTILS_UNLIKELY(!cc.parse())) {
         return ParseResult::ERROR_OTHER;
     }
 
-    using MaybeShaderLanguageAndChunks =
-            std::optional<std::tuple<ShaderLanguage, ChunkType, ChunkType>>;
-    auto chooseLanguage = [this, &cc]() -> MaybeShaderLanguageAndChunks {
-        for (auto language : mImpl.mPreferredLanguages) {
-            const auto [matTag, dictTag] = shaderLanguageToTags(language);
-            if (cc.hasChunk(matTag) && cc.hasChunk(dictTag)) {
-                return std::make_tuple(language, matTag, dictTag);
+    ChunkContainer::ChunkDesc uirDesc{};
+    bool const hasUirChunk = cc.hasChunk(ChunkType::MaterialUir, &uirDesc);
+    bool uirParsed = false;
+    filair::UirPackageView uirView;
+
+    for (auto const language : mImpl.mPreferredLanguages) {
+        uint16_t const apiBit = uirApiMaskForLanguage(language);
+        if (apiBit != 0u && hasUirChunk) {
+            if (!uirParsed) {
+                if (UTILS_UNLIKELY(!uirView.parse(uirDesc.start, uirDesc.size))) {
+                    return ParseResult::ERROR_OTHER;
+                }
+                uirParsed = true;
+            }
+            if ((uirView.header()->supportedApiMask & apiBit) != 0u) {
+                const uint8_t* const headerPtr =
+                        reinterpret_cast<const uint8_t*>(uirView.header());
+                assert_invariant(headerPtr >= uirDesc.start &&
+                        headerPtr <= uirDesc.start + uirDesc.size);
+                size_t const alignedSize = uirDesc.size - size_t(headerPtr - uirDesc.start);
+                uint64_t const packageHash64 = fnv1a64(headerPtr, alignedSize);
+
+                auto pkg = std::make_shared<MaterialParserDetails::SharedUirPackage>(
+                        mImpl.mManagedBuffer.data(),
+                        mImpl.mManagedBuffer.size(),
+                        /*ownsBuffer=*/false,
+                        uirView,
+                        packageHash64,
+                        apiBit);
+                pkg->ownsBuffer = mImpl.mManagedBuffer.releaseOwnership();
+                mImpl.mUirPackage = std::move(pkg);
+                mImpl.mChosenLanguage = language;
+                return ParseResult::SUCCESS;
             }
         }
-        return {};
-    };
-    const auto result = chooseLanguage();
 
-    if (!result.has_value()) {
-        return ParseResult::ERROR_MISSING_BACKEND;
+        if (language == ShaderLanguage::UNSPECIFIED) {
+            continue;
+        }
+        const auto [matTag, dictTag] = shaderLanguageToTags(language);
+        if (cc.hasChunk(matTag) && cc.hasChunk(dictTag)) {
+            mImpl.mBlobDictionary = {};
+            if (UTILS_UNLIKELY(!DictionaryReader::unflatten(
+                    cc, dictTag, mImpl.mBlobDictionary))) {
+                mImpl.mBlobDictionary = {};
+                return ParseResult::ERROR_OTHER;
+            }
+            if (UTILS_UNLIKELY(!mImpl.mMaterialChunk->initialize(matTag))) {
+                mImpl.mMaterialChunk.emplace(mImpl.mChunkContainer);
+                mImpl.mBlobDictionary = {};
+                return ParseResult::ERROR_OTHER;
+            }
+            mImpl.mChosenLanguage = language;
+            return ParseResult::SUCCESS;
+        }
     }
 
-    const auto [chosenLanguage, matTag, dictTag] = result.value();
-    if (UTILS_UNLIKELY(!DictionaryReader::unflatten(cc, dictTag, mImpl.mBlobDictionary))) {
-        return ParseResult::ERROR_OTHER;
-    }
-    if (UTILS_UNLIKELY(!mImpl.mMaterialChunk.initialize(matTag))) {
-        return ParseResult::ERROR_OTHER;
-    }
-
-    mImpl.mChosenLanguage = chosenLanguage;
-    return ParseResult::SUCCESS;
+    return ParseResult::ERROR_MISSING_BACKEND;
 }
 
 uint32_t MaterialParser::computeCrc32() const noexcept {
@@ -212,11 +363,13 @@ uint32_t MaterialParser::computeCrc32() const noexcept {
     }
 
     const size_t size = mImpl.mManagedBuffer.size();
-    const void* const UTILS_NONNULL payload = mImpl.mManagedBuffer.data();
+    const void* const payload = mImpl.mManagedBuffer.data();
 
     constexpr size_t crc32ChunkSize = sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint32_t);
+    if (UTILS_UNLIKELY(payload == nullptr || size <= crc32ChunkSize)) {
+        return 0u;
+    }
     const size_t originalSize = size - crc32ChunkSize;
-    assert_invariant(size > crc32ChunkSize);
 
     std::vector<uint32_t> crc32Table;
     utils::hash::crc32GenerateTable(crc32Table);
@@ -533,10 +686,52 @@ bool MaterialParser::getReflectionMode(ReflectionMode* value) const noexcept {
     return mImpl.getFromSimpleChunk(MaterialReflectionMode, (uint8_t*)value);
 }
 
+bool MaterialParser::hasUniversalIr() const noexcept {
+    return mImpl.mUirPackage != nullptr;
+}
+
 bool MaterialParser::getShader(ShaderContent& shader,
-        ShaderModel const shaderModel, Variant const variant, ShaderStage const stage) const noexcept {
-    return mImpl.mMaterialChunk.getShader(shader,
+        ShaderModel const shaderModel, Variant const variant,
+        ShaderStage const stage) const noexcept {
+    if (UTILS_UNLIKELY(mImpl.mUirPackage != nullptr)) {
+        return false;
+    }
+    return mImpl.mMaterialChunk->getShader(shader,
             mImpl.mBlobDictionary, shaderModel, variant, stage);
+}
+
+bool MaterialParser::getShaderIr(Program::StageIrRef& outIr,
+        ShaderModel const shaderModel, Variant const variant,
+        ShaderStage const stage) const noexcept {
+    outIr = {};
+    if (!mImpl.mUirPackage) {
+        return false;
+    }
+    MaterialParserDetails::SharedUirPackage const& pkg = *mImpl.mUirPackage;
+    int32_t const idx = pkg.findEntry(shaderModel, variant, stage);
+    if (idx < 0) {
+        return false;
+    }
+    uint32_t const entryIndex = uint32_t(idx);
+    filair::EntryRecord const& entry = pkg.view.entry(entryIndex);
+
+    uint64_t hash = mix64(pkg.packageHash64, uint64_t(entryIndex));
+    hash = mix64(hash, uint64_t(entry.contentHash32));
+    hash = mix64(hash, uint64_t(pkg.view.func(entry.rootFuncId).contentHash32));
+
+    outIr.package = std::shared_ptr<const filair::UirPackageView>(
+            mImpl.mUirPackage, &pkg.view);
+    outIr.entryIndex = entryIndex;
+    outIr.contentHash64 = hash;
+    return true;
+}
+
+bool MaterialParser::hasShader(ShaderModel const model,
+        Variant const variant, ShaderStage const stage) const noexcept {
+    if (mImpl.mUirPackage) {
+        return mImpl.mUirPackage->findEntry(model, variant, stage) >= 0;
+    }
+    return mImpl.mMaterialChunk->hasShader(model, variant, stage);
 }
 
 // ------------------------------------------------------------------------------------------------

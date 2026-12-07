@@ -290,6 +290,7 @@ struct GlslEmitCtx {
     bool isEntry = true;
     bool failed = false;
     bool sawReturnVal = false;
+    bool useFbf = false;
     size_t maxOutBytes = MAX_REHYDRATED_SHADER_SIZE;
     size_t emittedTmpBytes = 0u;
     size_t opndBytesScanned = 0u;
@@ -302,8 +303,17 @@ struct GlslEmitCtx {
     uint32_t stmtVisits = 0u;
     uint32_t exprVisits = 0u;
     uint32_t typeVisits = 0u;
-    uint8_t extMask = 0u; // bit0=queryLod, bit1=clipDist, bit2=queryLevels, bit3=multiview
-    uint8_t helperMask = 0u; // bit0=bitCount, bit1=smod, bit2=gather2D, bit3=gather2DArr
+    // bit0=queryLod, bit1=clipDist, bit2=queryLevels, bit3=multiview, bit4=fbf
+    uint8_t extMask = 0u;
+    // bits 0..3: bitCount, smod, gather2D, gather2DArr
+    // bits 4..9: packHalf2x16, unpackHalf2x16, packUnorm4x8, packSnorm4x8,
+    //            unpackUnorm4x8, unpackSnorm4x8
+    uint16_t helperMask = 0u;
+    uint16_t fbfOutLocMask = 0u;
+    uint16_t fbfDupOutLocMask = 0u;
+    uint16_t fbfUsedLocMask = 0u;
+    uint16_t fbfOutGlobalForLoc[16] = {};
+    uint16_t fbfSubpassGlobalForLoc[16] = {};
     uint32_t breakLpIds[kMaxBlockDepth] = {};
     uint32_t breakDepth = 0u;
     uint32_t nextLpId = 0u;
@@ -367,9 +377,6 @@ struct GlslCursors {
     }
     FILAIR_NOINLINE uint32_t readTag() noexcept {
         return readUlebChecked(tagP, tagEnd, failed);
-    }
-    void skipExpr() noexcept {
-        skipExprSubtree(opP, opEnd, tagP, tagEnd, opndP, opndEnd);
     }
 };
 
@@ -470,17 +477,164 @@ bool skipExprChecked(GlslEmitCtx& ctx, GlslCursors& cur) noexcept {
     const uint8_t* const opStart = cur.opP;
     const uint8_t* const tagStart = cur.tagP;
     const uint8_t* const opndStart = cur.opndP;
-    cur.skipExpr();
-    // Section sizes are verified 32-bit values in parse(), so the 64-bit sum cannot overflow.
-    const uint64_t opsSkipped = uint64_t(cur.opP - opStart);
-    const uint64_t scanned = uint64_t(cur.opndP - opndStart) +
-            uint64_t(cur.tagP - tagStart) + opsSkipped;
-    if (FILAIR_UNLIKELY(scanned > uint64_t(kMaxOpndBytesScanned - ctx.opndBytesScanned))) {
-        ctx.failed = true;
-        return false;
+    auto skipN = [&](uint32_t n) noexcept -> uint32_t {
+        uint32_t last = 0u;
+        for (uint32_t i = 0u; i < n && !ctx.failed; ++i) {
+            last = cur.readOpnd();
+        }
+        return last;
+    };
+    uint64_t rem = 1u;
+    while (rem > 0u) {
+        if (FILAIR_UNLIKELY(cur.opP >= cur.opEnd)) {
+            goto fail;
+        }
+        rem--;
+        const IrOp op = IrOp(*cur.opP++);
+        uint64_t add = 0u;
+        switch (op) {
+            case IrOp::ExprLocalLet:
+            case IrOp::ExprConst:
+            case IrOp::ExprLoadLocal:
+            case IrOp::ExprLoadGlobal:
+                (void)cur.readOpnd();
+                break;
+            case IrOp::ExprLoadChainLocal:
+            case IrOp::ExprLoadChainGlobal:
+                add = skipN(2u) >> 2u;
+                break;
+            case IrOp::ExprWidthCast:
+                (void)cur.readTag();
+                add = 1u;
+                break;
+            case IrOp::ExprConstruct:
+                (void)cur.readTag();
+                add = cur.readOpnd();
+                break;
+            case IrOp::ExprExtract:
+            case IrOp::ExprInsert: {
+                const bool isIns = (op == IrOp::ExprInsert);
+                if (isIns) {
+                    (void)cur.readTag();
+                }
+                const uint32_t w = cur.readOpnd();
+                const uint32_t n = isIns ? w : (w >> 2u);
+                if (FILAIR_UNLIKELY(n < 1u || n > 8u)) {
+                    goto fail;
+                }
+                (void)skipN(n);
+                add = isIns ? 2u : 1u;
+                break;
+            }
+            case IrOp::ExprSwizzle: {
+                const uint32_t lf = cur.readOpnd();
+                const uint32_t maskLen = lf & 0x07u;
+                const bool sameVec = (lf & 0x20u) != 0u;
+                if (FILAIR_UNLIKELY(maskLen < 1u || maskLen > 4u)) {
+                    goto fail;
+                }
+                (void)skipN(sameVec ? 1u : maskLen);
+                add = sameVec ? 1u : 2u;
+                break;
+            }
+            case IrOp::ExprVecDynExtract:
+            case IrOp::ExprVecDynInsert:
+                (void)cur.readOpnd();
+                add = (op == IrOp::ExprVecDynExtract) ? 2u : 3u;
+                break;
+            case IrOp::ExprSelect:
+                (void)cur.readTag();
+                add = 3u;
+                break;
+            case IrOp::ExprSpvUnary:
+            case IrOp::ExprSpvBinary:
+            case IrOp::ExprExtInst: {
+                const uint32_t subOp = cur.readOpnd() >> 2u;
+                const uint32_t lim = (op == IrOp::ExprSpvUnary) ? uint32_t(UOP_COUNT)
+                        : ((op == IrOp::ExprSpvBinary) ? uint32_t(BOP_COUNT)
+                                                       : uint32_t(EOP_COUNT));
+                if (FILAIR_UNLIKELY(subOp >= lim)) {
+                    goto fail;
+                }
+                if (opNeedsExplicitTag(op, subOp)) {
+                    (void)cur.readTag();
+                }
+                add = (op == IrOp::ExprSpvUnary) ? 1u
+                        : ((op == IrOp::ExprSpvBinary) ? 2u : uint64_t(kExtOpTable[subOp].arity));
+                break;
+            }
+            case IrOp::ExprTexOp: {
+                (void)cur.readTag();
+                const uint32_t imgOp = cur.readOpnd();
+                const uint32_t extraCnt = skipN(4u);
+                add = 1ull + (texOpHasDrefOrGather(imgOp) ? 1ull : 0ull) + uint64_t(extraCnt);
+                break;
+            }
+            case IrOp::ExprImageQuery:
+            case IrOp::ExprSubgroupOp:
+                (void)cur.readTag();
+                add = skipN(4u);
+                if (op == IrOp::ExprImageQuery && FILAIR_UNLIKELY(add > 1u)) {
+                    goto fail;
+                }
+                break;
+            case IrOp::ExprClipSpaceFixup:
+                (void)skipN(2u);
+                add = 1u;
+                break;
+            case IrOp::ExprAtomicChainGlobal: {
+                (void)cur.readTag();
+                const uint32_t nChain = skipN(5u);
+                const uint32_t nVals = cur.readOpnd();
+                add = uint64_t(nChain) + uint64_t(nVals);
+                break;
+            }
+            case IrOp::ExprAtomicImage:
+                (void)cur.readTag();
+                add = 2ull + uint64_t(skipN(5u));
+                break;
+            case IrOp::ExprArrayLength:
+                (void)skipN(2u);
+                break;
+            case IrOp::ExprCall: {
+                (void)cur.readOpnd();
+                const uint32_t ptrCnt = cur.readOpnd();
+                const uint32_t valCnt = cur.readOpnd();
+                if (FILAIR_UNLIKELY(ctx.failed || ptrCnt > 255u || valCnt > 255u)) {
+                    goto fail;
+                }
+                (void)skipN(ptrCnt);
+                add = valCnt;
+                break;
+            }
+            default:
+                goto fail;
+        }
+        if (FILAIR_UNLIKELY(ctx.failed)) {
+            goto fail;
+        }
+        if (add > 0u) {
+            const uint64_t avail = uint64_t(cur.opEnd - cur.opP);
+            if (FILAIR_UNLIKELY(add > avail || rem > avail - add)) {
+                goto fail;
+            }
+            rem += add;
+        }
     }
-    ctx.opndBytesScanned += size_t(scanned);
-    return chargeExprWork(ctx, opsSkipped);
+    {
+        // Section sizes are verified 32-bit values in parse(), so the 64-bit sum cannot overflow.
+        const uint64_t opsSkipped = uint64_t(cur.opP - opStart);
+        const uint64_t scanned = uint64_t(cur.opndP - opndStart) +
+                uint64_t(cur.tagP - tagStart) + opsSkipped;
+        if (FILAIR_UNLIKELY(scanned > uint64_t(kMaxOpndBytesScanned - ctx.opndBytesScanned))) {
+            goto fail;
+        }
+        ctx.opndBytesScanned += size_t(scanned);
+        return chargeExprWork(ctx, opsSkipped);
+    }
+fail:
+    ctx.failed = true;
+    return false;
 }
 
 bool checkType(GlslEmitCtx& ctx, uint32_t tyId) noexcept {
@@ -593,6 +747,76 @@ bool typeBaseIsStruct(const UirPackageView& pkg, uint16_t typeId) noexcept {
         cur = pkg.type(cur).subTypeId;
     }
     return false;
+}
+
+bool isSubpassImageType(const TypeRecord& tr) noexcept {
+    return TypeKind(tr.kind) == TypeKind::Image &&
+            (tr.flags & TF_IMAGE_STORAGE) == 0u &&
+            ((tr.flags & TF_IMAGE_SUBPASS) != 0u ||
+             spv::Dim(tr.widthOrDim) == spv::Dim::SubpassData);
+}
+
+const TypeRecord* findSubpassImageType(const UirPackageView& pkg,
+        const GlobalRecord& gr) noexcept {
+    if (spv::StorageClass(gr.storageClass) != spv::StorageClass::UniformConstant ||
+            (gr.flags & (GF_HAS_BUILTIN | GF_EXTERNAL_2D)) != 0u ||
+            !pkg.isTypePresent(gr.valueTypeId)) {
+        return nullptr;
+    }
+    const TypeRecord& vt = pkg.type(gr.valueTypeId);
+    const TypeRecord* img = nullptr;
+    if (TypeKind(vt.kind) == TypeKind::Image) {
+        img = &vt;
+    } else if (TypeKind(vt.kind) == TypeKind::SampledImage && pkg.isTypePresent(vt.subTypeId)) {
+        img = &pkg.type(vt.subTypeId);
+    }
+    return (img != nullptr && isSubpassImageType(*img)) ? img : nullptr;
+}
+
+bool isCompatibleFbfOutputType(const UirPackageView& pkg, const TypeRecord& outVt,
+        uint8_t subFmt) noexcept {
+    if (TypeKind(outVt.kind) != TypeKind::Vector || outVt.widthOrDim != 4u ||
+            !pkg.isTypePresent(outVt.subTypeId)) {
+        return false;
+    }
+    const TypeKind wantElem = (subFmt == 1u) ? TypeKind::Int
+                            : (subFmt == 2u) ? TypeKind::UInt : TypeKind::Float;
+    return TypeKind(pkg.type(outVt.subTypeId).kind) == wantElem;
+}
+
+uint32_t fbfOutputLocationSpan(const UirPackageView& pkg, const uint32_t* evalWords,
+        uint16_t typeId, uint32_t maxSpan) noexcept {
+    uint32_t span = 1u;
+    uint16_t cur = typeId;
+    for (uint32_t hops = 0u; hops < kMaxTypeDepth; ++hops) {
+        if (!pkg.isTypePresent(cur)) {
+            return maxSpan;
+        }
+        const TypeRecord& tr = pkg.type(cur);
+        const TypeKind tk = TypeKind(tr.kind);
+        if (tk == TypeKind::Array) {
+            if (!pkg.isConstPresent(tr.countOrNameId)) {
+                return maxSpan;
+            }
+            const uint32_t rawLen = evalWords[tr.countOrNameId];
+            const uint32_t len = rawLen ? rawLen : 1u;
+            if (len >= maxSpan || span > maxSpan / len) {
+                return maxSpan;
+            }
+            span *= len;
+            cur = tr.subTypeId;
+            continue;
+        }
+        if (tk == TypeKind::Matrix) {
+            const uint32_t cols = tr.widthOrDim ? uint32_t(tr.widthOrDim) : 1u;
+            return (cols >= maxSpan || span > maxSpan / cols) ? maxSpan : (span * cols);
+        }
+        if (tk == TypeKind::Struct || tk == TypeKind::RuntimeArray) {
+            return maxSpan;
+        }
+        return span;
+    }
+    return maxSpan;
 }
 
 uint16_t walkArrayBase(GlslEmitCtx& ctx, uint16_t typeId, uint32_t& depth) noexcept {
@@ -1788,40 +2012,55 @@ void emitExpr(GlslEmitCtx& ctx, GlslCursors& cur, uint8_t parentPrec, TextBuffer
                     if (FILAIR_UNLIKELY(ctx.failed)) {
                         return;
                     }
+                    const bool emulHalf =
+                            !ctx.isEs && !ctx.useModernVer && ctx.opts.emulateDesktopPacking;
+                    const char* const qPfx = emulHalf
+                            ? "_filair_unpackHalf2x16(_filair_packHalf2x16("
+                            : "unpackHalf2x16(packHalf2x16(";
                     if (TypeKind(tr.kind) == TypeKind::Float) {
                         if (!checkAddFit(ctx, out, aS.size())) {
                             return;
                         }
-                        out += "unpackHalf2x16(packHalf2x16(vec2(";
+                        out += qPfx;
+                        out += "vec2(";
                         out += aS;
                         out += ", 0.0))).x";
                     } else if (TypeKind(tr.kind) == TypeKind::Vector && tr.widthOrDim == 2u) {
                         if (!checkAddFit(ctx, out, aS.size())) {
                             return;
                         }
-                        out += "unpackHalf2x16(packHalf2x16(";
+                        out += qPfx;
                         out += aS;
                         out += "))";
                     } else if (TypeKind(tr.kind) == TypeKind::Vector && tr.widthOrDim == 3u) {
                         if (!checkAddFit(ctx, out, 2u * aS.size())) {
                             return;
                         }
-                        out += "vec3(unpackHalf2x16(packHalf2x16(";
+                        out += "vec3(";
+                        out += qPfx;
                         out += aS;
-                        out += ".xy)), unpackHalf2x16(packHalf2x16(vec2(";
+                        out += ".xy)), ";
+                        out += qPfx;
+                        out += "vec2(";
                         out += aS;
                         out += ".z, 0.0))).x)";
                     } else if (TypeKind(tr.kind) == TypeKind::Vector && tr.widthOrDim == 4u) {
                         if (!checkAddFit(ctx, out, 2u * aS.size())) {
                             return;
                         }
-                        out += "vec4(unpackHalf2x16(packHalf2x16(";
+                        out += "vec4(";
+                        out += qPfx;
                         out += aS;
-                        out += ".xy)), unpackHalf2x16(packHalf2x16(";
+                        out += ".xy)), ";
+                        out += qPfx;
                         out += aS;
                         out += ".zw)))";
                     } else {
                         ctx.failed = true;
+                        return;
+                    }
+                    if (emulHalf) {
+                        ctx.helperMask |= uint16_t((1u << 4) | (1u << 5));
                     }
                     return;
                 }
@@ -2218,6 +2457,22 @@ void emitExpr(GlslEmitCtx& ctx, GlslCursors& cur, uint8_t parentPrec, TextBuffer
                 emitGlslType(ctx, resTy, out);
                 out.push_back('(');
             }
+            if (!ctx.useModernVer && eOp >= EOP_PACK_HALF2X16 && eOp <= EOP_UNPACK_S4X8) {
+                static_assert(EOP_PACK_UNORM4X8 == EOP_PACK_HALF2X16 + 1 &&
+                        EOP_PACK_SNORM4X8 == EOP_PACK_HALF2X16 + 2 &&
+                        EOP_UNPACK_H2X16 == EOP_PACK_HALF2X16 + 5 &&
+                        EOP_UNPACK_U4X8 == EOP_PACK_HALF2X16 + 8 &&
+                        EOP_UNPACK_S4X8 == EOP_PACK_HALF2X16 + 9);
+                static constexpr uint8_t kPackBit[10] = { 4, 6, 7, 0, 0, 5, 0, 0, 8, 9 };
+                const uint8_t bit = kPackBit[eOp - EOP_PACK_HALF2X16];
+                const bool emul = (bit == 4u || bit == 5u)
+                        ? (!ctx.isEs && ctx.opts.emulateDesktopPacking)
+                        : (bit != 0u && (ctx.isEs || ctx.opts.emulateDesktopPacking));
+                if (emul) {
+                    ctx.helperMask |= uint16_t(1u << bit);
+                    out += "_filair_";
+                }
+            }
             out += info.glslName;
             out.push_back('(');
             for (uint32_t i = 0; i < info.arity; ++i) {
@@ -2259,9 +2514,60 @@ void emitExpr(GlslEmitCtx& ctx, GlslCursors& cur, uint8_t parentPrec, TextBuffer
                 return;
             }
 
-            if (spvOp == spv::Op::OpImageRead || (imgTr.flags & TF_IMAGE_SUBPASS) != 0u) {
+            const TypeRecord* const fbfSgrImg = (!sref.isParam && ctx.useFbf)
+                    ? findSubpassImageType(ctx.pkg, ctx.pkg.global(sref.idx)) : nullptr;
+            const bool fbfImgSub = ctx.useFbf && isSubpassImageType(imgTr);
+            if (spvOp == spv::Op::OpImageRead || (imgTr.flags & TF_IMAGE_SUBPASS) != 0u ||
+                    fbfSgrImg != nullptr || fbfImgSub) {
                 if (FILAIR_UNLIKELY(sref.isParam || texOpHasDrefOrGather(uint32_t(spvOp)))) {
                     ctx.failed = true;
+                    return;
+                }
+                if (fbfSgrImg != nullptr || fbfImgSub) {
+                    const GlobalRecord& sgr = ctx.pkg.global(sref.idx);
+                    if (FILAIR_UNLIKELY(spvOp != spv::Op::OpImageRead ||
+                            fbfSgrImg == nullptr || !fbfImgSub ||
+                            ((fbfSgrImg->flags | imgTr.flags) & TF_IMAGE_MS) != 0u ||
+                            fbfSgrImg->rowsOrFmt != imgTr.rowsOrFmt)) {
+                        ctx.failed = true;
+                        return;
+                    }
+                    if (!skipExprChecked(ctx, cur)) {
+                        return;
+                    }
+                    for (uint32_t i = 0u; i < extraCount && skipExprChecked(ctx, cur); ++i) {
+                    }
+                    if (FILAIR_UNLIKELY(ctx.failed)) {
+                        return;
+                    }
+                    const uint32_t attIdx = (sgr.flags & GF_HAS_INPUT_ATT) != 0u
+                            ? uint32_t(sgr.setOrBuiltIn >> 4u) : 0u;
+                    const uint16_t bit = uint16_t(1u << attIdx);
+                    if ((ctx.fbfUsedLocMask & bit) == 0u) {
+                        ctx.fbfUsedLocMask |= bit;
+                        ctx.fbfSubpassGlobalForLoc[attIdx] = sref.idx;
+                    } else if (FILAIR_UNLIKELY(ctx.fbfSubpassGlobalForLoc[attIdx] != sref.idx)) {
+                        ctx.failed = true;
+                        return;
+                    }
+                    ctx.extMask |= 16u;
+                    if ((ctx.fbfOutLocMask & bit) != 0u) {
+                        if (FILAIR_UNLIKELY((ctx.fbfDupOutLocMask & bit) != 0u)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        const uint16_t outGid = ctx.fbfOutGlobalForLoc[attIdx];
+                        const TypeRecord& outVt =
+                                ctx.pkg.type(ctx.pkg.global(outGid).valueTypeId);
+                        if (FILAIR_UNLIKELY(!isCompatibleFbfOutputType(
+                                ctx.pkg, outVt, fbfSgrImg->rowsOrFmt))) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        emitGlobalName(ctx, outGid, out);
+                    } else {
+                        emitGlobalName(ctx, sref.idx, out);
+                    }
                     return;
                 }
                 TextBuffer& coordS = pushTmp(ctx);
@@ -2555,6 +2861,12 @@ void emitExpr(GlslEmitCtx& ctx, GlslCursors& cur, uint8_t parentPrec, TextBuffer
             const TypeRecord& imgTr = ctx.pkg.type(uint16_t(imgTyRaw));
             if (FILAIR_UNLIKELY(sref.isParam && !isValidParamImageType(
                     ctx.pkg, sref, imgTyRaw))) {
+                ctx.failed = true;
+                return;
+            }
+            if (FILAIR_UNLIKELY(ctx.useFbf && !sref.isParam &&
+                    (isSubpassImageType(imgTr) ||
+                            findSubpassImageType(ctx.pkg, ctx.pkg.global(sref.idx)) != nullptr))) {
                 ctx.failed = true;
                 return;
             }
@@ -3170,11 +3482,31 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
     pkg.evaluateConstants(opts, /*flipRenderTargetY=*/false,
             ctx.scratch.evalWords.data(), ctx.scratch.isSpecConst.data(), forceEmulateGather);
 
+    ctx.useFbf = isEs && entry.stage == 1u && opts.useFramebufferFetch;
     for (uint32_t i = 0; i < entry.ifaceCount; ++i) {
         const uint16_t gId = pkg.ifaceGlobalId(entry.ifaceStart + i);
         const GlobalRecord& gr = pkg.global(gId);
-        if (spv::StorageClass(gr.storageClass) == spv::StorageClass::PushConstant) {
+        const spv::StorageClass sc = spv::StorageClass(gr.storageClass);
+        if (sc == spv::StorageClass::PushConstant) {
             ctx.pushConstTypeId = gr.valueTypeId;
+        } else if (ctx.useFbf && sc == spv::StorageClass::Output &&
+                (gr.flags & GF_HAS_BUILTIN) == 0u && (gr.flags & GF_HAS_LOC) != 0u &&
+                gr.bindingOrLoc < 16u) {
+            const TypeRecord& vt = pkg.type(gr.valueTypeId);
+            if (!(TypeKind(vt.kind) == TypeKind::Struct && (vt.flags & TF_IS_BLOCK) != 0u)) {
+                const uint32_t loc = gr.bindingOrLoc;
+                const uint32_t span = fbfOutputLocationSpan(
+                        pkg, ctx.scratch.evalWords.data(), gr.valueTypeId, 16u - loc);
+                for (uint32_t s = loc; s < loc + span; ++s) {
+                    const uint16_t bit = uint16_t(1u << s);
+                    if ((ctx.fbfOutLocMask & bit) == 0u) {
+                        ctx.fbfOutLocMask |= bit;
+                        ctx.fbfOutGlobalForLoc[s] = gId;
+                    } else if (ctx.fbfOutGlobalForLoc[s] != gId) {
+                        ctx.fbfDupOutLocMask |= bit;
+                    }
+                }
+            }
         }
     }
 
@@ -3374,9 +3706,14 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
         if ((ctx.extMask & 2u) != 0u || (entry.featureFlags & FEAT_USES_CLIP_DISTANCE) != 0u) {
             outGlsl += "#extension GL_EXT_clip_cull_distance : require\n";
         }
+        if ((ctx.extMask & 16u) != 0u) {
+            outGlsl += "#extension GL_EXT_shader_framebuffer_fetch : require\n";
+        }
     } else {
         outGlsl += ctx.useModernVer ? "#version 430\n" : "#version 410\n";
-        outGlsl += "#extension GL_ARB_shading_language_packing : enable\n";
+        if (!ctx.useModernVer && !ctx.opts.emulateDesktopPacking) {
+            outGlsl += "#extension GL_ARB_shading_language_packing : enable\n";
+        }
         if (!ctx.useModernVer && ((ctx.extMask & 4u) != 0u ||
                 (entry.featureFlags & FEAT_USES_IMAGE_QUERY) != 0u)) {
             outGlsl += "#extension GL_ARB_texture_query_levels : enable\n";
@@ -3453,6 +3790,7 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
     }
 
     bool emittedPerVertexInv = false;
+    uint16_t emittedStandaloneFbfMask = 0u;
     for (uint32_t i = 0; i < entry.ifaceCount && checkSize(ctx, outGlsl); ++i) {
         const uint16_t gId = pkg.ifaceGlobalId(entry.ifaceStart + i);
         if (ctx.scratch.emittedGlobals[gId] != 0u) {
@@ -3519,6 +3857,27 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
             emitGlobalName(ctx, gId, outGlsl);
             outGlsl += ";\n";
         } else if (sc == spv::StorageClass::UniformConstant) {
+            if (ctx.useFbf) {
+                if (const TypeRecord* subImg = findSubpassImageType(pkg, gr)) {
+                    const uint32_t attIdx = (gr.flags & GF_HAS_INPUT_ATT) != 0u
+                            ? uint32_t(gr.setOrBuiltIn >> 4u) : 0u;
+                    const uint16_t bit = uint16_t(1u << attIdx);
+                    if ((ctx.fbfUsedLocMask & bit) != 0u &&
+                            (ctx.fbfOutLocMask & bit) == 0u &&
+                            ctx.fbfSubpassGlobalForLoc[attIdx] == gId) {
+                        emittedStandaloneFbfMask |= bit;
+                        outGlsl += "layout(location = ";
+                        appendU32(outGlsl, attIdx);
+                        outGlsl += ") inout ";
+                        outGlsl += precQual(ctx, PrecisionClass(gr.precClass));
+                        outGlsl += (subImg->rowsOrFmt == 1u) ? "ivec4 "
+                                 : (subImg->rowsOrFmt == 2u) ? "uvec4 " : "vec4 ";
+                        emitGlobalName(ctx, gId, outGlsl);
+                        outGlsl += ";\n";
+                    }
+                    continue;
+                }
+            }
             outGlsl += "uniform ";
             outGlsl += precQual(ctx, PrecisionClass(gr.precClass), gr.valueTypeId);
             if ((gr.flags & GF_EXTERNAL_2D) != 0u) {
@@ -3562,7 +3921,8 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
                 const bool isVarying =
                         (entry.stage == 0u && sc == spv::StorageClass::Output) ||
                         (entry.stage == 1u && sc == spv::StorageClass::Input);
-                const bool allowLoc = !(ctx.isEs && !ctx.useModernVer && isVarying);
+                const bool allowLoc = !(isVarying && (ctx.opts.omitVaryingLocations ||
+                        (ctx.isEs && !ctx.useModernVer)));
                 if ((gr.flags & GF_HAS_LOC) != 0u && allowLoc) {
                     outGlsl += "layout(location = ";
                     appendU32(outGlsl, gr.bindingOrLoc);
@@ -3574,7 +3934,13 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
                 if ((gr.flags & GF_CENTROID) != 0u) {
                     outGlsl += "centroid ";
                 }
-                outGlsl += (sc == spv::StorageClass::Input) ? "in " : "out ";
+                const bool isFbfInout = ctx.useFbf && sc == spv::StorageClass::Output &&
+                        (gr.flags & GF_HAS_LOC) != 0u && gr.bindingOrLoc < 16u &&
+                        (ctx.fbfUsedLocMask & uint16_t(1u << gr.bindingOrLoc)) != 0u &&
+                        (ctx.fbfOutLocMask & uint16_t(1u << gr.bindingOrLoc)) != 0u &&
+                        ctx.fbfOutGlobalForLoc[gr.bindingOrLoc] == gId;
+                outGlsl += (sc == spv::StorageClass::Input) ? "in "
+                         : (isFbfInout ? "inout " : "out ");
             }
             outGlsl += precQual(ctx, PrecisionClass(gr.precClass), gr.valueTypeId);
             {
@@ -3586,11 +3952,15 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
             outGlsl += ";\n";
         }
     }
+    if (FILAIR_UNLIKELY(ctx.useFbf &&
+            (ctx.fbfUsedLocMask & ~ctx.fbfOutLocMask) != emittedStandaloneFbfMask)) {
+        ctx.failed = true;
+    }
     if (FILAIR_UNLIKELY(ctx.failed)) {
         return bail();
     }
 
-    static constexpr const char* kGlslHelpers[4] = {
+    static constexpr const char* kGlslHelpers[10] = {
         "highp int _filair_bitCount(highp uint v) {\n"
         "    v = v - ((v >> 1u) & 0x55555555u);\n"
         "    v = (v & 0x33333333u) + ((v >> 2u) & 0x33333333u);\n"
@@ -3631,8 +4001,61 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
         "    mediump vec4 c01 = texelFetch(s, ivec3(clamp(base + ivec2(0, 0), ivec2(0), mx), l), 0);\n"
         "    return vec4(c00[comp], c10[comp], c11[comp], c01[comp]);\n"
         "}\n",
+
+        // Bit 4: _filair_packHalf2x16 (Desktop GL < 4.2 without ARB_shading_language_packing)
+        "highp uint _filair_fp32tou16(highp float v) {\n"
+        "    highp uint f = floatBitsToUint(v);\n"
+        "    highp uint s = (f >> 16u) & 0x8000u;\n"
+        "    highp uint m = f & 0x7FFFFFu;\n"
+        "    highp int e = int((f >> 23u) & 0xFFu) - 127;\n"
+        "    if (e == 128 && m != 0u) return s | 0x7E00u | (m >> 13u);\n"
+        "    if (e > 15) return s | 0x7C00u;\n"
+        "    if (e > -15) return s | (uint(e + 15) << 10u) | (m >> 13u);\n"
+        "    if (e >= -24) return s | ((0x800000u | m) >> uint(-1 - e));\n"
+        "    return s;\n"
+        "}\n"
+        "highp uint _filair_packHalf2x16(highp vec2 v) {\n"
+        "    return (_filair_fp32tou16(v.y) << 16u) | _filair_fp32tou16(v.x);\n"
+        "}\n",
+
+        // Bit 5: _filair_unpackHalf2x16 (Desktop GL < 4.2 without ARB_shading_language_packing)
+        "highp float _filair_u16tofp32(highp uint v) {\n"
+        "    highp uint s = (v & 0x8000u) << 16u;\n"
+        "    highp uint e = (v >> 10u) & 0x1Fu;\n"
+        "    highp uint m = v & 0x3FFu;\n"
+        "    if (e == 0u) return uintBitsToFloat(s | floatBitsToUint(float(m) * 5.9604645e-8));\n"
+        "    if (e == 31u) return uintBitsToFloat(s | 0x7F800000u | (m << 13u));\n"
+        "    return uintBitsToFloat(s | ((e + 112u) << 23u) | (m << 13u));\n"
+        "}\n"
+        "highp vec2 _filair_unpackHalf2x16(highp uint v) {\n"
+        "    return vec2(_filair_u16tofp32(v), _filair_u16tofp32(v >> 16u));\n"
+        "}\n",
+
+        // Bit 6: _filair_packUnorm4x8 (ESSL 3.00 & Desktop GL < 4.2 without ext)
+        "highp uint _filair_packUnorm4x8(highp vec4 v) {\n"
+        "    highp uvec4 u = uvec4(round(clamp(v, 0.0, 1.0) * 255.0)) & 0xFFu;\n"
+        "    return u.x | (u.y << 8u) | (u.z << 16u) | (u.w << 24u);\n"
+        "}\n",
+
+        // Bit 7: _filair_packSnorm4x8 (ESSL 3.00 & Desktop GL < 4.2 without ext)
+        "highp uint _filair_packSnorm4x8(highp vec4 v) {\n"
+        "    highp uvec4 u = uvec4(ivec4(round(clamp(v, -1.0, 1.0) * 127.0)) & 0xFF);\n"
+        "    return u.x | (u.y << 8u) | (u.z << 16u) | (u.w << 24u);\n"
+        "}\n",
+
+        // Bit 8: _filair_unpackUnorm4x8 (ESSL 3.00 & Desktop GL < 4.2 without ext)
+        "mediump vec4 _filair_unpackUnorm4x8(highp uint v) {\n"
+        "    highp uvec4 u = (uvec4(v) >> uvec4(0u, 8u, 16u, 24u)) & 0xFFu;\n"
+        "    return vec4(u) / 255.0;\n"
+        "}\n",
+
+        // Bit 9: _filair_unpackSnorm4x8 (ESSL 3.00 & Desktop GL < 4.2 without ext)
+        "mediump vec4 _filair_unpackSnorm4x8(highp uint v) {\n"
+        "    highp ivec4 s = ivec4(uvec4(v) << uvec4(24u, 16u, 8u, 0u)) >> 24;\n"
+        "    return clamp(vec4(s) / 127.0, -1.0, 1.0);\n"
+        "}\n",
     };
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    for (uint32_t i = 0u; i < 10u; ++i) {
         if ((ctx.helperMask & (1u << i)) != 0u) {
             outGlsl += kGlslHelpers[i];
         }

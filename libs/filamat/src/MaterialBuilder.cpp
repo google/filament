@@ -51,10 +51,10 @@
 #include <filamat/MaterialBuilder.h>
 #include <filamat/Package.h>
 
-#include <filair/Format.h>
-
 #include <backend/DriverEnums.h>
 #include <backend/Program.h>
+
+#include <filair/Format.h>
 
 #include <utils/BitmaskEnum.h>
 #include <utils/compiler.h>
@@ -1461,9 +1461,15 @@ bool MaterialBuilder::generateShaders(JobSystem& jobSystem, const std::vector<Va
         static_assert(uint16_t(TargetApi::METAL)  == filair::API_METAL);
         static_assert(uint16_t(TargetApi::WEBGPU) == filair::API_WEBGPU);
 
+        // defaultMaterial's shared MOT fragment shader can be linked against legacy user vertex
+        // shaders compiled at any optimization level. Matching legacy prepare() (which forces
+        // PERFORMANCE for defaultMaterial) ensures Stage A DCE removes unused FrameUniforms and
+        // ObjectUniforms from the shared MOT FS even in -g Debug builds.
         uir::EncodeOptions const uirOpts{
                 .targetApiMask = static_cast<uint16_t>(mTargetApi),
-                .optimization = mRequestedOptimization,
+                .optimization = mIsDefaultMaterial
+                        ? Optimization::PERFORMANCE
+                        : mRequestedOptimization,
                 .emitMetalSideband = emitMetalSideband,
                 .verifyRoundTrip = true,
                 .scalarReplacementLimit = 100u,

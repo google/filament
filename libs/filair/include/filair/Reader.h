@@ -54,6 +54,9 @@ struct RehydrateOptions {
     bool forceDesktopGlsl = false;       // Force desktop GLSL (#version 410/430) even on ShaderModel::MOBILE
     const SymbolResolver* symbolResolver = nullptr;
     uint8_t multiviewViewCount = 2;      // GLSL num_views for FEAT_USES_MULTIVIEW vertex entries
+    bool emulateDesktopPacking = false;  // Desktop GL < 4.2 without ARB_shading_language_packing
+    bool useFramebufferFetch = false;    // GLES GL_EXT_shader_framebuffer_fetch for subpasses
+    bool omitVaryingLocations = false;   // Omit layout(location) on inter-stage varyings
 };
 
 // Built-in type/const tables (defined in UirEmitCommon.cpp)

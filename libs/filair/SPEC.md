@@ -778,6 +778,9 @@ identical.
 | `scalarizeHighpStructs` | Adreno: scalarize structs flagged `TF_HAS_HIGHP_MEMBER`. Reserved; not implemented yet. |
 | `symbolResolver` | Optional callback that supplies struct and UBO field names (for example for debugging tools). Without it, GLSL and MSL name fields `_f<index>`, and SPIR-V emits no member names. Push-constant fields are named from `StructFieldRecord::stride`; GLSL and MSL fall back to `_pc<index>`, and in SPIR-V a resolver name takes precedence. |
 | `multiviewViewCount` | View count for GLSL `layout(num_views = N) in;` in vertex entries with `FEAT_USES_MULTIVIEW` (default 2). MUST be at least 1; it is not validated. |
+| `emulateDesktopPacking` | Desktop GL `< 4.2` without `GL_ARB_shading_language_packing`: suppress `#extension GL_ARB_shading_language_packing : enable` on `#version 410` and emit on-demand `_filair_*` polyfills for `pack/unpackHalf2x16` (including `UOP_QUANTIZE_F16`) and `pack/unpack{Unorm,Snorm}4x8`. `packSnorm2x16`/`unpackSnorm2x16` are outside desktop emulation scope (matching legacy Filament); `packUnorm2x16`/`unpackUnorm2x16` remain GLSL 4.00 core builtins. Ignored on ESSL and `#version 430`. (ESSL 3.00 always polyfills `pack/unpack{Unorm,Snorm}4x8` on demand.) |
+| `useFramebufferFetch` | ESSL fragment shaders only: remap subpass inputs (`TF_IMAGE_SUBPASS` / `GF_HAS_INPUT_ATT`) to `GL_EXT_shader_framebuffer_fetch` `inout` variables, upgrading paired fragment outputs at matching `location` or emitting standalone `layout(location = N) inout` declarations when live. |
+| `omitVaryingLocations` | GLSL only: omit `layout(location = N)` qualifiers on inter-stage varyings (vertex `out` and fragment `in`) while preserving vertex attribute `in` and fragment output `out` locations and exact varying ABI names. Used when linking a UIR stage against a legacy OpenGL/GLES stage whose varyings match by name rather than explicit location. |
 
 ## 9. `MAT_UIRS` Metal sideband
 

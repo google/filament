@@ -22,6 +22,7 @@
 
 #include "details/Engine.h"
 #include "details/Material.h"
+#include "details/Texture.h"
 #include "details/View.h"
 
 #include "ds/DescriptorSet.h"
@@ -29,19 +30,75 @@
 
 #include "generated/resources/materials.h"
 
+#if defined(FILAMENT_SUPPORTS_OPENGL) && !defined(FILAMENT_USE_EXTERNAL_GLES3)
+#include "opengl/OpenGLBlobCache.h"
+#include "opengl/ShaderCompilerService.h"
+#endif
+
+#include <private/filament/Variant.h>
+
+#include <filament/Box.h>
+#include <filament/Camera.h>
 #include <filament/Engine.h>
+#include <filament/IndexBuffer.h>
 #include <filament/Material.h>
+#include <filament/MaterialChunkType.h>
+#include <filament/MaterialEnums.h>
 #include <filament/MaterialInstance.h>
+#include <filament/Options.h>
+#include <filament/RenderableManager.h>
+#include <filament/Renderer.h>
+#include <filament/RenderTarget.h>
+#include <filament/Scene.h>
+#include <filament/Skybox.h>
+#include <filament/SwapChain.h>
+#include <filament/Texture.h>
+#include <filament/TransformManager.h>
+#include <filament/VertexBuffer.h>
+#include <filament/View.h>
+#include <filament/Viewport.h>
 
 #include <filamat/MaterialBuilder.h>
+#include <filamat/Package.h>
+
+#include <filaflat/ChunkContainer.h>
+
+#include <private/backend/PlatformFactory.h>
+
+#include <backend/CallbackHandler.h>
+#include <backend/DriverEnums.h>
+#include <backend/PixelBufferDescriptor.h>
+#include <backend/Platform.h>
+#include <backend/Program.h>
+
+#include <filair/Reader.h>
+
+#include <utils/Entity.h>
+#include <utils/EntityManager.h>
+#include <utils/JobSystem.h>
+
+#include <math/half.h>
+#include <math/mat4.h>
+#include <math/vec3.h>
+#include <math/vec4.h>
 
 #include <utils/Panic.h>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace filament;
@@ -92,6 +149,335 @@ Material* buildUnlitMaterial(Engine& engine, BlendingMode const blending,
 
 // Parameters: (enable_program_cache feature flag, whether to duplicate the instance).
 class SpecializedInstanceLifetimeTest : public testing::TestWithParam<std::tuple<bool, bool>> {};
+
+#if defined(FILAIR_ENABLE_GLSL) || defined(FILAIR_ENABLE_SPIRV)
+
+struct MaterialBuilderScope {
+    MaterialBuilderScope() { filamat::MaterialBuilder::init(); }
+    ~MaterialBuilderScope() { filamat::MaterialBuilder::shutdown(); }
+    MaterialBuilderScope(MaterialBuilderScope const&) = delete;
+    MaterialBuilderScope& operator=(MaterialBuilderScope const&) = delete;
+};
+
+struct ScopedJobSystem {
+    utils::JobSystem js;
+    ScopedJobSystem() { js.adopt(); }
+    ~ScopedJobSystem() { js.emancipate(); }
+    ScopedJobSystem(ScopedJobSystem const&) = delete;
+    ScopedJobSystem& operator=(ScopedJobSystem const&) = delete;
+};
+
+struct EngineDeleter {
+    void operator()(Engine* e) const noexcept {
+        if (e) {
+            Engine::destroy(&e);
+        }
+    }
+};
+
+constexpr math::float3 kFullscreenQuadVertices[4] = {
+    { -2.0f, -2.0f, 0.0f },
+    {  2.0f, -2.0f, 0.0f },
+    { -2.0f,  2.0f, 0.0f },
+    {  2.0f,  2.0f, 0.0f },
+};
+constexpr uint16_t kQuadIndices[6] = { 0, 1, 2, 2, 1, 3 };
+
+bool beginFrameWithRetry(Renderer* renderer, SwapChain* swapChain, Engine* engine) {
+    for (int attempts = 0; !renderer->beginFrame(swapChain); attempts++) {
+        if (attempts == 10) {
+            ADD_FAILURE() << "beginFrame() keeps failing";
+            return false;
+        }
+        engine->flushAndWait();
+    }
+    return true;
+}
+
+class OffscreenColorHarness {
+public:
+    OffscreenColorHarness(Engine& engine, math::float4 const skyboxColor,
+            uint32_t const size = 16)
+            : mEngine(engine),
+              mSize(size) {
+        mSwapChain = mEngine.createSwapChain(mSize, mSize);
+        mRenderer = mEngine.createRenderer();
+        mScene = mEngine.createScene();
+        mSkybox = Skybox::Builder().color(skyboxColor).build(mEngine);
+        mScene->setSkybox(mSkybox);
+
+        utils::EntityManager& em = utils::EntityManager::get();
+        mCameraEntity = em.create();
+        mCamera = mEngine.createCamera(mCameraEntity);
+        mCamera->setProjection(45.0, 1.0, 0.1, 100.0, Camera::Fov::VERTICAL);
+        mCamera->lookAt({ 0.0, 0.0, 2.0 }, { 0.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0 });
+
+        mView = mEngine.createView();
+        mView->setViewport({ 0, 0, mSize, mSize });
+        mView->setScene(mScene);
+        mView->setCamera(mCamera);
+        mView->setPostProcessingEnabled(false);
+        mView->setDithering(View::Dithering::NONE);
+        mView->setAntiAliasing(View::AntiAliasing::NONE);
+        mView->setShadowingEnabled(false);
+
+        mVertexBuffer = VertexBuffer::Builder()
+                .vertexCount(4)
+                .bufferCount(1)
+                .attribute(VertexAttribute::POSITION, 0, VertexBuffer::AttributeType::FLOAT3)
+                .build(mEngine);
+        mVertexBuffer->setBufferAt(mEngine, 0,
+                VertexBuffer::BufferDescriptor(
+                        kFullscreenQuadVertices, sizeof(kFullscreenQuadVertices)));
+        mIndexBuffer = IndexBuffer::Builder()
+                .indexCount(6)
+                .bufferType(IndexBuffer::IndexType::USHORT)
+                .build(mEngine);
+        mIndexBuffer->setBuffer(mEngine,
+                IndexBuffer::BufferDescriptor(kQuadIndices, sizeof(kQuadIndices)));
+
+        mQuadEntity = em.create();
+    }
+
+    ~OffscreenColorHarness() {
+        clearQuad();
+        utils::EntityManager& em = utils::EntityManager::get();
+        em.destroy(mQuadEntity);
+        mEngine.destroy(mIndexBuffer);
+        mEngine.destroy(mVertexBuffer);
+        mEngine.destroy(mView);
+        mEngine.destroy(mSkybox);
+        mEngine.destroy(mScene);
+        mEngine.destroyCameraComponent(mCameraEntity);
+        em.destroy(mCameraEntity);
+        mEngine.destroy(mRenderer);
+        mEngine.destroy(mSwapChain);
+    }
+
+    OffscreenColorHarness(OffscreenColorHarness const&) = delete;
+    OffscreenColorHarness& operator=(OffscreenColorHarness const&) = delete;
+
+    void setQuadMaterial(MaterialInstance const* mi) {
+        clearQuad();
+        RenderableManager::Builder(1)
+                .boundingBox({ { 0.0f, 0.0f, 0.0f }, { 2.0f, 2.0f, 0.1f } })
+                .geometry(0, RenderableManager::PrimitiveType::TRIANGLES,
+                        mVertexBuffer, mIndexBuffer, 0, 6)
+                .material(0, mi)
+                .culling(false)
+                .castShadows(false)
+                .receiveShadows(false)
+                .build(mEngine, mQuadEntity);
+        mScene->addEntity(mQuadEntity);
+        mQuadAttached = true;
+    }
+
+    void clearQuad() {
+        if (mQuadAttached) {
+            mScene->remove(mQuadEntity);
+            mEngine.destroy(mQuadEntity);
+            mQuadAttached = false;
+        }
+    }
+
+    bool renderFrameOnly() {
+        if (!beginFrameWithRetry(mRenderer, mSwapChain, &mEngine)) {
+            return false;
+        }
+        mRenderer->render(mView);
+        mRenderer->endFrame();
+        mEngine.flushAndWait();
+        return true;
+    }
+
+    bool renderAndReadPixels(std::vector<uint8_t>& outRgba) {
+        outRgba.assign(size_t(mSize) * size_t(mSize) * 4u, 0u);
+        bool readbackDone = false;
+        if (!beginFrameWithRetry(mRenderer, mSwapChain, &mEngine)) {
+            return false;
+        }
+        mRenderer->render(mView);
+        mRenderer->readPixels(0, 0, mSize, mSize,
+                backend::PixelBufferDescriptor(outRgba.data(), outRgba.size(),
+                        backend::PixelDataFormat::RGBA, backend::PixelDataType::UBYTE,
+                        [](void*, size_t, void* user) {
+                            *static_cast<bool*>(user) = true;
+                        },
+                        &readbackDone));
+        mRenderer->endFrame();
+        mEngine.flushAndWait();
+        return readbackDone;
+    }
+
+    std::array<uint8_t, 4> pixelAt(std::vector<uint8_t> const& rgba,
+            uint32_t const x, uint32_t const y) const {
+        size_t const idx = (size_t(y) * size_t(mSize) + size_t(x)) * 4u;
+        return { rgba[idx], rgba[idx + 1u], rgba[idx + 2u], rgba[idx + 3u] };
+    }
+
+private:
+    Engine& mEngine;
+    uint32_t mSize;
+    SwapChain* mSwapChain = nullptr;
+    Renderer* mRenderer = nullptr;
+    Scene* mScene = nullptr;
+    Skybox* mSkybox = nullptr;
+    utils::Entity mCameraEntity;
+    Camera* mCamera = nullptr;
+    View* mView = nullptr;
+    VertexBuffer* mVertexBuffer = nullptr;
+    IndexBuffer* mIndexBuffer = nullptr;
+    utils::Entity mQuadEntity;
+    bool mQuadAttached = false;
+};
+
+#endif
+
+#if defined(FILAMENT_SUPPORTS_OPENGL) && !defined(FILAMENT_USE_EXTERNAL_GLES3) && \
+        defined(FILAIR_ENABLE_GLSL)
+
+struct PlatformDeleter {
+    void operator()(backend::Platform* p) const noexcept {
+        if (p) {
+            backend::PlatformFactory::destroy(&p);
+        }
+    }
+};
+
+class TestBlobStore {
+public:
+    struct Stats {
+        uint64_t inserts = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+    };
+
+    void insert(void const* key, size_t const keySize,
+            void const* value, size_t const valueSize) {
+        std::string keyStr(static_cast<char const*>(key), keySize);
+        auto const* bytes = static_cast<uint8_t const*>(value);
+        std::vector<uint8_t> blob(bytes, bytes + valueSize);
+        std::lock_guard<std::mutex> const lock(mMutex);
+        mBlobs[std::move(keyStr)] = std::move(blob);
+        mStats.inserts++;
+    }
+
+    size_t retrieve(void const* key, size_t const keySize,
+            void* value, size_t const valueSize) {
+        std::string keyStr(static_cast<char const*>(key), keySize);
+        std::lock_guard<std::mutex> const lock(mMutex);
+        auto const it = mBlobs.find(keyStr);
+        if (it == mBlobs.end()) {
+            mStats.misses++;
+            return 0u;
+        }
+        std::vector<uint8_t> const& blob = it->second;
+        if (value != nullptr && valueSize >= blob.size()) {
+            std::memcpy(value, blob.data(), blob.size());
+            mStats.hits++;
+        }
+        return blob.size();
+    }
+
+    Stats snapshot() const {
+        std::lock_guard<std::mutex> const lock(mMutex);
+        return mStats;
+    }
+
+    static void attach(std::shared_ptr<TestBlobStore> const& store, backend::Platform& platform) {
+        platform.setBlobFunc(
+                [store](void const* key, size_t const keySize,
+                        void const* value, size_t const valueSize) {
+                    store->insert(key, keySize, value, valueSize);
+                },
+                [store](void const* key, size_t const keySize,
+                        void* value, size_t const valueSize) -> size_t {
+                    return store->retrieve(key, keySize, value, valueSize);
+                });
+    }
+
+private:
+    mutable std::mutex mMutex;
+    std::unordered_map<std::string, std::vector<uint8_t>> mBlobs;
+    Stats mStats;
+};
+
+#endif
+
+#if (defined(FILAMENT_SUPPORTS_MOTION_VECTORS) && defined(FILAIR_ENABLE_GLSL) && \
+        defined(FILAIR_ENABLE_SPIRV)) || \
+        (defined(FILAMENT_DRIVER_SUPPORTS_VULKAN) && defined(FILAIR_ENABLE_SPIRV))
+
+struct CapturedProgramStore {
+    std::mutex mutex;
+    std::vector<backend::Program> programs;
+
+    void clear() {
+        std::lock_guard<std::mutex> const lock(mutex);
+        programs.clear();
+    }
+};
+
+class ProgramCaptureMockDriver : public MockDriver {
+public:
+    explicit ProgramCaptureMockDriver(std::shared_ptr<CapturedProgramStore> store)
+            : mStore(std::move(store)) {
+        using ::testing::_;
+        using ::testing::Return;
+        ON_CALL(*this, getFeatureLevel())
+                .WillByDefault(Return(backend::FeatureLevel::FEATURE_LEVEL_1));
+        ON_CALL(*this, isTextureFormatSupported(_)).WillByDefault(Return(true));
+        ON_CALL(*this, isRenderTargetFormatSupported(_)).WillByDefault(Return(true));
+        ON_CALL(*this, isTextureFormatMipmappable(_)).WillByDefault(Return(true));
+        ON_CALL(*this, isTextureFormatFilterable(_)).WillByDefault(Return(true));
+        ON_CALL(*this, getMaxTextureSize(_)).WillByDefault(Return(size_t(2048)));
+        ON_CALL(*this, getMaxUniformBufferSize()).WillByDefault(Return(size_t(65536)));
+        ON_CALL(*this, getUniformBufferOffsetAlignment()).WillByDefault(Return(size_t(256)));
+        ON_CALL(*this, getMaxDrawBuffers()).WillByDefault(Return(uint8_t(4)));
+    }
+
+    void createProgramR(backend::Handle<backend::HwProgram>,
+            backend::Program&& program, utils::ImmutableCString&&) {
+        std::lock_guard<std::mutex> const lock(mStore->mutex);
+        mStore->programs.push_back(std::move(program));
+    }
+
+    backend::Dispatcher getDispatcher() const noexcept override {
+        return backend::ConcreteDispatcher<ProgramCaptureMockDriver>::make();
+    }
+
+private:
+    std::shared_ptr<CapturedProgramStore> mStore;
+};
+
+class ProgramCaptureMockPlatform : public backend::Platform {
+public:
+    explicit ProgramCaptureMockPlatform(std::shared_ptr<CapturedProgramStore> store)
+            : mStore(std::move(store)) {}
+
+    int getOSVersion() const noexcept override { return 0; }
+    utils::CString getDeviceInfo(DeviceInfoType, backend::Driver*) const override { return {}; }
+    backend::Driver* createDriver(void*, const DriverConfig&) override {
+        return new ::testing::NiceMock<ProgramCaptureMockDriver>(mStore);
+    }
+
+private:
+    std::shared_ptr<CapturedProgramStore> mStore;
+};
+
+#endif
+
+#if defined(FILAMENT_SUPPORTS_MOTION_VECTORS) && defined(FILAIR_ENABLE_GLSL) && \
+        defined(FILAIR_ENABLE_SPIRV)
+
+constexpr math::float3 kUnitQuadVertices[4] = {
+    { -0.5f, -0.5f, 0.0f },
+    {  0.5f, -0.5f, 0.0f },
+    { -0.5f,  0.5f, 0.0f },
+    {  0.5f,  0.5f, 0.0f },
+};
+
+#endif
 
 } // anonymous namespace
 
@@ -2038,6 +2424,1110 @@ TEST(Material, MisalignedStaticMaterialBufferAndDuplicatePendingSpecConstants) {
     engine->destroy(srcMi);
     engine->destroy(mat);
 }
+
+#if defined(FILAMENT_SUPPORTS_OPENGL) && !defined(FILAMENT_USE_EXTERNAL_GLES3) && \
+        defined(FILAIR_ENABLE_GLSL)
+TEST(Material, UirOpenGLBlobCacheWarmZeroRehydrationAndSpecConstFiltering) {
+    MaterialBuilderScope const mbScope;
+
+    filamat::Package uirPkg;
+    filamat::Package barrierPkg;
+    {
+        ScopedJobSystem jsScope;
+        filamat::MaterialBuilder uirBuilder;
+        uirBuilder.name("UirOpenGLBlobCacheTestMat")
+                .shading(Shading::UNLIT)
+                .blending(BlendingMode::OPAQUE)
+                .platform(filamat::MaterialBuilder::Platform::DESKTOP)
+                .targetApi(filamat::MaterialBuilder::TargetApi::OPENGL)
+                .useUniversalIr(true, false)
+                .constant("usedConst", filamat::MaterialBuilder::ConstantType::FLOAT, 1.0f)
+                .constant("unusedConst", filamat::MaterialBuilder::ConstantType::FLOAT, 0.25f)
+                .material(R"(
+                    void material(inout MaterialInputs material) {
+                        prepareMaterial(material);
+                        material.baseColor = vec4(materialConstants_usedConst, 0.0, 1.0, 1.0);
+                    }
+                )");
+        uirPkg = uirBuilder.build(jsScope.js);
+        ASSERT_TRUE(uirPkg.isValid());
+
+        filaflat::ChunkContainer cc(uirPkg.getData(), uirPkg.getSize());
+        ASSERT_TRUE(cc.parse());
+        EXPECT_TRUE(cc.hasChunk(filamat::ChunkType::MaterialUir));
+        EXPECT_FALSE(cc.hasChunk(filamat::ChunkType::MaterialGlsl));
+
+        filamat::MaterialBuilder barrierBuilder;
+        barrierBuilder.name("UirOpenGLBarrierLegacyMat")
+                .shading(Shading::UNLIT)
+                .blending(BlendingMode::OPAQUE)
+                .platform(filamat::MaterialBuilder::Platform::DESKTOP)
+                .targetApi(filamat::MaterialBuilder::TargetApi::OPENGL)
+                .variantFilter(UserVariantFilterMask(UserVariantFilterBit::ALL))
+                .useUniversalIr(false)
+                .material(R"(
+                    void material(inout MaterialInputs material) {
+                        prepareMaterial(material);
+                        material.baseColor = vec4(0.0, 0.0, 0.0, 1.0);
+                    }
+                )");
+        barrierPkg = barrierBuilder.build(jsScope.js);
+        ASSERT_TRUE(barrierPkg.isValid());
+    }
+
+    class InlineCallbackHandler final : public backend::CallbackHandler {
+    public:
+        void post(void* user, Callback const callback) override {
+            callback(user);
+        }
+    };
+
+    struct PassResult {
+        uint64_t rehydrations = 0;
+        uint64_t insertDelta = 0;
+        uint64_t hitDelta = 0;
+        std::vector<uint8_t> pixels;
+        std::array<uint8_t, 4> centerPixel{};
+    };
+
+    auto const runPass = [&](std::shared_ptr<TestBlobStore> const& store,
+            float const usedVal, float const unusedVal, PassResult& outResult) {
+        backend::Backend backendHint = backend::Backend::OPENGL;
+        std::unique_ptr<backend::Platform, PlatformDeleter> platform(
+                backend::PlatformFactory::create(&backendHint));
+        ASSERT_NE(platform, nullptr);
+        ASSERT_EQ(backendHint, backend::Backend::OPENGL);
+        TestBlobStore::attach(store, *platform);
+
+        std::unique_ptr<Engine, EngineDeleter> engine(Engine::Builder()
+                .backend(Engine::Backend::OPENGL)
+                .platform(platform.get())
+                .feature("engine.enable_program_cache", false)
+                .build());
+        ASSERT_NE(engine, nullptr);
+
+        OffscreenColorHarness harness(*engine, { 0.0f, 1.0f, 0.0f, 1.0f });
+
+        // Warm up skybox first, then drain all defaultMaterial HIGH-priority precache jobs on
+        // CompilerThreadPool using a LOW-priority legacy barrier without prematurely drawing it
+        // (drawing before completion would dequeue it on the backend thread ahead of HIGH jobs).
+        ASSERT_TRUE(harness.renderFrameOnly());
+        Material* barrierMat = Material::Builder()
+                .package(barrierPkg.getData(), barrierPkg.getSize())
+                .build(*engine);
+        ASSERT_NE(barrierMat, nullptr);
+        {
+            InlineCallbackHandler cbHandler;
+            std::mutex drainMutex;
+            std::condition_variable drainCv;
+            bool drainDone = false;
+            barrierMat->compile(Material::CompilerPriorityQueue::LOW, UserVariantFilterBit::ALL,
+                    &cbHandler, [&](Material*) {
+                        std::lock_guard<std::mutex> const lock(drainMutex);
+                        drainDone = true;
+                        drainCv.notify_one();
+                    });
+            engine->flush();
+            std::unique_lock<std::mutex> lock(drainMutex);
+            drainCv.wait(lock, [&]() { return drainDone; });
+        }
+        // Wait on barrierMat's token->wait() (strictly after tryCachingProgram()) before reset.
+        harness.setQuadMaterial(barrierMat->getDefaultInstance());
+        ASSERT_TRUE(harness.renderFrameOnly());
+        harness.clearQuad();
+        engine->destroy(barrierMat);
+        engine->flushAndWait();
+
+        backend::ShaderCompilerService::resetGlslRehydrationCountForTesting();
+        TestBlobStore::Stats const before = store->snapshot();
+
+        Material* uirMat = Material::Builder()
+                .package(uirPkg.getData(), uirPkg.getSize())
+                .constant("usedConst", usedVal)
+                .constant("unusedConst", unusedVal)
+                .build(*engine);
+        ASSERT_NE(uirMat, nullptr);
+        EXPECT_TRUE(downcast(uirMat)->getMaterialParser().hasUniversalIr());
+
+        harness.setQuadMaterial(uirMat->getDefaultInstance());
+        ASSERT_TRUE(harness.renderAndReadPixels(outResult.pixels));
+
+        outResult.rehydrations =
+                backend::ShaderCompilerService::getGlslRehydrationCountForTesting();
+        TestBlobStore::Stats const after = store->snapshot();
+        outResult.insertDelta = after.inserts - before.inserts;
+        outResult.hitDelta = after.hits - before.hits;
+        outResult.centerPixel = harness.pixelAt(outResult.pixels, 8u, 8u);
+
+        harness.clearQuad();
+        engine->destroy(uirMat);
+        engine->flushAndWait();
+    };
+
+    auto store = std::make_shared<TestBlobStore>();
+
+    PassResult coldPass;
+    ASSERT_NO_FATAL_FAILURE(runPass(store, 1.0f, 0.25f, coldPass));
+    EXPECT_GE(coldPass.insertDelta, 1u);
+    EXPECT_EQ(coldPass.hitDelta, 0u);
+    EXPECT_GE(coldPass.rehydrations, 2u);
+    EXPECT_EQ(coldPass.centerPixel, (std::array<uint8_t, 4>{ 255u, 0u, 255u, 255u }));
+
+    PassResult warmPass;
+    ASSERT_NO_FATAL_FAILURE(runPass(store, 1.0f, 0.25f, warmPass));
+    EXPECT_GE(warmPass.hitDelta, 1u);
+    EXPECT_EQ(warmPass.insertDelta, 0u);
+    EXPECT_EQ(warmPass.rehydrations, 0u);
+    EXPECT_EQ(warmPass.pixels, coldPass.pixels);
+
+    PassResult unusedMutatedPass;
+    ASSERT_NO_FATAL_FAILURE(runPass(store, 1.0f, 999.5f, unusedMutatedPass));
+    EXPECT_GE(unusedMutatedPass.hitDelta, 1u);
+    EXPECT_EQ(unusedMutatedPass.insertDelta, 0u);
+    EXPECT_EQ(unusedMutatedPass.rehydrations, 0u);
+    EXPECT_EQ(unusedMutatedPass.pixels, coldPass.pixels);
+
+    PassResult usedMutatedPass;
+    ASSERT_NO_FATAL_FAILURE(runPass(store, 0.0f, 999.5f, usedMutatedPass));
+    EXPECT_EQ(usedMutatedPass.hitDelta, 0u);
+    EXPECT_GE(usedMutatedPass.insertDelta, 1u);
+    EXPECT_GE(usedMutatedPass.rehydrations, 2u);
+    EXPECT_EQ(usedMutatedPass.centerPixel, (std::array<uint8_t, 4>{ 0u, 0u, 255u, 255u }));
+}
+#endif
+
+#if defined(FILAMENT_SUPPORTS_MOTION_VECTORS) && defined(FILAIR_ENABLE_GLSL) && \
+        defined(FILAIR_ENABLE_SPIRV)
+TEST(Material, UirMotionVectorsCrossMaterialFragmentBorrowAndZeroCopy) {
+    MaterialBuilderScope const mbScope;
+
+    filamat::Package motPkg;
+    {
+        ScopedJobSystem jsScope;
+        filamat::MaterialBuilder builder;
+        builder.name("UirMotBorrowTestMat")
+                .shading(Shading::UNLIT)
+                .blending(BlendingMode::OPAQUE)
+                .platform(filamat::MaterialBuilder::Platform::DESKTOP)
+                .targetApi(filamat::MaterialBuilder::TargetApi::OPENGL |
+                        filamat::MaterialBuilder::TargetApi::VULKAN)
+                .useUniversalIr(true, false)
+                .materialVertex(R"(
+                    void materialVertex(inout MaterialVertexInputs material) {
+                        material.worldPosition.xyz += vec3(0.0, 0.6, 0.0);
+                    }
+                )")
+                .material(R"(
+                    void material(inout MaterialInputs material) {
+                        prepareMaterial(material);
+                        material.baseColor = vec4(1.0, 0.5, 0.25, 1.0);
+                    }
+                )");
+        motPkg = builder.build(jsScope.js);
+        ASSERT_TRUE(motPkg.isValid());
+
+        filaflat::ChunkContainer cc(motPkg.getData(), motPkg.getSize());
+        ASSERT_TRUE(cc.parse());
+        EXPECT_TRUE(cc.hasChunk(filamat::ChunkType::MaterialUir));
+        EXPECT_FALSE(cc.hasChunk(filamat::ChunkType::MaterialGlsl));
+        EXPECT_FALSE(cc.hasChunk(filamat::ChunkType::MaterialSpirv));
+    }
+
+    // Part A: Inspect exact Program generated for MOT variant via MockDriver to verify zero
+    // main-thread shader byte copies and cross-material FS borrowing from defaultMaterial.
+    {
+        auto captured = std::make_shared<CapturedProgramStore>();
+        ProgramCaptureMockPlatform mockPlatform(captured);
+        std::unique_ptr<Engine, EngineDeleter> mockEngine(Engine::Builder()
+                .backend(Engine::Backend::OPENGL)
+                .platform(&mockPlatform)
+                .feature("engine.enable_program_cache", false)
+                .build());
+        ASSERT_NE(mockEngine, nullptr);
+
+        Material* mat = Material::Builder()
+                .package(motPkg.getData(), motPkg.getSize())
+                .build(*mockEngine);
+        ASSERT_NE(mat, nullptr);
+
+        FMaterial* const fmat = downcast(mat);
+        MaterialDefinition const& def = fmat->getDefinition();
+        MaterialParser const& parser = def.getMaterialParser();
+        backend::ShaderModel const sm = downcast(*mockEngine).getShaderModel();
+        Variant const mot{ Variant::SPECIAL_MOT_VARIANT };
+
+        EXPECT_TRUE(parser.hasUniversalIr());
+        EXPECT_TRUE(def.hasCustomDepthShader);
+        EXPECT_TRUE(parser.hasShader(sm, mot, backend::ShaderStage::VERTEX));
+        EXPECT_FALSE(parser.hasShader(sm, mot, backend::ShaderStage::FRAGMENT));
+        EXPECT_FALSE(fmat->isSharedVariant(mot));
+        EXPECT_TRUE(fmat->hasMotionVectorsVariant());
+
+        mockEngine->flushAndWait();
+        captured->clear();
+        fmat->getPrograms().prepareProgram(downcast(*mockEngine).getDriverApi(), mot,
+                DynamicSpecConstKey{}, backend::CompilerPriorityQueue::HIGH);
+        mockEngine->flushAndWait();
+
+        {
+            std::lock_guard<std::mutex> const lock(captured->mutex);
+            ASSERT_EQ(captured->programs.size(), 1u);
+            backend::Program const& prog = captured->programs[0];
+            constexpr size_t VS = size_t(backend::ShaderStage::VERTEX);
+            constexpr size_t FS = size_t(backend::ShaderStage::FRAGMENT);
+
+            EXPECT_TRUE(bool(prog.getShadersIr()[VS]));
+            ASSERT_NE(prog.getShadersIr()[VS].package, nullptr);
+            EXPECT_TRUE(prog.getShadersIr()[VS].package->valid());
+            EXPECT_NE(prog.getShadersIr()[VS].contentHash64, 0u);
+            EXPECT_TRUE(prog.getShadersSource()[VS].empty());
+
+            FMaterial const* const defaultMat = downcast(*mockEngine).getDefaultMaterial();
+            ASSERT_NE(defaultMat, nullptr);
+            if (defaultMat->getDefinition().getMaterialParser().hasUniversalIr()) {
+                EXPECT_TRUE(bool(prog.getShadersIr()[FS]));
+                ASSERT_NE(prog.getShadersIr()[FS].package, nullptr);
+                EXPECT_TRUE(prog.getShadersIr()[FS].package->valid());
+                EXPECT_NE(prog.getShadersIr()[FS].contentHash64, 0u);
+                EXPECT_TRUE(prog.getShadersSource()[FS].empty());
+                EXPECT_NE(prog.getShadersIr()[FS].package.get(),
+                        prog.getShadersIr()[VS].package.get());
+            } else {
+                EXPECT_FALSE(bool(prog.getShadersIr()[FS]));
+                EXPECT_FALSE(prog.getShadersSource()[FS].empty());
+            }
+        }
+
+        mockEngine->destroy(mat);
+        mockEngine->flushAndWait();
+    }
+
+    // Part B: Live GPU MOT pass rendering & RG16F readback on OpenGL and Vulkan.
+    auto const verifyLiveMotPass = [&](Engine::Backend const backend) {
+        SCOPED_TRACE(backend == Engine::Backend::OPENGL ? "Backend::OPENGL" : "Backend::VULKAN");
+
+        std::unique_ptr<Engine, EngineDeleter> engine(Engine::Builder()
+                .backend(backend)
+                .feature("engine.enable_program_cache", false)
+                .build());
+        ASSERT_NE(engine, nullptr);
+
+        constexpr uint32_t kMotSize = 32;
+        struct LiveMotContext {
+            Engine& engine;
+            SwapChain* swapChain = nullptr;
+            Renderer* renderer = nullptr;
+            Scene* scene = nullptr;
+            Skybox* skybox = nullptr;
+            utils::Entity cameraEntity;
+            Camera* camera = nullptr;
+            View* view = nullptr;
+            Texture* mvTexture = nullptr;
+            RenderTarget* mvTarget = nullptr;
+            VertexBuffer* vertexBuffer = nullptr;
+            IndexBuffer* indexBuffer = nullptr;
+            Material* material = nullptr;
+            utils::Entity quadEntity;
+
+            explicit LiveMotContext(Engine& e) : engine(e) {}
+
+            ~LiveMotContext() {
+                utils::EntityManager& em = utils::EntityManager::get();
+                if (quadEntity) {
+                    if (scene) {
+                        scene->remove(quadEntity);
+                    }
+                    engine.destroy(quadEntity);
+                    em.destroy(quadEntity);
+                }
+                if (material) {
+                    engine.destroy(material);
+                }
+                if (view) {
+                    downcast(view)->setMotionVectorsReadback({});
+                    engine.destroy(view);
+                }
+                if (mvTarget) {
+                    engine.destroy(mvTarget);
+                }
+                if (mvTexture) {
+                    engine.destroy(mvTexture);
+                }
+                if (indexBuffer) {
+                    engine.destroy(indexBuffer);
+                }
+                if (vertexBuffer) {
+                    engine.destroy(vertexBuffer);
+                }
+                if (skybox) {
+                    engine.destroy(skybox);
+                }
+                if (scene) {
+                    engine.destroy(scene);
+                }
+                if (cameraEntity) {
+                    engine.destroyCameraComponent(cameraEntity);
+                    em.destroy(cameraEntity);
+                }
+                if (renderer) {
+                    engine.destroy(renderer);
+                }
+                if (swapChain) {
+                    engine.destroy(swapChain);
+                }
+                engine.flushAndWait();
+            }
+        } ctx(*engine);
+
+        ctx.material = Material::Builder()
+                .package(motPkg.getData(), motPkg.getSize())
+                .build(*engine);
+        ASSERT_NE(ctx.material, nullptr);
+        EXPECT_TRUE(downcast(ctx.material)->getMaterialParser().hasUniversalIr());
+
+        ctx.swapChain = engine->createSwapChain(kMotSize, kMotSize);
+        ctx.renderer = engine->createRenderer();
+        ctx.scene = engine->createScene();
+        ctx.skybox = Skybox::Builder().color({ 0.1f, 0.2f, 0.3f, 1.0f }).build(*engine);
+        ctx.scene->setSkybox(ctx.skybox);
+
+        utils::EntityManager& em = utils::EntityManager::get();
+        ctx.cameraEntity = em.create();
+        ctx.camera = engine->createCamera(ctx.cameraEntity);
+        ctx.camera->setProjection(45.0, 1.0, 0.1, 100.0, Camera::Fov::VERTICAL);
+        ctx.camera->lookAt({ 0.0, 0.0, 4.0 }, { 0.0, 0.0, 3.0 }, { 0.0, 1.0, 0.0 });
+
+        ctx.view = engine->createView();
+        ctx.view->setViewport({ 0, 0, kMotSize, kMotSize });
+        ctx.view->setScene(ctx.scene);
+        ctx.view->setCamera(ctx.camera);
+        ctx.view->setPostProcessingEnabled(true);
+        ctx.view->setDithering(View::Dithering::NONE);
+        ctx.view->setAntiAliasing(View::AntiAliasing::NONE);
+        ctx.view->setTemporalAntiAliasingOptions({ .enabled = false });
+        ctx.view->setShadowingEnabled(false);
+        ctx.view->setMotionVectorsOptions({ .enabled = true });
+        ASSERT_TRUE(downcast(ctx.view)->evaluateMotionVectorsActive(downcast(*engine)));
+
+        ctx.mvTexture = Texture::Builder()
+                .width(kMotSize)
+                .height(kMotSize)
+                .levels(1)
+                .format(Texture::InternalFormat::RG16F)
+                .usage(Texture::Usage::COLOR_ATTACHMENT | Texture::Usage::SAMPLEABLE |
+                        Texture::Usage::BLIT_SRC | Texture::Usage::BLIT_DST |
+                        Texture::Usage::UPLOADABLE)
+                .build(*engine);
+        ASSERT_NE(ctx.mvTexture, nullptr);
+        ctx.mvTarget = RenderTarget::Builder()
+                .texture(RenderTarget::AttachmentPoint::COLOR, ctx.mvTexture)
+                .build(*engine);
+        ASSERT_NE(ctx.mvTarget, nullptr);
+        downcast(ctx.view)->setMotionVectorsReadback({ .texture = downcast(ctx.mvTexture) });
+
+        ctx.vertexBuffer = VertexBuffer::Builder()
+                .vertexCount(4)
+                .bufferCount(1)
+                .attribute(VertexAttribute::POSITION, 0, VertexBuffer::AttributeType::FLOAT3)
+                .build(*engine);
+        ctx.vertexBuffer->setBufferAt(*engine, 0,
+                VertexBuffer::BufferDescriptor(kUnitQuadVertices, sizeof(kUnitQuadVertices)));
+        ctx.indexBuffer = IndexBuffer::Builder()
+                .indexCount(6)
+                .bufferType(IndexBuffer::IndexType::USHORT)
+                .build(*engine);
+        ctx.indexBuffer->setBuffer(*engine,
+                IndexBuffer::BufferDescriptor(kQuadIndices, sizeof(kQuadIndices)));
+
+        ctx.quadEntity = em.create();
+        TransformManager& tcm = engine->getTransformManager();
+        // Model Y = -0.6 places the undisplaced [-0.5, 0.5] quad below screen center (y <= -0.1);
+        // only the custom UIR MOT vertex displacement (+0.6 Y) brings it over pixel (16, 16).
+        tcm.create(ctx.quadEntity, TransformManager::Instance{},
+                math::mat4f::translation(math::float3{ -0.2f, -0.6f, 0.0f }));
+        RenderableManager::Builder(1)
+                .boundingBox({ { 0.0f, 0.0f, 0.0f }, { 1.0f, 1.0f, 0.1f } })
+                .geometry(0, RenderableManager::PrimitiveType::TRIANGLES,
+                        ctx.vertexBuffer, ctx.indexBuffer, 0, 6)
+                .material(0, ctx.material->getDefaultInstance())
+                .culling(false)
+                .castShadows(false)
+                .receiveShadows(false)
+                .build(*engine, ctx.quadEntity);
+        ctx.scene->addEntity(ctx.quadEntity);
+
+        std::vector<math::half> mvPixels(2u * size_t(kMotSize) * size_t(kMotSize));
+        auto const renderAndReadMv = [&]() -> bool {
+            bool readbackDone = false;
+            if (!beginFrameWithRetry(ctx.renderer, ctx.swapChain, engine.get())) {
+                return false;
+            }
+            ctx.renderer->render(ctx.view);
+            ctx.renderer->readPixels(ctx.mvTarget, 0, 0, kMotSize, kMotSize,
+                    backend::PixelBufferDescriptor(
+                            mvPixels.data(), mvPixels.size() * sizeof(math::half),
+                            backend::PixelDataFormat::RG, backend::PixelDataType::HALF,
+                            [](void*, size_t, void* user) {
+                                *static_cast<bool*>(user) = true;
+                            },
+                            &readbackDone));
+            ctx.renderer->endFrame();
+            engine->flushAndWait();
+            return readbackDone;
+        };
+        auto const mvAt = [&](uint32_t const x, uint32_t const y) -> std::pair<float, float> {
+            size_t const row = size_t(kMotSize - 1u - y);
+            size_t const idx = 2u * (row * size_t(kMotSize) + size_t(x));
+            return { float(mvPixels[idx]), float(mvPixels[idx + 1u]) };
+        };
+
+        // Frame 1: no history yet -> motion vectors read back as all zeros.
+        ASSERT_TRUE(renderAndReadMv());
+        EXPECT_TRUE(std::all_of(mvPixels.begin(), mvPixels.end(),
+                [](math::half const h) { return float(h) == 0.0f; }));
+
+        // Frame 2: shift +0.3 in X (still displaced +0.6 in Y to cover center pixel).
+        auto const& previous = downcast(ctx.view)->getFrameHistory().getPrevious();
+        ASSERT_TRUE(previous.motionVectors.valid);
+        math::float4 const prevClipTransform = previous.motionVectors.clipTransform;
+
+        tcm.setTransform(tcm.getInstance(ctx.quadEntity),
+                math::mat4f::translation(math::float3{ 0.1f, -0.6f, 0.0f }));
+        ASSERT_TRUE(renderAndReadMv());
+        EXPECT_TRUE(downcast(ctx.view)->isMotionVectorsActive());
+        EXPECT_TRUE(downcast(ctx.view)->hasMovingRenderables());
+
+        constexpr double kPi = 3.14159265358979323846;
+        double const expectedDx = double(prevClipTransform.x) *
+                (0.5 * 0.3 / (4.0 * std::tan(22.5 * kPi / 180.0)));
+        auto const [centerX, centerY] = mvAt(16u, 16u);
+        EXPECT_TRUE(std::isfinite(centerX));
+        EXPECT_TRUE(std::isfinite(centerY));
+        EXPECT_GT(centerX, 0.05f);
+        EXPECT_NEAR(centerX, expectedDx, 1.0e-3);
+        EXPECT_NEAR(centerY, 0.0f, 1.0e-3);
+
+        auto const [cornerX, cornerY] = mvAt(1u, 1u);
+        EXPECT_FLOAT_EQ(cornerX, 0.0f);
+        EXPECT_FLOAT_EQ(cornerY, 0.0f);
+    };
+
+#if defined(FILAMENT_SUPPORTS_OPENGL)
+    ASSERT_NO_FATAL_FAILURE(verifyLiveMotPass(Engine::Backend::OPENGL));
+#endif
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+    ASSERT_NO_FATAL_FAILURE(verifyLiveMotPass(Engine::Backend::VULKAN));
+#endif
+}
+
+TEST(Material, UirLegacyMotionVectorsBorrowDefaultFragmentPerfAndNone) {
+    MaterialBuilderScope const mbScope;
+
+    auto const buildLegacyMotPkg = [](char const* const name,
+            filamat::MaterialBuilder::Optimization const opt) -> filamat::Package {
+        ScopedJobSystem jsScope;
+        filamat::MaterialBuilder builder;
+        builder.name(name)
+                .shading(Shading::UNLIT)
+                .blending(BlendingMode::OPAQUE)
+                .platform(filamat::MaterialBuilder::Platform::DESKTOP)
+                .targetApi(filamat::MaterialBuilder::TargetApi::OPENGL |
+                        filamat::MaterialBuilder::TargetApi::VULKAN)
+                .optimization(opt)
+                .useUniversalIr(false)
+                .materialVertex(R"(
+                    void materialVertex(inout MaterialVertexInputs material) {
+                        material.worldPosition.xyz += vec3(0.0, 0.6, 0.0);
+                    }
+                )")
+                .material(R"(
+                    void material(inout MaterialInputs material) {
+                        prepareMaterial(material);
+                        material.baseColor = vec4(0.25, 0.75, 1.0, 1.0);
+                    }
+                )");
+        return builder.build(jsScope.js);
+    };
+
+    struct CaseSpec {
+        char const* label;
+        filamat::MaterialBuilder::Optimization opt;
+        filamat::Package pkg;
+    };
+    std::array<CaseSpec, 2> cases = {{
+        { "LegacyPerf", filamat::MaterialBuilder::Optimization::PERFORMANCE, {} },
+        { "LegacyNone", filamat::MaterialBuilder::Optimization::NONE, {} },
+    }};
+
+    for (auto& c : cases) {
+        SCOPED_TRACE(c.label);
+        c.pkg = buildLegacyMotPkg(c.label, c.opt);
+        ASSERT_TRUE(c.pkg.isValid());
+        filaflat::ChunkContainer cc(c.pkg.getData(), c.pkg.getSize());
+        ASSERT_TRUE(cc.parse());
+        EXPECT_FALSE(cc.hasChunk(filamat::ChunkType::MaterialUir));
+        EXPECT_TRUE(cc.hasChunk(filamat::ChunkType::MaterialGlsl));
+        EXPECT_TRUE(cc.hasChunk(filamat::ChunkType::MaterialSpirv));
+    }
+
+    // Part A: Inspect exact Program generated for MOT variant via MockDriver to confirm legacy VS
+    // borrows defaultMaterial's MOT FS (UIR under ON, legacy under OFF) and Desktop GL scanner
+    // keeps explicit varying locations while Mobile GLES omits them for mixed-stage programs.
+    {
+        auto captured = std::make_shared<CapturedProgramStore>();
+        ProgramCaptureMockPlatform mockPlatform(captured);
+        std::unique_ptr<Engine, EngineDeleter> mockEngine(Engine::Builder()
+                .backend(Engine::Backend::OPENGL)
+                .platform(&mockPlatform)
+                .feature("engine.enable_program_cache", false)
+                .build());
+        ASSERT_NE(mockEngine, nullptr);
+
+        FMaterial const* const defaultMat = downcast(*mockEngine).getDefaultMaterial();
+        ASSERT_NE(defaultMat, nullptr);
+        bool const defaultHasUir = defaultMat->getDefinition().getMaterialParser().hasUniversalIr();
+        backend::ShaderModel const sm = downcast(*mockEngine).getShaderModel();
+        Variant const mot{ Variant::SPECIAL_MOT_VARIANT };
+
+        for (auto const& c : cases) {
+            SCOPED_TRACE(c.label);
+            Material* const mat = Material::Builder()
+                    .package(c.pkg.getData(), c.pkg.getSize())
+                    .build(*mockEngine);
+            ASSERT_NE(mat, nullptr);
+
+            FMaterial* const fmat = downcast(mat);
+            MaterialDefinition const& def = fmat->getDefinition();
+            MaterialParser const& parser = def.getMaterialParser();
+            EXPECT_FALSE(parser.hasUniversalIr());
+            EXPECT_TRUE(def.hasCustomDepthShader);
+            EXPECT_TRUE(parser.hasShader(sm, mot, backend::ShaderStage::VERTEX));
+            EXPECT_FALSE(parser.hasShader(sm, mot, backend::ShaderStage::FRAGMENT));
+            EXPECT_FALSE(fmat->isSharedVariant(mot));
+            EXPECT_TRUE(fmat->hasMotionVectorsVariant());
+
+            mockEngine->flushAndWait();
+            captured->clear();
+            fmat->getPrograms().prepareProgram(downcast(*mockEngine).getDriverApi(), mot,
+                    DynamicSpecConstKey{}, backend::CompilerPriorityQueue::HIGH);
+            mockEngine->flushAndWait();
+
+            {
+                std::lock_guard<std::mutex> const lock(captured->mutex);
+                ASSERT_EQ(captured->programs.size(), 1u);
+                backend::Program const& prog = captured->programs[0];
+                constexpr size_t VS = size_t(backend::ShaderStage::VERTEX);
+                constexpr size_t FS = size_t(backend::ShaderStage::FRAGMENT);
+
+                EXPECT_FALSE(bool(prog.getShadersIr()[VS]));
+                EXPECT_FALSE(prog.getShadersSource()[VS].empty());
+                if (defaultHasUir) {
+                    EXPECT_TRUE(bool(prog.getShadersIr()[FS]));
+                    ASSERT_NE(prog.getShadersIr()[FS].package, nullptr);
+                    EXPECT_TRUE(prog.getShadersIr()[FS].package->valid());
+                    EXPECT_TRUE(prog.getShadersSource()[FS].empty());
+                } else {
+                    EXPECT_FALSE(bool(prog.getShadersIr()[FS]));
+                    EXPECT_FALSE(prog.getShadersSource()[FS].empty());
+                }
+#if defined(FILAMENT_SUPPORTS_OPENGL) && !defined(FILAMENT_USE_EXTERNAL_GLES3)
+                EXPECT_FALSE(backend::OpenGLBlobCache::shouldOmitVaryingLocations(
+                        /*isDesktopGl=*/true, /*useModernVer=*/false,
+                        prog.getShadersSource(), prog.getShadersIr()));
+                EXPECT_EQ(backend::OpenGLBlobCache::shouldOmitVaryingLocations(
+                        /*isDesktopGl=*/false, /*useModernVer=*/false,
+                        prog.getShadersSource(), prog.getShadersIr()), defaultHasUir);
+#endif
+            }
+
+            mockEngine->destroy(mat);
+            mockEngine->flushAndWait();
+        }
+    }
+
+    // Part B: Live OpenGL (llvmpipe) and Vulkan (lavapipe) MOT pass linking & RG16F readback for
+    // both Legacy PERFORMANCE and Legacy NONE vertex-displacement materials.
+    auto const verifyLiveLegacyMot = [&](Engine::Backend const backend, CaseSpec const& c) {
+        SCOPED_TRACE(std::string(backend == Engine::Backend::OPENGL ? "OPENGL/" : "VULKAN/") +
+                c.label);
+
+        std::unique_ptr<Engine, EngineDeleter> engine(Engine::Builder()
+                .backend(backend)
+                .feature("engine.enable_program_cache", false)
+                .build());
+        ASSERT_NE(engine, nullptr);
+
+        constexpr uint32_t kMotSize = 32;
+        struct LiveMotCtx {
+            Engine& engine;
+            SwapChain* swapChain = nullptr;
+            Renderer* renderer = nullptr;
+            Scene* scene = nullptr;
+            Skybox* skybox = nullptr;
+            utils::Entity cameraEntity;
+            Camera* camera = nullptr;
+            View* view = nullptr;
+            Texture* mvTexture = nullptr;
+            RenderTarget* mvTarget = nullptr;
+            VertexBuffer* vertexBuffer = nullptr;
+            IndexBuffer* indexBuffer = nullptr;
+            Material* material = nullptr;
+            utils::Entity quadEntity;
+
+            explicit LiveMotCtx(Engine& e) : engine(e) {}
+
+            ~LiveMotCtx() {
+                utils::EntityManager& em = utils::EntityManager::get();
+                if (quadEntity) {
+                    if (scene) {
+                        scene->remove(quadEntity);
+                    }
+                    engine.destroy(quadEntity);
+                    em.destroy(quadEntity);
+                }
+                if (material) {
+                    engine.destroy(material);
+                }
+                if (view) {
+                    downcast(view)->setMotionVectorsReadback({});
+                    engine.destroy(view);
+                }
+                if (mvTarget) {
+                    engine.destroy(mvTarget);
+                }
+                if (mvTexture) {
+                    engine.destroy(mvTexture);
+                }
+                if (indexBuffer) {
+                    engine.destroy(indexBuffer);
+                }
+                if (vertexBuffer) {
+                    engine.destroy(vertexBuffer);
+                }
+                if (skybox) {
+                    engine.destroy(skybox);
+                }
+                if (scene) {
+                    engine.destroy(scene);
+                }
+                if (cameraEntity) {
+                    engine.destroyCameraComponent(cameraEntity);
+                    em.destroy(cameraEntity);
+                }
+                if (renderer) {
+                    engine.destroy(renderer);
+                }
+                if (swapChain) {
+                    engine.destroy(swapChain);
+                }
+                engine.flushAndWait();
+            }
+        } ctx(*engine);
+
+        ctx.material = Material::Builder()
+                .package(c.pkg.getData(), c.pkg.getSize())
+                .build(*engine);
+        ASSERT_NE(ctx.material, nullptr);
+        EXPECT_FALSE(downcast(ctx.material)->getMaterialParser().hasUniversalIr());
+
+        ctx.swapChain = engine->createSwapChain(kMotSize, kMotSize);
+        ctx.renderer = engine->createRenderer();
+        ctx.scene = engine->createScene();
+        ctx.skybox = Skybox::Builder().color({ 0.1f, 0.2f, 0.3f, 1.0f }).build(*engine);
+        ctx.scene->setSkybox(ctx.skybox);
+
+        utils::EntityManager& em = utils::EntityManager::get();
+        ctx.cameraEntity = em.create();
+        ctx.camera = engine->createCamera(ctx.cameraEntity);
+        ctx.camera->setProjection(45.0, 1.0, 0.1, 100.0, Camera::Fov::VERTICAL);
+        ctx.camera->lookAt({ 0.0, 0.0, 4.0 }, { 0.0, 0.0, 3.0 }, { 0.0, 1.0, 0.0 });
+
+        ctx.view = engine->createView();
+        ctx.view->setViewport({ 0, 0, kMotSize, kMotSize });
+        ctx.view->setScene(ctx.scene);
+        ctx.view->setCamera(ctx.camera);
+        ctx.view->setPostProcessingEnabled(true);
+        ctx.view->setDithering(View::Dithering::NONE);
+        ctx.view->setAntiAliasing(View::AntiAliasing::NONE);
+        ctx.view->setTemporalAntiAliasingOptions({ .enabled = false });
+        ctx.view->setShadowingEnabled(false);
+        ctx.view->setMotionVectorsOptions({ .enabled = true });
+        ASSERT_TRUE(downcast(ctx.view)->evaluateMotionVectorsActive(downcast(*engine)));
+
+        ctx.mvTexture = Texture::Builder()
+                .width(kMotSize)
+                .height(kMotSize)
+                .levels(1)
+                .format(Texture::InternalFormat::RG16F)
+                .usage(Texture::Usage::COLOR_ATTACHMENT | Texture::Usage::SAMPLEABLE |
+                        Texture::Usage::BLIT_SRC | Texture::Usage::BLIT_DST |
+                        Texture::Usage::UPLOADABLE)
+                .build(*engine);
+        ASSERT_NE(ctx.mvTexture, nullptr);
+        ctx.mvTarget = RenderTarget::Builder()
+                .texture(RenderTarget::AttachmentPoint::COLOR, ctx.mvTexture)
+                .build(*engine);
+        ASSERT_NE(ctx.mvTarget, nullptr);
+        downcast(ctx.view)->setMotionVectorsReadback({ .texture = downcast(ctx.mvTexture) });
+
+        ctx.vertexBuffer = VertexBuffer::Builder()
+                .vertexCount(4)
+                .bufferCount(1)
+                .attribute(VertexAttribute::POSITION, 0, VertexBuffer::AttributeType::FLOAT3)
+                .build(*engine);
+        ctx.vertexBuffer->setBufferAt(*engine, 0,
+                VertexBuffer::BufferDescriptor(kUnitQuadVertices, sizeof(kUnitQuadVertices)));
+        ctx.indexBuffer = IndexBuffer::Builder()
+                .indexCount(6)
+                .bufferType(IndexBuffer::IndexType::USHORT)
+                .build(*engine);
+        ctx.indexBuffer->setBuffer(*engine,
+                IndexBuffer::BufferDescriptor(kQuadIndices, sizeof(kQuadIndices)));
+
+        ctx.quadEntity = em.create();
+        TransformManager& tcm = engine->getTransformManager();
+        tcm.create(ctx.quadEntity, TransformManager::Instance{},
+                math::mat4f::translation(math::float3{ -0.2f, -0.6f, 0.0f }));
+        RenderableManager::Builder(1)
+                .boundingBox({ { 0.0f, 0.0f, 0.0f }, { 1.0f, 1.0f, 0.1f } })
+                .geometry(0, RenderableManager::PrimitiveType::TRIANGLES,
+                        ctx.vertexBuffer, ctx.indexBuffer, 0, 6)
+                .material(0, ctx.material->getDefaultInstance())
+                .culling(false)
+                .castShadows(false)
+                .receiveShadows(false)
+                .build(*engine, ctx.quadEntity);
+        ctx.scene->addEntity(ctx.quadEntity);
+
+        std::vector<math::half> mvPixels(2u * size_t(kMotSize) * size_t(kMotSize));
+        auto const renderAndReadMv = [&]() -> bool {
+            bool readbackDone = false;
+            if (!beginFrameWithRetry(ctx.renderer, ctx.swapChain, engine.get())) {
+                return false;
+            }
+            ctx.renderer->render(ctx.view);
+            ctx.renderer->readPixels(ctx.mvTarget, 0, 0, kMotSize, kMotSize,
+                    backend::PixelBufferDescriptor(
+                            mvPixels.data(), mvPixels.size() * sizeof(math::half),
+                            backend::PixelDataFormat::RG, backend::PixelDataType::HALF,
+                            [](void*, size_t, void* user) {
+                                *static_cast<bool*>(user) = true;
+                            },
+                            &readbackDone));
+            ctx.renderer->endFrame();
+            engine->flushAndWait();
+            return readbackDone;
+        };
+        auto const mvAt = [&](uint32_t const x, uint32_t const y) -> std::pair<float, float> {
+            size_t const row = size_t(kMotSize - 1u - y);
+            size_t const idx = 2u * (row * size_t(kMotSize) + size_t(x));
+            return { float(mvPixels[idx]), float(mvPixels[idx + 1u]) };
+        };
+
+        ASSERT_TRUE(renderAndReadMv());
+        EXPECT_TRUE(std::all_of(mvPixels.begin(), mvPixels.end(),
+                [](math::half const h) { return float(h) == 0.0f; }));
+
+        auto const& previous = downcast(ctx.view)->getFrameHistory().getPrevious();
+        ASSERT_TRUE(previous.motionVectors.valid);
+        math::float4 const prevClipTransform = previous.motionVectors.clipTransform;
+
+        tcm.setTransform(tcm.getInstance(ctx.quadEntity),
+                math::mat4f::translation(math::float3{ 0.1f, -0.6f, 0.0f }));
+        ASSERT_TRUE(renderAndReadMv());
+        EXPECT_TRUE(downcast(ctx.view)->isMotionVectorsActive());
+        EXPECT_TRUE(downcast(ctx.view)->hasMovingRenderables());
+
+        constexpr double kPi = 3.14159265358979323846;
+        double const expectedDx = double(prevClipTransform.x) *
+                (0.5 * 0.3 / (4.0 * std::tan(22.5 * kPi / 180.0)));
+        auto const [centerX, centerY] = mvAt(16u, 16u);
+        EXPECT_TRUE(std::isfinite(centerX));
+        EXPECT_TRUE(std::isfinite(centerY));
+        EXPECT_GT(centerX, 0.05f);
+        EXPECT_NEAR(centerX, expectedDx, 1.0e-3);
+        EXPECT_NEAR(centerY, 0.0f, 1.0e-3);
+
+        auto const [cornerX, cornerY] = mvAt(1u, 1u);
+        EXPECT_FLOAT_EQ(cornerX, 0.0f);
+        EXPECT_FLOAT_EQ(cornerY, 0.0f);
+    };
+
+    for (auto const& c : cases) {
+#if defined(FILAMENT_SUPPORTS_OPENGL)
+        ASSERT_NO_FATAL_FAILURE(verifyLiveLegacyMot(Engine::Backend::OPENGL, c));
+#endif
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+        ASSERT_NO_FATAL_FAILURE(verifyLiveLegacyMot(Engine::Backend::VULKAN, c));
+#endif
+    }
+}
+#endif
+
+#if defined(FILAMENT_SUPPORTS_OPENGL) && !defined(FILAMENT_USE_EXTERNAL_GLES3) && \
+        defined(FILAIR_ENABLE_GLSL)
+TEST(Material, UirCompilerThreadPoolDestroyWhileInFlightStress) {
+    MaterialBuilderScope const mbScope;
+
+    filamat::Package stressPkg;
+    {
+        ScopedJobSystem jsScope;
+        UserVariantFilterMask const filter =
+                UserVariantFilterMask(UserVariantFilterBit::STE) |
+                UserVariantFilterMask(UserVariantFilterBit::VSM) |
+                UserVariantFilterMask(UserVariantFilterBit::SSR);
+        filamat::MaterialBuilder builder;
+        builder.name("UirCompilerThreadPoolStressMat")
+                .shading(Shading::UNLIT)
+                .blending(BlendingMode::OPAQUE)
+                .platform(filamat::MaterialBuilder::Platform::DESKTOP)
+                .targetApi(filamat::MaterialBuilder::TargetApi::OPENGL)
+                .variantFilter(filter)
+                .useUniversalIr(true, false)
+                .constant("seed", filamat::MaterialBuilder::ConstantType::INT, int32_t(0))
+                .material(R"(
+                    void material(inout MaterialInputs material) {
+                        prepareMaterial(material);
+                        material.baseColor = vec4(1.0, float(materialConstants_seed & 1), 0.0, 1.0);
+                    }
+                )");
+        stressPkg = builder.build(jsScope.js);
+        ASSERT_TRUE(stressPkg.isValid());
+
+        filaflat::ChunkContainer cc(stressPkg.getData(), stressPkg.getSize());
+        ASSERT_TRUE(cc.parse());
+        EXPECT_TRUE(cc.hasChunk(filamat::ChunkType::MaterialUir));
+        EXPECT_FALSE(cc.hasChunk(filamat::ChunkType::MaterialGlsl));
+    }
+
+    Engine::Config config{};
+    config.materialCacheCapacity = 0;
+    config.programCacheCapacity = 0;
+    std::unique_ptr<Engine, EngineDeleter> engine(Engine::Builder()
+            .backend(Engine::Backend::OPENGL)
+            .config(&config)
+            .feature("engine.enable_program_cache", false)
+            .build());
+    ASSERT_NE(engine, nullptr);
+    EXPECT_TRUE(downcast(*engine).getDriverApi().isParallelShaderCompileSupported());
+
+    auto const buildFromPoisonedHeapCopy = [&](int32_t const seed) -> Material* {
+        std::vector<uint8_t> tmp(stressPkg.getData(), stressPkg.getData() + stressPkg.getSize());
+        Material* const m = Material::Builder()
+                .package(tmp.data(), tmp.size())
+                .constant("seed", seed)
+                .build(*engine);
+        std::memset(tmp.data(), 0xDD, tmp.size());
+        tmp.clear();
+        tmp.shrink_to_fit();
+        return m;
+    };
+
+    // Batch A: 24 batched materials built, queued on CompilerThreadPool, flushed, and destroyed
+    // immediately before flushAndWait().
+    std::vector<Material*> batch;
+    batch.reserve(24u);
+    for (int32_t i = 0; i < 24; i++) {
+        Material* const m = buildFromPoisonedHeapCopy(i);
+        ASSERT_NE(m, nullptr);
+        EXPECT_TRUE(downcast(m)->getMaterialParser().hasUniversalIr());
+        m->compile(Material::CompilerPriorityQueue::HIGH, UserVariantFilterBit::ALL);
+        batch.push_back(m);
+    }
+    engine->flush();
+    for (Material* const m : batch) {
+        engine->destroy(m);
+    }
+    batch.clear();
+    engine->flushAndWait();
+
+    // Batch B: 24 interleaved build -> compile -> flush -> immediate destroy iterations so
+    // MaterialDefinition/MaterialParser refcount drops to 0 on every iteration while in flight.
+    for (int32_t i = 24; i < 48; i++) {
+        Material* const m = buildFromPoisonedHeapCopy(i);
+        ASSERT_NE(m, nullptr);
+        m->compile(Material::CompilerPriorityQueue::HIGH, UserVariantFilterBit::ALL);
+        engine->flush();
+        engine->destroy(m);
+        if ((i + 1) % 12 == 0) {
+            engine->flushAndWait();
+        }
+    }
+    engine->flushAndWait();
+
+    // Post-stress health check: render a fresh pure-MAT_UIR material on the same Engine.
+    OffscreenColorHarness harness(*engine, { 0.0f, 1.0f, 0.0f, 1.0f });
+    Material* const finalMat = buildFromPoisonedHeapCopy(1);
+    ASSERT_NE(finalMat, nullptr);
+    EXPECT_TRUE(downcast(finalMat)->getMaterialParser().hasUniversalIr());
+    harness.setQuadMaterial(finalMat->getDefaultInstance());
+    std::vector<uint8_t> pixels;
+    ASSERT_TRUE(harness.renderAndReadPixels(pixels));
+    EXPECT_EQ(harness.pixelAt(pixels, 8u, 8u), (std::array<uint8_t, 4>{ 255u, 255u, 0u, 255u }));
+    harness.clearQuad();
+    engine->destroy(finalMat);
+    engine->flushAndWait();
+}
+#endif
+
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN) && defined(FILAIR_ENABLE_SPIRV)
+TEST(Material, UirVulkanEndToEndRenderingAndSpecConstFolding) {
+    MaterialBuilderScope const mbScope;
+
+    filamat::Package vkPkg;
+    {
+        ScopedJobSystem jsScope;
+        filamat::MaterialBuilder builder;
+        builder.name("UirVulkanSpecConstFoldMat")
+                .shading(Shading::UNLIT)
+                .blending(BlendingMode::OPAQUE)
+                .platform(filamat::MaterialBuilder::Platform::DESKTOP)
+                .targetApi(filamat::MaterialBuilder::TargetApi::VULKAN)
+                .useUniversalIr(true, false)
+                .constant("useAltPalette", filamat::MaterialBuilder::ConstantType::BOOL, false)
+                .constant("channelMode", filamat::MaterialBuilder::ConstantType::INT, int32_t(0))
+                .constant("blueScale", filamat::MaterialBuilder::ConstantType::FLOAT, 0.0f)
+                .material(R"(
+                    void material(inout MaterialInputs material) {
+                        prepareMaterial(material);
+                        if (materialConstants_useAltPalette) {
+                            float g = (materialConstants_channelMode == 2) ? 1.0 : 0.0;
+                            material.baseColor = vec4(0.0, g, materialConstants_blueScale, 1.0);
+                        } else {
+                            material.baseColor = vec4(1.0, 0.0, materialConstants_blueScale, 1.0);
+                        }
+                    }
+                )");
+        vkPkg = builder.build(jsScope.js);
+        ASSERT_TRUE(vkPkg.isValid());
+
+        filaflat::ChunkContainer cc(vkPkg.getData(), vkPkg.getSize());
+        ASSERT_TRUE(cc.parse());
+        EXPECT_TRUE(cc.hasChunk(filamat::ChunkType::MaterialUir));
+        EXPECT_FALSE(cc.hasChunk(filamat::ChunkType::MaterialSpirv));
+        EXPECT_FALSE(cc.hasChunk(filamat::ChunkType::MaterialGlsl));
+    }
+
+    // Part A: Verify Vulkan SPIRV Program populates mShadersIr and keeps mShadersSource empty.
+    {
+        auto captured = std::make_shared<CapturedProgramStore>();
+        ProgramCaptureMockPlatform mockPlatform(captured);
+        std::unique_ptr<Engine, EngineDeleter> mockEngine(Engine::Builder()
+                .backend(Engine::Backend::VULKAN)
+                .platform(&mockPlatform)
+                .feature("engine.enable_program_cache", false)
+                .build());
+        ASSERT_NE(mockEngine, nullptr);
+
+        Material* const mat = Material::Builder()
+                .package(vkPkg.getData(), vkPkg.getSize())
+                .build(*mockEngine);
+        ASSERT_NE(mat, nullptr);
+
+        MaterialParser const& parser = downcast(mat)->getMaterialParser();
+        EXPECT_EQ(parser.getShaderLanguage(), backend::ShaderLanguage::SPIRV);
+        EXPECT_TRUE(parser.hasUniversalIr());
+
+        mockEngine->flushAndWait();
+        captured->clear();
+        downcast(mat)->getPrograms().prepareProgram(
+                downcast(*mockEngine).getDriverApi(), Variant{ 0 }, DynamicSpecConstKey{ 0 },
+                backend::CompilerPriorityQueue::HIGH);
+        mockEngine->flushAndWait();
+
+        {
+            std::lock_guard<std::mutex> const lock(captured->mutex);
+            ASSERT_EQ(captured->programs.size(), 1u);
+            backend::Program const& prog = captured->programs[0];
+            constexpr size_t VS = size_t(backend::ShaderStage::VERTEX);
+            constexpr size_t FS = size_t(backend::ShaderStage::FRAGMENT);
+
+            EXPECT_EQ(prog.getShaderLanguage(), backend::ShaderLanguage::SPIRV);
+            EXPECT_TRUE(bool(prog.getShadersIr()[VS]));
+            EXPECT_TRUE(bool(prog.getShadersIr()[FS]));
+            ASSERT_NE(prog.getShadersIr()[VS].package, nullptr);
+            ASSERT_NE(prog.getShadersIr()[FS].package, nullptr);
+            EXPECT_TRUE(prog.getShadersIr()[VS].package->valid());
+            EXPECT_TRUE(prog.getShadersIr()[FS].package->valid());
+            EXPECT_TRUE(prog.getShadersSource()[VS].empty());
+            EXPECT_TRUE(prog.getShadersSource()[FS].empty());
+        }
+
+        mockEngine->destroy(mat);
+        mockEngine->flushAndWait();
+    }
+
+    // Part B: Live Vulkan (Mesa lavapipe) rendering & spec-constant folding across bool/int/float.
+    {
+        std::unique_ptr<Engine, EngineDeleter> engine(Engine::Builder()
+                .backend(Engine::Backend::VULKAN)
+                .feature("engine.enable_program_cache", false)
+                .build());
+        ASSERT_NE(engine, nullptr);
+
+        Material* const matA = Material::Builder()
+                .package(vkPkg.getData(), vkPkg.getSize())
+                .constant("useAltPalette", false)
+                .constant("channelMode", int32_t(0))
+                .constant("blueScale", 0.0f)
+                .build(*engine);
+        ASSERT_NE(matA, nullptr);
+        EXPECT_TRUE(downcast(matA)->getMaterialParser().hasUniversalIr());
+        EXPECT_EQ(downcast(matA)->getMaterialParser().getShaderLanguage(),
+                backend::ShaderLanguage::SPIRV);
+
+        Material* const matB = Material::Builder()
+                .package(vkPkg.getData(), vkPkg.getSize())
+                .constant("useAltPalette", true)
+                .constant("channelMode", int32_t(2))
+                .constant("blueScale", 1.0f)
+                .build(*engine);
+        ASSERT_NE(matB, nullptr);
+        EXPECT_TRUE(downcast(matB)->getMaterialParser().hasUniversalIr());
+        EXPECT_EQ(downcast(matB)->getMaterialParser().getShaderLanguage(),
+                backend::ShaderLanguage::SPIRV);
+
+        Material* const matC = Material::Builder()
+                .package(vkPkg.getData(), vkPkg.getSize())
+                .constant("useAltPalette", true)
+                .constant("channelMode", int32_t(1))
+                .constant("blueScale", 1.0f)
+                .build(*engine);
+        ASSERT_NE(matC, nullptr);
+        EXPECT_TRUE(downcast(matC)->getMaterialParser().hasUniversalIr());
+        EXPECT_EQ(downcast(matC)->getMaterialParser().getShaderLanguage(),
+                backend::ShaderLanguage::SPIRV);
+
+        OffscreenColorHarness harness(*engine, { 1.0f, 1.0f, 0.0f, 1.0f });
+
+        std::vector<uint8_t> pixelsA;
+        harness.setQuadMaterial(matA->getDefaultInstance());
+        ASSERT_TRUE(harness.renderAndReadPixels(pixelsA));
+        EXPECT_EQ(harness.pixelAt(pixelsA, 8u, 8u), (std::array<uint8_t, 4>{ 255u, 0u, 0u, 255u }));
+
+        std::vector<uint8_t> pixelsB;
+        harness.setQuadMaterial(matB->getDefaultInstance());
+        ASSERT_TRUE(harness.renderAndReadPixels(pixelsB));
+        EXPECT_EQ(harness.pixelAt(pixelsB, 8u, 8u),
+                (std::array<uint8_t, 4>{ 0u, 255u, 255u, 255u }));
+
+        std::vector<uint8_t> pixelsC;
+        harness.setQuadMaterial(matC->getDefaultInstance());
+        ASSERT_TRUE(harness.renderAndReadPixels(pixelsC));
+        EXPECT_EQ(harness.pixelAt(pixelsC, 8u, 8u), (std::array<uint8_t, 4>{ 0u, 0u, 255u, 255u }));
+
+        EXPECT_NE(pixelsA, pixelsB);
+        EXPECT_NE(pixelsB, pixelsC);
+        EXPECT_NE(pixelsA, pixelsC);
+
+        harness.clearQuad();
+        engine->destroy(matC);
+        engine->destroy(matB);
+        engine->destroy(matA);
+        engine->flushAndWait();
+    }
+}
+#endif
 
 INSTANTIATE_TEST_SUITE_P(MaterialInstanceTest, SpecializedInstanceLifetimeTest,
         testing::Combine(testing::Bool(), testing::Bool()),

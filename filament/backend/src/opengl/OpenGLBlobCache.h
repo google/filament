@@ -20,14 +20,47 @@
 #include "BlobCacheKey.h"
 #include "gl_headers.h"
 
+#include <backend/Program.h>
+
+#include <stdint.h>
+
 namespace filament::backend {
 
 class Platform;
-class Program;
 class OpenGLContext;
+
+// Returns true when a mixed-stage (UIR + legacy GLSL) graphics program requires UIR inter-stage
+// varyings to omit `layout(location = N)` so they match the companion legacy stage by name.
+// Returns false immediately with zero byte scanning for pure-UIR and pure-legacy programs.
+bool shouldOmitVaryingLocationsForMixedStage(bool isDesktopGl, bool useModernVer,
+        Program::ShaderSource const& shadersSource,
+        Program::ShaderIrSources const& shadersIr) noexcept;
 
 class OpenGLBlobCache {
 public:
+    // Shared UIR GLSL target-flag layout (used by both OpenGLBlobCache and
+    // ShaderCompilerService to guarantee cache-key / rehydration parity).
+    static constexpr uint64_t kUirFlagDesktopGl             = 1ull << 0;
+    static constexpr uint64_t kUirFlagModernVer             = 1ull << 1;
+    static constexpr uint64_t kUirFlagEmulateDesktopPacking = 1ull << 2;
+    static constexpr uint64_t kUirFlagUseFramebufferFetch   = 1ull << 3;
+    static constexpr uint64_t kUirFlagWorkaroundPowerVr     = 1ull << 4;
+    static constexpr uint64_t kUirFlagStripTexBiasOffset    = 1ull << 5; // reserved
+    static constexpr uint64_t kUirFlagScalarizeHighpStructs = 1ull << 6; // reserved
+    static constexpr uint64_t kUirFlagOmitVaryingLocations  = 1ull << 7;
+    static constexpr unsigned kUirMultiviewShift            = 8u;
+    static constexpr unsigned kUirSchemaVersionShift        = 56u;
+    static constexpr uint8_t  kUirGlslSchemaVersion         = 1u;
+
+    static uint64_t computeStaticTargetFlags(OpenGLContext const& gl) noexcept;
+    static bool extractPowerVrWorkaround(
+            BlobCacheKey::SpecializationConstants const& specConstants) noexcept;
+    static uint8_t extractMultiviewViewCount(
+            BlobCacheKey::SpecializationConstants const& specConstants) noexcept;
+    static bool shouldOmitVaryingLocations(bool isDesktopGl, bool useModernVer,
+            Program::ShaderSource const& shadersSource,
+            Program::ShaderIrSources const& shadersIr) noexcept;
+
     explicit OpenGLBlobCache(OpenGLContext& gl) noexcept;
 
     GLuint retrieve(BlobCacheKey* key, Platform& platform,
@@ -39,6 +72,9 @@ public:
 private:
     struct Blob;
     bool mCachingSupported = false;
+#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+    uint64_t mGlTargetFlags = 0;
+#endif
 };
 
 } // namespace filament::backend

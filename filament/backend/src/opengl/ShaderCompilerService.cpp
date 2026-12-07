@@ -28,6 +28,16 @@
 #include <backend/DriverEnums.h>
 #include <backend/Program.h>
 
+#if defined(FILAIR_ENABLE_GLSL)
+#include <filair/Format.h>
+#endif
+#if defined(FILAIR_ENABLE_GLSL)
+#include <filair/Reader.h>
+#endif
+#if defined(FILAIR_ENABLE_GLSL)
+#include <filair/Rehydrate.h>
+#endif
+
 #include <private/utils/FeatureFlagManager.h>
 #include <private/utils/Tracing.h>
 
@@ -48,6 +58,7 @@
 #include <atomic>
 #include <cctype>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -55,6 +66,7 @@
 #include <thread>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -68,6 +80,10 @@ using namespace utils;
 constexpr uint32_t NUM_TICKS_BETWEEN_PROGRAMS = 16;
 // How many non-IMMEDIATE synchronous programs are we allowed to compile on the same tick?
 constexpr uint32_t MAX_NUM_SYNCHRONOUS_PROGRAMS_PER_FRAME = 1;
+
+#if defined(TNT_DEV)
+static std::atomic<uint64_t> sGlslRehydrationCountForTesting{ 0 };
+#endif
 
 // ------------------------------------------------------------------------------------------------
 
@@ -162,6 +178,8 @@ struct ShaderCompilerService::OpenGLProgramToken : ProgramToken {
 
     // Indicate this program was created from the cache blob.
     bool retrievedFromBlobCache = false;
+    // Indicate UIR GLSL rehydration failed for at least one stage.
+    bool rehydrationFailed = false;
 
     // The current state of token. Used for THREAD_POOL mode.
     enum class State : uint8_t {
@@ -194,6 +212,16 @@ ShaderCompilerService::OpenGLProgramToken::~OpenGLProgramToken() {
 /* static */ void* ShaderCompilerService::getUserData(const program_token_t& token) noexcept {
     return token->user;
 }
+
+#if defined(TNT_DEV)
+/* static */ uint64_t ShaderCompilerService::getGlslRehydrationCountForTesting() noexcept {
+    return sGlslRehydrationCountForTesting.load(std::memory_order_acquire);
+}
+
+/* static */ void ShaderCompilerService::resetGlslRehydrationCountForTesting() noexcept {
+    sGlslRehydrationCountForTesting.store(0u, std::memory_order_release);
+}
+#endif
 
 // ------------------------------------------------------------------------------------------------
 
@@ -388,6 +416,7 @@ void ShaderCompilerService::compileProgram(
                         // a normal compilation/linking process is performed.
                         if (!tryRetrievingProgram(mBlobCache, mDriver.mPlatform, program, token)) {
                             compileShaders(gl, std::move(program.getShadersSource()),
+                                    std::move(program.getShadersIr()),
                                     program.getSpecializationConstants(), program.isMultiview(),
                                     token);
                             linkProgram(gl, token);
@@ -399,6 +428,7 @@ void ShaderCompilerService::compileProgram(
                                 LOG(ERROR) << "OpenGL program " << token->name.c_str_safe()
                                            << " failed to link or compile";
                                 // this will allow us to continue without crashing
+                                glDeleteProgram(token->gl.program);
                                 token->gl.program = 0;
                             }
 #else
@@ -434,7 +464,8 @@ void ShaderCompilerService::compileProgram(
             // a normal compilation/linking process is performed.
             if (!tryRetrievingProgram(mBlobCache, mDriver.mPlatform, program, token)) {
                 compileShaders(gl, std::move(program.getShadersSource()),
-                        program.getSpecializationConstants(), program.isMultiview(), token);
+                        std::move(program.getShadersIr()), program.getSpecializationConstants(),
+                        program.isMultiview(), token);
 
                 runAtNextTick(priority, token, [this, token](Job const&) {
                     assert_invariant(mMode != Mode::THREAD_POOL);
@@ -543,8 +574,6 @@ GLuint ShaderCompilerService::initialize(program_token_t& token) {
     assert_invariant(token->gl.program);
 #endif
 
-    GLuint const program = token->gl.program;
-
     if (mMode != Mode::THREAD_POOL) {
         // Check status of program linking. If it failed, errors will be logged.
         bool const linked = checkLinkStatusAndCleanupShaders(token);
@@ -552,6 +581,7 @@ GLuint ShaderCompilerService::initialize(program_token_t& token) {
         if (UTILS_UNLIKELY(!linked)) {
             LOG(ERROR)
                 << "OpenGL program " << token->name.c_str_safe() << " failed to link or compile";
+            glDeleteProgram(token->gl.program);
             token->gl.program = 0;
         }
 #else
@@ -566,6 +596,8 @@ GLuint ShaderCompilerService::initialize(program_token_t& token) {
         // the tick op list.(b/394319326)
         token->compiler.cancelTickOp(token);
     }
+
+    GLuint const program = token->gl.program;
 
     token = nullptr;
 
@@ -768,34 +800,98 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
 }
 
 /* static */ void ShaderCompilerService::compileShaders(OpenGLContext& context,
-        Program::ShaderSource shadersSource,
+        Program::ShaderSource shadersSource, Program::ShaderIrSources shadersIr,
         FixedCapacityVector<Program::SpecializationConstant> const& specializationConstants,
         bool multiview, program_token_t const& token) {
     FILAMENT_TRACING_CALL(FILAMENT_TRACING_CATEGORY_FILAMENT);
 
-    auto const appendSpecConstantString =
-            +[](CString& s, size_t id, Program::SpecializationConstant const& sc) {
-                s += "#define SPIRV_CROSS_CONSTANT_ID_" + utils::to_string(id) + ' ';
-                s += std::visit([](auto&& arg) { return to_string(arg); }, sc);
-                s += '\n';
-                return s;
-            };
+    int32_t const numViews =
+            int32_t(OpenGLBlobCache::extractMultiviewViewCount(specializationConstants));
 
     CString specializationConstantString;
-    // This constant must match
-    // ReservedSpecializationConstants::CONFIG_STEREO_EYE_COUNT
-    // which we can't use here because it's defined in EngineEnums.h.
-    // (we're breaking layering here, but it's for the good cause).
-    constexpr size_t CONFIG_STEREO_EYE_COUNT = 8;
-    int32_t numViews = specializationConstants.size() >= CONFIG_STEREO_EYE_COUNT
-                               ? std::get<int32_t>(specializationConstants[CONFIG_STEREO_EYE_COUNT])
-                               : 2;
-    for (size_t id = 0; id < specializationConstants.size(); id++) {
-        appendSpecConstantString(specializationConstantString, id, specializationConstants[id]);
-    }
-    if (!specializationConstantString.empty()) {
-        specializationConstantString += '\n';
-    }
+    bool legacySpecConstBuilt = false;
+    auto const ensureLegacySpecConstString = [&]() {
+        if (legacySpecConstBuilt) {
+            return;
+        }
+        legacySpecConstBuilt = true;
+        auto const appendSpecConstantString =
+                +[](CString& s, size_t id, Program::SpecializationConstant const& sc) {
+                    s += "#define SPIRV_CROSS_CONSTANT_ID_" + utils::to_string(id) + ' ';
+                    s += std::visit([](auto&& arg) { return to_string(arg); }, sc);
+                    s += '\n';
+                    return s;
+                };
+        for (size_t id = 0; id < specializationConstants.size(); id++) {
+            appendSpecConstantString(specializationConstantString, id, specializationConstants[id]);
+        }
+        if (!specializationConstantString.empty()) {
+            specializationConstantString += '\n';
+        }
+    };
+
+    auto const failRehydration = [&]() noexcept {
+        token->rehydrationFailed = true;
+        for (GLuint& shader : token->gl.shaders) {
+            if (shader) {
+                glDeleteShader(shader);
+                shader = 0;
+            }
+        }
+    };
+
+#if defined(FILAIR_ENABLE_GLSL)
+    // Compute before the stage loop so `shadersSource` is still intact (not mutated in-place or
+    // moved into `token->shaderSourceCode` under debug builds), matching OpenGLBlobCache::retrieve.
+    uint64_t const staticTargetFlags = OpenGLBlobCache::computeStaticTargetFlags(context);
+    bool const omitVaryingLocations = OpenGLBlobCache::shouldOmitVaryingLocations(
+            (staticTargetFlags & OpenGLBlobCache::kUirFlagDesktopGl) != 0u,
+            (staticTargetFlags & OpenGLBlobCache::kUirFlagModernVer) != 0u,
+            shadersSource, shadersIr);
+    bool uirOptsPrepared = false;
+    filair::RehydrateOptions uirOpts{};
+    filair::SpecConstOverride stackOverrides[64]{};
+    std::vector<filair::SpecConstOverride> heapOverrides;
+    auto const prepareUirOpts = [&]() {
+        if (uirOptsPrepared) {
+            return;
+        }
+        uirOptsPrepared = true;
+        uirOpts.specMode = filair::SpecConstMode::FOLD_AND_PRUNE;
+        uirOpts.forceDesktopGlsl = (staticTargetFlags & OpenGLBlobCache::kUirFlagDesktopGl) != 0u;
+        uirOpts.es310 = (staticTargetFlags & OpenGLBlobCache::kUirFlagModernVer) != 0u;
+        uirOpts.emulateDesktopPacking =
+                (staticTargetFlags & OpenGLBlobCache::kUirFlagEmulateDesktopPacking) != 0u;
+        uirOpts.useFramebufferFetch =
+                (staticTargetFlags & OpenGLBlobCache::kUirFlagUseFramebufferFetch) != 0u;
+        uirOpts.workaroundPowerVr =
+                ((staticTargetFlags & OpenGLBlobCache::kUirFlagWorkaroundPowerVr) != 0u) ||
+                OpenGLBlobCache::extractPowerVrWorkaround(specializationConstants);
+        uirOpts.stripTextureBiasOffset =
+                (staticTargetFlags & OpenGLBlobCache::kUirFlagStripTexBiasOffset) != 0u;
+        uirOpts.scalarizeHighpStructs =
+                (staticTargetFlags & OpenGLBlobCache::kUirFlagScalarizeHighpStructs) != 0u;
+        uirOpts.omitVaryingLocations = omitVaryingLocations;
+        uirOpts.multiviewViewCount =
+                OpenGLBlobCache::extractMultiviewViewCount(specializationConstants);
+
+        size_t const overrideCount = std::min<size_t>(specializationConstants.size(),
+                size_t(std::numeric_limits<uint16_t>::max()) + 1u);
+        filair::SpecConstOverride* overridesPtr = stackOverrides;
+        if (overrideCount > 64u) {
+            heapOverrides.resize(overrideCount);
+            overridesPtr = heapOverrides.data();
+        }
+        for (size_t id = 0; id < overrideCount; id++) {
+            overridesPtr[id].specId = static_cast<uint16_t>(id);
+            overridesPtr[id].value = std::visit(
+                    [](auto v) -> filair::SpecConstValue { return v; },
+                    specializationConstants[id]);
+        }
+        uirOpts.specOverrides = overrideCount > 0u ? overridesPtr : nullptr;
+        uirOpts.specOverrideCount = overrideCount;
+    };
+#endif
 
     // build all shaders
     UTILS_NOUNROLL
@@ -818,7 +914,59 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
                 break;
         }
 
-        if (UTILS_LIKELY(!shadersSource[i].empty())) {
+        if (shadersIr[i]) {
+#if defined(FILAIR_ENABLE_GLSL)
+            prepareUirOpts();
+            static thread_local filair::TextBuffer sGlslOut;
+            auto const& ir = shadersIr[i];
+            bool ok = false;
+            if (UTILS_LIKELY(ir.package->valid() &&
+                    ir.entryIndex < ir.package->entryCount())) {
+#if defined(TNT_DEV)
+                sGlslRehydrationCountForTesting.fetch_add(1u, std::memory_order_acq_rel);
+#endif
+                { // scope for systrace/Perfetto (avoids ___tracer shadowing)
+                    FILAMENT_TRACING_NAME(
+                            FILAMENT_TRACING_CATEGORY_FILAMENT, "filair::rehydrateGlsl");
+                    ok = filair::rehydrateGlsl(*ir.package, ir.entryIndex, uirOpts, sGlslOut);
+                }
+            }
+            if (UTILS_UNLIKELY(!ok || sGlslOut.empty() ||
+                    sGlslOut.size() > size_t(std::numeric_limits<GLint>::max()))) {
+                if (sGlslOut.capacity() > 262144u) {
+                    sGlslOut.reset();
+                } else {
+                    sGlslOut.clear();
+                }
+                LOG(ERROR) << "Failed to rehydrate UIR GLSL for \""
+                           << token->name.c_str_safe() << "\" stage=" << i;
+                failRehydration();
+                break;
+            }
+            char const* const srcPtr = sGlslOut.c_str();
+            GLint const srcLen = static_cast<GLint>(sGlslOut.size());
+            GLuint const shaderId = glCreateShader(glShaderType);
+            glShaderSource(shaderId, 1, &srcPtr, &srcLen);
+            glCompileShader(shaderId);
+#ifndef NDEBUG
+            Program::ShaderBlob debugSource(sGlslOut.size() + 1u);
+            memcpy(debugSource.data(), sGlslOut.c_str(), sGlslOut.size() + 1u);
+            token->shaderSourceCode[i] = std::move(debugSource);
+#endif
+            if (sGlslOut.capacity() > 262144u) {
+                sGlslOut.reset();
+            } else {
+                sGlslOut.clear();
+            }
+            token->gl.shaders[i] = shaderId;
+#else
+            LOG(ERROR) << "UIR GLSL rehydration is disabled for \""
+                       << token->name.c_str_safe() << "\" stage=" << i;
+            failRehydration();
+            break;
+#endif
+        } else if (UTILS_LIKELY(!shadersSource[i].empty())) {
+            ensureLegacySpecConstString();
             Program::ShaderBlob& shader = shadersSource[i];
             char* shader_src = reinterpret_cast<char*>(shader.data());
             size_t const shader_len = shader.size();
@@ -960,14 +1108,16 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
     FILAMENT_TRACING_CALL(FILAMENT_TRACING_CATEGORY_FILAMENT);
     assert_invariant(token->gl.program);
 
-    bool linked = true;
-    GLint status;
-    // GL_LINK_STATUS may block until the link is completed.
-    glGetProgramiv(token->gl.program, GL_LINK_STATUS, &status);
-    if (UTILS_UNLIKELY(status != GL_TRUE)) {
-        // Something went wrong. Log the error message.
-        logProgramLinkError(token->name.c_str_safe(), token->gl.program);
-        linked = false;
+    bool linked = !token->rehydrationFailed;
+    if (UTILS_LIKELY(linked)) {
+        GLint status;
+        // GL_LINK_STATUS may block until the link is completed.
+        glGetProgramiv(token->gl.program, GL_LINK_STATUS, &status);
+        if (UTILS_UNLIKELY(status != GL_TRUE)) {
+            // Something went wrong. Log the error message.
+            logProgramLinkError(token->name.c_str_safe(), token->gl.program);
+            linked = false;
+        }
     }
     // No need to keep the shaders around regardless of the result of the program linking.
     UTILS_NOUNROLL
@@ -998,7 +1148,7 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
 
 /* static */ void ShaderCompilerService::tryCachingProgram(OpenGLBlobCache& cache,
         OpenGLPlatform& platform, program_token_t const& token) noexcept {
-    if (!token->key || !token->gl.program) {
+    if (!token->key || !token->gl.program || token->rehydrationFailed) {
         return; // Invalid params
     }
     if (token->retrievedFromBlobCache) {

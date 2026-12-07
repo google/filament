@@ -1091,23 +1091,85 @@ FuzzSeed makeSeed7() {
     return b.finalize();
 }
 
+// Seed 8: Mobile FS with paired TF_IMAGE_SUBPASS (OpImageRead) + all 6 packing ops +
+// UOP_QUANTIZE_F16, exercising both FBF remapping and desktop/ESSL packing polyfills.
+FuzzSeed makeSeed8() {
+    FuzzSeedBuilder b;
+    GlobalRecord subRec{};
+    subRec.storageClass = uint8_t(spv::StorageClass::UniformConstant);
+    subRec.setOrBuiltIn = 2u; // set=2, inputAttachmentIndex=0
+    subRec.bindingOrLoc = 0u;
+    subRec.precClass = uint8_t(PrecisionClass::RelaxedHalf16);
+    subRec.valueTypeId = TYPE_IMG_SUBPASS;
+    subRec.ptrTypeId = b.addPtr(spv::StorageClass::UniformConstant, TYPE_IMG_SUBPASS);
+    subRec.abiNameStrId = b.addString("materialParams_colorBuffer");
+    subRec.flags = GF_HAS_SET_BND | GF_HAS_INPUT_ATT;
+    const uint16_t gSub = b.addGlobal(subRec);
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "outC");
+    const uint16_t lvU = b.addLocal(TYPE_UINT);
+
+    const uint32_t blk = b.beginBlock();
+    // lvU = packHalf2x16(subpass.xy) ^ packUnorm4x8(subpass) ^ packSnorm4x8(subpass)
+    b.op(IrOp::StmtStoreLocal); b.uleb(lvU);
+    b.op(IrOp::ExprSpvBinary); b.tag(TYPE_UINT); b.uleb(uint32_t(BOP_BIT_XOR) << 2u);
+    b.op(IrOp::ExprSpvBinary); b.tag(TYPE_UINT); b.uleb(uint32_t(BOP_BIT_XOR) << 2u);
+    b.op(IrOp::ExprExtInst); b.uleb(uint32_t(EOP_PACK_HALF2X16) << 2u);
+    b.op(IrOp::ExprSwizzle); b.uleb(2u | 0x20u); b.uleb(0u | (1u << 2u));
+    b.op(IrOp::ExprTexOp); b.tag(TYPE_VEC4);
+    b.uleb(uint32_t(spv::Op::OpImageRead)); b.uleb(0u);
+    b.uleb(gSub); b.uleb(TYPE_IMG_SUBPASS); b.uleb(0u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_IVEC2_0 << 1u);
+    b.op(IrOp::ExprExtInst); b.uleb(uint32_t(EOP_PACK_UNORM4X8) << 2u);
+    b.op(IrOp::ExprTexOp); b.tag(TYPE_VEC4);
+    b.uleb(uint32_t(spv::Op::OpImageRead)); b.uleb(0u);
+    b.uleb(gSub); b.uleb(TYPE_IMG_SUBPASS); b.uleb(0u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_IVEC2_0 << 1u);
+    b.op(IrOp::ExprExtInst); b.uleb(uint32_t(EOP_PACK_SNORM4X8) << 2u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_VEC4_1 << 1u);
+
+    // outC = quantizeF16(unpackUnorm4x8(lvU) + unpackSnorm4x8(lvU)
+    //                    + vec4(unpackHalf2x16(lvU), 0.0, 1.0))
+    b.op(IrOp::StmtStoreGlobal); b.uleb(outC);
+    b.op(IrOp::ExprSpvUnary); b.uleb(uint32_t(UOP_QUANTIZE_F16) << 2u);
+    b.op(IrOp::ExprSpvBinary); b.uleb(uint32_t(BOP_FADD) << 2u);
+    b.op(IrOp::ExprSpvBinary); b.uleb(uint32_t(BOP_FADD) << 2u);
+    b.op(IrOp::ExprExtInst); b.uleb(uint32_t(EOP_UNPACK_U4X8) << 2u);
+    b.op(IrOp::ExprLoadLocal); b.uleb(uint32_t(lvU) << 2u);
+    b.op(IrOp::ExprExtInst); b.uleb(uint32_t(EOP_UNPACK_S4X8) << 2u);
+    b.op(IrOp::ExprLoadLocal); b.uleb(uint32_t(lvU) << 2u);
+    b.op(IrOp::ExprConstruct); b.tag(TYPE_VEC4); b.uleb(3u);
+    b.op(IrOp::ExprExtInst); b.uleb(uint32_t(EOP_UNPACK_H2X16) << 2u);
+    b.op(IrOp::ExprLoadLocal); b.uleb(uint32_t(lvU) << 2u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_F0 << 1u);
+    b.op(IrOp::ExprConst); b.uleb(CONST_F1 << 1u);
+    b.endBlock();
+
+    const uint16_t f0 = b.addFunc(blk, 0u, 1u);
+    b.addEntry(1u, 1u, 0u, f0, b.addIface({ gSub, outC }), 2u, FEAT_USES_SUBPASS);
+    return b.finalize();
+}
+
 std::vector<FuzzSeed> buildAllSeeds() {
     return {
         makeSeed0(), makeSeed1(), makeSeed2(), makeSeed3(),
         makeSeed4(), makeSeed5(), makeSeed6(), makeSeed7(),
+        makeSeed8(),
     };
 }
 
 TEST(FilairFuzzTest, ValidSeedsAllModesAndBackends) {
     const std::vector<FuzzSeed> seeds = buildAllSeeds();
 
-    RehydrateOptions modes[5] = {};
+    RehydrateOptions modes[7] = {};
     modes[0].specMode = SpecConstMode::FOLD_AND_PRUNE;
     modes[1].specMode = SpecConstMode::NATIVE;
     modes[2].es310 = true;
     modes[3].workaroundPowerVr = true;
     modes[4].stripTextureBiasOffset = true;
     modes[4].scalarizeHighpStructs = true;
+    modes[5].forceDesktopGlsl = true;
+    modes[5].emulateDesktopPacking = true;
+    modes[6].useFramebufferFetch = true;
 
     AlignedSlice mainSlice, sbSlice;
     for (size_t s = 0u; s < seeds.size(); ++s) {
@@ -1328,6 +1390,9 @@ TEST(FilairFuzzTest, MalformedWire20kIterations) {
         opts.stripTextureBiasOffset = ((it & 4u) != 0u);
         opts.workaroundPowerVr = ((it & 8u) != 0u);
         opts.scalarizeHighpStructs = ((it & 16u) != 0u);
+        opts.forceDesktopGlsl = ((it & 32u) != 0u);
+        opts.emulateDesktopPacking = ((it & 64u) != 0u);
+        opts.useFramebufferFetch = ((it & 128u) != 0u);
 
         evalWords.assign(v.constCount(), 0u);
         isSpec.assign(v.constCount(), 0u);

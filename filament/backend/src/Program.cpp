@@ -23,6 +23,7 @@
 #include <utils/ostream.h>
 #include <utils/Panic.h>
 
+#include <algorithm>
 #include <utility>
 
 #include <stddef.h>
@@ -31,6 +32,10 @@
 namespace filament::backend {
 
 using namespace utils;
+
+static_assert(size_t(ShaderStage::VERTEX) < Program::SHADER_TYPE_COUNT);
+static_assert(size_t(ShaderStage::FRAGMENT) < Program::SHADER_TYPE_COUNT);
+static_assert(size_t(ShaderStage::COMPUTE) < Program::SHADER_TYPE_COUNT);
 
 // We want these in the .cpp file, so they're not inlined (not worth it)
 Program::Program() noexcept {  // NOLINT(modernize-use-equals-default)
@@ -54,16 +59,41 @@ Program& Program::diagnostics(CString const& name,
     return *this;
 }
 
-Program& Program::shader(ShaderStage shader, void const* data, size_t const size) {
-    ShaderBlob blob(size);
-    std::copy_n((const uint8_t *)data, size, blob.data());
+Program& Program::shader(ShaderStage const shader, void const* data, size_t const size) {
+    assert_invariant(size_t(shader) < SHADER_TYPE_COUNT);
+    ShaderBlob blob;
+    if (size > 0) {
+        blob = ShaderBlob(size);
+        std::copy_n(static_cast<uint8_t const*>(data), size, blob.data());
+    }
     mShadersSource[size_t(shader)] = std::move(blob);
+    mShadersIr[size_t(shader)] = {};
     return *this;
 }
 
 Program& Program::shader(ShaderStage const shader, ShaderBlob&& blob) noexcept {
+    assert_invariant(size_t(shader) < SHADER_TYPE_COUNT);
     mShadersSource[size_t(shader)] = std::move(blob);
+    mShadersIr[size_t(shader)] = {};
     return *this;
+}
+
+Program& Program::shaderIr(ShaderStage const shader, StageIrRef&& ir) noexcept {
+    assert_invariant(size_t(shader) < SHADER_TYPE_COUNT);
+    if (mShadersSource[size_t(shader)].capacity() > 0) {
+        mShadersSource[size_t(shader)] = {};
+    }
+    mShadersIr[size_t(shader)] = ir ? std::move(ir) : StageIrRef{};
+    return *this;
+}
+
+bool Program::hasShaderIr() const noexcept {
+    for (StageIrRef const& ir : mShadersIr) {
+        if (ir) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Program& Program::shaderLanguage(ShaderLanguage const shaderLanguage) {

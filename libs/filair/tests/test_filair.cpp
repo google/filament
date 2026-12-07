@@ -24,6 +24,12 @@
 #include <filair/Reader.h>
 #include <filair/Rehydrate.h>
 
+#if defined(FILAIR_HAS_GLSLANG)
+#include <glslang/Include/PoolAlloc.h>
+#endif
+#if defined(FILAIR_HAS_GLSLANG)
+#include <glslang/Public/ShaderLang.h>
+#endif
 #include <gtest/gtest.h>
 #if defined(_WIN32)
 #include <malloc.h>
@@ -13622,10 +13628,1689 @@ TEST(FilairTest, ExplicitFloat16ScalarConstants) {
 #endif
 }
 
+#if defined(FILAIR_ENABLE_GLSL) && defined(FILAIR_HAS_GLSLANG)
+
+const TBuiltInResource kGlslangDefaultResource = {
+    /* .MaxLights = */ 32,
+    /* .MaxClipPlanes = */ 6,
+    /* .MaxTextureUnits = */ 32,
+    /* .MaxTextureCoords = */ 32,
+    /* .MaxVertexAttribs = */ 64,
+    /* .MaxVertexUniformComponents = */ 4096,
+    /* .MaxVaryingFloats = */ 64,
+    /* .MaxVertexTextureImageUnits = */ 32,
+    /* .MaxCombinedTextureImageUnits = */ 80,
+    /* .MaxTextureImageUnits = */ 32,
+    /* .MaxFragmentUniformComponents = */ 4096,
+    /* .MaxDrawBuffers = */ 32,
+    /* .MaxVertexUniformVectors = */ 128,
+    /* .MaxVaryingVectors = */ 8,
+    /* .MaxFragmentUniformVectors = */ 16,
+    /* .MaxVertexOutputVectors = */ 16,
+    /* .MaxFragmentInputVectors = */ 15,
+    /* .MinProgramTexelOffset = */ -8,
+    /* .MaxProgramTexelOffset = */ 7,
+    /* .MaxClipDistances = */ 8,
+    /* .MaxComputeWorkGroupCountX = */ 65535,
+    /* .MaxComputeWorkGroupCountY = */ 65535,
+    /* .MaxComputeWorkGroupCountZ = */ 65535,
+    /* .MaxComputeWorkGroupSizeX = */ 1024,
+    /* .MaxComputeWorkGroupSizeY = */ 1024,
+    /* .MaxComputeWorkGroupSizeZ = */ 64,
+    /* .MaxComputeUniformComponents = */ 1024,
+    /* .MaxComputeTextureImageUnits = */ 16,
+    /* .MaxComputeImageUniforms = */ 8,
+    /* .MaxComputeAtomicCounters = */ 8,
+    /* .MaxComputeAtomicCounterBuffers = */ 1,
+    /* .MaxVaryingComponents = */ 60,
+    /* .MaxVertexOutputComponents = */ 64,
+    /* .MaxGeometryInputComponents = */ 64,
+    /* .MaxGeometryOutputComponents = */ 128,
+    /* .MaxFragmentInputComponents = */ 128,
+    /* .MaxImageUnits = */ 8,
+    /* .MaxCombinedImageUnitsAndFragmentOutputs = */ 8,
+    /* .MaxCombinedShaderOutputResources = */ 8,
+    /* .MaxImageSamples = */ 0,
+    /* .MaxVertexImageUniforms = */ 0,
+    /* .MaxTessControlImageUniforms = */ 0,
+    /* .MaxTessEvaluationImageUniforms = */ 0,
+    /* .MaxGeometryImageUniforms = */ 0,
+    /* .MaxFragmentImageUniforms = */ 8,
+    /* .MaxCombinedImageUniforms = */ 8,
+    /* .MaxGeometryTextureImageUnits = */ 16,
+    /* .MaxGeometryOutputVertices = */ 256,
+    /* .MaxGeometryTotalOutputComponents = */ 1024,
+    /* .MaxGeometryUniformComponents = */ 1024,
+    /* .MaxGeometryVaryingComponents = */ 64,
+    /* .MaxTessControlInputComponents = */ 128,
+    /* .MaxTessControlOutputComponents = */ 128,
+    /* .MaxTessControlTextureImageUnits = */ 16,
+    /* .MaxTessControlUniformComponents = */ 1024,
+    /* .MaxTessControlTotalOutputComponents = */ 4096,
+    /* .MaxTessEvaluationInputComponents = */ 128,
+    /* .MaxTessEvaluationOutputComponents = */ 128,
+    /* .MaxTessEvaluationTextureImageUnits = */ 16,
+    /* .MaxTessEvaluationUniformComponents = */ 1024,
+    /* .MaxTessPatchComponents = */ 120,
+    /* .MaxPatchVertices = */ 32,
+    /* .MaxTessGenLevel = */ 64,
+    /* .MaxViewports = */ 16,
+    /* .MaxVertexAtomicCounters = */ 0,
+    /* .MaxTessControlAtomicCounters = */ 0,
+    /* .MaxTessEvaluationAtomicCounters = */ 0,
+    /* .MaxGeometryAtomicCounters = */ 0,
+    /* .MaxFragmentAtomicCounters = */ 8,
+    /* .MaxCombinedAtomicCounters = */ 8,
+    /* .MaxAtomicCounterBindings = */ 1,
+    /* .MaxVertexAtomicCounterBuffers = */ 0,
+    /* .MaxTessControlAtomicCounterBuffers = */ 0,
+    /* .MaxTessEvaluationAtomicCounterBuffers = */ 0,
+    /* .MaxGeometryAtomicCounterBuffers = */ 0,
+    /* .MaxFragmentAtomicCounterBuffers = */ 1,
+    /* .MaxCombinedAtomicCounterBuffers = */ 1,
+    /* .MaxAtomicCounterBufferSize = */ 16384,
+    /* .MaxTransformFeedbackBuffers = */ 4,
+    /* .MaxTransformFeedbackInterleavedComponents = */ 64,
+    /* .MaxCullDistances = */ 8,
+    /* .MaxCombinedClipAndCullDistances = */ 8,
+    /* .MaxSamples = */ 4,
+    /* .maxMeshOutputVerticesNV = */ 256,
+    /* .maxMeshOutputPrimitivesNV = */ 512,
+    /* .maxMeshWorkGroupSizeX_NV = */ 32,
+    /* .maxMeshWorkGroupSizeY_NV = */ 1,
+    /* .maxMeshWorkGroupSizeZ_NV = */ 1,
+    /* .maxTaskWorkGroupSizeX_NV = */ 32,
+    /* .maxTaskWorkGroupSizeY_NV = */ 1,
+    /* .maxTaskWorkGroupSizeZ_NV = */ 1,
+    /* .maxMeshViewCountNV = */ 4,
+    /* .max_mesh_output_vertices_ext = */ 256,
+    /* .max_mesh_output_primitives_ext = */ 256,
+    /* .max_mesh_work_group_size_x_ext = */ 128,
+    /* .max_mesh_work_group_size_y_ext = */ 128,
+    /* .max_mesh_work_group_size_z_ext = */ 128,
+    /* .max_task_work_group_size_x_ext = */ 128,
+    /* .max_task_work_group_size_y_ext = */ 128,
+    /* .max_task_work_group_size_z_ext = */ 128,
+    /* .max_mesh_view_count_ext = */ 4,
+    /* .maxDualSourceDrawBuffersEXT = */ 1,
+    /* .limits = */ {
+        /* .nonInductiveForLoops = */ 1,
+        /* .whileLoops = */ 1,
+        /* .doWhileLoops = */ 1,
+        /* .generalUniformIndexing = */ 1,
+        /* .generalAttributeMatrixVectorIndexing = */ 1,
+        /* .generalVaryingIndexing = */ 1,
+        /* .generalSamplerIndexing = */ 1,
+        /* .generalVariableIndexing = */ 1,
+        /* .generalConstantMatrixVectorIndexing = */ 1,
+    },
+};
+
+testing::AssertionResult compileGlslWithGlslang(
+        EShLanguage stage, const std::string& src, int defaultVersion) {
+    glslang::TProgram program;
+    glslang::TShader shader(stage);
+    // Declared AFTER TProgram/TShader so cleaner pops & restores TLS pool while pools live.
+    struct PoolCleaner {
+        glslang::TPoolAllocator* prev = &glslang::GetThreadPoolAllocator();
+        ~PoolCleaner() {
+            glslang::GetThreadPoolAllocator().pop();
+            glslang::SetThreadPoolAllocator(prev);
+        }
+    } cleaner;
+    const char* ptr = src.c_str();
+    shader.setStrings(&ptr, 1);
+    if (!shader.parse(&kGlslangDefaultResource, defaultVersion, false, EShMsgDefault)) {
+        return testing::AssertionFailure()
+                << "glslang parse failed (defaultVersion=" << defaultVersion << "):\n"
+                << shader.getInfoLog() << "\n--- GLSL ---\n" << src;
+    }
+    program.addShader(&shader);
+    if (!program.link(EShMsgDefault)) {
+        return testing::AssertionFailure()
+                << "glslang link failed (defaultVersion=" << defaultVersion << "):\n"
+                << program.getInfoLog() << "\n--- GLSL ---\n" << src;
+    }
+    return testing::AssertionSuccess();
+}
+
+testing::AssertionResult checkEssl300Unpack4x8AstHighp(
+        EShLanguage stage, const std::string& src) {
+    glslang::TShader shader(stage);
+    struct PoolCleaner {
+        glslang::TPoolAllocator* prev = &glslang::GetThreadPoolAllocator();
+        ~PoolCleaner() {
+            glslang::GetThreadPoolAllocator().pop();
+            glslang::SetThreadPoolAllocator(prev);
+        }
+    } cleaner;
+    const char* ptr = src.c_str();
+    shader.setStrings(&ptr, 1);
+    if (!shader.parse(&kGlslangDefaultResource, 100, false,
+            EShMessages(EShMsgAST | EShMsgDebugInfo))) {
+        return testing::AssertionFailure()
+                << "glslang AST parse failed:\n" << shader.getInfoLog()
+                << "\n--- GLSL ---\n" << src;
+    }
+    const std::string ast(shader.getInfoDebugLog());
+    static constexpr const char* kFns[2] = {
+        "Function Definition: _filair_unpackUnorm4x8(",
+        "Function Definition: _filair_unpackSnorm4x8(",
+    };
+    static constexpr const char* kForbidden[4] = {
+        "mediump 4-component vector of uint",
+        "mediump 4-component vector of int",
+        "mediump uint",
+        "mediump int",
+    };
+    for (int f = 0; f < 2; ++f) {
+        const size_t start = ast.find(kFns[f]);
+        if (start == std::string::npos) {
+            return testing::AssertionFailure()
+                    << "Missing AST section " << kFns[f] << "\n--- AST ---\n" << ast;
+        }
+        const size_t nextFn = ast.find("Function Definition:", start + 1u);
+        const std::string body = (nextFn == std::string::npos)
+                ? ast.substr(start) : ast.substr(start, nextFn - start);
+        if (body.find("highp 4-component vector of uint") == std::string::npos) {
+            return testing::AssertionFailure()
+                    << "Missing highp uvec4 node in " << kFns[f] << "\n" << body;
+        }
+        if (f == 1 && body.find("highp 4-component vector of int") == std::string::npos) {
+            return testing::AssertionFailure()
+                    << "Missing highp ivec4 node in " << kFns[f] << "\n" << body;
+        }
+        for (const char* bad : kForbidden) {
+            if (body.find(bad) != std::string::npos) {
+                return testing::AssertionFailure()
+                        << "Found forbidden '" << bad << "' in " << kFns[f] << "\n" << body;
+            }
+        }
+    }
+    return testing::AssertionSuccess();
+}
+
+#endif // FILAIR_ENABLE_GLSL && FILAIR_HAS_GLSLANG
+
+#if defined(FILAIR_ENABLE_GLSL)
+
+bool hasRawCallWithoutFilairPrefix(const std::string& glsl, const char* fnNameWithParen) {
+    const std::string needle(fnNameWithParen);
+    size_t pos = glsl.find(needle);
+    while (pos != std::string::npos) {
+        const bool precededByIdent = pos > 0u &&
+                ((glsl[pos - 1u] >= 'a' && glsl[pos - 1u] <= 'z') ||
+                 (glsl[pos - 1u] >= 'A' && glsl[pos - 1u] <= 'Z') ||
+                 (glsl[pos - 1u] >= '0' && glsl[pos - 1u] <= '9') ||
+                 glsl[pos - 1u] == '_');
+        if (!precededByIdent) {
+            return true;
+        }
+        pos = glsl.find(needle, pos + 1u);
+    }
+    return false;
+}
+
+TEST(FilairTest, GlslPackingPolyfillsEssl300AndDesktop410) {
+    // 1. All 6 packing ops + UOP_QUANTIZE_F16 on all 4 widths across all 5 GLSL profiles.
+    UirTestBuilder b;
+    const uint16_t inV2 = b.addIoGlobal(spv::StorageClass::Input, TYPE_VEC2, 0u, GF_NONE, "inV2");
+    const uint16_t inV4 = b.addIoGlobal(spv::StorageClass::Input, TYPE_VEC4, 1u, GF_NONE, "inV4");
+    const uint16_t inU = b.addIoGlobal(spv::StorageClass::Input, TYPE_UINT, 2u, GF_FLAT, "inU");
+    const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u, GF_NONE, "outC");
+    const uint16_t lvU = b.addLocalVar(TYPE_UINT);
+    const uint16_t lvF = b.addLocalVar(TYPE_FLOAT);
+    const uint16_t lvV2 = b.addLocalVar(TYPE_VEC2);
+    const uint16_t lvV3 = b.addLocalVar(TYPE_VEC3);
+    const uint16_t lvV4 = b.addLocalVar(TYPE_VEC4);
+
+    const uint32_t rootB = b.beginBlock();
+    // u = packHalf2x16(inV2) ^ packUnorm4x8(inV4) ^ packSnorm4x8(inV4) ^ inU
+    b.stmtStoreLocal(lvU);
+    b.exprBinary(BOP_BIT_XOR, PrecisionClass::High32, TYPE_UINT);
+    b.exprBinary(BOP_BIT_XOR, PrecisionClass::High32, TYPE_UINT);
+    b.exprBinary(BOP_BIT_XOR, PrecisionClass::High32, TYPE_UINT);
+    b.exprExtInst(EOP_PACK_HALF2X16);
+    b.exprLoadGlobal(inV2);
+    b.exprExtInst(EOP_PACK_UNORM4X8);
+    b.exprLoadGlobal(inV4);
+    b.exprExtInst(EOP_PACK_SNORM4X8);
+    b.exprLoadGlobal(inV4);
+    b.exprLoadGlobal(inU);
+    // UOP_QUANTIZE_F16 on float, vec2, vec3, vec4
+    b.stmtStoreLocal(lvF);
+    b.exprUnary(UOP_QUANTIZE_F16);
+    b.exprExtract({ 0u });
+    b.exprLoadGlobal(inV4);
+    b.stmtStoreLocal(lvV2);
+    b.exprUnary(UOP_QUANTIZE_F16);
+    b.exprLoadGlobal(inV2);
+    b.stmtStoreLocal(lvV3);
+    b.exprUnary(UOP_QUANTIZE_F16);
+    b.exprSwizzleSame({ 0u, 1u, 2u });
+    b.exprLoadGlobal(inV4);
+    b.stmtStoreLocal(lvV4);
+    b.exprUnary(UOP_QUANTIZE_F16);
+    b.exprLoadGlobal(inV4);
+    // outC = unpackUnorm4x8(lvU) + unpackSnorm4x8(lvU) + vec4(unpackHalf2x16(lvU), lvF, 1.0)
+    //        + vec4(lvV2, lvV2) + vec4(lvV3, 0.0) + lvV4
+    b.stmtStoreGlobal(outC);
+    b.exprBinary(BOP_FADD);
+    b.exprBinary(BOP_FADD);
+    b.exprBinary(BOP_FADD);
+    b.exprBinary(BOP_FADD);
+    b.exprExtInst(EOP_UNPACK_U4X8);
+    b.exprLoadLocal(lvU);
+    b.exprExtInst(EOP_UNPACK_S4X8);
+    b.exprLoadLocal(lvU);
+    b.exprConstruct(TYPE_VEC4, 3u);
+    b.exprExtInst(EOP_UNPACK_H2X16);
+    b.exprLoadLocal(lvU);
+    b.exprLoadLocal(lvF);
+    b.exprConst(CONST_F1);
+    b.exprConstruct(TYPE_VEC4, 2u);
+    b.exprLoadLocal(lvV2);
+    b.exprLoadLocal(lvV2);
+    b.exprBinary(BOP_FADD);
+    b.exprConstruct(TYPE_VEC4, 2u);
+    b.exprLoadLocal(lvV3);
+    b.exprConst(CONST_F0);
+    b.exprLoadLocal(lvV4);
+    b.endBlock();
+
+    b.addEntry(1u, 1u, 0u, b.addFunc(rootB, 0u, 5u),
+            b.addIfaceSlice({ inV2, inV4, inU, outC }), 4u);
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+
+    // Profile 1: ESSL 3.00 -> polyfills 4x8 only, keeps native Half2x16.
+    {
+        RehydrateOptions opts{};
+        opts.es310 = false;
+        opts.forceDesktopGlsl = false;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("#version 300 es\n"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("GL_ARB_shading_language_packing"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("highp uint _filair_packUnorm4x8("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("highp uint _filair_packSnorm4x8("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("mediump vec4 _filair_unpackUnorm4x8("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("mediump vec4 _filair_unpackSnorm4x8("), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_packHalf2x16"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_unpackHalf2x16"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_fp32tou16"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_u16tofp32"), std::string::npos) << glsl;
+        EXPECT_TRUE(hasRawCallWithoutFilairPrefix(glsl, "packHalf2x16(")) << glsl;
+        EXPECT_TRUE(hasRawCallWithoutFilairPrefix(glsl, "unpackHalf2x16(")) << glsl;
+        EXPECT_FALSE(hasRawCallWithoutFilairPrefix(glsl, "packUnorm4x8(")) << glsl;
+        EXPECT_FALSE(hasRawCallWithoutFilairPrefix(glsl, "packSnorm4x8(")) << glsl;
+        EXPECT_FALSE(hasRawCallWithoutFilairPrefix(glsl, "unpackUnorm4x8(")) << glsl;
+        EXPECT_FALSE(hasRawCallWithoutFilairPrefix(glsl, "unpackSnorm4x8(")) << glsl;
+        EXPECT_NE(glsl.find("uvec4(round(clamp(v, 0.0, 1.0) * 255.0)) & 0xFFu;"),
+                std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 100));
+        EXPECT_TRUE(checkEssl300Unpack4x8AstHighp(EShLangFragment, glsl));
+#endif
+    }
+
+    // Profile 1b: ESSL 3.00 Vertex Shader -> unpackUnorm4x8/unpackSnorm4x8 keep highp int ops.
+    {
+        UirTestBuilder vb;
+        const uint16_t vInU = vb.addIoGlobal(spv::StorageClass::Input, TYPE_UINT, 0u,
+                GF_NONE, "inU");
+        const uint16_t vPos = vb.addBuiltInGlobal(0u, spv::StorageClass::Output, TYPE_VEC4,
+                spv::BuiltIn::Position);
+        const uint32_t vBlk = vb.beginBlock();
+        vb.stmtStoreGlobal(vPos);
+        vb.exprBinary(BOP_FADD);
+        vb.exprExtInst(EOP_UNPACK_U4X8);
+        vb.exprLoadGlobal(vInU);
+        vb.exprExtInst(EOP_UNPACK_S4X8);
+        vb.exprLoadGlobal(vInU);
+        vb.endBlock();
+        vb.addEntry(1u, 0u, 0u, vb.addFunc(vBlk), vb.addIfaceSlice({ vInU, vPos }), 2u);
+        const BuiltPackage vbp = vb.finalize();
+        UirPackageView vpkg;
+        ASSERT_TRUE(vbp.parseInto(vpkg));
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(vpkg, 0u, {}, glsl));
+        EXPECT_NE(glsl.find("#version 300 es\n"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("mediump vec4 _filair_unpackUnorm4x8("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("mediump vec4 _filair_unpackSnorm4x8("), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangVertex, glsl, 100));
+        EXPECT_TRUE(checkEssl300Unpack4x8AstHighp(EShLangVertex, glsl));
+#endif
+    }
+
+    // Profile 2: ESSL 3.10 -> native builtins only, zero packing polyfills.
+    {
+        RehydrateOptions opts{};
+        opts.es310 = true;
+        opts.forceDesktopGlsl = false;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("#version 310 es\n"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("GL_ARB_shading_language_packing"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_pack"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_unpack"), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 100));
+#endif
+    }
+
+    // Profile 3: Desktop GL 4.10 + emulateDesktopPacking=true -> all 6 polyfills + QuantizeF16.
+    {
+        RehydrateOptions opts{};
+        opts.es310 = false;
+        opts.forceDesktopGlsl = true;
+        opts.emulateDesktopPacking = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("#version 410\n"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("GL_ARB_shading_language_packing"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("highp uint _filair_fp32tou16("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("highp uint _filair_packHalf2x16("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("highp float _filair_u16tofp32("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("highp vec2 _filair_unpackHalf2x16("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("highp uint _filair_packUnorm4x8("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("highp uint _filair_packSnorm4x8("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("mediump vec4 _filair_unpackUnorm4x8("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("mediump vec4 _filair_unpackSnorm4x8("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("_filair_unpackHalf2x16(_filair_packHalf2x16("),
+                std::string::npos) << glsl;
+        EXPECT_FALSE(hasRawCallWithoutFilairPrefix(glsl, "packHalf2x16(")) << glsl;
+        EXPECT_FALSE(hasRawCallWithoutFilairPrefix(glsl, "unpackHalf2x16(")) << glsl;
+        EXPECT_FALSE(hasRawCallWithoutFilairPrefix(glsl, "packUnorm4x8(")) << glsl;
+        EXPECT_FALSE(hasRawCallWithoutFilairPrefix(glsl, "packSnorm4x8(")) << glsl;
+        EXPECT_FALSE(hasRawCallWithoutFilairPrefix(glsl, "unpackUnorm4x8(")) << glsl;
+        EXPECT_FALSE(hasRawCallWithoutFilairPrefix(glsl, "unpackSnorm4x8(")) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 110));
+#endif
+    }
+
+    // Profile 4: Desktop GL 4.10 + emulateDesktopPacking=false -> ARB extension + native calls.
+    {
+        RehydrateOptions opts{};
+        opts.es310 = false;
+        opts.forceDesktopGlsl = true;
+        opts.emulateDesktopPacking = false;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("#version 410\n"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("#extension GL_ARB_shading_language_packing : enable\n"),
+                std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_pack"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_unpack"), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 110));
+#endif
+    }
+
+    // Profile 5: Desktop GL 4.30 + emulateDesktopPacking=true -> native, no ext, no polyfills.
+    {
+        RehydrateOptions opts{};
+        opts.es310 = true;
+        opts.forceDesktopGlsl = true;
+        opts.emulateDesktopPacking = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("#version 430\n"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("GL_ARB_shading_language_packing"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_pack"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_unpack"), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 110));
+#endif
+    }
+
+    // 2. Single-op isolation: ONLY EOP_PACK_HALF2X16.
+    {
+        UirTestBuilder sb;
+        const uint16_t sIn = sb.addIoGlobal(spv::StorageClass::Input, TYPE_VEC2, 0u,
+                GF_NONE, "inV2");
+        const uint16_t sOut = sb.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = sb.beginBlock();
+        sb.stmtStoreGlobal(sOut);
+        sb.exprConstruct(TYPE_VEC4, 4u);
+        sb.exprUnary(UOP_CONV_U_TO_F, PrecisionClass::High32, TYPE_FLOAT);
+        sb.exprExtInst(EOP_PACK_HALF2X16);
+        sb.exprLoadGlobal(sIn);
+        sb.exprConst(CONST_F0);
+        sb.exprConst(CONST_F0);
+        sb.exprConst(CONST_F1);
+        sb.endBlock();
+        sb.addEntry(2u, 1u, 0u, sb.addFunc(blk), sb.addIfaceSlice({ sIn, sOut }), 2u);
+        const BuiltPackage sbp = sb.finalize();
+        UirPackageView spkg;
+        ASSERT_TRUE(sbp.parseInto(spkg));
+        RehydrateOptions opts{};
+        opts.emulateDesktopPacking = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(spkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("_filair_fp32tou16("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("_filair_packHalf2x16("), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_u16tofp32"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_unpackHalf2x16"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("Unorm4x8"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("Snorm4x8"), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 110));
+#endif
+    }
+
+    // 3. Single-op isolation: ONLY EOP_UNPACK_H2X16.
+    {
+        UirTestBuilder sb;
+        const uint16_t sIn = sb.addIoGlobal(spv::StorageClass::Input, TYPE_UINT, 0u,
+                GF_FLAT, "inU");
+        const uint16_t sOut = sb.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = sb.beginBlock();
+        sb.stmtStoreGlobal(sOut);
+        sb.exprConstruct(TYPE_VEC4, 3u);
+        sb.exprExtInst(EOP_UNPACK_H2X16);
+        sb.exprLoadGlobal(sIn);
+        sb.exprConst(CONST_F0);
+        sb.exprConst(CONST_F1);
+        sb.endBlock();
+        sb.addEntry(2u, 1u, 0u, sb.addFunc(blk), sb.addIfaceSlice({ sIn, sOut }), 2u);
+        const BuiltPackage sbp = sb.finalize();
+        UirPackageView spkg;
+        ASSERT_TRUE(sbp.parseInto(spkg));
+        RehydrateOptions opts{};
+        opts.emulateDesktopPacking = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(spkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("_filair_u16tofp32("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("_filair_unpackHalf2x16("), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_fp32tou16"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_packHalf2x16"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("Unorm4x8"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("Snorm4x8"), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 110));
+#endif
+    }
+
+    // 4. Single-op isolation: ONLY UOP_QUANTIZE_F16 (no ExprExtInst).
+    {
+        UirTestBuilder sb;
+        const uint16_t sIn = sb.addIoGlobal(spv::StorageClass::Input, TYPE_VEC4, 0u,
+                GF_NONE, "inV4");
+        const uint16_t sOut = sb.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = sb.beginBlock();
+        sb.stmtStoreGlobal(sOut);
+        sb.exprUnary(UOP_QUANTIZE_F16);
+        sb.exprLoadGlobal(sIn);
+        sb.endBlock();
+        sb.addEntry(2u, 1u, 0u, sb.addFunc(blk), sb.addIfaceSlice({ sIn, sOut }), 2u);
+        const BuiltPackage sbp = sb.finalize();
+        UirPackageView spkg;
+        ASSERT_TRUE(sbp.parseInto(spkg));
+        RehydrateOptions opts{};
+        opts.emulateDesktopPacking = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(spkg, 0u, opts, glsl));
+        EXPECT_EQ(glsl.find("GL_ARB_shading_language_packing"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("_filair_packHalf2x16("), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("_filair_unpackHalf2x16("), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("Unorm4x8"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("Snorm4x8"), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 110));
+#endif
+    }
+
+    // 5. No packing ops -> ZERO _filair_* helpers emitted under ESSL 3.00 or Desktop 4.10 emul.
+    {
+        UirTestBuilder sb;
+        const uint16_t sOut = sb.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = sb.beginBlock();
+        sb.stmtStoreGlobal(sOut);
+        sb.exprConst(CONST_VEC4_1);
+        sb.endBlock();
+        sb.addEntry(1u, 1u, 0u, sb.addFunc(blk), sb.addIfaceSlice({ sOut }), 1u);
+        const BuiltPackage sbp = sb.finalize();
+        UirPackageView spkg;
+        ASSERT_TRUE(sbp.parseInto(spkg));
+        std::string glslEs, glslDesk;
+        ASSERT_TRUE(rehydrateGlsl(spkg, 0u, {}, glslEs));
+        RehydrateOptions deskOpts{};
+        deskOpts.forceDesktopGlsl = true;
+        deskOpts.emulateDesktopPacking = true;
+        ASSERT_TRUE(rehydrateGlsl(spkg, 0u, deskOpts, glslDesk));
+        EXPECT_EQ(glslEs.find("_filair_"), std::string::npos) << glslEs;
+        EXPECT_EQ(glslDesk.find("_filair_"), std::string::npos) << glslDesk;
+    }
+
+    // 5b. Auto-promotion (needsModernVer via StorageBuffer) on Desktop with es310=false &
+    //     emulateDesktopPacking=true -> #version 430, 0 _filair_* helpers, 0 ARB extension.
+    {
+        UirTestBuilder sb;
+        const uint16_t f0 = sb.addField(TYPE_VEC4, 0u, 0u, FF_NONE);
+        const uint16_t ssboTy = sb.addStructType(TF_IS_BLOCK, f0, 1u, sb.addString("PackSsbo"));
+        const uint16_t ssboG = sb.addSetBndGlobal(spv::StorageClass::StorageBuffer, ssboTy,
+                0u, 0u, "packSsbo");
+        const uint16_t sOut = sb.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = sb.beginBlock();
+        sb.stmtStoreGlobal(sOut);
+        sb.exprBinary(BOP_FADD);
+        sb.exprExtInst(EOP_UNPACK_S4X8);
+        sb.exprBinary(BOP_BIT_XOR, PrecisionClass::High32, TYPE_UINT);
+        sb.exprExtInst(EOP_PACK_UNORM4X8);
+        sb.exprLoadChainGlobal(ssboG, 1u);
+        sb.exprConst(CONST_I0);
+        sb.exprExtInst(EOP_PACK_HALF2X16);
+        sb.exprSwizzleSame({ 0u, 1u });
+        sb.exprLoadChainGlobal(ssboG, 1u);
+        sb.exprConst(CONST_I0);
+        sb.exprUnary(UOP_QUANTIZE_F16);
+        sb.exprLoadChainGlobal(ssboG, 1u);
+        sb.exprConst(CONST_I0);
+        sb.endBlock();
+        sb.addEntry(2u, 1u, 0u, sb.addFunc(blk), sb.addIfaceSlice({ ssboG, sOut }), 2u);
+        const BuiltPackage sbp = sb.finalize();
+        UirPackageView spkg;
+        ASSERT_TRUE(sbp.parseInto(spkg));
+        RehydrateOptions opts{};
+        opts.es310 = false;
+        opts.emulateDesktopPacking = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(spkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("#version 430\n"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("GL_ARB_shading_language_packing"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_"), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 110));
+#endif
+    }
+
+    // 5c. EOP_PACK_UNORM2X16 / EOP_UNPACK_U2X16 remain unprefixed GLSL 4.00 core builtins under
+    //     Desktop 4.10 emulateDesktopPacking=true (no ARB ext, no _filair_* helpers).
+    {
+        UirTestBuilder sb;
+        const uint16_t sIn = sb.addIoGlobal(spv::StorageClass::Input, TYPE_VEC2, 0u,
+                GF_NONE, "inV2");
+        const uint16_t sOut = sb.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = sb.beginBlock();
+        sb.stmtStoreGlobal(sOut);
+        sb.exprConstruct(TYPE_VEC4, 3u);
+        sb.exprExtInst(EOP_UNPACK_U2X16);
+        sb.exprExtInst(EOP_PACK_UNORM2X16);
+        sb.exprLoadGlobal(sIn);
+        sb.exprConst(CONST_F0);
+        sb.exprConst(CONST_F1);
+        sb.endBlock();
+        sb.addEntry(2u, 1u, 0u, sb.addFunc(blk), sb.addIfaceSlice({ sIn, sOut }), 2u);
+        const BuiltPackage sbp = sb.finalize();
+        UirPackageView spkg;
+        ASSERT_TRUE(sbp.parseInto(spkg));
+        RehydrateOptions opts{};
+        opts.es310 = false;
+        opts.emulateDesktopPacking = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(spkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("#version 410\n"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("GL_ARB_shading_language_packing"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_filair_"), std::string::npos) << glsl;
+        EXPECT_TRUE(hasRawCallWithoutFilairPrefix(glsl, "packUnorm2x16(")) << glsl;
+        EXPECT_TRUE(hasRawCallWithoutFilairPrefix(glsl, "unpackUnorm2x16(")) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 110));
+#endif
+    }
+
+    // 6. Non-entry helper function (HDR_HAS_FUNC_EXT) calling packing ops: helpers before _fn.
+    {
+        UirTestBuilder hb;
+        const uint16_t hIn = hb.addIoGlobal(spv::StorageClass::Input, TYPE_VEC4, 0u,
+                GF_NONE, "inV4");
+        const uint16_t hOut = hb.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t lvFn = hb.addLocalVarEx(TYPE_VEC4, LVF_PARAM_VAL);
+        const uint32_t bHelper = hb.beginBlock();
+        hb.stmtReturnVal();
+        hb.exprBinary(BOP_BIT_XOR, PrecisionClass::High32, TYPE_UINT);
+        hb.exprExtInst(EOP_PACK_UNORM4X8);
+        hb.exprLoadLocal(0u);
+        hb.exprExtInst(EOP_PACK_HALF2X16);
+        hb.exprSwizzleSame({ 0u, 1u });
+        hb.exprLoadLocal(0u);
+        hb.endBlock();
+
+        const uint32_t bEntry = hb.beginBlock();
+        hb.stmtStoreGlobal(hOut);
+        hb.exprExtInst(EOP_UNPACK_U4X8);
+        hb.exprCall(1u, {}, 1u);
+        hb.exprLoadGlobal(hIn);
+        hb.endBlock();
+
+        const uint16_t fEntry = hb.addFunc(bEntry);
+        const uint16_t fHelper = hb.addHelperFunc(bHelper, TYPE_UINT, 1u, lvFn, 1u);
+        EXPECT_EQ(fHelper, 1u);
+        hb.addEntry(1u, 1u, 0u, fEntry, hb.addIfaceSlice({ hIn, hOut }), 2u);
+        const BuiltPackage hbp = hb.finalize();
+        UirPackageView hpkg;
+        ASSERT_TRUE(hbp.parseInto(hpkg));
+
+        std::string glslEs;
+        ASSERT_TRUE(rehydrateGlsl(hpkg, 0u, {}, glslEs));
+        const size_t posPackEs = glslEs.find("highp uint _filair_packUnorm4x8(");
+        const size_t posFnEs = glslEs.find(" _fn1(");
+        ASSERT_NE(posPackEs, std::string::npos) << glslEs;
+        ASSERT_NE(posFnEs, std::string::npos) << glslEs;
+        EXPECT_LT(posPackEs, posFnEs) << glslEs;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glslEs, 100));
+#endif
+
+        RehydrateOptions deskOpts{};
+        deskOpts.forceDesktopGlsl = true;
+        deskOpts.emulateDesktopPacking = true;
+        std::string glslDesk;
+        ASSERT_TRUE(rehydrateGlsl(hpkg, 0u, deskOpts, glslDesk));
+        const size_t posHalfD = glslDesk.find("highp uint _filair_packHalf2x16(");
+        const size_t posPackD = glslDesk.find("highp uint _filair_packUnorm4x8(");
+        const size_t posFnD = glslDesk.find(" _fn1(");
+        ASSERT_NE(posHalfD, std::string::npos) << glslDesk;
+        ASSERT_NE(posPackD, std::string::npos) << glslDesk;
+        ASSERT_NE(posFnD, std::string::npos) << glslDesk;
+        EXPECT_LT(posHalfD, posFnD) << glslDesk;
+        EXPECT_LT(posPackD, posFnD) << glslDesk;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glslDesk, 110));
+#endif
+    }
+
+    // 7. Zero warm heap allocations on packing-emulated GLSL (ESSL 3.00 + Desktop 4.10).
+    {
+        RehydrateOptions esOpts{};
+        RehydrateOptions deskOpts{};
+        deskOpts.forceDesktopGlsl = true;
+        deskOpts.emulateDesktopPacking = true;
+
+        TextBuffer reuseGlsl;
+        reuseGlsl.reserve(16384u);
+        ASSERT_TRUE(filair::rehydrateGlsl(pkg, 0u, esOpts, reuseGlsl));
+        ASSERT_TRUE(filair::rehydrateGlsl(pkg, 0u, deskOpts, reuseGlsl));
+        const char* const ptrBefore = reuseGlsl.data();
+
+        bool ok = true;
+        uint64_t warmAllocs = 0u;
+        {
+            ScopedAllocTracker tracker;
+            ok = ok && filair::rehydrateGlsl(pkg, 0u, esOpts, reuseGlsl);
+            ok = ok && filair::rehydrateGlsl(pkg, 0u, deskOpts, reuseGlsl);
+            warmAllocs = tracker.stop();
+        }
+        EXPECT_TRUE(ok);
+        EXPECT_EQ(warmAllocs, 0u);
+        EXPECT_EQ(reuseGlsl.data(), ptrBefore);
+    }
+}
+
+TEST(FilairTest, GlslFramebufferFetchSubpass) {
+    auto addSubpassGlobal = [](UirTestBuilder& b, uint16_t imgTy, uint8_t attIdx,
+            const char* name, PrecisionClass pc = PrecisionClass::RelaxedHalf16) {
+        GlobalRecord gr{};
+        gr.storageClass = uint8_t(spv::StorageClass::UniformConstant);
+        gr.setOrBuiltIn = uint8_t(2u | (attIdx << 4u));
+        gr.bindingOrLoc = 0u;
+        gr.precClass = uint8_t(pc);
+        gr.valueTypeId = imgTy;
+        gr.ptrTypeId = b.addPtrType(spv::StorageClass::UniformConstant, imgTy);
+        gr.abiNameStrId = b.addString(name);
+        gr.flags = GF_HAS_SET_BND | GF_HAS_INPUT_ATT;
+        return b.addGlobal(gr);
+    };
+
+    // 1. Paired subpass (customResolveAsSubpass pattern) + ESSL 3.00 / 3.10 + Desktop no-op.
+    UirTestBuilder bPaired;
+    {
+        const uint16_t imgSub = bPaired.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t subG = addSubpassGlobal(bPaired, imgSub, 0u, "materialParams_colorBuffer",
+                PrecisionClass::RelaxedHalf16);
+        const uint16_t outC = bPaired.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC", PrecisionClass::RelaxedHalf16);
+        const uint32_t blk = bPaired.beginBlock();
+        bPaired.stmtStoreGlobal(outC);
+        bPaired.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u,
+                PrecisionClass::RelaxedHalf16);
+        bPaired.exprConst(CONST_IVEC2_0);
+        bPaired.endBlock();
+        bPaired.addEntry(1u, 1u, 0u, bPaired.addFunc(blk),
+                bPaired.addIfaceSlice({ subG, outC }), 2u, FEAT_USES_SUBPASS);
+    }
+    const BuiltPackage bpPaired = bPaired.finalize();
+    UirPackageView pkgPaired;
+    ASSERT_TRUE(bpPaired.parseInto(pkgPaired));
+
+    // 1a. Default (useFramebufferFetch = false): texelFetch + sampler2D, compiles in glslang.
+    {
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkgPaired, 0u, {}, glsl));
+        EXPECT_EQ(glsl.find("GL_EXT_shader_framebuffer_fetch"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("uniform mediump sampler2D materialParams_colorBuffer;"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("layout(location = 0) out mediump vec4 outC;"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("texelFetch(materialParams_colorBuffer, ivec2(gl_FragCoord.xy), 0)"),
+                std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 100));
+#endif
+    }
+
+    // 1b. Paired ESSL 3.00 & ESSL 3.10 with useFramebufferFetch = true.
+    for (bool es310 : { false, true }) {
+        RehydrateOptions opts{};
+        opts.es310 = es310;
+        opts.useFramebufferFetch = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkgPaired, 0u, opts, glsl));
+        EXPECT_NE(glsl.find(es310 ? "#version 310 es\n" : "#version 300 es\n"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("#extension GL_EXT_shader_framebuffer_fetch : require\n"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("layout(location = 0) inout mediump vec4 outC;\n"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("outC = outC;"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("sampler2D"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("texelFetch"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("gl_FragCoord"), std::string::npos) << glsl;
+    }
+
+    // 1c. Desktop GL (forceDesktopGlsl = true) ignores useFramebufferFetch.
+    {
+        RehydrateOptions opts{};
+        opts.forceDesktopGlsl = true;
+        opts.useFramebufferFetch = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkgPaired, 0u, opts, glsl));
+        EXPECT_EQ(glsl.find("GL_EXT_shader_framebuffer_fetch"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("inout "), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("texelFetch("), std::string::npos) << glsl;
+    }
+
+    // 2. Standalone unpaired subpass (colorGradingAsSubpass -O pattern).
+    UirTestBuilder bStandalone;
+    {
+        const uint16_t imgSub = bStandalone.addImageType(spv::Dim::SubpassData,
+                TF_IMAGE_SUBPASS, 0u);
+        const uint16_t subG = addSubpassGlobal(bStandalone, imgSub, 0u,
+                "materialParams_colorBuffer", PrecisionClass::RelaxedHalf16);
+        const uint16_t outTonemap = bStandalone.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4,
+                1u, GF_NONE, "output_tonemappedOutput", PrecisionClass::RelaxedHalf16);
+        const uint32_t blk = bStandalone.beginBlock();
+        bStandalone.stmtStoreGlobal(outTonemap);
+        bStandalone.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u,
+                PrecisionClass::RelaxedHalf16);
+        bStandalone.exprConst(CONST_IVEC2_0);
+        bStandalone.endBlock();
+        bStandalone.addEntry(1u, 1u, 0u, bStandalone.addFunc(blk),
+                bStandalone.addIfaceSlice({ subG, outTonemap }), 2u, FEAT_USES_SUBPASS);
+    }
+    const BuiltPackage bpStandalone = bStandalone.finalize();
+    UirPackageView pkgStandalone;
+    ASSERT_TRUE(bpStandalone.parseInto(pkgStandalone));
+    {
+        RehydrateOptions opts{};
+        opts.useFramebufferFetch = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkgStandalone, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("#extension GL_EXT_shader_framebuffer_fetch : require\n"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find(
+                "layout(location = 0) inout mediump vec4 materialParams_colorBuffer;\n"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("layout(location = 1) out mediump vec4 output_tonemappedOutput;\n"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("output_tonemappedOutput = materialParams_colorBuffer;"),
+                std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("sampler2D"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("texelFetch"), std::string::npos) << glsl;
+    }
+
+    // 3. Multi-attachment vec4/ivec4/uvec4 + attIdx=15 + helper function + repeated reads.
+    {
+        UirTestBuilder b;
+        const uint16_t imgF = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t imgI = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 1u);
+        const uint16_t imgU = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 2u);
+        const uint16_t subF0 = addSubpassGlobal(b, imgF, 0u, "subF0", PrecisionClass::High32);
+        const uint16_t subI1 = addSubpassGlobal(b, imgI, 1u, "subI1", PrecisionClass::High32);
+        const uint16_t subU2 = addSubpassGlobal(b, imgU, 2u, "subU2", PrecisionClass::High32);
+        const uint16_t subF15 = addSubpassGlobal(b, imgF, 15u, "subF15",
+                PrecisionClass::RelaxedHalf16);
+        const uint16_t out0 = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outF0", PrecisionClass::High32);
+        const uint16_t out3 = b.addIoGlobal(spv::StorageClass::Output, TYPE_IVEC4, 3u,
+                GF_NONE, "outI3", PrecisionClass::High32);
+        const uint16_t out4 = b.addIoGlobal(spv::StorageClass::Output, TYPE_UVEC4, 4u,
+                GF_NONE, "outU4", PrecisionClass::High32);
+
+        // Helper _fn1 reads subF0 twice (verifying repeated reads & global inout before _fn1).
+        const uint32_t bHelp = b.beginBlock();
+        b.stmtReturnVal();
+        b.exprBinary(BOP_FADD);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subF0, imgF, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subF0, imgF, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+
+        const uint32_t bMain = b.beginBlock();
+        b.stmtStoreGlobal(out0);
+        b.exprBinary(BOP_FADD);
+        b.exprCall(1u, {}, 0u);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subF15, imgF, 0u,
+                PrecisionClass::RelaxedHalf16);
+        b.exprConst(CONST_IVEC2_0);
+        b.stmtStoreGlobal(out3);
+        b.exprTexOp(TYPE_IVEC4, spv::Op::OpImageRead, 0u, subI1, imgI, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.stmtStoreGlobal(out4);
+        b.exprTexOp(TYPE_UVEC4, spv::Op::OpImageRead, 0u, subU2, imgU, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+
+        const uint16_t fMain = b.addFunc(bMain);
+        const uint16_t fHelp = b.addHelperFunc(bHelp, TYPE_VEC4, 0u, 0u, 0u);
+        EXPECT_EQ(fHelp, 1u);
+        b.addEntry(1u, 1u, 0u, fMain,
+                b.addIfaceSlice({ subF0, subI1, subU2, subF15, out0, out3, out4 }), 7u,
+                FEAT_USES_SUBPASS);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        RehydrateOptions opts{};
+        opts.useFramebufferFetch = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        const size_t pOut0 = glsl.find("layout(location = 0) inout highp vec4 outF0;\n");
+        const size_t pI1 = glsl.find("layout(location = 1) inout highp ivec4 subI1;\n");
+        const size_t pU2 = glsl.find("layout(location = 2) inout highp uvec4 subU2;\n");
+        const size_t pF15 = glsl.find("layout(location = 15) inout mediump vec4 subF15;\n");
+        const size_t pFn1 = glsl.find(" _fn1(");
+        ASSERT_NE(pOut0, std::string::npos) << glsl;
+        ASSERT_NE(pI1, std::string::npos) << glsl;
+        ASSERT_NE(pU2, std::string::npos) << glsl;
+        ASSERT_NE(pF15, std::string::npos) << glsl;
+        ASSERT_NE(pFn1, std::string::npos) << glsl;
+        EXPECT_LT(pOut0, pFn1) << glsl;
+        EXPECT_LT(pF15, pFn1) << glsl;
+        EXPECT_NE(glsl.find("return outF0 + outF0;"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("sampler2D"), std::string::npos) << glsl;
+    }
+
+    // 4. Dead-pruned subpass under FOLD_AND_PRUNE: no ext, out (not inout), no sampler2D, compiles.
+    {
+        UirTestBuilder b;
+        const uint16_t scFalse = b.addSpecBool(1u, false);
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t subG = addSubpassGlobal(b, imgSub, 0u, "subPruned");
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t bThen = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        const uint32_t bElse = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        const uint32_t bRoot = b.beginBlock();
+        b.stmtIfElse(bThen + 1u, bElse + 1u);
+        b.exprConst(scFalse);
+        b.endBlock();
+        const uint32_t e = b.addEntry(1u, 1u, 0u, b.addFunc(bRoot),
+                b.addIfaceSlice({ subG, outC }), 2u, FEAT_USES_SUBPASS);
+        b.setEntrySpecConsts(e, { scFalse });
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        RehydrateOptions opts{};
+        opts.specMode = SpecConstMode::FOLD_AND_PRUNE;
+        opts.useFramebufferFetch = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_EQ(glsl.find("GL_EXT_shader_framebuffer_fetch"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("layout(location = 0) out highp vec4 outC;\n"),
+                std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("inout "), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("sampler2D"), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, glsl, 100));
+#endif
+    }
+
+    // 5. Dead subpass global ordered BEFORE live subpass global on same attIdx -> emits live name.
+    {
+        UirTestBuilder b;
+        const uint16_t scFalse = b.addSpecBool(1u, false);
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t subDead = addSubpassGlobal(b, imgSub, 0u, "subDead");
+        const uint16_t subLive = addSubpassGlobal(b, imgSub, 0u, "subLive");
+        const uint16_t out1 = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 1u,
+                GF_NONE, "out1");
+        const uint32_t bThen = b.beginBlock();
+        b.stmtStoreGlobal(out1);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subDead, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        const uint32_t bElse = b.beginBlock();
+        b.stmtStoreGlobal(out1);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subLive, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        const uint32_t bRoot = b.beginBlock();
+        b.stmtIfElse(bThen + 1u, bElse + 1u);
+        b.exprConst(scFalse);
+        b.endBlock();
+        const uint32_t e = b.addEntry(1u, 1u, 0u, b.addFunc(bRoot),
+                b.addIfaceSlice({ subDead, subLive, out1 }), 3u, FEAT_USES_SUBPASS);
+        b.setEntrySpecConsts(e, { scFalse });
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        RehydrateOptions opts{};
+        opts.useFramebufferFetch = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("layout(location = 0) inout mediump vec4 subLive;\n"),
+                std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("subDead"), std::string::npos) << glsl;
+    }
+
+    // 6. Non-subpass FS byte-for-byte identical; storage-image OpImageRead unaffected; VS no-op.
+    {
+        UirTestBuilder b;
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ outC }), 1u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string glslOff, glslOn;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glslOff));
+        RehydrateOptions opts{};
+        opts.useFramebufferFetch = true;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glslOn));
+        EXPECT_EQ(glslOff, glslOn);
+    }
+    {
+        UirTestBuilder b;
+        const uint16_t imgStor = b.addImageType(spv::Dim::Dim2D, TF_IMAGE_STORAGE, 0u,
+                uint16_t(spv::ImageFormat::Rgba16f));
+        const uint16_t storG = b.addSetBndGlobal(spv::StorageClass::UniformConstant, imgStor,
+                2u, 0u, "storImg");
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, storG, imgStor, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ storG, outC }), 2u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        RehydrateOptions opts{};
+        opts.useFramebufferFetch = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_EQ(glsl.find("GL_EXT_shader_framebuffer_fetch"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("inout "), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("texelFetch("), std::string::npos) << glsl;
+    }
+    {
+        UirTestBuilder b;
+        const uint16_t posG = b.addBuiltInGlobal(0u, spv::StorageClass::Output, TYPE_VEC4,
+                spv::BuiltIn::Position);
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(posG);
+        b.exprConst(CONST_VEC4_1);
+        b.endBlock();
+        b.addEntry(1u, 0u, 0u, b.addFunc(blk), b.addIfaceSlice({ posG }), 1u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        std::string glslOff, glslOn;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glslOff));
+        RehydrateOptions opts{};
+        opts.useFramebufferFetch = true;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glslOn));
+        EXPECT_EQ(glslOff, glslOn);
+    }
+
+    // 7. Fail-closed malformed FBF cases (must return false AND leave TextBuffer empty).
+    auto expectFbfFail = [](const BuiltPackage& bp, const char* label) {
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg)) << label;
+        RehydrateOptions opts{};
+        opts.useFramebufferFetch = true;
+        TextBuffer out;
+        out.assign("sentinel");
+        EXPECT_FALSE(filair::rehydrateGlsl(pkg, 0u, opts, out)) << label;
+        EXPECT_TRUE(out.empty()) << label;
+    };
+
+    // 7a. Duplicate distinct live subpass globals mapped to same attIdx.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t subA = addSubpassGlobal(b, imgSub, 0u, "subA");
+        const uint16_t subB = addSubpassGlobal(b, imgSub, 0u, "subB");
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprBinary(BOP_FADD);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subA, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subB, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ subA, subB, outC }), 3u);
+        expectFbfFail(b.finalize(), "duplicate distinct live subpass globals");
+    }
+
+    // 7b. Duplicate distinct paired Output globals at same location.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t subG = addSubpassGlobal(b, imgSub, 0u, "sub0");
+        const uint16_t outA = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outA");
+        const uint16_t outB = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outB");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(outA);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ subG, outA, outB }), 3u);
+        expectFbfFail(b.finalize(), "duplicate paired outputs");
+    }
+
+    // 7c. Incompatible paired Output types: Array, Struct, vec3, ivec4-vs-float.
+    for (int mode = 0; mode < 4; ++mode) {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t subG = addSubpassGlobal(b, imgSub, 0u, "sub0");
+        uint16_t badOutTy = TYPE_VEC3;
+        const char* label = "vec3 paired output";
+        if (mode == 0) {
+            badOutTy = b.addArrayTypeInline(TYPE_VEC4, CONST_U2, 16u);
+            label = "array paired output";
+        } else if (mode == 1) {
+            const uint16_t f0 = b.addField(TYPE_VEC4, 0u);
+            badOutTy = b.addStructType(TF_NONE, f0, 1u);
+            label = "struct paired output";
+        } else if (mode == 3) {
+            badOutTy = TYPE_IVEC4;
+            label = "ivec4 paired with float subpass";
+        }
+        const uint16_t badOut = b.addIoGlobal(spv::StorageClass::Output, badOutTy, 0u,
+                GF_NONE, "badOut");
+        const uint16_t otherOut = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 1u,
+                GF_NONE, "otherOut");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(otherOut);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk),
+                b.addIfaceSlice({ subG, badOut, otherOut }), 3u);
+        expectFbfFail(b.finalize(), label);
+    }
+
+    // 7d. Non-OpImageRead (OpImageSampleImplicitLod) on subpass global.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t subG = addSubpassGlobal(b, imgSub, 0u, "sub0");
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageSampleImplicitLod, 0u, subG, TYPE_IMG_2D, 0u);
+        b.exprConst(CONST_VEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ subG, outC }), 2u);
+        expectFbfFail(b.finalize(), "non-OpImageRead on subpass global");
+    }
+
+    // 7e. ExprImageQuery on subpass global.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t subG = addSubpassGlobal(b, imgSub, 0u, "sub0");
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_IVEC2, 0u,
+                GF_NONE, "outSz");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprImageQuery(TYPE_IVEC2, spv::Op::OpImageQuerySize, subG, imgSub, 0u);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ subG, outC }), 2u);
+        expectFbfFail(b.finalize(), "ExprImageQuery on subpass global");
+    }
+
+    // 7f. TF_IMAGE_MS | TF_IMAGE_SUBPASS rejected.
+    {
+        UirTestBuilder b;
+        const uint16_t imgMsSub = b.addImageType(spv::Dim::SubpassData,
+                uint8_t(TF_IMAGE_SUBPASS | TF_IMAGE_MS), 0u);
+        const uint16_t subG = addSubpassGlobal(b, imgMsSub, 0u, "subMs");
+        const uint16_t outC = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outC");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(outC);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgMsSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ subG, outC }), 2u);
+        expectFbfFail(b.finalize(), "TF_IMAGE_MS | TF_IMAGE_SUBPASS");
+    }
+
+    // 7g. Unpaired live subpass global omitted from entry.ifaceGlobals.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t subG = addSubpassGlobal(b, imgSub, 0u, "subMissing");
+        const uint16_t out1 = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 1u,
+                GF_NONE, "out1");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(out1);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ out1 }), 1u);
+        expectFbfFail(b.finalize(), "unpaired live subpass omitted from ifaceGlobals");
+    }
+
+    // 7h. Multi-location fragment Output aliasing matrix (C1-C5, Matrix, Struct) + positive ctrl.
+    // C1: out vec4 outArr[2] @loc=0 + subpassInput @attIdx=1 -> fail closed.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t sub1 = addSubpassGlobal(b, imgSub, 1u, "sub1");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_VEC4, CONST_U2, 16u);
+        const uint16_t outArr = b.addIoGlobal(spv::StorageClass::Output, arrTy, 0u,
+                GF_NONE, "outArr");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreChainGlobal(outArr, 1u);
+        b.exprConst(CONST_I0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub1, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ sub1, outArr }), 2u);
+        expectFbfFail(b.finalize(), "C1: outArr[2] @loc=0 + attIdx=1");
+    }
+    // C2: out vec4 out2d[2][2] @loc=0 + subpassInput @attIdx=3 -> fail closed.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t sub3 = addSubpassGlobal(b, imgSub, 3u, "sub3");
+        const uint16_t innerArr = b.addArrayTypeInline(TYPE_VEC4, CONST_U2, 16u);
+        const uint16_t outerArr = b.addArrayTypeInline(innerArr, CONST_U2, 32u);
+        const uint16_t out2d = b.addIoGlobal(spv::StorageClass::Output, outerArr, 0u,
+                GF_NONE, "out2d");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreChainGlobal(out2d, 2u);
+        b.exprConst(CONST_I0);
+        b.exprConst(CONST_I0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub3, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ sub3, out2d }), 2u);
+        expectFbfFail(b.finalize(), "C2: out2d[2][2] @loc=0 + attIdx=3");
+    }
+    // C3: SpecConst-sized out vec4 outSpecArr[specN=3] @loc=0 + attIdx=2 -> fail closed by
+    //     default (span=3), succeeds when specN is overridden to 2 (non-overlapping).
+    {
+        UirTestBuilder b;
+        const uint16_t scN = b.addSpecScalar(TYPE_UINT, 1u, 3u);
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t sub2 = addSubpassGlobal(b, imgSub, 2u, "sub2");
+        const uint16_t specArrTy = b.addArrayTypeInline(
+                TYPE_VEC4, scN, 16u, TF_SPEC_CONST_SIZED);
+        const uint16_t outSpecArr = b.addIoGlobal(spv::StorageClass::Output, specArrTy, 0u,
+                GF_NONE, "outSpecArr");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreChainGlobal(outSpecArr, 1u);
+        b.exprConst(CONST_I0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub2, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        const uint32_t e = b.addEntry(1u, 1u, 0u, b.addFunc(blk),
+                b.addIfaceSlice({ sub2, outSpecArr }), 2u);
+        b.setEntrySpecConsts(e, { scN });
+        const BuiltPackage bp = b.finalize();
+        expectFbfFail(bp, "C3: outSpecArr[specN=3] @loc=0 + attIdx=2");
+
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        const SpecConstOverride ov{ 1u, uint32_t(2u) };
+        RehydrateOptions opts{};
+        opts.useFramebufferFetch = true;
+        opts.specOverrides = &ov;
+        opts.specOverrideCount = 1u;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("layout(location = 2) inout mediump vec4 sub2;\n"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("layout(location = 0) out highp vec4 outSpecArr[2];\n"),
+                std::string::npos) << glsl;
+    }
+    // C4: out vec4 outArr14[2] @loc=14 + subpassInput @attIdx=15 -> fail closed.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t sub15 = addSubpassGlobal(b, imgSub, 15u, "sub15");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_VEC4, CONST_U2, 16u);
+        const uint16_t outArr14 = b.addIoGlobal(spv::StorageClass::Output, arrTy, 14u,
+                GF_NONE, "outArr14");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreChainGlobal(outArr14, 1u);
+        b.exprConst(CONST_I0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub15, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ sub15, outArr14 }), 2u);
+        expectFbfFail(b.finalize(), "C4: outArr14[2] @loc=14 + attIdx=15");
+    }
+    // C5: out vec4 outArr[2] @loc=0 + out vec4 out1 @loc=1 + subpassInput @attIdx=1 (both orders).
+    for (int order = 0; order < 2; ++order) {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t sub1 = addSubpassGlobal(b, imgSub, 1u, "sub1");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_VEC4, CONST_U2, 16u);
+        const uint16_t outArr = b.addIoGlobal(spv::StorageClass::Output, arrTy, 0u,
+                GF_NONE, "outArr");
+        const uint16_t out1 = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 1u,
+                GF_NONE, "out1");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(out1);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub1, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        const uint32_t slice = (order == 0)
+                ? b.addIfaceSlice({ sub1, outArr, out1 })
+                : b.addIfaceSlice({ sub1, out1, outArr });
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), slice, 3u);
+        expectFbfFail(b.finalize(), order == 0
+                ? "C5: outArr[2]@0 + out1@1 + attIdx=1"
+                : "C5-rev: out1@1 + outArr[2]@0 + attIdx=1");
+    }
+    // Matrix & non-block Struct multi-location aliasing: mat4 @loc=0 + attIdx=3, struct + attIdx=5.
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t sub3 = addSubpassGlobal(b, imgSub, 3u, "sub3");
+        const uint16_t outMat = b.addIoGlobal(spv::StorageClass::Output, TYPE_MAT4X4, 0u,
+                GF_NONE, "outMat");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreChainGlobal(outMat, 1u);
+        b.exprConst(CONST_I0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub3, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ sub3, outMat }), 2u);
+        expectFbfFail(b.finalize(), "mat4 @loc=0 + attIdx=3");
+    }
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t sub5 = addSubpassGlobal(b, imgSub, 5u, "sub5");
+        const uint16_t f0 = b.addField(TYPE_VEC4, 0u);
+        const uint16_t sTy = b.addStructType(TF_NONE, f0, 1u);
+        const uint16_t outS = b.addIoGlobal(spv::StorageClass::Output, sTy, 0u, GF_NONE, "outS");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreChainGlobal(outS, 1u);
+        b.exprConst(CONST_I0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub5, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ sub5, outS }), 2u);
+        expectFbfFail(b.finalize(), "non-block struct @loc=0 + attIdx=5");
+    }
+    // Positive control: out vec4 outArr[2] @loc=0 + subpassInput @attIdx=2 (non-overlapping!).
+    {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t sub2 = addSubpassGlobal(b, imgSub, 2u, "sub2");
+        const uint16_t arrTy = b.addArrayTypeInline(TYPE_VEC4, CONST_U2, 16u);
+        const uint16_t outArr = b.addIoGlobal(spv::StorageClass::Output, arrTy, 0u,
+                GF_NONE, "outArr");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreChainGlobal(outArr, 1u);
+        b.exprConst(CONST_I0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub2, imgSub, 0u);
+        b.exprConst(CONST_IVEC2_0);
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ sub2, outArr }), 2u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg));
+        RehydrateOptions opts{};
+        opts.useFramebufferFetch = true;
+        std::string glsl;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+        EXPECT_NE(glsl.find("#extension GL_EXT_shader_framebuffer_fetch : require\n"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("layout(location = 2) inout mediump vec4 sub2;\n"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("layout(location = 0) out highp vec4 outArr[2];\n"),
+                std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("outArr[0] = sub2;"), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+        // Strip FBF extension & inout->out so vendored glslang verifies non-overlapping locations.
+        std::string stripped = glsl;
+        const std::string extLine = "#extension GL_EXT_shader_framebuffer_fetch : require\n";
+        const size_t extPos = stripped.find(extLine);
+        ASSERT_NE(extPos, std::string::npos);
+        stripped.erase(extPos, extLine.size());
+        const size_t inoutPos = stripped.find(") inout ");
+        ASSERT_NE(inoutPos, std::string::npos);
+        stripped.replace(inoutPos, 8u, ") out ");
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, stripped, 100));
+#endif
+    }
+
+    // 7i. Malformed coord in FBF OpImageRead must fail closed identically to FBF=false:
+    //     Kind 0 = invalid opcode 0xFF + trailing stmt;
+    //     Kind 1 = truncated ExprSpvBinary(BOP_IADD) missing 2nd child (with & without trailing).
+    for (int kind = 0; kind < 3; ++kind) {
+        UirTestBuilder b;
+        const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t sub0 = addSubpassGlobal(b, imgSub, 0u, "sub0");
+        const uint16_t out0 = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "out0");
+        const uint16_t out1 = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 1u,
+                GF_NONE, "out1");
+        const uint32_t blk = b.beginBlock();
+        b.stmtStoreGlobal(out0);
+        b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub0, imgSub, 0u);
+        if (kind == 0) {
+            b.rawOpcodes().push_back(0xFFu);
+            b.stmtStoreGlobal(out1);
+            b.exprConst(CONST_VEC4_1);
+        } else {
+            b.exprBinary(BOP_IADD);
+            b.exprConst(CONST_IVEC2_0);
+            if (kind == 1) {
+                b.stmtStoreGlobal(out1);
+                b.exprConst(CONST_VEC4_1);
+            }
+        }
+        b.endBlock();
+        b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ sub0, out0, out1 }), 3u);
+        const BuiltPackage bp = b.finalize();
+        UirPackageView pkg;
+        ASSERT_TRUE(bp.parseInto(pkg)) << "kind=" << kind;
+        for (bool fbf : { false, true }) {
+            RehydrateOptions opts{};
+            opts.useFramebufferFetch = fbf;
+            TextBuffer out;
+            out.assign("sentinel");
+            EXPECT_FALSE(filair::rehydrateGlsl(pkg, 0u, opts, out))
+                    << "kind=" << kind << " fbf=" << fbf;
+            EXPECT_TRUE(out.empty()) << "kind=" << kind << " fbf=" << fbf;
+        }
+    }
+
+    // 8. Zero warm heap allocations on paired & standalone FBF rehydration.
+    {
+        RehydrateOptions opts{};
+        opts.useFramebufferFetch = true;
+        TextBuffer reuseGlsl;
+        reuseGlsl.reserve(16384u);
+        ASSERT_TRUE(filair::rehydrateGlsl(pkgPaired, 0u, opts, reuseGlsl));
+        ASSERT_TRUE(filair::rehydrateGlsl(pkgStandalone, 0u, opts, reuseGlsl));
+        const char* const ptrBefore = reuseGlsl.data();
+
+        bool ok = true;
+        uint64_t warmAllocs = 0u;
+        {
+            ScopedAllocTracker tracker;
+            ok = ok && filair::rehydrateGlsl(pkgPaired, 0u, opts, reuseGlsl);
+            ok = ok && filair::rehydrateGlsl(pkgStandalone, 0u, opts, reuseGlsl);
+            warmAllocs = tracker.stop();
+        }
+        EXPECT_TRUE(ok);
+        EXPECT_EQ(warmAllocs, 0u);
+        EXPECT_EQ(reuseGlsl.data(), ptrBefore);
+    }
+}
+
+TEST(FilairTest, OmitVaryingLocationsPreservesAttributesOutputsAndNames) {
+    UirTestBuilder b;
+    // Entry 0: Mobile VS with vertex attribute @loc=0, varyings @loc=11 and @loc=10 (flat),
+    // and gl_Position built-in.
+    const uint16_t inPos = b.addIoGlobal(spv::StorageClass::Input, TYPE_VEC4, 0u,
+            GF_NONE, "mesh_position");
+    const uint16_t glPos = b.addBuiltInGlobal(SGLOB_POSITION, spv::StorageClass::Output,
+            TYPE_VEC4, spv::BuiltIn::Position);
+    const uint16_t outCurr = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 11u,
+            GF_NONE, "vertex_motionCurrClip");
+    const uint16_t outInst = b.addIoGlobal(spv::StorageClass::Output, TYPE_INT, 10u,
+            GF_FLAT, "instance_index");
+
+    const uint32_t vsBlk = b.beginBlock();
+    b.stmtStoreGlobal(glPos);
+    b.exprLoadGlobal(inPos);
+    b.stmtStoreGlobal(outCurr);
+    b.exprLoadGlobal(inPos);
+    b.stmtStoreGlobal(outInst);
+    b.exprConst(CONST_I1);
+    b.endBlock();
+
+    b.addEntry(1u, 0u, 0u, b.addFunc(vsBlk),
+            b.addIfaceSlice({ inPos, glPos, outCurr, outInst }), 4u);
+
+    // Entry 1: Mobile FS with varyings @loc=11 and @loc=10 (flat), and color output @loc=0.
+    const uint16_t inCurr = b.addIoGlobal(spv::StorageClass::Input, TYPE_VEC4, 11u,
+            GF_NONE, "vertex_motionCurrClip");
+    const uint16_t inInst = b.addIoGlobal(spv::StorageClass::Input, TYPE_INT, 10u,
+            GF_FLAT, "instance_index");
+    const uint16_t outMv = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+            GF_NONE, "outMotionVector");
+
+    const uint32_t fsBlk = b.beginBlock();
+    b.stmtStoreGlobal(outMv);
+    b.exprBinary(BOP_FADD);
+    b.exprLoadGlobal(inCurr);
+    b.exprConstruct(TYPE_VEC4, 4u);
+    b.exprUnary(UOP_CONV_S_TO_F, PrecisionClass::High32, TYPE_FLOAT);
+    b.exprLoadGlobal(inInst);
+    b.exprConst(CONST_F0);
+    b.exprConst(CONST_F0);
+    b.exprConst(CONST_F0);
+    b.endBlock();
+
+    b.addEntry(1u, 1u, 0u, b.addFunc(fsBlk),
+            b.addIfaceSlice({ inCurr, inInst, outMv }), 3u);
+
+    const BuiltPackage bp = b.finalize();
+    UirPackageView pkg;
+    ASSERT_TRUE(bp.parseInto(pkg));
+
+    for (bool const isDesktop : { true, false }) {
+        SCOPED_TRACE(isDesktop ? "Desktop GL 4.3" : "Mobile GLES 3.1");
+        const char* const expectedVer = isDesktop ? "#version 430\n" : "#version 310 es\n";
+        const int glslangDefVer = isDesktop ? 110 : 100;
+
+        RehydrateOptions optsWithLoc{};
+        optsWithLoc.forceDesktopGlsl = isDesktop;
+        optsWithLoc.es310 = true;
+        optsWithLoc.omitVaryingLocations = false;
+
+        RehydrateOptions optsNoLoc = optsWithLoc;
+        optsNoLoc.omitVaryingLocations = true;
+
+        std::string vsWithLoc, fsWithLoc, vsNoLoc, fsNoLoc;
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, optsWithLoc, vsWithLoc));
+        ASSERT_TRUE(rehydrateGlsl(pkg, 1u, optsWithLoc, fsWithLoc));
+        ASSERT_TRUE(rehydrateGlsl(pkg, 0u, optsNoLoc, vsNoLoc));
+        ASSERT_TRUE(rehydrateGlsl(pkg, 1u, optsNoLoc, fsNoLoc));
+
+        EXPECT_EQ(vsWithLoc.find(expectedVer), 0u) << vsWithLoc;
+        EXPECT_EQ(fsWithLoc.find(expectedVer), 0u) << fsWithLoc;
+        EXPECT_EQ(vsNoLoc.find(expectedVer), 0u) << vsNoLoc;
+        EXPECT_EQ(fsNoLoc.find(expectedVer), 0u) << fsNoLoc;
+
+        const std::string prec = isDesktop ? "" : "highp ";
+
+        // Default (omitVaryingLocations = false): attributes, varyings, and outputs have locations.
+        EXPECT_NE(vsWithLoc.find("layout(location = 0) in " + prec + "vec4 mesh_position;\n"),
+                std::string::npos) << vsWithLoc;
+        EXPECT_NE(vsWithLoc.find(
+                "layout(location = 11) out " + prec + "vec4 vertex_motionCurrClip;\n"),
+                std::string::npos) << vsWithLoc;
+        EXPECT_NE(vsWithLoc.find(
+                "layout(location = 10) flat out " + prec + "int instance_index;\n"),
+                std::string::npos) << vsWithLoc;
+        EXPECT_NE(fsWithLoc.find(
+                "layout(location = 11) in " + prec + "vec4 vertex_motionCurrClip;\n"),
+                std::string::npos) << fsWithLoc;
+        EXPECT_NE(fsWithLoc.find(
+                "layout(location = 10) flat in " + prec + "int instance_index;\n"),
+                std::string::npos) << fsWithLoc;
+        EXPECT_NE(fsWithLoc.find("layout(location = 0) out " + prec + "vec4 outMotionVector;\n"),
+                std::string::npos) << fsWithLoc;
+
+        // With omitVaryingLocations = true: VS attributes and FS color outputs KEEP locations,
+        // while inter-stage varyings OMIT layout(location = ...) and keep exact ABI names.
+        EXPECT_NE(vsNoLoc.find("layout(location = 0) in " + prec + "vec4 mesh_position;\n"),
+                std::string::npos) << vsNoLoc;
+        EXPECT_EQ(vsNoLoc.find("layout(location = 11)"), std::string::npos) << vsNoLoc;
+        EXPECT_EQ(vsNoLoc.find("layout(location = 10)"), std::string::npos) << vsNoLoc;
+        EXPECT_NE(vsNoLoc.find("\nout " + prec + "vec4 vertex_motionCurrClip;\n"),
+                std::string::npos) << vsNoLoc;
+        EXPECT_NE(vsNoLoc.find("\nflat out " + prec + "int instance_index;\n"),
+                std::string::npos) << vsNoLoc;
+
+        EXPECT_EQ(fsNoLoc.find("layout(location = 11)"), std::string::npos) << fsNoLoc;
+        EXPECT_EQ(fsNoLoc.find("layout(location = 10)"), std::string::npos) << fsNoLoc;
+        EXPECT_NE(fsNoLoc.find("\nin " + prec + "vec4 vertex_motionCurrClip;\n"),
+                std::string::npos) << fsNoLoc;
+        EXPECT_NE(fsNoLoc.find("\nflat in " + prec + "int instance_index;\n"),
+                std::string::npos) << fsNoLoc;
+        EXPECT_NE(fsNoLoc.find("layout(location = 0) out " + prec + "vec4 outMotionVector;\n"),
+                std::string::npos) << fsNoLoc;
+
+#if defined(FILAIR_HAS_GLSLANG)
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangVertex, vsWithLoc, glslangDefVer));
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, fsWithLoc, glslangDefVer));
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangVertex, vsNoLoc, glslangDefVer));
+        EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, fsNoLoc, glslangDefVer));
+
+        // Link mixed stage pair against un-located legacy companion shader in glslang.
+        auto linkPair = [&](const std::string& vsSrc, const std::string& fsSrc) -> bool {
+            glslang::TProgram prog;
+            glslang::TShader vs(EShLangVertex);
+            glslang::TShader fs(EShLangFragment);
+            struct PoolCleaner {
+                glslang::TPoolAllocator* prev = &glslang::GetThreadPoolAllocator();
+                ~PoolCleaner() {
+                    glslang::GetThreadPoolAllocator().pop();
+                    glslang::SetThreadPoolAllocator(prev);
+                }
+            } cleaner;
+            const char* vPtr = vsSrc.c_str();
+            const char* fPtr = fsSrc.c_str();
+            vs.setStrings(&vPtr, 1);
+            fs.setStrings(&fPtr, 1);
+            if (!vs.parse(&kGlslangDefaultResource, glslangDefVer, false, EShMsgDefault) ||
+                    !fs.parse(&kGlslangDefaultResource, glslangDefVer, false, EShMsgDefault)) {
+                return false;
+            }
+            prog.addShader(&vs);
+            prog.addShader(&fs);
+            return prog.link(EShMsgDefault);
+        };
+        const std::string legacyUnlocatedVs = std::string(expectedVer) +
+                "layout(location = 0) in highp vec4 mesh_position;\n"
+                "out highp vec4 vertex_motionCurrClip;\n"
+                "flat out highp int instance_index;\n"
+                "void main() {\n"
+                "    gl_Position = mesh_position;\n"
+                "    vertex_motionCurrClip = mesh_position;\n"
+                "    instance_index = 1;\n"
+                "}\n";
+        const std::string legacyUnlocatedFs = std::string(expectedVer) +
+                (isDesktop ? "" : "precision mediump float;\nprecision mediump int;\n") +
+                "in highp vec4 vertex_motionCurrClip;\n"
+                "flat in highp int instance_index;\n"
+                "layout(location = 0) out highp vec4 outMotionVector;\n"
+                "void main() {\n"
+                "    outMotionVector = vertex_motionCurrClip + "
+                "vec4(float(instance_index), 0.0, 0.0, 0.0);\n"
+                "}\n";
+        EXPECT_TRUE(linkPair(legacyUnlocatedVs, fsNoLoc));
+        EXPECT_TRUE(linkPair(vsNoLoc, legacyUnlocatedFs));
+#endif
+    }
+
+    // Zero warm heap allocations with omitVaryingLocations = true.
+    {
+        RehydrateOptions opts{};
+        opts.es310 = true;
+        opts.omitVaryingLocations = true;
+        TextBuffer reuseGlsl;
+        reuseGlsl.reserve(16384u);
+        ASSERT_TRUE(filair::rehydrateGlsl(pkg, 0u, opts, reuseGlsl));
+        ASSERT_TRUE(filair::rehydrateGlsl(pkg, 1u, opts, reuseGlsl));
+        opts.forceDesktopGlsl = true;
+        ASSERT_TRUE(filair::rehydrateGlsl(pkg, 0u, opts, reuseGlsl));
+        ASSERT_TRUE(filair::rehydrateGlsl(pkg, 1u, opts, reuseGlsl));
+        const char* const ptrBefore = reuseGlsl.data();
+
+        bool ok = true;
+        uint64_t warmAllocs = 0u;
+        {
+            ScopedAllocTracker tracker;
+            opts.forceDesktopGlsl = false;
+            ok = ok && filair::rehydrateGlsl(pkg, 0u, opts, reuseGlsl);
+            ok = ok && filair::rehydrateGlsl(pkg, 1u, opts, reuseGlsl);
+            opts.forceDesktopGlsl = true;
+            ok = ok && filair::rehydrateGlsl(pkg, 0u, opts, reuseGlsl);
+            ok = ok && filair::rehydrateGlsl(pkg, 1u, opts, reuseGlsl);
+            warmAllocs = tracker.stop();
+        }
+        EXPECT_TRUE(ok);
+        EXPECT_EQ(warmAllocs, 0u);
+        EXPECT_EQ(reuseGlsl.data(), ptrBefore);
+    }
+}
+
+#endif // FILAIR_ENABLE_GLSL
+
 } // namespace
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
+#if defined(FILAIR_HAS_GLSLANG)
+    struct GlslangProcessGuard {
+        GlslangProcessGuard() { glslang::InitializeProcess(); }
+        ~GlslangProcessGuard() { glslang::FinalizeProcess(); }
+    } glslangGuard;
+#endif
     const int rv = RUN_ALL_TESTS();
     if (::testing::UnitTest::GetInstance()->test_to_run_count() == 0) {
         return 1;
