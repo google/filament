@@ -342,6 +342,26 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
     // Restore the source image layout.
     srcTexture->transitionLayout(cmdbuffer, srcRange, srcLayout);
 
+    // Make the copy's writes visible to the host mapping read by the handler thread. Signaling a
+    // fence and waiting on the host does not guarantee host visibility, because "the access scope
+    // of a memory dependency defined by a fence only includes device access", so an explicit
+    // memory barrier is required (with HOST_COHERENT, making writes available to the host domain
+    // automatically makes them visible to host reads).
+    //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-fences-waiting
+    //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-host-access-types
+    VkBufferMemoryBarrier const hostBarrier = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = stagingBuffer,
+        .offset = 0,
+        .size = stagingSize,
+    };
+    vkCmdPipelineBarrier(cmdbuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+            0, nullptr, 1, &hostBarrier, 0, nullptr);
+
     vkEndCommandBuffer(cmdbuffer);
 
     VkFence readCompleteFence;
