@@ -180,9 +180,9 @@ TEST(ProgramSlotMap, EveryRequestableProgramHasASlot) {
 
 TEST(ProgramSlotMap, HasTheExpectedSize) {
     // Update when the variants or the specialization keys change:
-    //   lit:   12 standard variants x 12 keys + 2 SSR + 14 depth = 160
+    //   lit:    8 standard variants x 24 keys + 2 SSR + 14 depth = 208
     //   unlit:  4 standard variants x  2 keys + 2 SSR + 14 depth =  24
-    EXPECT_EQ(makeSlotMap(MaterialDomain::SURFACE, true).size(), 160u);
+    EXPECT_EQ(makeSlotMap(MaterialDomain::SURFACE, true).size(), 208u);
     EXPECT_EQ(makeSlotMap(MaterialDomain::SURFACE, false).size(), 24u);
     EXPECT_EQ(makeSlotMap(MaterialDomain::POST_PROCESS, false).size(),
             POST_PROCESS_VARIANT_COUNT);
