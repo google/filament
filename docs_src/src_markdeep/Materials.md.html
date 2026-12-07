@@ -1399,7 +1399,9 @@ Description of the variants:
 - `shadowReceiver`, used when an object can receive shadows
 - `skinning`, used when an object is animated using GPU skinning
 - `fog`, used when global fog is applied to the scene
-- `vsm`, used when VSM shadows are enabled and the object is a shadow receiver
+- `vsm`, used when the View's shadow type is `VSM`, `DPCF` or `PCSS`. This removes the shaders
+  that render the shadow maps for these shadow types, so the object must not cast shadows in such
+  views. The material can still be drawn there, but doesn't receive shadows
 - `ssr`, used when screen-space reflections are enabled in the View
 - `stereo`, used when stereoscopic rendering is enabled in the View
 - `motionVectors`, used when motion vectors are enabled in the View
@@ -3184,7 +3186,9 @@ variants:
 - `shadowReceiver`, used when an object can receive shadows
 - `skinning`, used when an object is animated using GPU skinning or vertex morphing
 - `fog`, used when global fog is applied to the scene
-- `vsm`, used when VSM shadows are enabled and the object is a shadow receiver
+- `vsm`, used when the View's shadow type is `VSM`, `DPCF` or `PCSS`. This removes the shaders
+  that render the shadow maps for these shadow types, so the object must not cast shadows in such
+  views. The material can still be drawn there, but doesn't receive shadows
 - `ssr`, used when screen-space reflections are enabled in the View
 - `stereo`, used when stereoscopic rendering is enabled in the View
 - `motionVectors`, used when motion vectors are enabled in the View
