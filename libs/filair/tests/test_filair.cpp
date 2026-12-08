@@ -14423,10 +14423,111 @@ TEST(FilairTest, GlslFramebufferFetchSubpass) {
                 std::string::npos) << glsl;
         EXPECT_NE(glsl.find("layout(location = 0) inout mediump vec4 outC;\n"),
                 std::string::npos) << glsl;
-        EXPECT_NE(glsl.find("outC = outC;"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("mediump vec4 _fbf0;\n"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("void main() {\n    _fbf0 = outC;\n"), std::string::npos) << glsl;
+        EXPECT_NE(glsl.find("outC = _fbf0;"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("outC = outC;"), std::string::npos) << glsl;
         EXPECT_EQ(glsl.find("sampler2D"), std::string::npos) << glsl;
         EXPECT_EQ(glsl.find("texelFetch"), std::string::npos) << glsl;
         EXPECT_EQ(glsl.find("gl_FragCoord"), std::string::npos) << glsl;
+    }
+
+    // 1d. Paired write-before-read subpass shader: writing outC before reading subpassInput must
+    //     snapshot pre-invocation outC into _fbf0 at the top of main() and read _fbf0 afterward.
+    {
+        UirTestBuilder bWbr;
+        const uint16_t imgSubF = bWbr.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+        const uint16_t imgSubI = bWbr.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 1u);
+        const uint16_t sub0 = addSubpassGlobal(bWbr, imgSubF, 0u, "subColor",
+                PrecisionClass::RelaxedHalf16);
+        const uint16_t sub2 = addSubpassGlobal(bWbr, imgSubI, 2u, "subId",
+                PrecisionClass::High32);
+        const uint16_t out0 = bWbr.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                GF_NONE, "outColor", PrecisionClass::RelaxedHalf16);
+        const uint16_t out2 = bWbr.addIoGlobal(spv::StorageClass::Output, TYPE_IVEC4, 2u,
+                GF_NONE, "outId", PrecisionClass::High32);
+        const uint16_t outAux = bWbr.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 1u,
+                GF_NONE, "outAux", PrecisionClass::High32);
+        const uint32_t lvTmp = bWbr.addLocalVar(TYPE_VEC4, PrecisionClass::High32);
+        const uint32_t blk = bWbr.beginBlock();
+        // Write paired outputs FIRST before reading the subpass inputs.
+        bWbr.stmtStoreGlobal(out0);
+        bWbr.exprConst(CONST_VEC4_1);
+        bWbr.stmtStoreGlobal(out2);
+        bWbr.exprConstruct(TYPE_IVEC4, 4u);
+        bWbr.exprConst(CONST_I1);
+        bWbr.exprConst(CONST_I1);
+        bWbr.exprConst(CONST_I1);
+        bWbr.exprConst(CONST_I1);
+        // Now read sub0 into local and combine with overwritten out0 into outAux.
+        bWbr.stmtStoreLocal(lvTmp);
+        bWbr.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub0, imgSubF, 0u,
+                PrecisionClass::RelaxedHalf16);
+        bWbr.exprConst(CONST_IVEC2_0);
+        bWbr.stmtStoreGlobal(outAux);
+        bWbr.exprBinary(BOP_FADD);
+        bWbr.exprLoadLocal(lvTmp);
+        bWbr.exprLoadGlobal(out0);
+        // Also overwrite out2 using the pre-invocation sub2 value.
+        bWbr.stmtStoreGlobal(out2);
+        bWbr.exprTexOp(TYPE_IVEC4, spv::Op::OpImageRead, 0u, sub2, imgSubI, 0u,
+                PrecisionClass::High32);
+        bWbr.exprConst(CONST_IVEC2_0);
+        bWbr.endBlock();
+        bWbr.addEntry(1u, 1u, 0u, bWbr.addFunc(blk, 0u, 1u),
+                bWbr.addIfaceSlice({ sub0, sub2, out0, outAux, out2 }), 5u, FEAT_USES_SUBPASS);
+        const BuiltPackage bpWbr = bWbr.finalize();
+        UirPackageView pkgWbr;
+        ASSERT_TRUE(bpWbr.parseInto(pkgWbr));
+
+        for (bool es310 : { false, true }) {
+            RehydrateOptions opts{};
+            opts.es310 = es310;
+            opts.useFramebufferFetch = true;
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkgWbr, 0u, opts, glsl));
+            const size_t pDecl0 = glsl.find("layout(location = 0) inout mediump vec4 outColor;\n"
+                                            "mediump vec4 _fbf0;\n");
+            const size_t pDecl2 = glsl.find("layout(location = 2) inout highp ivec4 outId;\n"
+                                            "highp ivec4 _fbf2;\n");
+            const size_t pMain = glsl.find("void main() {\n");
+            const size_t pSnap0 = glsl.find("    _fbf0 = outColor;\n");
+            const size_t pSnap2 = glsl.find("    _fbf2 = outId;\n");
+            const size_t pFirstWrite0 = glsl.find("    outColor = vec4(1.0, 1.0, 1.0, 1.0);\n");
+            const size_t pRead0 = glsl.find("    _l0 = _fbf0;\n");
+            const size_t pRead2 = glsl.find("    outId = _fbf2;\n");
+            ASSERT_NE(pDecl0, std::string::npos) << glsl;
+            ASSERT_NE(pDecl2, std::string::npos) << glsl;
+            ASSERT_NE(pMain, std::string::npos) << glsl;
+            ASSERT_NE(pSnap0, std::string::npos) << glsl;
+            ASSERT_NE(pSnap2, std::string::npos) << glsl;
+            ASSERT_NE(pFirstWrite0, std::string::npos) << glsl;
+            ASSERT_NE(pRead0, std::string::npos) << glsl;
+            ASSERT_NE(pRead2, std::string::npos) << glsl;
+            EXPECT_LT(pDecl0, pMain) << glsl;
+            EXPECT_LT(pDecl2, pMain) << glsl;
+            EXPECT_LT(pMain, pSnap0) << glsl;
+            EXPECT_LT(pSnap0, pSnap2) << glsl;
+            EXPECT_LT(pSnap2, pFirstWrite0) << glsl;
+            EXPECT_LT(pFirstWrite0, pRead0) << glsl;
+            EXPECT_LT(pRead0, pRead2) << glsl;
+            EXPECT_EQ(glsl.find("    _l0 = outColor;\n"), std::string::npos) << glsl;
+            EXPECT_EQ(glsl.find("    outId = outId;\n"), std::string::npos) << glsl;
+#if defined(FILAIR_HAS_GLSLANG)
+            // Strip FBF extension & inout->out to validate ESSL syntax, precision, and types.
+            std::string stripped = glsl;
+            const std::string extLine = "#extension GL_EXT_shader_framebuffer_fetch : require\n";
+            const size_t extPos = stripped.find(extLine);
+            ASSERT_NE(extPos, std::string::npos);
+            stripped.erase(extPos, extLine.size());
+            size_t pos = 0u;
+            while ((pos = stripped.find(") inout ", pos)) != std::string::npos) {
+                stripped.replace(pos, 8u, ") out ");
+                pos += 6u;
+            }
+            EXPECT_TRUE(compileGlslWithGlslang(EShLangFragment, stripped, 100)) << stripped;
+#endif
+        }
     }
 
     // 1c. Desktop GL (forceDesktopGlsl = true) ignores useFramebufferFetch.
@@ -14476,6 +14577,7 @@ TEST(FilairTest, GlslFramebufferFetchSubpass) {
                 std::string::npos) << glsl;
         EXPECT_NE(glsl.find("output_tonemappedOutput = materialParams_colorBuffer;"),
                 std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("_fbf"), std::string::npos) << glsl;
         EXPECT_EQ(glsl.find("sampler2D"), std::string::npos) << glsl;
         EXPECT_EQ(glsl.find("texelFetch"), std::string::npos) << glsl;
     }
@@ -14536,19 +14638,24 @@ TEST(FilairTest, GlslFramebufferFetchSubpass) {
         opts.useFramebufferFetch = true;
         std::string glsl;
         ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
-        const size_t pOut0 = glsl.find("layout(location = 0) inout highp vec4 outF0;\n");
+        const size_t pOut0 = glsl.find("layout(location = 0) inout highp vec4 outF0;\n"
+                                       "highp vec4 _fbf0;\n");
         const size_t pI1 = glsl.find("layout(location = 1) inout highp ivec4 subI1;\n");
         const size_t pU2 = glsl.find("layout(location = 2) inout highp uvec4 subU2;\n");
         const size_t pF15 = glsl.find("layout(location = 15) inout mediump vec4 subF15;\n");
         const size_t pFn1 = glsl.find(" _fn1(");
+        const size_t pMainSnap = glsl.find("void main() {\n    _fbf0 = outF0;\n");
         ASSERT_NE(pOut0, std::string::npos) << glsl;
         ASSERT_NE(pI1, std::string::npos) << glsl;
         ASSERT_NE(pU2, std::string::npos) << glsl;
         ASSERT_NE(pF15, std::string::npos) << glsl;
         ASSERT_NE(pFn1, std::string::npos) << glsl;
+        ASSERT_NE(pMainSnap, std::string::npos) << glsl;
         EXPECT_LT(pOut0, pFn1) << glsl;
         EXPECT_LT(pF15, pFn1) << glsl;
-        EXPECT_NE(glsl.find("return outF0 + outF0;"), std::string::npos) << glsl;
+        EXPECT_LT(pFn1, pMainSnap) << glsl;
+        EXPECT_NE(glsl.find("return _fbf0 + _fbf0;"), std::string::npos) << glsl;
+        EXPECT_EQ(glsl.find("return outF0 + outF0;"), std::string::npos) << glsl;
         EXPECT_EQ(glsl.find("sampler2D"), std::string::npos) << glsl;
     }
 
@@ -15071,6 +15178,219 @@ TEST(FilairTest, GlslFramebufferFetchSubpass) {
             EXPECT_FALSE(filair::rehydrateGlsl(pkg, 0u, opts, out))
                     << "kind=" << kind << " fbf=" << fbf;
             EXPECT_TRUE(out.empty()) << "kind=" << kind << " fbf=" << fbf;
+        }
+    }
+
+    // 7j. Unlocated fragment StorageClass::Output alongside live subpass input must fail closed
+    //     under useFramebufferFetch (both attIdx=0 and attIdx=1), while dead-pruned subpass,
+    //     built-in gl_FragDepth output, and useFramebufferFetch=false remain allowed.
+    {
+        auto addUnlocatedOut = [](UirTestBuilder& b, uint16_t valTy, const char* name) {
+            GlobalRecord gr{};
+            gr.storageClass = uint8_t(spv::StorageClass::Output);
+            gr.bindingOrLoc = 0u;
+            gr.precClass = uint8_t(PrecisionClass::High32);
+            gr.valueTypeId = valTy;
+            gr.ptrTypeId = b.addPtrType(spv::StorageClass::Output, valTy);
+            gr.abiNameStrId = b.addString(name);
+            gr.flags = GF_NONE; // omits GF_HAS_LOC and GF_HAS_BUILTIN
+            return b.addGlobal(gr);
+        };
+
+        for (uint8_t attIdx : { uint8_t(0u), uint8_t(1u) }) {
+            UirTestBuilder b;
+            const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+            const uint16_t subG = addSubpassGlobal(b, imgSub, attIdx, "subUnloc");
+            const uint16_t unlocOut = addUnlocatedOut(b, TYPE_VEC4, "unlocatedOut");
+            const uint32_t blk = b.beginBlock();
+            b.stmtStoreGlobal(unlocOut);
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+            b.exprConst(CONST_IVEC2_0);
+            b.endBlock();
+            b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ subG, unlocOut }), 2u,
+                    FEAT_USES_SUBPASS);
+            const BuiltPackage bp = b.finalize();
+            expectFbfFail(bp, attIdx == 0u
+                    ? "unlocated fragment output + live subpass attIdx=0"
+                    : "unlocated fragment output + live subpass attIdx=1");
+
+            // Control: useFramebufferFetch = false still succeeds (legacy texelFetch path).
+            UirPackageView pkg;
+            ASSERT_TRUE(bp.parseInto(pkg));
+            std::string glslOff;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, {}, glslOff));
+            EXPECT_NE(glslOff.find("texelFetch("), std::string::npos) << glslOff;
+        }
+
+        // Mixed located output @0 + unlocated output + live subpass @0 must also fail closed.
+        {
+            UirTestBuilder b;
+            const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+            const uint16_t subG = addSubpassGlobal(b, imgSub, 0u, "subMix");
+            const uint16_t locOut = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                    GF_NONE, "outLoc0");
+            const uint16_t unlocOut = addUnlocatedOut(b, TYPE_VEC4, "outUnloc");
+            const uint32_t blk = b.beginBlock();
+            b.stmtStoreGlobal(locOut);
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+            b.exprConst(CONST_IVEC2_0);
+            b.stmtStoreGlobal(unlocOut);
+            b.exprConst(CONST_VEC4_1);
+            b.endBlock();
+            b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ subG, locOut, unlocOut }), 3u,
+                    FEAT_USES_SUBPASS);
+            const BuiltPackage bp = b.finalize();
+            expectFbfFail(bp, "located output @0 + unlocated output + live subpass @0");
+        }
+
+        // Paired MRT outputs (loc 0 & 2) + standalone unpaired subpass (loc 1) + unpaired output
+        // (loc 3): only paired locs 0 & 2 get _fbf snapshots.
+        {
+            UirTestBuilder b;
+            const uint16_t imgSubF = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+            const uint16_t imgSubU = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 2u);
+            const uint16_t sub0 = addSubpassGlobal(b, imgSubF, 0u, "sub0");
+            const uint16_t sub1 = addSubpassGlobal(b, imgSubF, 1u, "sub1Standalone");
+            const uint16_t sub2 = addSubpassGlobal(b, imgSubU, 2u, "sub2");
+            const uint16_t out0 = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                    GF_NONE, "out0");
+            const uint16_t out2 = b.addIoGlobal(spv::StorageClass::Output, TYPE_UVEC4, 2u,
+                    GF_NONE, "out2");
+            const uint16_t out3 = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 3u,
+                    GF_NONE, "out3Plain");
+            const uint32_t blk = b.beginBlock();
+            b.stmtStoreGlobal(out0);
+            b.exprBinary(BOP_FADD);
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub0, imgSubF, 0u);
+            b.exprConst(CONST_IVEC2_0);
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, sub1, imgSubF, 0u);
+            b.exprConst(CONST_IVEC2_0);
+            b.stmtStoreGlobal(out2);
+            b.exprTexOp(TYPE_UVEC4, spv::Op::OpImageRead, 0u, sub2, imgSubU, 0u);
+            b.exprConst(CONST_IVEC2_0);
+            b.stmtStoreGlobal(out3);
+            b.exprConst(CONST_VEC4_1);
+            b.endBlock();
+            b.addEntry(1u, 1u, 0u, b.addFunc(blk),
+                    b.addIfaceSlice({ sub0, sub1, sub2, out0, out2, out3 }), 6u, FEAT_USES_SUBPASS);
+            const BuiltPackage bp = b.finalize();
+            UirPackageView pkg;
+            ASSERT_TRUE(bp.parseInto(pkg));
+            RehydrateOptions opts{};
+            opts.useFramebufferFetch = true;
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+            EXPECT_NE(glsl.find("layout(location = 0) inout highp vec4 out0;\n"
+                                "highp vec4 _fbf0;\n"), std::string::npos) << glsl;
+            EXPECT_NE(glsl.find("layout(location = 1) inout mediump vec4 sub1Standalone;\n"),
+                    std::string::npos) << glsl;
+            EXPECT_NE(glsl.find("layout(location = 2) inout highp uvec4 out2;\n"
+                                "highp uvec4 _fbf2;\n"), std::string::npos) << glsl;
+            EXPECT_NE(glsl.find("layout(location = 3) out highp vec4 out3Plain;\n"),
+                    std::string::npos) << glsl;
+            EXPECT_NE(glsl.find("void main() {\n    _fbf0 = out0;\n    _fbf2 = out2;\n"),
+                    std::string::npos) << glsl;
+            EXPECT_EQ(glsl.find("_fbf1"), std::string::npos) << glsl;
+            EXPECT_EQ(glsl.find("_fbf3"), std::string::npos) << glsl;
+            EXPECT_NE(glsl.find("out0 = _fbf0 + sub1Standalone;"), std::string::npos) << glsl;
+        }
+
+        // Paired FBF snapshot crossing MAX_REHYDRATED_SHADER_SIZE boundary: header (~2 MiB) +
+        // body (~2 MiB) fit before snapshot, then `_fbf0 = <longName>;` overflows the 4 MiB cap
+        // and must fail cleanly with empty output and full scratch recovery.
+        {
+            const std::string longOutName(MAX_REHYDRATED_SHADER_SIZE / 2u - 1024u, 'a');
+            UirTestBuilder b;
+            const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+            const uint16_t subG = addSubpassGlobal(b, imgSub, 0u, "subBig");
+            const uint16_t out0 = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                    GF_NONE, longOutName.c_str());
+            const uint32_t blk = b.beginBlock();
+            b.stmtStoreGlobal(out0);
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+            b.exprConst(CONST_IVEC2_0);
+            b.endBlock();
+            b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ subG, out0 }), 2u,
+                    FEAT_USES_SUBPASS);
+            const BuiltPackage bp = b.finalize();
+            UirPackageView pkg;
+            ASSERT_TRUE(bp.parseInto(pkg));
+            RehydrateOptions opts{};
+            opts.useFramebufferFetch = true;
+            TextBuffer out;
+            out.assign("sentinel");
+            EXPECT_FALSE(filair::rehydrateGlsl(pkg, 0u, opts, out));
+            EXPECT_TRUE(out.empty());
+            // Verify TLS scratch recovers cleanly after snapshot-cap bailout.
+            std::string recovered;
+            ASSERT_TRUE(rehydrateGlsl(pkgPaired, 0u, opts, recovered));
+            EXPECT_NE(recovered.find("    _fbf0 = outC;\n"), std::string::npos);
+        }
+
+        // Control: unlocated fragment output with a DEAD-PRUNED subpass succeeds under FBF.
+        {
+            UirTestBuilder b;
+            const uint16_t scFalse = b.addSpecBool(1u, false);
+            const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+            const uint16_t subG = addSubpassGlobal(b, imgSub, 0u, "subDead");
+            const uint16_t unlocOut = addUnlocatedOut(b, TYPE_VEC4, "unlocatedOut");
+            const uint32_t bThen = b.beginBlock();
+            b.stmtStoreGlobal(unlocOut);
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+            b.exprConst(CONST_IVEC2_0);
+            b.endBlock();
+            const uint32_t bElse = b.beginBlock();
+            b.stmtStoreGlobal(unlocOut);
+            b.exprConst(CONST_VEC4_1);
+            b.endBlock();
+            const uint32_t bRoot = b.beginBlock();
+            b.stmtIfElse(bThen + 1u, bElse + 1u);
+            b.exprConst(scFalse);
+            b.endBlock();
+            const uint32_t e = b.addEntry(1u, 1u, 0u, b.addFunc(bRoot),
+                    b.addIfaceSlice({ subG, unlocOut }), 2u, FEAT_USES_SUBPASS);
+            b.setEntrySpecConsts(e, { scFalse });
+            const BuiltPackage bp = b.finalize();
+            UirPackageView pkg;
+            ASSERT_TRUE(bp.parseInto(pkg));
+            RehydrateOptions opts{};
+            opts.specMode = SpecConstMode::FOLD_AND_PRUNE;
+            opts.useFramebufferFetch = true;
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+            EXPECT_EQ(glsl.find("GL_EXT_shader_framebuffer_fetch"), std::string::npos) << glsl;
+            EXPECT_NE(glsl.find("out highp vec4 unlocatedOut;\n"), std::string::npos) << glsl;
+        }
+
+        // Control: built-in gl_FragDepth output (GF_HAS_BUILTIN, no GF_HAS_LOC) alongside live
+        // subpass input succeeds under FBF.
+        {
+            UirTestBuilder b;
+            const uint16_t imgSub = b.addImageType(spv::Dim::SubpassData, TF_IMAGE_SUBPASS, 0u);
+            const uint16_t subG = addSubpassGlobal(b, imgSub, 0u, "subDepth");
+            const uint16_t out0 = b.addIoGlobal(spv::StorageClass::Output, TYPE_VEC4, 0u,
+                    GF_NONE, "outC");
+            const uint16_t depthG = b.addBuiltInGlobal(SGLOB_FRAG_DEPTH, spv::StorageClass::Output,
+                    TYPE_FLOAT, spv::BuiltIn::FragDepth);
+            const uint32_t blk = b.beginBlock();
+            b.stmtStoreGlobal(out0);
+            b.exprTexOp(TYPE_VEC4, spv::Op::OpImageRead, 0u, subG, imgSub, 0u);
+            b.exprConst(CONST_IVEC2_0);
+            b.stmtStoreGlobal(depthG);
+            b.exprConst(CONST_F0P5);
+            b.endBlock();
+            b.addEntry(1u, 1u, 0u, b.addFunc(blk), b.addIfaceSlice({ subG, out0, depthG }), 3u,
+                    FEAT_USES_SUBPASS);
+            const BuiltPackage bp = b.finalize();
+            UirPackageView pkg;
+            ASSERT_TRUE(bp.parseInto(pkg));
+            RehydrateOptions opts{};
+            opts.useFramebufferFetch = true;
+            std::string glsl;
+            ASSERT_TRUE(rehydrateGlsl(pkg, 0u, opts, glsl));
+            EXPECT_NE(glsl.find("layout(location = 0) inout highp vec4 outC;\n"
+                                "highp vec4 _fbf0;\n"), std::string::npos) << glsl;
+            EXPECT_NE(glsl.find("gl_FragDepth = 0.5;"), std::string::npos) << glsl;
         }
     }
 

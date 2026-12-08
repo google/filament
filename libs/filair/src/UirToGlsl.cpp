@@ -291,6 +291,7 @@ struct GlslEmitCtx {
     bool failed = false;
     bool sawReturnVal = false;
     bool useFbf = false;
+    bool fbfHasUnlocatedOut = false;
     size_t maxOutBytes = MAX_REHYDRATED_SHADER_SIZE;
     size_t emittedTmpBytes = 0u;
     size_t opndBytesScanned = 0u;
@@ -477,164 +478,21 @@ bool skipExprChecked(GlslEmitCtx& ctx, GlslCursors& cur) noexcept {
     const uint8_t* const opStart = cur.opP;
     const uint8_t* const tagStart = cur.tagP;
     const uint8_t* const opndStart = cur.opndP;
-    auto skipN = [&](uint32_t n) noexcept -> uint32_t {
-        uint32_t last = 0u;
-        for (uint32_t i = 0u; i < n && !ctx.failed; ++i) {
-            last = cur.readOpnd();
-        }
-        return last;
-    };
-    uint64_t rem = 1u;
-    while (rem > 0u) {
-        if (FILAIR_UNLIKELY(cur.opP >= cur.opEnd)) {
-            goto fail;
-        }
-        rem--;
-        const IrOp op = IrOp(*cur.opP++);
-        uint64_t add = 0u;
-        switch (op) {
-            case IrOp::ExprLocalLet:
-            case IrOp::ExprConst:
-            case IrOp::ExprLoadLocal:
-            case IrOp::ExprLoadGlobal:
-                (void)cur.readOpnd();
-                break;
-            case IrOp::ExprLoadChainLocal:
-            case IrOp::ExprLoadChainGlobal:
-                add = skipN(2u) >> 2u;
-                break;
-            case IrOp::ExprWidthCast:
-                (void)cur.readTag();
-                add = 1u;
-                break;
-            case IrOp::ExprConstruct:
-                (void)cur.readTag();
-                add = cur.readOpnd();
-                break;
-            case IrOp::ExprExtract:
-            case IrOp::ExprInsert: {
-                const bool isIns = (op == IrOp::ExprInsert);
-                if (isIns) {
-                    (void)cur.readTag();
-                }
-                const uint32_t w = cur.readOpnd();
-                const uint32_t n = isIns ? w : (w >> 2u);
-                if (FILAIR_UNLIKELY(n < 1u || n > 8u)) {
-                    goto fail;
-                }
-                (void)skipN(n);
-                add = isIns ? 2u : 1u;
-                break;
-            }
-            case IrOp::ExprSwizzle: {
-                const uint32_t lf = cur.readOpnd();
-                const uint32_t maskLen = lf & 0x07u;
-                const bool sameVec = (lf & 0x20u) != 0u;
-                if (FILAIR_UNLIKELY(maskLen < 1u || maskLen > 4u)) {
-                    goto fail;
-                }
-                (void)skipN(sameVec ? 1u : maskLen);
-                add = sameVec ? 1u : 2u;
-                break;
-            }
-            case IrOp::ExprVecDynExtract:
-            case IrOp::ExprVecDynInsert:
-                (void)cur.readOpnd();
-                add = (op == IrOp::ExprVecDynExtract) ? 2u : 3u;
-                break;
-            case IrOp::ExprSelect:
-                (void)cur.readTag();
-                add = 3u;
-                break;
-            case IrOp::ExprSpvUnary:
-            case IrOp::ExprSpvBinary:
-            case IrOp::ExprExtInst: {
-                const uint32_t subOp = cur.readOpnd() >> 2u;
-                const uint32_t lim = (op == IrOp::ExprSpvUnary) ? uint32_t(UOP_COUNT)
-                        : ((op == IrOp::ExprSpvBinary) ? uint32_t(BOP_COUNT)
-                                                       : uint32_t(EOP_COUNT));
-                if (FILAIR_UNLIKELY(subOp >= lim)) {
-                    goto fail;
-                }
-                if (opNeedsExplicitTag(op, subOp)) {
-                    (void)cur.readTag();
-                }
-                add = (op == IrOp::ExprSpvUnary) ? 1u
-                        : ((op == IrOp::ExprSpvBinary) ? 2u : uint64_t(kExtOpTable[subOp].arity));
-                break;
-            }
-            case IrOp::ExprTexOp: {
-                (void)cur.readTag();
-                const uint32_t imgOp = cur.readOpnd();
-                const uint32_t extraCnt = skipN(4u);
-                add = 1ull + (texOpHasDrefOrGather(imgOp) ? 1ull : 0ull) + uint64_t(extraCnt);
-                break;
-            }
-            case IrOp::ExprImageQuery:
-            case IrOp::ExprSubgroupOp:
-                (void)cur.readTag();
-                add = skipN(4u);
-                if (op == IrOp::ExprImageQuery && FILAIR_UNLIKELY(add > 1u)) {
-                    goto fail;
-                }
-                break;
-            case IrOp::ExprClipSpaceFixup:
-                (void)skipN(2u);
-                add = 1u;
-                break;
-            case IrOp::ExprAtomicChainGlobal: {
-                (void)cur.readTag();
-                const uint32_t nChain = skipN(5u);
-                const uint32_t nVals = cur.readOpnd();
-                add = uint64_t(nChain) + uint64_t(nVals);
-                break;
-            }
-            case IrOp::ExprAtomicImage:
-                (void)cur.readTag();
-                add = 2ull + uint64_t(skipN(5u));
-                break;
-            case IrOp::ExprArrayLength:
-                (void)skipN(2u);
-                break;
-            case IrOp::ExprCall: {
-                (void)cur.readOpnd();
-                const uint32_t ptrCnt = cur.readOpnd();
-                const uint32_t valCnt = cur.readOpnd();
-                if (FILAIR_UNLIKELY(ctx.failed || ptrCnt > 255u || valCnt > 255u)) {
-                    goto fail;
-                }
-                (void)skipN(ptrCnt);
-                add = valCnt;
-                break;
-            }
-            default:
-                goto fail;
-        }
-        if (FILAIR_UNLIKELY(ctx.failed)) {
-            goto fail;
-        }
-        if (add > 0u) {
-            const uint64_t avail = uint64_t(cur.opEnd - cur.opP);
-            if (FILAIR_UNLIKELY(add > avail || rem > avail - add)) {
-                goto fail;
-            }
-            rem += add;
-        }
+    if (FILAIR_UNLIKELY(!skipExprSubtreeChecked(
+            cur.opP, cur.opEnd, cur.tagP, cur.tagEnd, cur.opndP, cur.opndEnd))) {
+        ctx.failed = true;
+        return false;
     }
-    {
-        // Section sizes are verified 32-bit values in parse(), so the 64-bit sum cannot overflow.
-        const uint64_t opsSkipped = uint64_t(cur.opP - opStart);
-        const uint64_t scanned = uint64_t(cur.opndP - opndStart) +
-                uint64_t(cur.tagP - tagStart) + opsSkipped;
-        if (FILAIR_UNLIKELY(scanned > uint64_t(kMaxOpndBytesScanned - ctx.opndBytesScanned))) {
-            goto fail;
-        }
-        ctx.opndBytesScanned += size_t(scanned);
-        return chargeExprWork(ctx, opsSkipped);
+    // Section sizes are verified 32-bit values in parse(), so the 64-bit sum cannot overflow.
+    const uint64_t opsSkipped = uint64_t(cur.opP - opStart);
+    const uint64_t scanned = uint64_t(cur.opndP - opndStart) +
+            uint64_t(cur.tagP - tagStart) + opsSkipped;
+    if (FILAIR_UNLIKELY(scanned > uint64_t(kMaxOpndBytesScanned - ctx.opndBytesScanned))) {
+        ctx.failed = true;
+        return false;
     }
-fail:
-    ctx.failed = true;
-    return false;
+    ctx.opndBytesScanned += size_t(scanned);
+    return chargeExprWork(ctx, opsSkipped);
 }
 
 bool checkType(GlslEmitCtx& ctx, uint32_t tyId) noexcept {
@@ -2540,6 +2398,10 @@ void emitExpr(GlslEmitCtx& ctx, GlslCursors& cur, uint8_t parentPrec, TextBuffer
                     if (FILAIR_UNLIKELY(ctx.failed)) {
                         return;
                     }
+                    if (FILAIR_UNLIKELY(ctx.fbfHasUnlocatedOut)) {
+                        ctx.failed = true;
+                        return;
+                    }
                     const uint32_t attIdx = (sgr.flags & GF_HAS_INPUT_ATT) != 0u
                             ? uint32_t(sgr.setOrBuiltIn >> 4u) : 0u;
                     const uint16_t bit = uint16_t(1u << attIdx);
@@ -2564,7 +2426,9 @@ void emitExpr(GlslEmitCtx& ctx, GlslCursors& cur, uint8_t parentPrec, TextBuffer
                             ctx.failed = true;
                             return;
                         }
-                        emitGlobalName(ctx, outGid, out);
+                        // Read the pre-invocation snapshot populated at the top of main() so
+                        // write-before-read subpass shaders observe the original attachment value.
+                        appendPrefixedU32(out, "_fbf", attIdx);
                     } else {
                         emitGlobalName(ctx, sref.idx, out);
                     }
@@ -3490,20 +3354,23 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
         if (sc == spv::StorageClass::PushConstant) {
             ctx.pushConstTypeId = gr.valueTypeId;
         } else if (ctx.useFbf && sc == spv::StorageClass::Output &&
-                (gr.flags & GF_HAS_BUILTIN) == 0u && (gr.flags & GF_HAS_LOC) != 0u &&
-                gr.bindingOrLoc < 16u) {
+                (gr.flags & GF_HAS_BUILTIN) == 0u) {
             const TypeRecord& vt = pkg.type(gr.valueTypeId);
             if (!(TypeKind(vt.kind) == TypeKind::Struct && (vt.flags & TF_IS_BLOCK) != 0u)) {
-                const uint32_t loc = gr.bindingOrLoc;
-                const uint32_t span = fbfOutputLocationSpan(
-                        pkg, ctx.scratch.evalWords.data(), gr.valueTypeId, 16u - loc);
-                for (uint32_t s = loc; s < loc + span; ++s) {
-                    const uint16_t bit = uint16_t(1u << s);
-                    if ((ctx.fbfOutLocMask & bit) == 0u) {
-                        ctx.fbfOutLocMask |= bit;
-                        ctx.fbfOutGlobalForLoc[s] = gId;
-                    } else if (ctx.fbfOutGlobalForLoc[s] != gId) {
-                        ctx.fbfDupOutLocMask |= bit;
+                if ((gr.flags & GF_HAS_LOC) == 0u) {
+                    ctx.fbfHasUnlocatedOut = true;
+                } else if (gr.bindingOrLoc < 16u) {
+                    const uint32_t loc = gr.bindingOrLoc;
+                    const uint32_t span = fbfOutputLocationSpan(
+                            pkg, ctx.scratch.evalWords.data(), gr.valueTypeId, 16u - loc);
+                    for (uint32_t s = loc; s < loc + span; ++s) {
+                        const uint16_t bit = uint16_t(1u << s);
+                        if ((ctx.fbfOutLocMask & bit) == 0u) {
+                            ctx.fbfOutLocMask |= bit;
+                            ctx.fbfOutGlobalForLoc[s] = gId;
+                        } else if (ctx.fbfOutGlobalForLoc[s] != gId) {
+                            ctx.fbfDupOutLocMask |= bit;
+                        }
                     }
                 }
             }
@@ -3601,7 +3468,6 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
         ctx.maxOutBytes = MAX_REHYDRATED_SHADER_SIZE - helpersBuf.size();
     }
 
-    ctx.scratch.bodyBuf += "void main() {\n";
     emitFuncBody(entry.rootFuncId, /*isEntryFn=*/true, ctx.scratch.bodyBuf);
     if (FILAIR_UNLIKELY(ctx.failed || ctx.scratch.bodyBuf.size() > ctx.maxOutBytes)) {
         return bail();
@@ -3686,7 +3552,11 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
     }
 
     const size_t codeBytes = ctx.scratch.helpersBuf.size() + ctx.scratch.bodyBuf.size();
-    const size_t maxHeaderBytes = MAX_REHYDRATED_SHADER_SIZE - codeBytes;
+    static constexpr size_t kMainHdrLen = 14u; // "void main() {\n"
+    if (FILAIR_UNLIKELY(codeBytes > MAX_REHYDRATED_SHADER_SIZE - kMainHdrLen)) {
+        return bail();
+    }
+    const size_t maxHeaderBytes = MAX_REHYDRATED_SHADER_SIZE - codeBytes - kMainHdrLen;
     ctx.maxOutBytes = maxHeaderBytes;
     const size_t desiredCap = (codeBytes + 4096u <= MAX_REHYDRATED_SHADER_SIZE)
             ? (codeBytes + 4096u)
@@ -3892,6 +3762,7 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
             outGlsl += ";\n";
         } else if (sc == spv::StorageClass::Input || sc == spv::StorageClass::Output ||
                 sc == spv::StorageClass::Private) {
+            bool isFbfInout = false;
             if (sc == spv::StorageClass::Private) {
                 const TypeKind vk = TypeKind(vt.kind);
                 if (FILAIR_UNLIKELY(vk == TypeKind::Void || vk == TypeKind::RuntimeArray ||
@@ -3934,7 +3805,7 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
                 if ((gr.flags & GF_CENTROID) != 0u) {
                     outGlsl += "centroid ";
                 }
-                const bool isFbfInout = ctx.useFbf && sc == spv::StorageClass::Output &&
+                isFbfInout = ctx.useFbf && sc == spv::StorageClass::Output &&
                         (gr.flags & GF_HAS_LOC) != 0u && gr.bindingOrLoc < 16u &&
                         (ctx.fbfUsedLocMask & uint16_t(1u << gr.bindingOrLoc)) != 0u &&
                         (ctx.fbfOutLocMask & uint16_t(1u << gr.bindingOrLoc)) != 0u &&
@@ -3942,7 +3813,8 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
                 outGlsl += (sc == spv::StorageClass::Input) ? "in "
                          : (isFbfInout ? "inout " : "out ");
             }
-            outGlsl += precQual(ctx, PrecisionClass(gr.precClass), gr.valueTypeId);
+            const char* const pq = precQual(ctx, PrecisionClass(gr.precClass), gr.valueTypeId);
+            outGlsl += pq;
             {
                 ScopedTmpMark tmpMark(ctx);
                 TextBuffer& gnm = pushTmp(ctx);
@@ -3950,10 +3822,17 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
                 emitGlslDeclName(ctx, gr.valueTypeId, gnm.c_str(), 0u, false, outGlsl, false);
             }
             outGlsl += ";\n";
+            if (isFbfInout) {
+                outGlsl += pq;
+                emitGlslDeclName(ctx, gr.valueTypeId, "_fbf", gr.bindingOrLoc, true,
+                        outGlsl, false);
+                outGlsl += ";\n";
+            }
         }
     }
     if (FILAIR_UNLIKELY(ctx.useFbf &&
-            (ctx.fbfUsedLocMask & ~ctx.fbfOutLocMask) != emittedStandaloneFbfMask)) {
+            ((ctx.fbfUsedLocMask != 0u && ctx.fbfHasUnlocatedOut) ||
+             (ctx.fbfUsedLocMask & ~ctx.fbfOutLocMask) != emittedStandaloneFbfMask))) {
         ctx.failed = true;
     }
     if (FILAIR_UNLIKELY(ctx.failed)) {
@@ -4065,8 +3944,28 @@ bool rehydrateGlsl(const UirPackageView& pkg, uint32_t entryIdx,
         return bail();
     }
     outGlsl += ctx.scratch.helpersBuf;
+    outGlsl += "void main() {\n";
+    if (ctx.useFbf) {
+        const uint16_t pairedMask = uint16_t(ctx.fbfUsedLocMask & ctx.fbfOutLocMask);
+        if (pairedMask != 0u) {
+            ctx.maxOutBytes = MAX_REHYDRATED_SHADER_SIZE - ctx.scratch.bodyBuf.size();
+            for (uint32_t loc = 0u; loc < 16u; ++loc) {
+                if ((pairedMask & uint16_t(1u << loc)) == 0u) {
+                    continue;
+                }
+                outGlsl += "    ";
+                appendPrefixedU32(outGlsl, "_fbf", loc);
+                outGlsl += " = ";
+                emitGlobalName(ctx, ctx.fbfOutGlobalForLoc[loc], outGlsl);
+                outGlsl += ";\n";
+                if (!checkSize(ctx, outGlsl)) {
+                    return bail();
+                }
+            }
+        }
+    }
     outGlsl += ctx.scratch.bodyBuf;
-    if (FILAIR_UNLIKELY(outGlsl.size() > MAX_REHYDRATED_SHADER_SIZE)) {
+    if (FILAIR_UNLIKELY(ctx.failed || outGlsl.size() > MAX_REHYDRATED_SHADER_SIZE)) {
         return bail();
     }
     FILAIR_ASSERT(tlsScratch.tmpDepth == 0u);

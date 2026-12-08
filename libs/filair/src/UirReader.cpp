@@ -1073,22 +1073,26 @@ void UirPackageView::evaluateConstants(const RehydrateOptions& opts, bool flipRe
     }
 }
 
-static uint32_t skipUlebs(const uint8_t*& p, const uint8_t* end, uint32_t count) noexcept {
-    bool dummyFail = false;
+static uint32_t skipUlebs(const uint8_t*& p, const uint8_t* end, uint32_t count,
+        bool& failed) noexcept {
     uint32_t last = 0u;
-    for (uint32_t i = 0u; i < count; ++i) {
-        last = readUlebChecked(p, end, dummyFail);
+    for (uint32_t i = 0u; i < count && !failed; ++i) {
+        last = readUlebChecked(p, end, failed);
     }
     return last;
 }
 
-void skipExprSubtree(const uint8_t*& opP, const uint8_t* opEnd,
+bool skipExprSubtreeChecked(const uint8_t*& opP, const uint8_t* opEnd,
         const uint8_t*& tagP, const uint8_t* tagEnd,
         const uint8_t*& opndP, const uint8_t* opndEnd) noexcept {
+    if (FILAIR_UNLIKELY(opP >= opEnd)) {
+        return false;
+    }
+    bool lebFail = false;
     uint64_t rem = 1u;
     while (rem > 0u) {
         if (FILAIR_UNLIKELY(opP >= opEnd)) {
-            return;
+            return false;
         }
         rem--;
         const IrOp op = IrOp(*opP++);
@@ -1098,132 +1102,159 @@ void skipExprSubtree(const uint8_t*& opP, const uint8_t* opEnd,
             case IrOp::ExprConst:
             case IrOp::ExprLoadLocal:
             case IrOp::ExprLoadGlobal:
-                (void)skipUlebs(opndP, opndEnd, 1u);
+                (void)skipUlebs(opndP, opndEnd, 1u, lebFail);
                 break;
             case IrOp::ExprLoadChainLocal:
             case IrOp::ExprLoadChainGlobal:
-                add = skipUlebs(opndP, opndEnd, 2u) >> 2u;
+                add = skipUlebs(opndP, opndEnd, 2u, lebFail) >> 2u;
                 break;
             case IrOp::ExprWidthCast:
-                (void)skipUlebs(tagP, tagEnd, 1u);
+                (void)skipUlebs(tagP, tagEnd, 1u, lebFail);
                 add = 1u;
                 break;
             case IrOp::ExprConstruct:
-                (void)skipUlebs(tagP, tagEnd, 1u);
-                add = skipUlebs(opndP, opndEnd, 1u);
+                (void)skipUlebs(tagP, tagEnd, 1u, lebFail);
+                add = skipUlebs(opndP, opndEnd, 1u, lebFail);
                 break;
             case IrOp::ExprExtract:
             case IrOp::ExprInsert: {
                 const bool isIns = (op == IrOp::ExprInsert);
                 if (isIns) {
-                    (void)skipUlebs(tagP, tagEnd, 1u);
+                    (void)skipUlebs(tagP, tagEnd, 1u, lebFail);
                 }
-                const uint32_t w = skipUlebs(opndP, opndEnd, 1u);
+                const uint32_t w = skipUlebs(opndP, opndEnd, 1u, lebFail);
+                if (FILAIR_UNLIKELY(lebFail)) {
+                    return false;
+                }
                 const uint32_t n = isIns ? w : (w >> 2u);
-                if (FILAIR_UNLIKELY(n > 8u)) {
+                if (FILAIR_UNLIKELY(n < 1u || n > 8u)) {
                     opP = opEnd;
-                    return;
+                    return false;
                 }
-                (void)skipUlebs(opndP, opndEnd, n);
+                (void)skipUlebs(opndP, opndEnd, n, lebFail);
                 add = isIns ? 2u : 1u;
                 break;
             }
             case IrOp::ExprSwizzle: {
-                const uint32_t lf = skipUlebs(opndP, opndEnd, 1u);
+                const uint32_t lf = skipUlebs(opndP, opndEnd, 1u, lebFail);
+                if (FILAIR_UNLIKELY(lebFail)) {
+                    return false;
+                }
+                const uint32_t maskLen = lf & 0x07u;
                 const bool sameVec = (lf & 0x20u) != 0u;
-                (void)skipUlebs(opndP, opndEnd, sameVec ? 1u : (lf & 0x07u));
+                if (FILAIR_UNLIKELY(maskLen < 1u || maskLen > 4u)) {
+                    opP = opEnd;
+                    return false;
+                }
+                (void)skipUlebs(opndP, opndEnd, sameVec ? 1u : maskLen, lebFail);
                 add = sameVec ? 1u : 2u;
                 break;
             }
             case IrOp::ExprVecDynExtract:
             case IrOp::ExprVecDynInsert:
-                (void)skipUlebs(opndP, opndEnd, 1u);
+                (void)skipUlebs(opndP, opndEnd, 1u, lebFail);
                 add = (op == IrOp::ExprVecDynExtract) ? 2u : 3u;
                 break;
             case IrOp::ExprSelect:
-                (void)skipUlebs(tagP, tagEnd, 1u);
+                (void)skipUlebs(tagP, tagEnd, 1u, lebFail);
                 add = 3u;
                 break;
             case IrOp::ExprSpvUnary:
             case IrOp::ExprSpvBinary:
             case IrOp::ExprExtInst: {
-                const uint32_t subOp = skipUlebs(opndP, opndEnd, 1u) >> 2u;
-                if (op == IrOp::ExprExtInst && FILAIR_UNLIKELY(subOp >= EOP_COUNT)) {
+                const uint32_t subOp = skipUlebs(opndP, opndEnd, 1u, lebFail) >> 2u;
+                if (FILAIR_UNLIKELY(lebFail)) {
+                    return false;
+                }
+                const uint32_t lim = (op == IrOp::ExprSpvUnary) ? uint32_t(UOP_COUNT)
+                        : ((op == IrOp::ExprSpvBinary) ? uint32_t(BOP_COUNT)
+                                                       : uint32_t(EOP_COUNT));
+                if (FILAIR_UNLIKELY(subOp >= lim)) {
                     opP = opEnd;
-                    return;
+                    return false;
                 }
                 if (opNeedsExplicitTag(op, subOp)) {
-                    (void)skipUlebs(tagP, tagEnd, 1u);
+                    (void)skipUlebs(tagP, tagEnd, 1u, lebFail);
                 }
                 add = (op == IrOp::ExprSpvUnary) ? 1u
                         : ((op == IrOp::ExprSpvBinary) ? 2u : uint64_t(kExtOpTable[subOp].arity));
                 break;
             }
             case IrOp::ExprTexOp: {
-                (void)skipUlebs(tagP, tagEnd, 1u);
-                const uint32_t imgOp = skipUlebs(opndP, opndEnd, 1u);
-                const uint32_t extraCnt = skipUlebs(opndP, opndEnd, 4u);
+                (void)skipUlebs(tagP, tagEnd, 1u, lebFail);
+                const uint32_t imgOp = skipUlebs(opndP, opndEnd, 1u, lebFail);
+                const uint32_t extraCnt = skipUlebs(opndP, opndEnd, 4u, lebFail);
                 add = 1ull + (texOpHasDrefOrGather(imgOp) ? 1ull : 0ull) + uint64_t(extraCnt);
                 break;
             }
             case IrOp::ExprImageQuery:
-                (void)skipUlebs(tagP, tagEnd, 1u);
-                add = skipUlebs(opndP, opndEnd, 4u);
+            case IrOp::ExprSubgroupOp:
+                (void)skipUlebs(tagP, tagEnd, 1u, lebFail);
+                add = skipUlebs(opndP, opndEnd, 4u, lebFail);
+                if (FILAIR_UNLIKELY(lebFail)) {
+                    return false;
+                }
+                if (op == IrOp::ExprImageQuery && FILAIR_UNLIKELY(add > 1u)) {
+                    opP = opEnd;
+                    return false;
+                }
                 break;
             case IrOp::ExprClipSpaceFixup:
-                (void)skipUlebs(opndP, opndEnd, 2u);
+                (void)skipUlebs(opndP, opndEnd, 2u, lebFail);
                 add = 1u;
                 break;
             case IrOp::ExprAtomicChainGlobal: {
-                (void)skipUlebs(tagP, tagEnd, 1u);
-                const uint32_t nChain = skipUlebs(opndP, opndEnd, 5u);
-                const uint32_t nVals = skipUlebs(opndP, opndEnd, 1u);
+                (void)skipUlebs(tagP, tagEnd, 1u, lebFail);
+                const uint32_t nChain = skipUlebs(opndP, opndEnd, 5u, lebFail);
+                const uint32_t nVals = skipUlebs(opndP, opndEnd, 1u, lebFail);
                 add = uint64_t(nChain) + uint64_t(nVals);
                 break;
             }
             case IrOp::ExprAtomicImage:
-                (void)skipUlebs(tagP, tagEnd, 1u);
-                add = 2ull + uint64_t(skipUlebs(opndP, opndEnd, 5u));
+                (void)skipUlebs(tagP, tagEnd, 1u, lebFail);
+                add = 2ull + uint64_t(skipUlebs(opndP, opndEnd, 5u, lebFail));
                 break;
             case IrOp::ExprArrayLength:
-                (void)skipUlebs(opndP, opndEnd, 2u);
-                break;
-            case IrOp::ExprSubgroupOp:
-                (void)skipUlebs(tagP, tagEnd, 1u);
-                add = skipUlebs(opndP, opndEnd, 4u);
+                (void)skipUlebs(opndP, opndEnd, 2u, lebFail);
                 break;
             case IrOp::ExprCall: {
-                bool lebFail = false;
-                (void)readUlebChecked(opndP, opndEnd, lebFail); // funcId
-                const uint32_t ptrCnt = readUlebChecked(opndP, opndEnd, lebFail);
-                const uint32_t valCnt = readUlebChecked(opndP, opndEnd, lebFail);
-                if (FILAIR_UNLIKELY(lebFail || ptrCnt > 255u || valCnt > 255u)) {
-                    opP = opEnd;
-                    return;
-                }
-                for (uint32_t i = 0u; i < ptrCnt && !lebFail; ++i) {
-                    (void)readUlebChecked(opndP, opndEnd, lebFail);
-                }
+                (void)skipUlebs(opndP, opndEnd, 1u, lebFail); // funcId
+                const uint32_t ptrCnt = skipUlebs(opndP, opndEnd, 1u, lebFail);
+                const uint32_t valCnt = skipUlebs(opndP, opndEnd, 1u, lebFail);
                 if (FILAIR_UNLIKELY(lebFail)) {
-                    opP = opEnd;
-                    return;
+                    return false;
                 }
+                if (FILAIR_UNLIKELY(ptrCnt > 255u || valCnt > 255u)) {
+                    opP = opEnd;
+                    return false;
+                }
+                (void)skipUlebs(opndP, opndEnd, ptrCnt, lebFail);
                 add = valCnt;
                 break;
             }
             default:
                 opP = opEnd;
-                return;
+                return false;
+        }
+        if (FILAIR_UNLIKELY(lebFail)) {
+            return false;
         }
         if (add > 0u) {
             const uint64_t avail = (opP < opEnd) ? uint64_t(opEnd - opP) : 0ull;
             if (FILAIR_UNLIKELY(add > avail || rem > avail - add)) {
                 opP = opEnd;
-                return;
+                return false;
             }
             rem += add;
         }
     }
+    return true;
+}
+
+void skipExprSubtree(const uint8_t*& opP, const uint8_t* opEnd,
+        const uint8_t*& tagP, const uint8_t* tagEnd,
+        const uint8_t*& opndP, const uint8_t* opndEnd) noexcept {
+    (void)skipExprSubtreeChecked(opP, opEnd, tagP, tagEnd, opndP, opndEnd);
 }
 
 } // namespace filair

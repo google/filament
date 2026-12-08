@@ -17,6 +17,7 @@
 #ifndef TNT_FILAMENT_BACKEND_OPENGL_SHADERCOMPILERSERVICE_H
 #define TNT_FILAMENT_BACKEND_OPENGL_SHADERCOMPILERSERVICE_H
 
+#include "BlobCacheKey.h"
 #include "CallbackManager.h"
 #include "CompilerThreadPool.h"
 #include "OpenGLBlobCache.h"
@@ -103,6 +104,16 @@ public:
 #if defined(TNT_DEV)
     static uint64_t getGlslRehydrationCountForTesting() noexcept;
     static void resetGlslRehydrationCountForTesting() noexcept;
+
+    struct CompileShadersTestResult {
+        bool rehydrationFailed = false;
+        shaders_t shadersAfterCompile{};
+        bool linked = false;
+        BlobCacheKey blobCacheKey;
+        Program::ShaderSource shaderSourceCode;
+    };
+    static CompileShadersTestResult compileShadersForTesting(
+            OpenGLDriver& driver, Program&& program, bool runLinkAndCache = false);
 #endif
 
 private:

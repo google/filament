@@ -58,6 +58,8 @@ public:
     static uint64_t computeStaticTargetFlags(OpenGLContext const& gl) noexcept;
     static bool extractPowerVrWorkaround(
             BlobCacheKey::SpecializationConstants const& specConstants) noexcept;
+    static bool usesMultiview(bool isMultiview,
+            Program::ShaderIrSources const& shadersIr) noexcept;
 #endif
     static uint8_t extractMultiviewViewCount(
             BlobCacheKey::SpecializationConstants const& specConstants) noexcept;

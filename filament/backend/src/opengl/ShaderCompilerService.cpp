@@ -221,6 +221,63 @@ ShaderCompilerService::OpenGLProgramToken::~OpenGLProgramToken() {
 /* static */ void ShaderCompilerService::resetGlslRehydrationCountForTesting() noexcept {
     sGlslRehydrationCountForTesting.store(0u, std::memory_order_release);
 }
+
+/* static */ ShaderCompilerService::CompileShadersTestResult
+ShaderCompilerService::compileShadersForTesting(
+        OpenGLDriver& driver, Program&& program, bool const runLinkAndCache) {
+    ShaderCompilerService& service = driver.getShaderCompilerService();
+    auto token = std::make_shared<OpenGLProgramToken>(
+            service, program.getName(), service.mPriorityOverrideEnabled);
+    GLuint const cached = service.mBlobCache.retrieve(
+            &token->key, driver.mPlatform, program);
+    if (cached) {
+        glDeleteProgram(cached);
+    }
+    compileShaders(driver.getContext(), std::move(program.getShadersSource()),
+            std::move(program.getShadersIr()), program.getSpecializationConstants(),
+            program.isMultiview(), token);
+    CompileShadersTestResult result{};
+    result.rehydrationFailed = token->rehydrationFailed;
+    result.shadersAfterCompile = token->gl.shaders;
+    result.blobCacheKey = token->key;
+#ifdef NDEBUG
+    for (size_t i = 0; i < Program::SHADER_TYPE_COUNT; ++i) {
+        GLuint const sh = token->gl.shaders[i];
+        if (!sh) {
+            continue;
+        }
+        GLint len = 0;
+        glGetShaderiv(sh, GL_SHADER_SOURCE_LENGTH, &len);
+        if (len > 0) {
+            Program::ShaderBlob src(static_cast<size_t>(len));
+            GLsizei written = 0;
+            glGetShaderSource(sh, len, &written, reinterpret_cast<GLchar*>(src.data()));
+            src[static_cast<size_t>(len) - 1u] = 0u;
+            result.shaderSourceCode[i] = std::move(src);
+        }
+    }
+#endif
+    if (runLinkAndCache) {
+        linkProgram(driver.getContext(), token);
+        result.linked = checkLinkStatusAndCleanupShaders(token);
+        tryCachingProgram(service.mBlobCache, driver.mPlatform, token);
+        if (token->gl.program) {
+            glDeleteProgram(token->gl.program);
+            token->gl.program = 0;
+        }
+    } else {
+        for (GLuint& shader : token->gl.shaders) {
+            if (shader) {
+                glDeleteShader(shader);
+                shader = 0;
+            }
+        }
+    }
+#ifndef NDEBUG
+    result.shaderSourceCode = std::move(token->shaderSourceCode);
+#endif
+    return result;
+}
 #endif
 
 // ------------------------------------------------------------------------------------------------
@@ -872,8 +929,10 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
         uirOpts.scalarizeHighpStructs =
                 (staticTargetFlags & OpenGLBlobCache::kUirFlagScalarizeHighpStructs) != 0u;
         uirOpts.omitVaryingLocations = omitVaryingLocations;
-        uirOpts.multiviewViewCount =
-                OpenGLBlobCache::extractMultiviewViewCount(specializationConstants);
+        if (OpenGLBlobCache::usesMultiview(multiview, shadersIr)) {
+            uirOpts.multiviewViewCount =
+                    OpenGLBlobCache::extractMultiviewViewCount(specializationConstants);
+        }
 
         size_t const overrideCount = std::min<size_t>(specializationConstants.size(),
                 size_t(std::numeric_limits<uint16_t>::max()) + 1u);

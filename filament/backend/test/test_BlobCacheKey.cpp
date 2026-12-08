@@ -1688,6 +1688,359 @@ TEST(BlobCacheKeyTest, MixedStageScannerHandlesUndefAndVaryingRedefinition) {
                 p.getShadersSource(), p.getShadersIr()));
     }
 }
+
+TEST(BlobCacheKeyTest, MixedStageScannerHandlesNestedPreprocessorDirectives) {
+    SyntheticUirBuilder builder;
+    uint32_t const fsIdx = builder.addEntry(1u, {});
+    auto const pkg = builder.build();
+    ASSERT_TRUE(pkg->valid());
+
+    auto makeLegacyVsUirFs = [&](char const* vsSrc) {
+        Program p;
+        p.shader(ShaderStage::VERTEX, vsSrc, std::strlen(vsSrc) + 1u);
+        p.shaderIr(ShaderStage::FRAGMENT, makeIrRef(pkg, fsIdx, 0xBF01ull));
+        return p;
+    };
+
+    // 1. Nested `{ ... }` with `#if` / `#else` straddling unbalanced `{`:
+    //    dead `#if !defined(TARGET_MOBILE)` opens `{` and active `#else` also opens `{`.
+    //    Ignoring dead `{` keeps braceDepth balanced so the top-level varying below is detected.
+    {
+        Program const p = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "void helper(bool a, bool b) {\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "    if (a) {\n"
+                "#else\n"
+                "    if (b) {\n"
+                "#endif\n"
+                "        gl_Position = vec4(0.0);\n"
+                "    }\n"
+                "}\n"
+                "layout(location = 11) out vec4 vertex_motionCurrClip;\n"
+                "void main() { helper(true, false); }\n");
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                p.getShadersSource(), p.getShadersIr()));
+    }
+
+    // 2. Nested `{ ... }` with unbalanced `}` inside a dead `#if`:
+    //    must not close the block early and expose inner tokens as a top-level varying.
+    {
+        Program const p = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "void helper() {\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "    }\n"
+                "#endif\n"
+                "    layout(location = 11) out vec4 bogusInner;\n"
+                "}\n"
+                "out vec4 unlocatedVarying;\n"
+                "void main() { helper(); }\n");
+        EXPECT_TRUE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                p.getShadersSource(), p.getShadersIr()));
+    }
+
+    // 3. `#define` / `#undef` inside a `{ ... }` function body must update tracked macros.
+    {
+        Program const pDef = makeLegacyVsUirFs(
+                "#version 410 core\n"
+                "void helper() {\n"
+                "#define VARIANT_HAS_MOT\n"
+                "}\n"
+                "#if defined(VARIANT_HAS_MOT)\n"
+                "layout(location = 11) out vec4 v;\n"
+                "#endif\n"
+                "void main() {}\n");
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/true, /*useModernVer=*/false,
+                pDef.getShadersSource(), pDef.getShadersIr()));
+
+        Program const pUndef = makeLegacyVsUirFs(
+                "#version 410 core\n"
+                "#define VARIANT_HAS_MOT\n"
+                "void helper() {\n"
+                "#undef VARIANT_HAS_MOT\n"
+                "}\n"
+                "#if defined(VARIANT_HAS_MOT)\n"
+                "layout(location = 11) out vec4 deadV;\n"
+                "#endif\n"
+                "void main() {}\n");
+        EXPECT_TRUE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/true, /*useModernVer=*/false,
+                pUndef.getShadersSource(), pUndef.getShadersIr()));
+    }
+
+    // 4. Nested `( ... )` with `#if` / `#else` straddling unbalanced `(` and `)`:
+    {
+        // Unbalanced `(` in dead branch must not swallow the varying below.
+        Program const pDeadOpenParen = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "void helper(\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "    vec4 a, (vec4 b\n"
+                "#else\n"
+                "    vec4 a\n"
+                "#endif\n"
+                ") {}\n"
+                "layout(location = 11) out vec4 v;\n"
+                "void main() {}\n");
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pDeadOpenParen.getShadersSource(), pDeadOpenParen.getShadersIr()));
+
+        // Unbalanced `)` in dead branch must not close parameter list early and leak `out` param.
+        Program const pDeadCloseParen = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "layout(location = 0) void helper(\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "    vec4 a)\n"
+                "#else\n"
+                "    out vec4 b)\n"
+                "#endif\n"
+                "{}\n"
+                "out vec4 unlocatedVarying;\n"
+                "void main() {}\n");
+        EXPECT_TRUE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pDeadCloseParen.getShadersSource(), pDeadCloseParen.getShadersIr()));
+    }
+
+    // 5. Nested `layout( ... )` with `#if` / `#else` controlling `location =` and straddling `)`:
+    {
+        // `location = 11` only in dead `#if` inside `layout(...)` -> must NOT detect location.
+        Program const pDeadLocInLayout = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "layout(\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "    location = 11\n"
+                "#else\n"
+                "    std140\n"
+                "#endif\n"
+                ") out vec4 v;\n"
+                "void main() {}\n");
+        EXPECT_TRUE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pDeadLocInLayout.getShadersSource(), pDeadLocInLayout.getShadersIr()));
+
+        // Dead `(` inside `layout(...)` must not push parenDepth to 2 and hide active `location =`.
+        Program const pDeadParenInLayout = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "layout(\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "    (\n"
+                "#else\n"
+                "    location = 11\n"
+                "#endif\n"
+                ") out vec4 v;\n"
+                "void main() {}\n");
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pDeadParenInLayout.getShadersSource(), pDeadParenInLayout.getShadersIr()));
+
+        // `#if` / `#else` straddling the closing `)` of `layout(...)`: both polarities.
+        Program const pStraddleLayoutDead = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "layout(\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "    location = 11)\n"
+                "#else\n"
+                "    std140)\n"
+                "#endif\n"
+                "out vec4 v;\n"
+                "void main() {}\n");
+        EXPECT_TRUE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pStraddleLayoutDead.getShadersSource(), pStraddleLayoutDead.getShadersIr()));
+
+        Program const pStraddleLayoutLive = makeLegacyVsUirFs(
+                "#version 410 core\n"
+                "layout(\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "    location = 11)\n"
+                "#else\n"
+                "    std140)\n"
+                "#endif\n"
+                "out vec4 v;\n"
+                "void main() {}\n");
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/true, /*useModernVer=*/false,
+                pStraddleLayoutLive.getShadersSource(), pStraddleLayoutLive.getShadersIr()));
+    }
+
+    // 6. Deeply nested braces and parens (widened size_t depth counters, zero overflow/UB).
+    {
+        std::string deep = "#version 410 core\nvoid f";
+        deep.append(4096u, '(');
+        deep.append(4096u, ')');
+        deep.append(4096u, '{');
+        deep.append(4096u, '}');
+        deep += "\nlayout(location = 11) out vec4 v;\nvoid main() {}\n";
+        Program const p = makeLegacyVsUirFs(deep.c_str());
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/true, /*useModernVer=*/false,
+                p.getShadersSource(), p.getShadersIr()));
+    }
+
+    // 7. `#if 0` / `#if 1` / `#elif 0` / `#elif 1` straddling `{ ... }`, `( ... )`, and
+    //    `layout( ... )`, plus conservative fallback on arithmetic/comparison expressions.
+    {
+        Program const pIfZeroBrace = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "void helper(bool a, bool b) {\n"
+                "#if 0\n"
+                "    if (a) {\n"
+                "#else\n"
+                "    if (b) {\n"
+                "#endif\n"
+                "        gl_Position = vec4(0.0);\n"
+                "    }\n"
+                "}\n"
+                "layout(location = 11) out vec4 vertex_motionCurrClip;\n"
+                "void main() { helper(true, false); }\n");
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pIfZeroBrace.getShadersSource(), pIfZeroBrace.getShadersIr()));
+
+        Program const pIfZeroLayout = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "layout(\n"
+                "#if 0\n"
+                "    location = 11\n"
+                "#elif 1\n"
+                "    std140\n"
+                "#endif\n"
+                ") out vec4 v;\n"
+                "void main() {}\n");
+        EXPECT_TRUE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pIfZeroLayout.getShadersSource(), pIfZeroLayout.getShadersIr()));
+
+        // `#if 0 == 0` is true in C/GLSL; conservative UNKNOWN fallback must keep it active.
+        Program const pCompareFallback = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#if 0 == 0\n"
+                "layout(location = 11) out vec4 v;\n"
+                "#endif\n"
+                "void main() {}\n");
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pCompareFallback.getShadersSource(), pCompareFallback.getShadersIr()));
+    }
+
+    // 8. `#if` / `#endif` separating `layout` from `(` and `location` from `=` (both polarities).
+    {
+        Program const pSplitLayoutLive = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "layout\n"
+                "#if defined(TARGET_MOBILE)\n"
+                "(location = 11)\n"
+                "#else\n"
+                "(std140)\n"
+                "#endif\n"
+                "out vec4 v;\n"
+                "void main() {}\n");
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pSplitLayoutLive.getShadersSource(), pSplitLayoutLive.getShadersIr()));
+
+        Program const pSplitLayoutDead = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "layout\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "(location = 11)\n"
+                "#else\n"
+                "(std140)\n"
+                "#endif\n"
+                "out vec4 v;\n"
+                "void main() {}\n");
+        EXPECT_TRUE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pSplitLayoutDead.getShadersSource(), pSplitLayoutDead.getShadersIr()));
+
+        Program const pSplitEqLive = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "layout(\n"
+                "#if defined(TARGET_MOBILE)\n"
+                "    location\n"
+                "#endif\n"
+                "    = 11\n"
+                ") out vec4 v;\n"
+                "void main() {}\n");
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pSplitEqLive.getShadersSource(), pSplitEqLive.getShadersIr()));
+
+        Program const pSplitEqDead = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "layout(\n"
+                "    location\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "    = 11\n"
+                "#endif\n"
+                "    , std140\n"
+                ") out vec4 v;\n"
+                "void main() {}\n");
+        EXPECT_TRUE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pSplitEqDead.getShadersSource(), pSplitEqDead.getShadersIr()));
+    }
+
+    // 9. Comments and `\` line continuations adjacent to `#` directives inside nested skip loops,
+    //    plus >64 nested `#if` overflow not mutating tracked macros via `#undef`.
+    {
+        Program const pCommentsAndCont = makeLegacyVsUirFs(
+                "#version 310 es\n"
+                "#define TARGET_MOBILE\n"
+                "void helper() {\n"
+                "    /* leading block comment */ // trailing line comment\n"
+                "#if !defined(TARGET_MOBILE)\n"
+                "    }\n"
+                "#endif\n"
+                "#define VARIANT_HAS_MOT \\\n"
+                "    1\n"
+                "    /* block */ #if !defined(TARGET_MOBILE)\n"
+                "    {\n"
+                "#endif\n"
+                "}\n"
+                "#if defined(VARIANT_HAS_MOT)\n"
+                "layout(location = 11) out vec4 v;\n"
+                "#endif\n"
+                "void main() {}\n");
+        EXPECT_FALSE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pCommentsAndCont.getShadersSource(), pCommentsAndCont.getShadersIr()));
+
+        std::string overflowSrc = "#version 310 es\n#define TARGET_MOBILE\n";
+        for (int i = 0; i < 65; ++i) {
+            overflowSrc += "#if defined(TARGET_MOBILE)\n";
+        }
+        overflowSrc += "#undef TARGET_MOBILE\n";
+        for (int i = 0; i < 65; ++i) {
+            overflowSrc += "#endif\n";
+        }
+        overflowSrc += "#if !defined(TARGET_MOBILE)\n"
+                       "layout(location = 11) out vec4 deadV;\n"
+                       "#endif\n"
+                       "void main() {}\n";
+        Program const pOverflow = makeLegacyVsUirFs(overflowSrc.c_str());
+        EXPECT_TRUE(shouldOmitVaryingLocationsForMixedStage(
+                /*isDesktopGl=*/false, /*useModernVer=*/true,
+                pOverflow.getShadersSource(), pOverflow.getShadersIr()));
+    }
+}
 #endif
 
 #undef FILAMENT_TEST_HAS_ASAN

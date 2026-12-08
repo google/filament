@@ -79,6 +79,11 @@ uint32_t readLebChecked(const uint8_t*& p, const uint8_t* end, bool& failed,
         bool isSigned = false) noexcept;
 uint32_t readUlebChecked(const uint8_t*& p, const uint8_t* end, bool& failed) noexcept;
 
+// Checked variant of skipExprSubtree(): returns false on truncated/malformed stream or invalid op.
+bool skipExprSubtreeChecked(const uint8_t*& opP, const uint8_t* opEnd,
+        const uint8_t*& tagP, const uint8_t* tagEnd,
+        const uint8_t*& opndP, const uint8_t* opndEnd) noexcept;
+
 // Evaluate a non-spec scalar Bool ExprConst peeked at (opP, opndP); advances cursors on match.
 bool tryEvalConstBool(const UirPackageView& pkg, const uint32_t* evalWords,
         const uint8_t* isSpecConst, const uint8_t*& opP, const uint8_t* opEnd,

@@ -344,6 +344,20 @@ struct PpExprParser {
                 ++pos;
             }
             val = evalTrackedMacroDefined(macroName, macros);
+        } else if (src[pos] >= '0' && src[pos] <= '9') {
+            bool nonZero = false;
+            while (pos < src.size() && src[pos] >= '0' && src[pos] <= '9') {
+                if (src[pos] != '0') {
+                    nonZero = true;
+                }
+                ++pos;
+            }
+            if (pos < src.size() && isGlslIdentChar(src[pos])) {
+                // Reject hex (`0x...`), suffixes (`1u`), or malformed tokens conservatively.
+                ok = false;
+                return PpCond::UNKNOWN;
+            }
+            val = nonZero ? PpCond::KNOWN_TRUE : PpCond::KNOWN_FALSE;
         } else {
             ok = false;
             return PpCond::UNKNOWN;
@@ -388,6 +402,7 @@ bool legacyStageHasVaryingLocations(std::string_view const src, ShaderStage cons
     uint32_t overflowDepth = 0u;
     bool hasLayoutLocation = false;
     bool hasExpectedStorage = false;
+    bool expectLayoutParen = false;
 
     auto isActive = [&]() noexcept -> bool {
         return ifDepth == 0u || ifStack[ifDepth - 1u].currentActive;
@@ -417,6 +432,109 @@ bool legacyStageHasVaryingLocations(std::string_view const src, ShaderStage cons
         ifStack[ifDepth++] = frame;
     };
 
+    auto handlePpDirective = [&]() noexcept {
+        ++pos;
+        skipPpHorizontal(src, pos);
+        std::string_view const dir =
+                (pos < n && isGlslIdentStart(src[pos])) ? readIdent(src, pos) : "";
+        if (dir == "if") {
+            PpCond const cond = (overflowDepth == 0u && isActive())
+                    ? evalPpIfExpr(src, pos, macros)
+                    : PpCond::UNKNOWN;
+            pushIfFrame(cond);
+        } else if (dir == "ifdef" || dir == "ifndef") {
+            PpCond cond = PpCond::UNKNOWN;
+            if (overflowDepth == 0u && isActive()) {
+                skipPpHorizontal(src, pos);
+                if (pos < n && isGlslIdentStart(src[pos])) {
+                    std::string_view const name = readIdent(src, pos);
+                    skipPpHorizontal(src, pos);
+                    if (isAtEndOfPpDirective(src, pos)) {
+                        cond = evalTrackedMacroDefined(name, macros);
+                        if (dir == "ifndef") {
+                            cond = ppCondNot(cond);
+                        }
+                    }
+                }
+            }
+            pushIfFrame(cond);
+        } else if (dir == "elif") {
+            if (overflowDepth == 0u && ifDepth > 0u) {
+                PpIfFrame& top = ifStack[ifDepth - 1u];
+                if (!top.parentActive || top.seenKnownTrue) {
+                    top.currentActive = false;
+                } else {
+                    PpCond const cond = evalPpIfExpr(src, pos, macros);
+                    if (cond == PpCond::KNOWN_TRUE) {
+                        top.currentActive = true;
+                        top.seenKnownTrue = true;
+                    } else if (cond == PpCond::KNOWN_FALSE) {
+                        top.currentActive = false;
+                    } else {
+                        top.currentActive = true;
+                    }
+                }
+            }
+        } else if (dir == "else") {
+            if (overflowDepth == 0u && ifDepth > 0u) {
+                PpIfFrame& top = ifStack[ifDepth - 1u];
+                if (!top.parentActive || top.seenKnownTrue) {
+                    top.currentActive = false;
+                } else {
+                    top.currentActive = true;
+                    top.seenKnownTrue = true;
+                }
+            }
+        } else if (dir == "endif") {
+            if (overflowDepth > 0u) {
+                --overflowDepth;
+            } else if (ifDepth > 0u) {
+                --ifDepth;
+            }
+        } else if (overflowDepth == 0u && isActive()) {
+            if (dir == "define") {
+                skipPpHorizontal(src, pos);
+                std::string_view const macro =
+                        (pos < n && isGlslIdentStart(src[pos])) ? readIdent(src, pos) : "";
+                if (macro == "VARYING") {
+                    if (pos < n && src[pos] == '(') {
+                        macros.hasDefineVarying = false;
+                    } else {
+                        skipPpHorizontal(src, pos);
+                        std::string_view const rhs =
+                                (pos < n && isGlslIdentStart(src[pos]))
+                                        ? readIdent(src, pos)
+                                        : "";
+                        skipPpHorizontal(src, pos);
+                        macros.hasDefineVarying =
+                                (rhs == expectedQual) && isAtEndOfPpDirective(src, pos);
+                    }
+                } else if (macro == "VARIANT_HAS_MOT") {
+                    macros.hasDefineVariantHasMot = true;
+                } else if (macro == "TARGET_MOBILE") {
+                    macros.hasDefineTargetMobile = true;
+                } else if (macro == "FILAMENT_VULKAN_SEMANTICS") {
+                    macros.hasDefineVulkanSemantics = true;
+                }
+            } else if (dir == "undef") {
+                skipPpHorizontal(src, pos);
+                std::string_view const macro =
+                        (pos < n && isGlslIdentStart(src[pos])) ? readIdent(src, pos) : "";
+                if (macro == "VARYING") {
+                    macros.hasDefineVarying = false;
+                } else if (macro == "VARIANT_HAS_MOT") {
+                    macros.hasDefineVariantHasMot = false;
+                } else if (macro == "TARGET_MOBILE") {
+                    macros.hasDefineTargetMobile = false;
+                } else if (macro == "FILAMENT_VULKAN_SEMANTICS") {
+                    macros.hasDefineVulkanSemantics = false;
+                }
+            }
+        }
+        skipRestOfPpDirective(src, pos);
+        atLineStart = true;
+    };
+
     while (pos < n) {
         skipWsAndComments(src, pos, atLineStart);
         if (pos >= n) {
@@ -425,106 +543,7 @@ bool legacyStageHasVaryingLocations(std::string_view const src, ShaderStage cons
         char const c = src[pos];
 
         if (c == '#' && atLineStart) {
-            ++pos;
-            skipPpHorizontal(src, pos);
-            std::string_view const dir =
-                    (pos < n && isGlslIdentStart(src[pos])) ? readIdent(src, pos) : "";
-            if (dir == "if") {
-                PpCond const cond = (overflowDepth == 0u && isActive())
-                        ? evalPpIfExpr(src, pos, macros)
-                        : PpCond::UNKNOWN;
-                pushIfFrame(cond);
-            } else if (dir == "ifdef" || dir == "ifndef") {
-                PpCond cond = PpCond::UNKNOWN;
-                if (overflowDepth == 0u && isActive()) {
-                    skipPpHorizontal(src, pos);
-                    if (pos < n && isGlslIdentStart(src[pos])) {
-                        std::string_view const name = readIdent(src, pos);
-                        skipPpHorizontal(src, pos);
-                        if (isAtEndOfPpDirective(src, pos)) {
-                            cond = evalTrackedMacroDefined(name, macros);
-                            if (dir == "ifndef") {
-                                cond = ppCondNot(cond);
-                            }
-                        }
-                    }
-                }
-                pushIfFrame(cond);
-            } else if (dir == "elif") {
-                if (overflowDepth == 0u && ifDepth > 0u) {
-                    PpIfFrame& top = ifStack[ifDepth - 1u];
-                    if (!top.parentActive || top.seenKnownTrue) {
-                        top.currentActive = false;
-                    } else {
-                        PpCond const cond = evalPpIfExpr(src, pos, macros);
-                        if (cond == PpCond::KNOWN_TRUE) {
-                            top.currentActive = true;
-                            top.seenKnownTrue = true;
-                        } else if (cond == PpCond::KNOWN_FALSE) {
-                            top.currentActive = false;
-                        } else {
-                            top.currentActive = true;
-                        }
-                    }
-                }
-            } else if (dir == "else") {
-                if (overflowDepth == 0u && ifDepth > 0u) {
-                    PpIfFrame& top = ifStack[ifDepth - 1u];
-                    if (!top.parentActive || top.seenKnownTrue) {
-                        top.currentActive = false;
-                    } else {
-                        top.currentActive = true;
-                        top.seenKnownTrue = true;
-                    }
-                }
-            } else if (dir == "endif") {
-                if (overflowDepth > 0u) {
-                    --overflowDepth;
-                } else if (ifDepth > 0u) {
-                    --ifDepth;
-                }
-            } else if (isActive()) {
-                if (dir == "define") {
-                    skipPpHorizontal(src, pos);
-                    std::string_view const macro =
-                            (pos < n && isGlslIdentStart(src[pos])) ? readIdent(src, pos) : "";
-                    if (macro == "VARYING") {
-                        if (pos < n && src[pos] == '(') {
-                            macros.hasDefineVarying = false;
-                        } else {
-                            skipPpHorizontal(src, pos);
-                            std::string_view const rhs =
-                                    (pos < n && isGlslIdentStart(src[pos]))
-                                            ? readIdent(src, pos)
-                                            : "";
-                            skipPpHorizontal(src, pos);
-                            macros.hasDefineVarying =
-                                    (rhs == expectedQual) && isAtEndOfPpDirective(src, pos);
-                        }
-                    } else if (macro == "VARIANT_HAS_MOT") {
-                        macros.hasDefineVariantHasMot = true;
-                    } else if (macro == "TARGET_MOBILE") {
-                        macros.hasDefineTargetMobile = true;
-                    } else if (macro == "FILAMENT_VULKAN_SEMANTICS") {
-                        macros.hasDefineVulkanSemantics = true;
-                    }
-                } else if (dir == "undef") {
-                    skipPpHorizontal(src, pos);
-                    std::string_view const macro =
-                            (pos < n && isGlslIdentStart(src[pos])) ? readIdent(src, pos) : "";
-                    if (macro == "VARYING") {
-                        macros.hasDefineVarying = false;
-                    } else if (macro == "VARIANT_HAS_MOT") {
-                        macros.hasDefineVariantHasMot = false;
-                    } else if (macro == "TARGET_MOBILE") {
-                        macros.hasDefineTargetMobile = false;
-                    } else if (macro == "FILAMENT_VULKAN_SEMANTICS") {
-                        macros.hasDefineVulkanSemantics = false;
-                    }
-                }
-            }
-            skipRestOfPpDirective(src, pos);
-            atLineStart = true;
+            handlePpDirective();
             continue;
         }
 
@@ -534,6 +553,9 @@ bool legacyStageHasVaryingLocations(std::string_view const src, ShaderStage cons
             ++pos;
             continue;
         }
+
+        bool const isLayoutParen = expectLayoutParen && (c == '(');
+        expectLayoutParen = false;
 
         if (c == ';') {
             if (hasLayoutLocation && hasExpectedStorage) {
@@ -551,19 +573,22 @@ bool legacyStageHasVaryingLocations(std::string_view const src, ShaderStage cons
             }
             hasLayoutLocation = false;
             hasExpectedStorage = false;
-            int braceDepth = 1;
+            size_t braceDepth = 1u;
             ++pos;
-            while (pos < n && braceDepth > 0) {
+            while (pos < n && braceDepth > 0u) {
                 skipWsAndComments(src, pos, atLineStart);
                 if (pos >= n) {
                     break;
                 }
                 if (src[pos] == '#' && atLineStart) {
-                    skipRestOfPpDirective(src, pos);
-                    atLineStart = true;
+                    handlePpDirective();
                     continue;
                 }
                 atLineStart = false;
+                if (!isActive()) {
+                    ++pos;
+                    continue;
+                }
                 if (src[pos] == '{') {
                     ++braceDepth;
                 } else if (src[pos] == '}') {
@@ -575,20 +600,66 @@ bool legacyStageHasVaryingLocations(std::string_view const src, ShaderStage cons
             continue;
         }
 
-        if (c == '(') {
-            int parenDepth = 1;
+        if (isLayoutParen) {
             ++pos;
-            while (pos < n && parenDepth > 0) {
+            size_t parenDepth = 1u;
+            bool expectLocationEq = false;
+            while (pos < n && parenDepth > 0u) {
+                skipWsAndComments(src, pos, atLineStart);
+                if (pos >= n) {
+                    break;
+                }
+                char const lc = src[pos];
+                if (lc == '#' && atLineStart) {
+                    handlePpDirective();
+                    continue;
+                }
+                atLineStart = false;
+                if (!isActive()) {
+                    ++pos;
+                    continue;
+                }
+                if (lc == '(') {
+                    expectLocationEq = false;
+                    ++parenDepth;
+                    ++pos;
+                } else if (lc == ')') {
+                    expectLocationEq = false;
+                    --parenDepth;
+                    ++pos;
+                } else if (parenDepth == 1u && lc == '=' && expectLocationEq) {
+                    hasLayoutLocation = true;
+                    expectLocationEq = false;
+                    ++pos;
+                } else if (parenDepth == 1u && isGlslIdentStart(lc)) {
+                    std::string_view const key = readIdent(src, pos);
+                    expectLocationEq = (key == "location");
+                } else {
+                    expectLocationEq = false;
+                    ++pos;
+                }
+            }
+            atLineStart = false;
+            continue;
+        }
+
+        if (c == '(') {
+            size_t parenDepth = 1u;
+            ++pos;
+            while (pos < n && parenDepth > 0u) {
                 skipWsAndComments(src, pos, atLineStart);
                 if (pos >= n) {
                     break;
                 }
                 if (src[pos] == '#' && atLineStart) {
-                    skipRestOfPpDirective(src, pos);
-                    atLineStart = true;
+                    handlePpDirective();
                     continue;
                 }
                 atLineStart = false;
+                if (!isActive()) {
+                    ++pos;
+                    continue;
+                }
                 if (src[pos] == '(') {
                     ++parenDepth;
                 } else if (src[pos] == ')') {
@@ -603,47 +674,7 @@ bool legacyStageHasVaryingLocations(std::string_view const src, ShaderStage cons
         if (isGlslIdentStart(c)) {
             std::string_view const ident = readIdent(src, pos);
             if (ident == "layout") {
-                bool dummyLineStart = false;
-                size_t look = pos;
-                skipWsAndComments(src, look, dummyLineStart);
-                if (look < n && src[look] == '(') {
-                    pos = look + 1u;
-                    atLineStart = false;
-                    int parenDepth = 1;
-                    while (pos < n && parenDepth > 0) {
-                        skipWsAndComments(src, pos, atLineStart);
-                        if (pos >= n) {
-                            break;
-                        }
-                        char const lc = src[pos];
-                        if (lc == '#' && atLineStart) {
-                            skipRestOfPpDirective(src, pos);
-                            atLineStart = true;
-                            continue;
-                        }
-                        atLineStart = false;
-                        if (lc == '(') {
-                            ++parenDepth;
-                            ++pos;
-                        } else if (lc == ')') {
-                            --parenDepth;
-                            ++pos;
-                        } else if (parenDepth == 1 && isGlslIdentStart(lc)) {
-                            std::string_view const key = readIdent(src, pos);
-                            if (key == "location") {
-                                size_t eqPos = pos;
-                                bool eqLineStart = false;
-                                skipWsAndComments(src, eqPos, eqLineStart);
-                                if (eqPos < n && src[eqPos] == '=') {
-                                    hasLayoutLocation = true;
-                                }
-                            }
-                        } else {
-                            ++pos;
-                        }
-                    }
-                    atLineStart = false;
-                }
+                expectLayoutParen = true;
             } else if (ident == expectedQual || (macros.hasDefineVarying && ident == "VARYING")) {
                 hasExpectedStorage = true;
             }
@@ -738,6 +769,21 @@ bool OpenGLBlobCache::extractPowerVrWorkaround(
     }
     return false;
 }
+
+bool OpenGLBlobCache::usesMultiview(bool const isMultiview,
+        Program::ShaderIrSources const& shadersIr) noexcept {
+    if (isMultiview) {
+        return true;
+    }
+    for (Program::StageIrRef const& ir : shadersIr) {
+        if (ir && ir.package->valid() && ir.entryIndex < ir.package->entryCount() &&
+                (ir.package->entry(ir.entryIndex).featureFlags &
+                        filair::FEAT_USES_MULTIVIEW) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
 #endif
 
 uint8_t OpenGLBlobCache::extractMultiviewViewCount(
@@ -796,18 +842,7 @@ GLuint OpenGLBlobCache::retrieve(BlobCacheKey* outKey, Platform& platform,
                 program.getShadersSource(), program.getShadersIr())) {
             effectiveFlags |= kUirFlagOmitVaryingLocations;
         }
-        bool usesMultiview = program.isMultiview();
-        if (!usesMultiview) {
-            for (Program::StageIrRef const& ir : program.getShadersIr()) {
-                if (ir && ir.package->valid() && ir.entryIndex < ir.package->entryCount() &&
-                        (ir.package->entry(ir.entryIndex).featureFlags &
-                                filair::FEAT_USES_MULTIVIEW) != 0u) {
-                    usesMultiview = true;
-                    break;
-                }
-            }
-        }
-        if (usesMultiview) {
+        if (usesMultiview(program.isMultiview(), program.getShadersIr())) {
             uint8_t const numViews = extractMultiviewViewCount(specConstants);
             effectiveFlags |= (uint64_t(numViews) << kUirMultiviewShift);
         }
