@@ -20,17 +20,40 @@ runs:
       run: |
         set -e
 
-        ccache --show-stats
-
+        # Before anything that can skip, so that the disk diagnostics survive a failed prereq.
         if [[ "${{ inputs.show-disk-usage }}" == "true" ]]; then
           df -h /
         fi
+
+        # The ccache action sets FILAMENT_CCACHE_AVAILABLE once it has finished, or to false when
+        # a Windows pull request fell back to building without ccache.
+        case "${FILAMENT_CCACHE_AVAILABLE:-}" in
+          true)
+            if ! command -v ccache > /dev/null 2>&1; then
+              echo "::error::The ccache action set ccache up earlier in this job, but ccache is" \
+                   "no longer on PATH: a later step removed it or replaced PATH."
+              exit 1
+            fi
+            ;;
+          false)
+            echo "::notice::Skipping ccache statistics because this job built without ccache" \
+                 "(the ccache action could not install it; see its warning)."
+            exit 0
+            ;;
+          *)
+            echo "::notice::Skipping ccache statistics because the ccache action did not finish" \
+                 "in this job (it was skipped, or it or an earlier step failed)."
+            exit 0
+            ;;
+        esac
+
+        ccache --show-stats
 
         # An undersized cache has no other symptom: ccache evicts silently, leaving a hit rate that
         # looks disappointing rather than broken. Since the counters were zeroed at the start of
         # the job, any cleanup here is this build outgrowing its budget. Before ccache 4.4 there is
         # no --print-stats, in which case awk yields nothing and this prints nothing.
-        cleanups=$(ccache --print-stats | awk '$1 == "cleanups_performed" { print $2 }')
+        cleanups=$({ ccache --print-stats 2>/dev/null || true; } | awk '{ sub(/\r$/, "") } $1 == "cleanups_performed" { print $2 }')
         if [[ "${cleanups:-0}" -gt 0 ]]; then
           echo "::warning title=ccache budget too small::This job evicted cached objects" \
                "(${cleanups} cleanups) because its build outgrew CCACHE_MAXSIZE=${CCACHE_MAXSIZE}." \

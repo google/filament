@@ -368,9 +368,16 @@ void OpenGLContext::initBugs(Bugs* bugs, Extensions const& exts,
     (void)shader;
 
     const bool isAngle = strstr(renderer, "ANGLE");
+    // virgl forwards GL to the host driver and embeds its name in GL_RENDERER,
+    // e.g. "virgl (Adreno (TM) 640)", so native vendor workarounds don't apply.
+    const bool isVirgl = strstr(renderer, "virgl") || strstr(renderer, "virtio");
 
     if (!isAngle) {
-        if (strstr(renderer, "Adreno")) {
+        if (isVirgl) {
+            // Timer queries can frequently return 0 on some host hardware (like Adreno),
+            // causing Filament to crash.
+            bugs->dont_use_timer_query = true;
+        } else if (strstr(renderer, "Adreno")) {
             // Qualcomm GPU
             bugs->invalidate_end_only_if_invalidate_start = true;
 
@@ -514,11 +521,6 @@ void OpenGLContext::initBugs(Bugs* bugs, Extensions const& exts,
             // AMD/ATI GPU
         } else if (strstr(renderer, "Mozilla")) {
             bugs->disable_invalidate_framebuffer = true;
-        } else if (strstr(renderer, "virgl") || strstr(renderer, "virtio")) {
-            // When running in a VM over virgl, timer queries can frequently
-            // return 0 on some underlying hardware (like Adreno), causing
-            // Filament to crash.
-            bugs->dont_use_timer_query = true;
         }
 
         if (strstr(vendor, "Mesa")) {

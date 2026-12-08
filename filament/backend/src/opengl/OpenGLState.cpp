@@ -77,6 +77,67 @@ void OpenGLState::unbindEverything() noexcept {
     //        worry about.
 }
 
+void OpenGLState::rebindSharedObjects() noexcept {
+    // Re-attach currently bound shared objects after a cross-context wait so GL propagates
+    // writes made on the worker context (GL 4.5 5.3 / GLES 3.0 D.3).
+    for (GLuint unit = 0; unit < MAX_TEXTURE_UNIT_COUNT; unit++) {
+        if (state.textures.units[unit].id) {
+            activeTexture(unit);
+            glBindTexture(state.textures.units[unit].target, state.textures.units[unit].id);
+        }
+    }
+
+    // Clear indexed buffer caches without calling glBindBufferRange on them because async
+    // buffer destruction only unbinds generic slots. Descriptor rebind refreshes live slots.
+    for (auto& target : state.buffers.targets) {
+        for (auto& entry : target.buffers) {
+            entry = {};
+        }
+    }
+
+    // Re-bind active container objects so indirect buffer and texture attachments stay visible.
+    if (state.vao.p && state.vao.p != &mDefaultVAO) {
+        if (GLuint const vao = state.vao.p->vao[contextIndex]) {
+            procs.bindVertexArray(0);
+            procs.bindVertexArray(vao);
+        }
+    }
+    if (mContext.major > 2) {
+#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+        if (state.draw_fbo) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state.draw_fbo);
+        }
+        if (state.read_fbo) {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, state.read_fbo);
+        }
+#endif
+    } else if (state.draw_fbo) {
+        glBindFramebuffer(GL_FRAMEBUFFER, state.draw_fbo);
+    }
+
+    constexpr GLenum genericTargets[] = {
+#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+        GL_UNIFORM_BUFFER,
+        GL_TRANSFORM_FEEDBACK_BUFFER,
+#if defined(BACKEND_OPENGL_LEVEL_GLES31)
+        GL_SHADER_STORAGE_BUFFER,
+#endif
+#endif
+        GL_ARRAY_BUFFER,
+        GL_ELEMENT_ARRAY_BUFFER,
+#ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
+        GL_PIXEL_PACK_BUFFER,
+        GL_PIXEL_UNPACK_BUFFER,
+#endif
+    };
+    for (GLenum const target : genericTargets) {
+        size_t const targetIndex = getIndexForBufferTarget(target);
+        if (GLuint const buffer = state.buffers.genericBinding[targetIndex]) {
+            glBindBuffer(target, buffer);
+        }
+    }
+}
+
 void OpenGLState::synchronizeStateAndCache(size_t index) {
 
     // if we're just switching back to context 0, run all the pending destructors
