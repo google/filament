@@ -1,6 +1,7 @@
 name: 'ccache'
 description: >
-  Configures ccache for a build job and restores the shared compiler cache.
+  Installs (on Windows) or locates ccache, configures it for a build job, and restores the shared
+  compiler cache.
 
   The top-level CMakeLists.txt enables ccache automatically whenever it is found on PATH (see the
   "Support for ccache" block), so nothing in the build scripts needs to change; this action only
@@ -67,17 +68,105 @@ inputs:
 
 outputs:
   cache-path:
-    description: 'Directory holding the cache, for a matching actions/cache/save step.'
+    description: >
+      Directory holding the cache, for a matching actions/cache/save step. Empty when available is
+      false.
     value: ${{ steps.config.outputs.path }}
   cache-key:
-    description: 'Key this job restored under, for a matching actions/cache/save step.'
+    description: >
+      Key this job restored under, for a matching actions/cache/save step. Empty when available is
+      false.
     value: ${{ steps.config.outputs.key }}
+  available:
+    description: >
+      'true' once ccache is installed, configured and its counters zeroed; 'false' otherwise,
+      including when a Windows pull-request build fell back to compiling without ccache because
+      the download failed. Guard actions/cache/save steps with this so a job that ran without
+      ccache does not upload an empty or stale cache under a new key.
+    value: ${{ steps.reset.outputs.available || 'false' }}
 
 runs:
   using: "composite"
   steps:
+    # Runs first, so that a job left without ccache neither exports the CCACHE_* settings below nor
+    # downloads a cache archive its build would never read.
+    - name: Install ccache
+      id: install
+      shell: bash
+      env:
+        # Windows runners do not ship ccache. It comes from the pinned upstream release rather than
+        # from Chocolatey, whose community feed failed Windows jobs with HTTP 503 and 504 errors.
+        # The release is served by GitHub, which the job already depends on for its checkout. The
+        # checksum is GitHub's digest of the release asset; a mismatch always fails the job.
+        WINDOWS_CCACHE_VERSION: '4.14.3'
+        WINDOWS_CCACHE_SHA256: 'c845c3d65be81954c75659145a522a793a27586bf940c5dcfe18af33fa1a67dd'
+      run: |
+        set -e
+
+        if [[ "${{ runner.os }}" == "Windows" ]] && ! command -v ccache > /dev/null 2>&1; then
+          if [[ "${{ runner.arch }}" != "X64" ]]; then
+            echo "::error::No pinned ccache build for Windows ${{ runner.arch }}. Add its release" \
+                 "asset and checksum to .github/actions/ccache/action.yml."
+            exit 1
+          fi
+          name="ccache-${WINDOWS_CCACHE_VERSION}-windows-x86_64"
+          url="https://github.com/ccache/ccache/releases/download"
+          url+="/v${WINDOWS_CCACHE_VERSION}/${name}.zip"
+          dest="$(cygpath -u "${RUNNER_TEMP}")/ccache"
+          archive="${dest}/${name}.zip"
+          mkdir -p "${dest}"
+          # --retry backs off exponentially on timeouts and on HTTP 408, 429 and 5xx responses.
+          if curl -fsSL --retry 5 --retry-connrefused --connect-timeout 30 --max-time 300 \
+                  -o "${archive}" "${url}"; then
+            if ! echo "${WINDOWS_CCACHE_SHA256}  ${archive}" \
+                | sha256sum --check --strict --quiet -; then
+              echo "::error title=ccache checksum mismatch::${url} does not match the pinned" \
+                   "SHA-256 ${WINDOWS_CCACHE_SHA256}. Refusing to run it."
+              exit 1
+            fi
+            7z x -y -o"$(cygpath -w "${dest}")" "$(cygpath -w "${archive}")" > /dev/null
+            # The real ccache.exe, not a shim, so that the CMakeLists.txt copy of it to cl.exe for
+            # MSBuild works.
+            cygpath -w "${dest}/${name}" >> "$GITHUB_PATH"
+            export PATH="${dest}/${name}:${PATH}"
+          fi
+        fi
+
+        if command -v ccache > /dev/null 2>&1; then
+          echo "installed=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        if [[ "${{ runner.os }}" == "Windows" ]]; then
+          # Only pull requests may continue without ccache, so that a download outage does not
+          # block contributors. Pushes, and the postsubmit build that writes the Windows cache in
+          # particular, fail instead: an uncached build there would turn green, skip the save and
+          # let the cache expire without anyone noticing.
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            message="Could not download ccache ${WINDOWS_CCACHE_VERSION} from ${url}."
+            message+=" This build runs without ccache, so it is slower than usual."
+            message+=" Re-run the job to try again."
+            echo "::warning title=ccache unavailable::${message}"
+            {
+              echo "### :warning: Built without ccache"
+              echo
+              echo "${message}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "FILAMENT_CCACHE_AVAILABLE=false" >> "$GITHUB_ENV"
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error title=ccache unavailable::Could not download ccache" \
+               "${WINDOWS_CCACHE_VERSION} from ${url}. Only pull requests may build without ccache."
+          exit 1
+        fi
+        echo "::error::ccache is not on PATH. This action must run after the platform prereq" \
+             "action (linux-prereq / mac-prereq), which installs it."
+        exit 1
+
     - name: Configure ccache
       id: config
+      if: steps.install.outputs.installed == 'true'
       shell: bash
       run: |
         set -e
@@ -155,6 +244,7 @@ runs:
         # could hand back an object whose __FILE__ strings came from a different directory.
 
     - name: Restore ccache
+      if: steps.install.outputs.installed == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ steps.config.outputs.path }}
@@ -162,25 +252,17 @@ runs:
         restore-keys: ${{ steps.config.outputs.restore-key }}
 
     - name: Reset ccache statistics
+      id: reset
+      if: steps.install.outputs.installed == 'true'
       shell: bash
       # Zeroes the counters only; cached objects are untouched. Without this the summary printed
       # at the end of the job would include the hit counts accumulated by whichever build
       # populated the cache.
+      #
+      # FILAMENT_CCACHE_AVAILABLE tells ccache-stats that this action completed, so it can tell a
+      # job that never had ccache apart from one where a later step lost it. The name avoids the
+      # CCACHE_ prefix so ccache does not read it as a setting.
       run: |
-        if [[ "${{ runner.os }}" == "Windows" ]] && ! command -v ccache > /dev/null; then
-          choco install ccache -y --no-progress
-          # Replace the Chocolatey shimgen stub in bin/ with the real ccache.exe binary so that
-          # copying ccache.exe to cl.exe for MSBuild masquerading copies the binary, not the shim.
-          for real_ccache in /c/ProgramData/chocolatey/lib/ccache/tools/*/ccache.exe; do
-            if [[ -f "${real_ccache}" ]]; then
-              cp -f "${real_ccache}" /c/ProgramData/chocolatey/bin/ccache.exe
-              break
-            fi
-          done
-        fi
-        if ! command -v ccache > /dev/null; then
-          echo "::error::ccache is not on PATH. This action must run after the platform prereq" \
-               "action (linux-prereq / mac-prereq), which installs it."
-          exit 1
-        fi
         ccache --zero-stats
+        echo "FILAMENT_CCACHE_AVAILABLE=true" >> "$GITHUB_ENV"
+        echo "available=true" >> "$GITHUB_OUTPUT"
