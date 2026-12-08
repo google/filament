@@ -140,6 +140,7 @@ public:
     void bindStencilState(StencilState const& stencilState) noexcept;
     void bindRenderPass(VkRenderPass renderPass, uint64_t compatibleRenderPassHash,
             int subpassIndex) noexcept;
+    void unbindRenderPass() noexcept;
     void bindPrimitiveTopology(VkPrimitiveTopology topology) noexcept;
     void bindVertexArray(VkVertexInputAttributeDescription const* attribDesc,
             VkVertexInputBindingDescription const* bufferDesc, uint8_t count);

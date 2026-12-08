@@ -852,6 +852,10 @@ void VulkanPipelineCache::bindRenderPass(VkRenderPass renderPass, uint64_t compa
     mStaticPipelineKey.subpassIndex = uint8_t(subpassIndex);
 }
 
+void VulkanPipelineCache::unbindRenderPass() noexcept {
+    mBoundRenderPass = VK_NULL_HANDLE;
+}
+
 void VulkanPipelineCache::bindPrimitiveTopology(VkPrimitiveTopology topology) noexcept {
     if (mHasDynamicState) {
         mDynamicPipelineKey.topology = topology;
@@ -899,7 +903,6 @@ void VulkanPipelineCache::resetBoundDynamicState() noexcept {
 void VulkanPipelineCache::resetBoundPipeline() {
     mBoundPipeline = {};
     mBoundDynamicState = {};
-    mBoundRenderPass = VK_NULL_HANDLE;
     mForceDirtyDynamicState = true;
     mBoundVertexHash = 0;
 }
@@ -910,6 +913,7 @@ void VulkanPipelineCache::terminate() noexcept {
     }
     mPipelines.clear();
     resetBoundPipeline();
+    unbindRenderPass();
 
     mCallbackManager.terminate();
     mCompilerThreadPool.terminate();
