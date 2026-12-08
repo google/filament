@@ -72,9 +72,13 @@ void VulkanAsyncWorker::postUpdateJob(utils::Invocable<void(VulkanCommandBuffer&
         DriverBase::AsyncCompletion&& completion, JobQueue* queue) {
 
     startTaskHandler();
-    mTaskHandler->post([this, job = std::move(job), queue,
+    mTaskHandler->post([this, job = std::move(job), jobId, queue,
                 completion = std::move(completion)](bool const executed) mutable {
-            if (!executed) {
+            // Always remove the pre-issued placeholder from JobQueue (even when !executed during
+            // shutdown), otherwise ~JobQueue() asserts on the dangling empty entry.
+            // If cancel() returns false, the user already called cancelAsyncJob(jobId).
+            bool const claimed = queue->cancel(jobId);
+            if (!executed || !claimed) {
                 return;
             }
             VulkanCommandBuffer& commands = mAsyncCommands->get();
