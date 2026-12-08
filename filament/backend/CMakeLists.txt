@@ -95,6 +95,8 @@ if (FILAMENT_SUPPORTS_OPENGL AND NOT FILAMENT_USE_EXTERNAL_GLES3)
             src/opengl/GLTexture.h
             src/opengl/GLUtils.cpp
             src/opengl/GLUtils.h
+            src/opengl/GLWorkerSync.cpp
+            src/opengl/GLWorkerSync.h
             src/opengl/GLMemoryMappedBuffer.cpp
             src/opengl/GLMemoryMappedBuffer.h
             src/opengl/OpenGLBlobCache.cpp
