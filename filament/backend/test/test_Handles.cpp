@@ -18,6 +18,7 @@
 
 #include <utils/Allocator.h>
 #include <utils/compiler.h>
+#include <utils/ImmutableCString.h>
 #include <utils/Panic.h>
 
 #include <gtest/gtest.h>
@@ -563,5 +564,39 @@ TEST(HandlesTest, multithreadedStress) {
     start.store(true, std::memory_order_release);
     for (auto& t : threads) {
         t.join();
+    }
+}
+
+TEST(HandlesTest, debugTagsNoHashCollisionBlowup) {
+    // Regression test: pool handle keys encode (offset / alignment) in low bits and the truncated
+    // debug-tag age in bits [27..28]. With an identity hash and power-of-2 bucket count <= 2^27,
+    // all 4 debug-tag ages of a slot collide on the same bucket. When Pool 0 stride / alignment is
+    // smaller than 4 (e.g. HandleAllocatorGL/MTL: 48 / 16 = 3 < 4), cycling > 8,192 Pool 0 slots
+    // through all 4 ages exceeds tsl::robin_map's probe-distance limit (8192) and triggers runaway
+    // rehashing up to 2^28 buckets (8 GiB).
+    constexpr size_t ARENA_BYTES = 12 * 1024u * 1024u;
+    constexpr size_t SLOT_COUNT = 8500;
+    HandleAllocatorTest allocator("DebugTag Hash Test", ARENA_BYTES);
+
+    static constexpr char kWaveTags[4][6] = {
+        "wave0", "wave1", "wave2", "wave3"
+    };
+
+    std::vector<Handle<MyHandle>> handles;
+    handles.reserve(SLOT_COUNT);
+
+    for (size_t wave = 0; wave < 4; ++wave) {
+        handles.clear();
+        for (size_t i = 0; i < SLOT_COUNT; ++i) {
+            Handle<MyHandle> h = allocator.allocate<Concrete>();
+            ASSERT_EQ(0u, h.getId() & HANDLE_HEAP_FLAG);
+            allocator.associateTagToHandle(h.getId(), utils::ImmutableCString{ kWaveTags[wave] });
+            handles.push_back(h);
+        }
+        EXPECT_STREQ(kWaveTags[wave], allocator.getHandleTag(handles.front().getId()).c_str());
+        EXPECT_STREQ(kWaveTags[wave], allocator.getHandleTag(handles.back().getId()).c_str());
+        for (Handle<MyHandle> h : handles) {
+            allocator.deallocate<Concrete>(h);
+        }
     }
 }
