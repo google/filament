@@ -17,6 +17,8 @@
 #include "filament_test_resources.h"
 #include "MaterialParser.h"
 
+#include <private/filament/SamplerInterfaceBlock.h>
+
 #include <gtest/gtest.h>
 
 #include <array>
@@ -167,6 +169,164 @@ TEST(MaterialParser, TestMaterialDescriptorSetLayoutIsValid) {
 
     MaterialParser::DescriptorSetLayoutContainer container;
     EXPECT_TRUE(parser.getDescriptorSetLayout(&container));
+}
+
+namespace {
+struct RawSibField {
+    const char* name;
+    uint8_t binding;
+    uint8_t type;
+    uint8_t format;
+    uint8_t precision;
+    uint8_t filterable;
+    uint8_t multisample;
+};
+
+std::vector<uint8_t> makeSibBuffer(const char* blockName, uint64_t const numFields,
+        std::initializer_list<RawSibField> const fields) {
+    std::vector<uint8_t> buffer;
+    auto const appendStr = [&buffer](const char* s) {
+        while (*s) {
+            buffer.push_back(uint8_t(*s++));
+        }
+        buffer.push_back(0);
+    };
+    appendStr(blockName);
+    for (size_t i = 0; i < sizeof(uint64_t); i++) {
+        buffer.push_back(uint8_t(numFields >> (8 * i)));
+    }
+    for (auto const& f : fields) {
+        appendStr(f.name);
+        buffer.push_back(f.binding);
+        buffer.push_back(f.type);
+        buffer.push_back(f.format);
+        buffer.push_back(f.precision);
+        buffer.push_back(f.filterable);
+        buffer.push_back(f.multisample);
+        appendStr("");
+    }
+    return buffer;
+}
+
+std::vector<uint8_t> makeSibBuffer(uint64_t const numFields,
+        std::initializer_list<RawSibField> const fields) {
+    return makeSibBuffer("MaterialParams", numFields, fields);
+}
+} // namespace
+
+TEST(MaterialParser, RejectOOBSamplerInterfaceBlock) {
+    constexpr uint8_t kType2D = uint8_t(backend::SamplerType::SAMPLER_2D);
+    constexpr uint8_t kFormatFloat = uint8_t(backend::SamplerFormat::FLOAT);
+    constexpr uint8_t kPrecDefault = uint8_t(backend::Precision::DEFAULT);
+
+    for (uint8_t const badBinding : { uint8_t(backend::MAX_DESCRIPTOR_COUNT), uint8_t(200) }) {
+        std::vector<uint8_t> const buffer = makeSibBuffer(1, {
+            { "tex", badBinding, kType2D, kFormatFloat, kPrecDefault, 1, 0 },
+        });
+        filaflat::Unflattener unflattener(buffer.data(), buffer.data() + buffer.size());
+        SamplerInterfaceBlock sib;
+        EXPECT_FALSE(ChunkSamplerInterfaceBlock::unflatten(unflattener, &sib))
+                << "binding=" << +badBinding;
+    }
+}
+
+TEST(MaterialParser, RejectDuplicateBindingSamplerInterfaceBlock) {
+    constexpr uint8_t kType2D = uint8_t(backend::SamplerType::SAMPLER_2D);
+    constexpr uint8_t kFormatFloat = uint8_t(backend::SamplerFormat::FLOAT);
+    constexpr uint8_t kPrecDefault = uint8_t(backend::Precision::DEFAULT);
+
+    std::vector<uint8_t> const buffer = makeSibBuffer(2, {
+        { "t0", 1, kType2D, kFormatFloat, kPrecDefault, 1, 0 },
+        { "t1", 1, kType2D, kFormatFloat, kPrecDefault, 1, 0 },
+    });
+    filaflat::Unflattener unflattener(buffer.data(), buffer.data() + buffer.size());
+    SamplerInterfaceBlock sib;
+    EXPECT_FALSE(ChunkSamplerInterfaceBlock::unflatten(unflattener, &sib));
+}
+
+TEST(MaterialParser, RejectTooManyFieldsSamplerInterfaceBlock) {
+    constexpr uint8_t kType2D = uint8_t(backend::SamplerType::SAMPLER_2D);
+    constexpr uint8_t kFormatFloat = uint8_t(backend::SamplerFormat::FLOAT);
+    constexpr uint8_t kPrecDefault = uint8_t(backend::Precision::DEFAULT);
+
+    std::vector<uint8_t> const buffer = makeSibBuffer(backend::MAX_DESCRIPTOR_COUNT + 1, {
+        { "t0", 1, kType2D, kFormatFloat, kPrecDefault, 1, 0 },
+    });
+    filaflat::Unflattener unflattener(buffer.data(), buffer.data() + buffer.size());
+    SamplerInterfaceBlock sib;
+    EXPECT_FALSE(ChunkSamplerInterfaceBlock::unflatten(unflattener, &sib));
+    EXPECT_EQ(unflattener.getCursor(),
+            buffer.data() + sizeof("MaterialParams") + sizeof(uint64_t));
+}
+
+TEST(MaterialParser, RejectEmptyNameSamplerInterfaceBlock) {
+    constexpr uint8_t kType2D = uint8_t(backend::SamplerType::SAMPLER_2D);
+    constexpr uint8_t kFormatFloat = uint8_t(backend::SamplerFormat::FLOAT);
+    constexpr uint8_t kPrecDefault = uint8_t(backend::Precision::DEFAULT);
+
+    {
+        std::vector<uint8_t> const buffer = makeSibBuffer("", 1, {
+            { "tex", 1, kType2D, kFormatFloat, kPrecDefault, 1, 0 },
+        });
+        filaflat::Unflattener unflattener(buffer.data(), buffer.data() + buffer.size());
+        SamplerInterfaceBlock sib;
+        EXPECT_FALSE(ChunkSamplerInterfaceBlock::unflatten(unflattener, &sib));
+    }
+    {
+        std::vector<uint8_t> const buffer = makeSibBuffer("MaterialParams", 1, {
+            { "", 1, kType2D, kFormatFloat, kPrecDefault, 1, 0 },
+        });
+        filaflat::Unflattener unflattener(buffer.data(), buffer.data() + buffer.size());
+        SamplerInterfaceBlock sib;
+        EXPECT_FALSE(ChunkSamplerInterfaceBlock::unflatten(unflattener, &sib));
+    }
+}
+
+TEST(MaterialParser, RejectInvalidSamplerInterfaceBlockEnums) {
+    constexpr uint8_t kType2D = uint8_t(backend::SamplerType::SAMPLER_2D);
+    constexpr uint8_t kType3D = uint8_t(backend::SamplerType::SAMPLER_3D);
+    constexpr uint8_t kTypeExt = uint8_t(backend::SamplerType::SAMPLER_EXTERNAL);
+    constexpr uint8_t kFormatInt = uint8_t(backend::SamplerFormat::INT);
+    constexpr uint8_t kFormatFloat = uint8_t(backend::SamplerFormat::FLOAT);
+    constexpr uint8_t kFormatShadow = uint8_t(backend::SamplerFormat::SHADOW);
+    constexpr uint8_t kPrecDefault = uint8_t(backend::Precision::DEFAULT);
+
+    RawSibField const cases[] = {
+        { "badType", 1, 99, kFormatFloat, kPrecDefault, 1, 0 },
+        { "badFormat", 1, kType2D, 99, kPrecDefault, 1, 0 },
+        { "badPrecision", 1, kType2D, kFormatFloat, 99, 1, 0 },
+        { "extInt", 1, kTypeExt, kFormatInt, kPrecDefault, 0, 0 },
+        { "shadow3D", 1, kType3D, kFormatShadow, kPrecDefault, 1, 0 },
+    };
+    for (auto const& field : cases) {
+        std::vector<uint8_t> const buffer = makeSibBuffer(1, { field });
+        filaflat::Unflattener unflattener(buffer.data(), buffer.data() + buffer.size());
+        SamplerInterfaceBlock sib;
+        EXPECT_FALSE(ChunkSamplerInterfaceBlock::unflatten(unflattener, &sib)) << field.name;
+    }
+}
+
+TEST(MaterialParser, AcceptValidSamplerInterfaceBlock) {
+    std::vector<uint8_t> const buffer = makeSibBuffer(1, {
+        { "tex", uint8_t(backend::MAX_DESCRIPTOR_COUNT - 1),
+          uint8_t(backend::SamplerType::SAMPLER_2D),
+          uint8_t(backend::SamplerFormat::FLOAT),
+          uint8_t(backend::Precision::DEFAULT), 1, 0 },
+    });
+    filaflat::Unflattener unflattener(buffer.data(), buffer.data() + buffer.size());
+    SamplerInterfaceBlock sib;
+    EXPECT_TRUE(ChunkSamplerInterfaceBlock::unflatten(unflattener, &sib));
+    ASSERT_EQ(sib.getSize(), 1u);
+    EXPECT_EQ(sib.getSamplerInfo("tex")->binding, backend::MAX_DESCRIPTOR_COUNT - 1);
+}
+
+TEST(MaterialParser, TestMaterialSamplerInterfaceBlockIsValid) {
+    MaterialParser parser({ backend::ShaderLanguage::ESSL3 },
+            FILAMENT_TEST_RESOURCES_TEST_MATERIAL_DATA, FILAMENT_TEST_RESOURCES_TEST_MATERIAL_SIZE);
+    ASSERT_EQ(parser.parse(), MaterialParser::ParseResult::SUCCESS);
+
+    SamplerInterfaceBlock sib;
+    EXPECT_TRUE(parser.getSIB(&sib));
 }
 
 namespace {

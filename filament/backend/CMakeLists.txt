@@ -648,6 +648,7 @@ if (FILAMENT_BUILD_TESTING)
             list(APPEND BACKEND_TEST_SRC
                     test/test_VulkanCommandBufferAgeCounter.cpp
                     test/test_VulkanSpirvUtils.cpp
+                    test/test_VulkanStagingBufferBypass.cpp
             )
         endif()
         if (FILAMENT_SUPPORTS_WEBGPU)
