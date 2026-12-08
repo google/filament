@@ -16,8 +16,8 @@
 
 #include "GLWorkerSync.h"
 
-#include "GLUtils.h"
 #include "gl_headers.h"
+#include "GLUtils.h"
 
 #include <utils/compiler.h>
 #include <utils/debug.h>
