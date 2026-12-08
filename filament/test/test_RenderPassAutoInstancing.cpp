@@ -16,6 +16,7 @@
 
 #include "Allocators.h"
 #include "CommandStreamDispatcher.h"
+#include "DynamicSpecConstKey.h"
 #include "filament_test_resources.h"
 #include "MockDriver.h"
 #include "RenderPass.h"
@@ -304,6 +305,43 @@ protected:
                 .build(*mFEngine, mDriverApi);
     }
 
+    RenderPass buildColorPass(Range<uint32_t> vr, RenderPass::RenderFlags flags,
+            DynamicSpecConstKey specKey) {
+        return RenderPassBuilder{ mCommandArena }
+                .geometry(mSceneCache.renderableData, vr)
+                .camera({ 0.0f, 0.0f, 5.0f }, { 0.0f, 0.0f, -1.0f })
+                .commandTypeFlags(RenderPass::CommandTypeFlags::COLOR)
+                .renderFlags(flags)
+                .dynamicSpecConstKey(specKey)
+                .visibilityMask(0x1)
+                .build(*mFEngine, mDriverApi);
+    }
+
+    // Expects the scene's two renderables to be drawn separately when they only differ by their
+    // specialization key.
+    void expectNotMerged(RenderPass::RenderFlags flags, DynamicSpecConstKey specKey) {
+        Range<uint32_t> const vr = prepareScene();
+        ASSERT_EQ(vr.size(), 2u);
+
+        mEngine->setAutomaticInstancingEnabled(false);
+        {
+            RenderPass pass = buildColorPass(vr, flags, specKey);
+            ASSERT_EQ(std::distance(pass.begin(), pass.end()), 2);
+            RenderPass::PrimitiveInfo const& a = pass.begin()[0].info;
+            RenderPass::PrimitiveInfo const& b = pass.begin()[1].info;
+            ASSERT_EQ(a.mi, b.mi);
+            ASSERT_EQ(a.rph, b.rph);
+            ASSERT_EQ(a.materialVariant, b.materialVariant);
+            ASSERT_NE(a.dynamicSpecConstKey.key, b.dynamicSpecConstKey.key);
+        }
+
+        mEngine->setAutomaticInstancingEnabled(true);
+        RenderPass pass = buildColorPass(vr, flags, specKey);
+        ASSERT_EQ(std::distance(pass.begin(), pass.end()), 2);
+        EXPECT_EQ(pass.begin()[0].info.instanceCount, 1u);
+        EXPECT_EQ(pass.begin()[1].info.instanceCount, 1u);
+    }
+
     void flushAndExecute() {
         if (mCommandBufferQueue.getCircularBuffer().empty()) {
             return;
@@ -536,4 +574,40 @@ TEST_F(RenderPassAutoInstancingTest, UnfinalizedRenderPassIssuesNoDriverCommands
     flushAndExecute();
     EXPECT_TRUE(mSpyDriver.createdBuffers.empty());
     EXPECT_TRUE(mSpyDriver.uploads.empty());
+}
+
+TEST_F(RenderPassAutoInstancingTest, SameProgramIsMergedInColorPass) {
+    MaterialInstance* const sharedMi = createMaterialInstance();
+    addRenderable(sharedMi, 1.0f);
+    addRenderable(sharedMi, 2.0f);
+
+    Range<uint32_t> const vr = prepareScene();
+    RenderPass pass = buildColorPass(vr, RenderPass::HAS_SHADOWING, {});
+    ASSERT_EQ(std::distance(pass.begin(), pass.end()), 1);
+    EXPECT_EQ(pass.begin()->info.instanceCount, 2u);
+}
+
+// An instanced draw uses a single program, so draws that need different programs can't be merged.
+TEST_F(RenderPassAutoInstancingTest, DifferentShadowReceiverStatesAreNotMerged) {
+    MaterialInstance* const sharedMi = createMaterialInstance();
+    Entity const receiver = addRenderable(sharedMi, 1.0f);
+    addRenderable(sharedMi, 2.0f);
+
+    RenderableManager& rcm = mEngine->getRenderableManager();
+    rcm.setReceiveShadows(rcm.getInstance(receiver), true);
+
+    expectNotMerged(RenderPass::HAS_SHADOWING, {});
+}
+
+TEST_F(RenderPassAutoInstancingTest, DifferentFogStatesAreNotMerged) {
+    MaterialInstance* const sharedMi = createMaterialInstance();
+    Entity const noFog = addRenderable(sharedMi, 1.0f);
+    addRenderable(sharedMi, 2.0f);
+
+    RenderableManager& rcm = mEngine->getRenderableManager();
+    rcm.setFogEnabled(rcm.getInstance(noFog), false);
+
+    DynamicSpecConstKey fog;
+    fog.setFog(true);
+    expectNotMerged(0, fog);
 }

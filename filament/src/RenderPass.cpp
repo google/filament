@@ -329,7 +329,9 @@ RenderPass::Command* RenderPass::instanceify(
                lhs.info.vbih == rhs.info.vbih &&
                lhs.info.offset == rhs.info.offset &&
                lhs.info.count == rhs.info.count &&
-               lhs.info.rasterState == rhs.info.rasterState;
+               lhs.info.rasterState == rhs.info.rasterState &&
+               lhs.info.materialVariant == rhs.info.materialVariant &&
+               lhs.info.dynamicSpecConstKey == rhs.info.dynamicSpecConstKey;
     };
 
     auto processor = [eyeCount, count,
