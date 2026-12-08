@@ -237,9 +237,20 @@ jobs:
     # Depends on the Mac, Linux, and Windows builds for host tools.
     needs: [build-mac, build-linux, build-windows, build-android]
     if: github.repository == 'google/filament' && (github.event_name == 'release' || github.event.inputs.platform == 'android')
+    concurrency:
+      group: sonatype-publish-${{ github.event.inputs.release_tag || github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
+    env:
+      AR_PROJECT: "oss-exit-gate-prod"
+      AR_LOCATION: "us"
+      AR_REPO: "filament--mavencentral"
+      AR_MAVEN_URL: "https://us-maven.pkg.dev/oss-exit-gate-prod/filament--mavencentral"
+      PKG_NAMESPACE: "com.google.android.filament"
+      FILAMENT_ARTIFACTS: "cmgen filamat-android filament-android filament-utils-android gltfio-android matc"
+      MANIFEST_BUCKET: "gs://oss-exit-gate-prod-projects-bucket/filament/mavencentral/manifests"
     steps:
       - name: Decide Git ref
         id: git_ref
@@ -272,6 +283,37 @@ jobs:
           tar -xzvf "filament-${TAG}-android-native.tgz" -C out/android-release/
         env:
           TAG: ${{ steps.git_ref.outputs.tag }}
+      - name: Validate release version
+        id: release_version
+        shell: bash
+        env:
+          TAG: ${{ steps.git_ref.outputs.tag }}
+        run: |
+          set -euo pipefail
+          RELEASE_VERSION="$(grep '^VERSION_NAME=' android/gradle.properties | cut -d= -f2- | tr -d '[:space:]')"
+          EXPECTED_VERSION="${TAG#v}"
+          if [ -z "${RELEASE_VERSION}" ]; then
+            echo "error: VERSION_NAME in android/gradle.properties is empty" >&2
+            exit 1
+          fi
+          if [[ "${RELEASE_VERSION^^}" == *SNAPSHOT* ]]; then
+            echo "error: refusing to publish SNAPSHOT version '${RELEASE_VERSION}' to OSS Exit Gate" >&2
+            exit 1
+          fi
+          if [ "${RELEASE_VERSION}" != "${EXPECTED_VERSION}" ]; then
+            echo "error: VERSION_NAME '${RELEASE_VERSION}' does not match release tag '${TAG}'" >&2
+            exit 1
+          fi
+          echo "version=${RELEASE_VERSION}" >> "${GITHUB_OUTPUT}"
+      - name: Build and sign Maven publications before GCP authentication
+        shell: bash
+        env:
+          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.MAVEN_SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd android
+          ./gradlew publishToMavenLocal
       - name: Authenticate to Google Cloud (OSS Exit Gate)
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
@@ -281,23 +323,13 @@ jobs:
       - name: Clear stale Artifact Registry versions (version-scoped)
         shell: bash
         env:
-          AR_PROJECT: "oss-exit-gate-prod"
-          AR_LOCATION: "us"
-          AR_REPO: "filament--mavencentral"
-          PKG_NAMESPACE: "com.google.android.filament"
+          RELEASE_VERSION: ${{ steps.release_version.outputs.version }}
         run: |
           set -euo pipefail
-          RELEASE_VERSION="$(grep '^VERSION_NAME=' android/gradle.properties | cut -d= -f2- | tr -d '[:space:]')"
           packages_json="$(gcloud artifacts packages list \
             --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
             --format=json)"
-          for artifact in \
-            cmgen \
-            filamat-android \
-            filament-android \
-            filament-utils-android \
-            gltfio-android \
-            matc; do
+          for artifact in ${FILAMENT_ARTIFACTS}; do
             ar_pkg="${PKG_NAMESPACE}:${artifact}"
             existing_pkg="$(printf '%s' "${packages_json}" | jq -r --arg pkg "${ar_pkg}" \
               '.[] | select(.name == $pkg or (.name | endswith("/packages/" + $pkg))) | .name')"
@@ -317,6 +349,7 @@ jobs:
         shell: bash
         env:
           ORG_GRADLE_PROJECT_RELEASE_REPOSITORY_URL: "https://us-maven.pkg.dev/oss-exit-gate-prod/filament--mavencentral"
+          ORG_GRADLE_PROJECT_SNAPSHOT_REPOSITORY_URL: "https://us-maven.pkg.dev/oss-exit-gate-prod/filament--mavencentral"
           ORG_GRADLE_PROJECT_SONATYPE_NEXUS_USERNAME: "oauth2accesstoken"
           ORG_GRADLE_PROJECT_signingKey: ${{ secrets.MAVEN_SIGNING_KEY }}
           ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
@@ -331,21 +364,19 @@ jobs:
       - name: Upload OSS Exit Gate release manifest
         shell: bash
         env:
-          PKG_NAMESPACE: "com.google.android.filament"
-          MANIFEST_BUCKET: "gs://oss-exit-gate-prod-projects-bucket/filament/mavencentral/manifests"
+          RELEASE_VERSION: ${{ steps.release_version.outputs.version }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          RELEASE_VERSION="$(grep '^VERSION_NAME=' android/gradle.properties | cut -d= -f2- | tr -d '[:space:]')"
           umask 077
           manifest="${RUNNER_TEMP}/manifest-filament-${RELEASE_VERSION}-${RUN_ID}-${RUN_ATTEMPT}.json"
           trap 'rm -f "${manifest}"' EXIT
           jq -n \
             --arg ns "${PKG_NAMESPACE}" \
             --arg ver "${RELEASE_VERSION}" \
-            --argjson artifacts '["cmgen","filamat-android","filament-android","filament-utils-android","gltfio-android","matc"]' \
-            '{publish_all: false, publishing_groups: [{namespace: $ns, packages: ($artifacts | map({name: ., version: $ver}))}]}' \
+            --arg arts "${FILAMENT_ARTIFACTS}" \
+            '{publish_all: false, publishing_groups: [{namespace: $ns, packages: ($arts | split(" ") | map({name: ., version: $ver}))}]}' \
             > "${manifest}"
           unset CLOUDSDK_CORE_PROJECT
           gcloud storage cp --if-generation-match=0 "${manifest}" \
