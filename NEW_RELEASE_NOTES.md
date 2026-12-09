@@ -14,3 +14,5 @@ appropriate header in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
   `DISPLAY_STUFFED` or `RECLAIM_MEMORY`) that tells Filament why the frame is skipped, so it can
   keep transient caches warm, defer amortized asynchronous work, or free transient memory
   immediately. The hint is also available in Java and JavaScript.
+- filamat: renumber the SPIR-V IDs of Vulkan shaders densely, which makes Vulkan materials about
+  15% smaller [**Recompile Materials to take effect**]
