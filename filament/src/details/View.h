@@ -776,7 +776,7 @@ private:
 
     // State shared between Scene and driver callbacks.
     struct SharedState {
-        BufferPoolAllocator<3> mBufferPoolAllocator = {};
+        BufferPoolAllocator<3, alignof(PerRenderableData)> mBufferPoolAllocator = {};
     };
     std::shared_ptr<SharedState> mSharedState;
 
