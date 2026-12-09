@@ -59,59 +59,66 @@ VulkanFboCache::~VulkanFboCache() {
             << "Please explicitly call terminate() while the VkDevice is still alive.";
 }
 
-fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::getFramebuffer(FboKey const& config,
-        VkRenderPass renderPass, fvkmemory::ResourceManager* resManager,
-        fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget) noexcept {
-    FboMap::iterator iter = mFramebufferCache.find(config);
+fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::getFramebuffer(
+        fvkmemory::resource_ptr<VulkanRenderTarget> const& renderTarget,
+        fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,
+        fvkmemory::ResourceManager* resManager) noexcept {
+    FboAttachments const& attachments = renderTarget->getFboAttachments();
+    FboKey const key{
+        .compatibleRenderPassHash = renderPass->getCompatibleHash(),
+        .attachments = attachments,
+    };
+    FboMap::iterator iter = mFramebufferCache.find(key);
     if (UTILS_LIKELY(iter != mFramebufferCache.end())) {
         iter.value().timestamp = mCurrentTime;
         return iter->second.handle;
     }
 
     fvkmemory::resource_ptr<VulkanFramebuffer> fbh =
-            createFramebuffer(config, renderPass, resManager, renderTarget);
-    mFramebufferCache[config] = { fbh, mCurrentTime };
+            createFramebuffer(attachments, renderPass, resManager, renderTarget);
+    mFramebufferCache[key] = { fbh, mCurrentTime };
     return fbh;
 }
 
-fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::createFramebuffer(FboKey const& config,
-        VkRenderPass renderPass, fvkmemory::ResourceManager* resManager,
+fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::createFramebuffer(
+        FboAttachments const& fboAttachments,
+        fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,
+        fvkmemory::ResourceManager* resManager,
         fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget) const {
-    assert_invariant(renderPass != VK_NULL_HANDLE);
     // The attachment list contains: Color Attachments, Resolve Attachments, and Depth Attachment.
     // For simplicity, create an array that can hold the maximum possible number of attachments.
     // Note that this needs to have the same ordering as the corollary array in getRenderPass.
     VkImageView attachments[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT + MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT + 1];
     uint32_t attachmentCount = 0;
-    for (VkImageView attachment : config.color) {
+    for (VkImageView attachment : fboAttachments.color) {
         if (attachment) {
             attachments[attachmentCount++] = attachment;
         }
     }
-    for (VkImageView attachment : config.resolve) {
+    for (VkImageView attachment : fboAttachments.resolve) {
         if (attachment) {
             attachments[attachmentCount++] = attachment;
         }
     }
-    if (config.depthStencil) {
-        attachments[attachmentCount++] = config.depthStencil;
+    if (fboAttachments.depthStencil) {
+        attachments[attachmentCount++] = fboAttachments.depthStencil;
     }
 
     #if FVK_ENABLED(FVK_DEBUG_FBO_CACHE)
-    FVK_LOGD << "Creating framebuffer " << config.width << "x" << config.height << " "
-        << "for render pass " << renderPass << ", "
-        << "depth = " << (config.depthStencil ? 1 : 0) << ", "
+    FVK_LOGD << "Creating framebuffer " << fboAttachments.width << "x" << fboAttachments.height << " "
+        << "for render pass " << renderPass->getVkRenderPass() << ", "
+        << "depth = " << (fboAttachments.depthStencil ? 1 : 0) << ", "
         << "attachmentCount = " << attachmentCount;
     #endif
 
     VkFramebufferCreateInfo info {
         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-        .renderPass = renderPass,
+        .renderPass = renderPass->getVkRenderPass(),
         .attachmentCount = attachmentCount,
         .pAttachments = attachments,
-        .width = config.width,
-        .height = config.height,
-        .layers = config.layers,
+        .width = fboAttachments.width,
+        .height = fboAttachments.height,
+        .layers = fboAttachments.layers,
     };
     VkFramebuffer framebuffer;
     VkResult error = vkCreateFramebuffer(mDevice, &info, VKALLOC, &framebuffer);
@@ -335,8 +342,10 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
     VkResult error = vkCreateRenderPass(mDevice, &renderPassInfo, VKALLOC, &renderPass);
     FILAMENT_CHECK_POSTCONDITION(error == VK_SUCCESS) << "Unable to create render pass."
                                                       << " error=" << error;
+    uint64_t const compatibleHash = hashCompatibleRenderPass(config.base);
     fvkmemory::resource_ptr<VulkanRenderPass> rph =
-        fvkmemory::resource_ptr<VulkanRenderPass>::construct(resManager, mDevice, renderPass);
+            fvkmemory::resource_ptr<VulkanRenderPass>::construct(resManager, mDevice, renderPass,
+                    compatibleHash);
     mRenderPassCache[config] = {rph, mRenderPassTime};
 
 #if FVK_ENABLED(FVK_DEBUG_FBO_CACHE)
@@ -366,9 +375,6 @@ void VulkanFboCache::evictAll() noexcept {
     // VulkanPipelineCache keys pipelines on the raw VkRenderPass handle, and gc() expires both on
     // the same schedule. Destroying a render pass here would let the driver reuse its handle for
     // an incompatible render pass while pipelines keyed on the old one are still cached.
-    for (const auto& pair: mFramebufferCache) {
-        mRenderPassRefCount[pair.first.renderPass]--;
-    }
     mFramebufferCache.clear();
 
     FVK_SYSTRACE_END();

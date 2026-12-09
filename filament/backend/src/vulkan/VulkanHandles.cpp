@@ -272,7 +272,7 @@ VulkanRenderTarget::VulkanRenderTarget()
       mProtected(false),
       mInfo(std::make_unique<Auxiliary>()) {
     mInfo->baseRpKey.samples = 1;
-    mInfo->fbkey.layers = 1;
+    mInfo->fboAttachments.layers = 1;
 }
 
 VulkanRenderTarget::~VulkanRenderTarget() = default;
@@ -290,15 +290,15 @@ void VulkanRenderTarget::bindSwapChain(fvkmemory::resource_ptr<VulkanSwapChain> 
     assert_invariant(mInfo->attachments.size() == 0);
     mInfo->attachments.push_back(color);
 
-    auto& fbkey = mInfo->fbkey;
+    auto& fboAttachments = mInfo->fboAttachments;
     auto& baseRpKey = mInfo->baseRpKey;
 
     baseRpKey.colorFormat[0] = color.getFormat();
     baseRpKey.viewCount = color.layerCount;
-    fbkey.width = width;
-    fbkey.height = height;
-    fbkey.color[0] = color.getImageView();
-    fbkey.resolve[0] = VK_NULL_HANDLE;
+    fboAttachments.width = width;
+    fboAttachments.height = height;
+    fboAttachments.color[0] = color.getImageView();
+    fboAttachments.resolve[0] = VK_NULL_HANDLE;
 
     if (swapchain->getDepth()) {
         VulkanAttachment depth = createSwapchainAttachment(swapchain->getDepth());
@@ -306,21 +306,17 @@ void VulkanRenderTarget::bindSwapChain(fvkmemory::resource_ptr<VulkanSwapChain> 
         mInfo->depthStencilIndex = 1;
 
         baseRpKey.depthStencilFormat = depth.getFormat();
-        fbkey.depthStencil = depth.getImageView();
+        fboAttachments.depthStencil = depth.getImageView();
     } else {
         baseRpKey.depthStencilFormat = VK_FORMAT_UNDEFINED;
-        fbkey.depthStencil = VK_NULL_HANDLE;
+        fboAttachments.depthStencil = VK_NULL_HANDLE;
     }
-    assert_invariant(baseRpKey.subpassMask == Auxiliary::SUBPASS_MASK_NONE);
-    mInfo->compatibleRenderPassHashes[Auxiliary::SUBPASS_MASK_NONE] =
-            VulkanFboCache::hashCompatibleRenderPass(baseRpKey);
     mInfo->colors.set(0);
 }
 
 void VulkanRenderTarget::releaseSwapchain() {
     mInfo->colors = {};
     mInfo->attachments.clear();
-    mInfo->compatibleRenderPassHashes.fill(0);
 }
 
 VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physicalDevice,
@@ -348,10 +344,10 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
     // but not in the multiview context.)
     baseRpKey.viewCount = layerCount;
 
-    auto& fbkey = mInfo->fbkey;
-    fbkey.width = width;
-    fbkey.height = height;
-    fbkey.layers = 1;
+    auto& fboAttachments = mInfo->fboAttachments;
+    fboAttachments.width = width;
+    fboAttachments.height = height;
+    fboAttachments.layers = 1;
 
     std::vector<VulkanAttachment>& attachments = mInfo->attachments;
     std::vector<VulkanAttachment> msaaAttachments;
@@ -377,8 +373,8 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                         VulkanRenderTarget::ColorClearKind::Float;
 
         baseRpKey.colorFormat[index] = attachment.getFormat();
-        fbkey.color[index] = attachment.getImageView();
-        fbkey.resolve[index] = VK_NULL_HANDLE;
+        fboAttachments.color[index] = attachment.getImageView();
+        fboAttachments.resolve[index] = VK_NULL_HANDLE;
 
         if (samples > 1) {
             VulkanAttachment msaaAttachment = {};
@@ -397,14 +393,14 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                     .layerCount = layerCount,
                 };
 
-                fbkey.resolve[index] = attachment.getImageView();
+                fboAttachments.resolve[index] = attachment.getImageView();
             } else {
                 msaaAttachment = {
                     .texture = texture,
                     .layerCount = layerCount,
                 };
             }
-            fbkey.color[index] = msaaAttachment.getImageView();
+            fboAttachments.color[index] = msaaAttachment.getImageView();
             msaaAttachments.push_back(msaaAttachment);
         }
     }
@@ -418,7 +414,7 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
         auto depthStencilTexture = depthStencil.texture;
         mInfo->depthStencilIndex = (uint8_t) attachments.size();
         attachments.push_back(depthStencil);
-        fbkey.depthStencil = depthStencil.getImageView();
+        fboAttachments.depthStencil = depthStencil.getImageView();
         if (samples > 1) {
             mInfo->msaaDepthStencilIndex = mInfo->depthStencilIndex;
             if (depthStencilTexture->samples == 1) {
@@ -435,18 +431,10 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                     .layerCount = layerCount,
                 };
                 attachments.push_back(msaaAttachment);
-                fbkey.depthStencil = msaaAttachment.getImageView();
+                fboAttachments.depthStencil = msaaAttachment.getImageView();
             }
         }
     }
-
-    for (uint8_t const subpassMask :
-            { Auxiliary::SUBPASS_MASK_NONE, Auxiliary::SUBPASS_MASK_COLOR0 }) {
-        baseRpKey.subpassMask = subpassMask;
-        mInfo->compatibleRenderPassHashes[subpassMask] =
-                VulkanFboCache::hashCompatibleRenderPass(baseRpKey);
-    }
-    baseRpKey.subpassMask = Auxiliary::SUBPASS_MASK_NONE;
 }
 
 void VulkanRenderTarget::transformClientRectToPlatform(VkRect2D* bounds) const {
@@ -638,11 +626,12 @@ VulkanFramebuffer::~VulkanFramebuffer() {
     vkDestroyFramebuffer(mDevice, mFramebuffer, VKALLOC);
 }
 
-VulkanRenderPass::VulkanRenderPass(VkDevice device, VkRenderPass renderPass)
-    : mDevice(device), mRenderPass(renderPass) {}
+VulkanRenderPass::VulkanRenderPass(VkDevice device, VkRenderPass renderPass,
+        uint64_t compatibleHash)
+        : mDevice(device),
+          mRenderPass(renderPass),
+          mCompatibleHash(compatibleHash) {}
 
-VulkanRenderPass::~VulkanRenderPass() {
-    vkDestroyRenderPass(mDevice, mRenderPass, VKALLOC);
-}
+VulkanRenderPass::~VulkanRenderPass() { vkDestroyRenderPass(mDevice, mRenderPass, VKALLOC); }
 
 } // namespace filament::backend

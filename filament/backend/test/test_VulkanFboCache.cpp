@@ -130,9 +130,9 @@ TEST(VulkanFboCacheKeyTest, CompatibleHashIgnoresLoadStoreAndLayout) {
 
     VulkanFboCache::FboKey fb1 = {};
     fb1.compatibleRenderPassHash = h1;
-    fb1.width = 128;
-    fb1.height = 128;
-    fb1.layers = 1;
+    fb1.attachments.width = 128;
+    fb1.attachments.height = 128;
+    fb1.attachments.layers = 1;
 
     VulkanFboCache::FboKey fb2 = fb1;
     fb2.compatibleRenderPassHash = h2;

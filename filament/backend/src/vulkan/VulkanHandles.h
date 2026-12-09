@@ -317,7 +317,6 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
 
     inline VulkanFboCache::CompatibleRenderPassKey getBaseRenderPassKey(
             uint16_t subpassMask) const noexcept {
-        assert_invariant(subpassMask < Auxiliary::SUBPASS_MASK_COUNT);
         VulkanFboCache::CompatibleRenderPassKey key = mInfo->baseRpKey;
         key.subpassMask = uint8_t(subpassMask);
         return key;
@@ -327,15 +326,8 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return mInfo->usesLazilyAllocatedMemory;
     }
 
-    inline uint64_t getCompatibleRenderPassHash(uint16_t subpassMask) const noexcept {
-        assert_invariant(subpassMask < Auxiliary::SUBPASS_MASK_COUNT);
-        return mInfo->compatibleRenderPassHashes[subpassMask];
-    }
-
-    inline VulkanFboCache::FboKey getFboKey(uint16_t subpassMask) const noexcept {
-        VulkanFboCache::FboKey key = mInfo->fbkey;
-        key.compatibleRenderPassHash = getCompatibleRenderPassHash(subpassMask);
-        return key;
+    inline VulkanFboCache::FboAttachments const& getFboAttachments() const noexcept {
+        return mInfo->fboAttachments;
     }
 
     inline uint8_t getSamples() const {
@@ -372,16 +364,11 @@ private:
 
     struct Auxiliary {
         static constexpr int8_t UNDEFINED_INDEX = -1;
-        static constexpr uint8_t SUBPASS_MASK_NONE = 0;
-        static constexpr uint8_t SUBPASS_MASK_COLOR0 = 1;
-        static constexpr size_t SUBPASS_MASK_COUNT = 2;
 
         explicit Auxiliary() noexcept = default;
 
         VulkanFboCache::CompatibleRenderPassKey baseRpKey = {};
-        VulkanFboCache::FboKey fbkey = {};
-        // Precomputed hashes of baseRpKey indexed by subpassMask (NONE or COLOR0 input).
-        std::array<uint64_t, SUBPASS_MASK_COUNT> compatibleRenderPassHashes = {};
+        VulkanFboCache::FboAttachments fboAttachments = {};
         std::vector<VulkanAttachment> attachments;
         // Parallel to attachments[0..colors.count()-1]: cached clear-kind per color attachment.
         std::array<ColorClearKind, MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT> colorClearKinds = {};
@@ -569,16 +556,17 @@ private:
 };
 
 struct VulkanRenderPass : public fvkmemory::Resource {
-    VulkanRenderPass(VkDevice device, VkRenderPass renderPass);
+    VulkanRenderPass(VkDevice device, VkRenderPass renderPass, uint64_t compatibleHash);
     ~VulkanRenderPass();
 
-    inline VkRenderPass getVkRenderPass() const noexcept {
-        return mRenderPass;
-    }
+    inline VkRenderPass getVkRenderPass() const noexcept { return mRenderPass; }
+
+    inline uint64_t getCompatibleHash() const noexcept { return mCompatibleHash; }
 
 private:
     VkDevice mDevice;
     VkRenderPass mRenderPass;
+    uint64_t mCompatibleHash;
 };
 
 } // namespace filament::backend

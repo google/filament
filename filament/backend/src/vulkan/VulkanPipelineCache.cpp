@@ -844,10 +844,11 @@ void VulkanPipelineCache::bindStencilState(StencilState const& stencilState) noe
     }
 }
 
-void VulkanPipelineCache::bindRenderPass(VkRenderPass renderPass, uint64_t compatibleRenderPassHash,
-        int subpassIndex) noexcept {
-    mBoundRenderPass = renderPass;
-    mStaticPipelineKey.compatibleRenderPassHash = compatibleRenderPassHash;
+void VulkanPipelineCache::bindRenderPass(
+        fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass, int subpassIndex) noexcept {
+    assert_invariant(renderPass);
+    mBoundRenderPass = renderPass->getVkRenderPass();
+    mStaticPipelineKey.compatibleRenderPassHash = renderPass->getCompatibleHash();
     assert_invariant(subpassIndex >= 0 && subpassIndex <= 0xff);
     mStaticPipelineKey.subpassIndex = uint8_t(subpassIndex);
 }

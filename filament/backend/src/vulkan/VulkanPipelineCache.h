@@ -45,6 +45,7 @@ namespace filament::backend {
 
 struct VulkanProgram;
 struct VulkanBufferObject;
+struct VulkanRenderPass;
 struct VulkanTexture;
 class VulkanPlatform;
 
@@ -138,7 +139,7 @@ public:
     void bindProgram(fvkmemory::resource_ptr<VulkanProgram> program) noexcept;
     void bindRasterState(RasterState const& rasterState) noexcept;
     void bindStencilState(StencilState const& stencilState) noexcept;
-    void bindRenderPass(VkRenderPass renderPass, uint64_t compatibleRenderPassHash,
+    void bindRenderPass(fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,
             int subpassIndex) noexcept;
     void unbindRenderPass() noexcept;
     void bindPrimitiveTopology(VkPrimitiveTopology topology) noexcept;

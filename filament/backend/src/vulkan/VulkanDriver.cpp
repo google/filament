@@ -288,7 +288,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
           mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager,
                   mCommands.getAgeCounter()),
-          mQueryManager(mContext, mPlatform->getDevice()),        
+          mQueryManager(mContext, mPlatform->getDevice()),
           mExternalImageManager(&mSamplerCache, &mYcbcrConversionCache, &mDescriptorSetCache,
                   &mDescriptorSetLayoutCache),
           mStreamedImageManager(&mExternalImageManager),
@@ -2422,14 +2422,12 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass =
             mFramebufferCache.getRenderPass(rpkey, &mResourceManager);
 
-    // Create the VkFramebuffer or fetch it from cache.
-    VulkanFboCache::FboKey const fbkey = rt->getFboKey(params.subpassMask);
-    assert_invariant(fbkey.compatibleRenderPassHash ==
-            VulkanFboCache::hashCompatibleRenderPass(rpkey.base));
-    mPipelineCache.bindRenderPass(renderPass->getVkRenderPass(), fbkey.compatibleRenderPassHash, 0);
+    mPipelineCache.bindRenderPass(renderPass, 0);
 
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
+    // Create the VkFramebuffer or fetch it from cache.
+    VulkanFboCache::FboAttachments const& fboAttachments = rt->getFboAttachments();
     fvkmemory::resource_ptr<VulkanFramebuffer> vkfb;
     if (swapchain) {
         // Swapchain framebuffers are owned by the swapchain so that they are never evicted. One is
@@ -2439,13 +2437,12 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
             // Cached framebuffers retain the render target to keep their VkImageView cache keys
             // valid. Swapchain framebuffers are uncached and cleared when attachments change, so
             // they do not need a render target reference.
-            vkfb = mFramebufferCache.createFramebuffer(fbkey, renderPass->getVkRenderPass(),
+            vkfb = mFramebufferCache.createFramebuffer(fboAttachments, renderPass,
                     &mResourceManager, {});
             swapchain->setCurrentFramebuffer(vkfb);
         }
     } else {
-        vkfb = mFramebufferCache.getFramebuffer(fbkey, renderPass->getVkRenderPass(),
-                &mResourceManager, rt);
+        vkfb = mFramebufferCache.getFramebuffer(rt, renderPass, &mResourceManager);
     }
 
     // Assign a label to the framebuffer for debugging purposes.
@@ -2488,7 +2485,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         // actually clearing that particular target.
         uint32_t colorIdx = 0;
         for (int i = 0; i < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; i++) {
-            if (fbkey.color[i]) {
+            if (fboAttachments.color[i]) {
                 VkClearValue &clearValue = clearValues[renderPassInfo.clearValueCount++];
                 // VkClearColorValue is a union the driver reads according to the attachment's
                 // format. Dispatch on the kind cached on the render target at construction time.
@@ -2524,7 +2521,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
                 renderPassInfo.clearValueCount++;
             }
         }
-        if (fbkey.depthStencil) {
+        if (fboAttachments.depthStencil) {
             VkClearValue &clearValue = clearValues[renderPassInfo.clearValueCount++];
             clearValue.depthStencil = {(float) params.clearDepth, params.clearStencil};
         }
@@ -2575,6 +2572,7 @@ void VulkanDriver::endRenderPass(int) {
     mCurrentRenderPass.commandBuffer = nullptr;
 
     mPipelineCache.resetBoundDynamicState();
+    mPipelineCache.unbindRenderPass();
 }
 
 void VulkanDriver::nextSubpass(int) {
@@ -2592,8 +2590,7 @@ void VulkanDriver::nextSubpass(int) {
     vkCmdNextSubpass(mCurrentRenderPass.commandBuffer->buffer(),
             VK_SUBPASS_CONTENTS_INLINE);
 
-    mPipelineCache.bindRenderPass(mCurrentRenderPass.renderPass->getVkRenderPass(),
-            renderTarget->getCompatibleRenderPassHash(mCurrentRenderPass.params.subpassMask),
+    mPipelineCache.bindRenderPass(mCurrentRenderPass.renderPass,
             ++mCurrentRenderPass.currentSubpass);
 
     if (mCurrentRenderPass.params.subpassMask & 0x1) {

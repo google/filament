@@ -103,11 +103,9 @@ public:
         bool operator()(const RenderPassKey& k1, const RenderPassKey& k2) const;
     };
 
-    // FboKey is a small POD representing the immutable state that we wish to configure
-    // in VkFramebuffer. It is hashed and used as a lookup key. There are several attachments, but
-    // rather than storing a count, we simply zero out the unused slots.
-    struct alignas(8) FboKey {
-        uint64_t compatibleRenderPassHash; // 8 bytes
+    // FboAttachments is a small POD representing the attachment geometry and image views owned
+    // by a VulkanRenderTarget, independent of any render pass.
+    struct alignas(8) FboAttachments {
         uint16_t width; // 2 bytes
         uint16_t height; // 2 bytes
         uint16_t layers; // 2 bytes
@@ -117,6 +115,17 @@ public:
         VkImageView depthStencil; // 8 bytes
     };
     static_assert(sizeof(VkImageView) == 8, "VkImageView has unexpected size.");
+    static_assert(sizeof(FboAttachments) == 144, "FboAttachments has unexpected size.");
+    static_assert(std::is_trivially_copyable_v<FboAttachments>,
+            "FboAttachments must be trivially copyable for hashing.");
+
+    // FboKey is a small POD representing the immutable state that we wish to configure
+    // in VkFramebuffer. It is hashed and used as a lookup key. There are several attachments, but
+    // rather than storing a count, we simply zero out the unused slots.
+    struct alignas(8) FboKey {
+        uint64_t compatibleRenderPassHash; // 8 bytes
+        FboAttachments attachments; // 144 bytes
+    };
     static_assert(sizeof(FboKey) == 152, "FboKey has unexpected size.");
     static_assert(std::is_trivially_copyable_v<FboKey>,
             "FboKey must be trivially copyable for hashing.");
@@ -145,16 +154,19 @@ public:
     // Retrieves or creates a VkFramebuffer handle. Note that renderPass only needs to be valid for
     // the duration of this call; afterwards the framebuffer can be used with any compatible render
     // pass.
-    fvkmemory::resource_ptr<VulkanFramebuffer> getFramebuffer(FboKey const& config,
-            VkRenderPass renderPass, fvkmemory::ResourceManager* resManager,
-            fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget) noexcept;
+    fvkmemory::resource_ptr<VulkanFramebuffer> getFramebuffer(
+            fvkmemory::resource_ptr<VulkanRenderTarget> const& renderTarget,
+            fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,
+            fvkmemory::ResourceManager* resManager) noexcept;
 
     // Creates a VkFramebuffer handle without caching it. The caller owns the returned framebuffer
     // and is responsible for its lifetime. Note that renderPass only needs to be valid for the
     // duration of this call; afterwards the framebuffer can be used with any compatible render
     // pass.
-    fvkmemory::resource_ptr<VulkanFramebuffer> createFramebuffer(FboKey const& config,
-            VkRenderPass renderPass, fvkmemory::ResourceManager* resManager,
+    fvkmemory::resource_ptr<VulkanFramebuffer> createFramebuffer(
+            FboAttachments const& fboAttachments,
+            fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,
+            fvkmemory::ResourceManager* resManager,
             fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget) const;
 
     // Retrieves or creates a VkRenderPass handle.
