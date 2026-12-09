@@ -62,7 +62,7 @@ def _write_mock_run(
     reference_filter: str = "box",
 ) -> tuple[Path, Path]:
     dump_dir = root / f"dump_{name}"
-    sc_dir = dump_dir / "helmet_obj_spin_x2"
+    sc_dir = dump_dir / "boombox_obj_spin_x2"
     sc_dir.mkdir(parents=True, exist_ok=True)
     png_bytes = _make_tiny_png()
     for k in range(len(edge_frames)):
@@ -72,12 +72,12 @@ def _write_mock_run(
     (sc_dir / "mask.png").write_bytes(png_bytes)
 
     records = [
-        {"regime": "helmet_obj_spin", "upscaling": 2, "metric": "edge_rmse_mean", "value": sum(edge_frames) / len(edge_frames)},
-        {"regime": "perf_helmet_obj_spin", "upscaling": 2, "metric": "upscaler_gpu_ms_p50", "value": 0.78},
+        {"regime": "boombox_obj_spin", "upscaling": 2, "metric": "edge_rmse_mean", "value": sum(edge_frames) / len(edge_frames)},
+        {"regime": "perf_boombox_obj_spin", "upscaling": 2, "metric": "upscaler_gpu_ms_p50", "value": 0.78},
     ]
     for k, val in enumerate(edge_frames):
         records.append(
-            {"regime": "helmet_obj_spin", "upscaling": 2, "metric": f"edge_rmse_frame_{k}", "value": val}
+            {"regime": "boombox_obj_spin", "upscaling": 2, "metric": f"edge_rmse_frame_{k}", "value": val}
         )
 
     payload = {
@@ -143,10 +143,10 @@ class TaaViewerTest(unittest.TestCase):
 
             manifest = taa_viewer.build_manifest(runs)
             self.assertEqual(len(manifest["scenarios"]), 1)
-            self.assertEqual(manifest["scenarios"][0]["key"], "helmet_obj_spin_x2")
+            self.assertEqual(manifest["scenarios"][0]["key"], "boombox_obj_spin_x2")
 
-            # Paired perf_helmet_obj_spin metric folded into helmet_obj_spin_x2
-            sc0 = manifest["runs"][0]["scenarios"]["helmet_obj_spin_x2"]
+            # Paired perf_boombox_obj_spin metric folded into boombox_obj_spin_x2
+            sc0 = manifest["runs"][0]["scenarios"]["boombox_obj_spin_x2"]
             self.assertAlmostEqual(sc0["scalars"]["upscaler_gpu_ms_p50"], 0.78)
             self.assertEqual(len(sc0["assets"]["frame_indices"]), 8)
 
@@ -184,7 +184,7 @@ class TaaViewerTest(unittest.TestCase):
             )
             secret_file = root / "outside.png"
             secret_file.write_bytes(_make_tiny_png(255, 0, 0))
-            fake_png = dump_dir / "helmet_obj_spin_x2" / "not_a_png.png"
+            fake_png = dump_dir / "boombox_obj_spin_x2" / "not_a_png.png"
             fake_png.write_text("not png magic bytes", encoding="utf-8")
 
             runs = taa_viewer.discover_runs([jpath])
@@ -213,7 +213,7 @@ class TaaViewerTest(unittest.TestCase):
                     self.assertEqual(r_m.status, 405)
 
                 # 3. Valid PNG route succeeds
-                conn.request("GET", "/api/runs/run_0/image/helmet_obj_spin_x2/capture_00.png")
+                conn.request("GET", "/api/runs/run_0/image/boombox_obj_spin_x2/capture_00.png")
                 r_img = conn.getresponse()
                 img_bytes = r_img.read()
                 self.assertEqual(r_img.status, 200)
@@ -222,9 +222,9 @@ class TaaViewerTest(unittest.TestCase):
                 # 4. Path traversal & non-PNG magic byte attempts are rejected
                 bad_paths = [
                     "/api/runs/run_0/image/..%2f/outside.png",
-                    "/api/runs/run_0/image/helmet_obj_spin_x2/..%2f..%2foutside.png",
-                    "/api/runs/run_0/image/helmet_obj_spin_x2/results.json",
-                    "/api/runs/run_0/image/helmet_obj_spin_x2/not_a_png.png",
+                    "/api/runs/run_0/image/boombox_obj_spin_x2/..%2f..%2foutside.png",
+                    "/api/runs/run_0/image/boombox_obj_spin_x2/results.json",
+                    "/api/runs/run_0/image/boombox_obj_spin_x2/not_a_png.png",
                     "/../../etc/passwd",
                 ]
                 for bp in bad_paths:
