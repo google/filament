@@ -149,6 +149,8 @@ class ModelViewer(
     private val upward = DoubleArray(3)
 
     private var debugFrameCallback: ((Bitmap) -> Unit)? = null
+    private var destroyed = false
+    private var detachListener: android.view.View.OnAttachStateChangeListener? = null
 
     init {
         renderer = engine.createRenderer()
@@ -525,18 +527,32 @@ class ModelViewer(
     }
 
     private fun addDetachListener(view: android.view.View) {
-        view.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+        val listener = object : android.view.View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: android.view.View) {}
             override fun onViewDetachedFromWindow(v: android.view.View) {
                 destroy()
             }
-        })
+        }
+        detachListener = listener
+        view.addOnAttachStateChangeListener(listener)
     }
 
     /**
      * Explicitly destroys the ModelViewer and its underlying Filament engine and resources.
+     * Safe to call multiple times; subsequent calls are no-ops.
      */
     fun destroy() {
+        if (destroyed) {
+            return
+        }
+        destroyed = true
+
+        detachListener?.let { listener ->
+            surfaceView?.removeOnAttachStateChangeListener(listener)
+            textureView?.removeOnAttachStateChangeListener(listener)
+            detachListener = null
+        }
+
         uiHelper.detach()
 
         destroyModel()
@@ -560,8 +576,11 @@ class ModelViewer(
         engine.destroyRenderer(renderer)
         engine.destroyView(this@ModelViewer.view)
         engine.destroyScene(scene)
-        engine.destroyCameraComponent(camera.entity)
-        EntityManager.get().destroy(camera.entity)
+        // Read camera.entity before destroyCameraComponent(), which frees the native FCamera;
+        // accessing camera.entity afterward would dereference the freed native object.
+        val cameraEntity = camera.entity
+        engine.destroyCameraComponent(cameraEntity)
+        EntityManager.get().destroy(cameraEntity)
 
         EntityManager.get().destroy(light)
 
