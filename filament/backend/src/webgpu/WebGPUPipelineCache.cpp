@@ -18,7 +18,6 @@
 
 #include "WebGPUConstants.h"
 #include "WebGPUTextureHelpers.h"
-#include "WebGPUVertexBufferInfo.h"
 
 #include <backend/DriverEnums.h>
 #include <backend/TargetBufferInfo.h>
@@ -29,8 +28,11 @@
 #include <webgpu/webgpu_cpp.h>
 
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace filament::backend {
 
@@ -46,7 +48,29 @@ int32_t depthBiasRound(float depthBias) {
     return int32_t(depthBias < 0 ? -std::ceil(-depthBias) : std::ceil(depthBias));
 }
 
-[[nodiscard]] constexpr uint8_t toUint8(const bool value) { return value ? 1 : 0; }
+[[nodiscard]] constexpr uint32_t packStencilOps(StencilState const& stencilState) {
+    return (static_cast<uint32_t>(stencilState.front.stencilFunc) & 0x7u) |
+           ((static_cast<uint32_t>(stencilState.front.stencilOpStencilFail) & 0x7u) << 3u) |
+           ((static_cast<uint32_t>(stencilState.front.stencilOpDepthFail) & 0x7u) << 6u) |
+           ((static_cast<uint32_t>(stencilState.front.stencilOpDepthStencilPass) & 0x7u) << 9u) |
+           ((static_cast<uint32_t>(stencilState.back.stencilFunc) & 0x7u) << 12u) |
+           ((static_cast<uint32_t>(stencilState.back.stencilOpStencilFail) & 0x7u) << 15u) |
+           ((static_cast<uint32_t>(stencilState.back.stencilOpDepthFail) & 0x7u) << 18u) |
+           ((static_cast<uint32_t>(stencilState.back.stencilOpDepthStencilPass) & 0x7u) << 21u);
+}
+
+[[nodiscard]] uint8_t packTextureFormat(wgpu::TextureFormat const format) {
+    auto const raw = static_cast<uint32_t>(format);
+    assert_invariant(raw <= std::numeric_limits<uint8_t>::max());
+    return static_cast<uint8_t>(raw);
+}
+
+[[nodiscard]] uint8_t packVertexFormat(wgpu::VertexFormat const format) {
+    auto const raw = static_cast<uint32_t>(format);
+    // Valid wgpu::VertexFormat values start at 1 (Uint8 = 0x1), so 0 uniquely denotes unused.
+    assert_invariant(raw != 0 && raw <= std::numeric_limits<uint8_t>::max());
+    return static_cast<uint8_t>(raw);
+}
 
 [[nodiscard]] constexpr wgpu::PrimitiveTopology toWebGPU(const PrimitiveType primitiveType) {
     switch (primitiveType) {
@@ -140,11 +164,13 @@ wgpu::RenderPipeline const& WebGPUPipelineCache::getOrCreateRenderPipeline(
         return entry.pipeline;
     }
     const wgpu::RenderPipeline pipeline{ createRenderPipeline(request) };
-    mRenderPipelines.emplace(key, RenderPipelineCacheEntry{
-                                      .pipeline = pipeline,
-                                      .lastUsedFrameCount = mFrameCount,
-                                  });
-    return mRenderPipelines[key].pipeline;
+    auto [iterator, inserted] = mRenderPipelines.emplace(key,
+            RenderPipelineCacheEntry{
+                .pipeline = pipeline,
+                .lastUsedFrameCount = mFrameCount,
+            });
+    assert_invariant(inserted);
+    return iterator.value().pipeline;
 }
 
 void WebGPUPipelineCache::onFrameEnd() {
@@ -160,67 +186,87 @@ void WebGPUPipelineCache::populateKey(RenderPipelineRequest const& request,
             request.fragmentShaderModule ? request.fragmentShaderModule.Get() : nullptr;
     outKey.pipelineLayoutHandle = request.pipelineLayout ? request.pipelineLayout.Get() : nullptr;
 
-    outKey.depthBias = depthBiasRound(request.polygonOffset.constant);
-    outKey.depthBiasSlopeScale = request.polygonOffset.slope;
+    bool const requestedDepth{ any(request.targetRenderFlags & TargetBufferFlags::DEPTH) };
+    bool const requestedStencil{ any(request.targetRenderFlags & TargetBufferFlags::STENCIL) };
+    bool const depthOrStencilRequested{ requestedDepth || requestedStencil };
+    bool const hasFragmentColorTargets{
+        request.fragmentShaderModule != nullptr && request.colorFormatCount > 0
+    };
+
     outKey.primitiveType = request.primitiveType;
-    outKey.stencilFrontCompare = request.stencilState.front.stencilFunc;
-    outKey.stencilFrontFailOperation = request.stencilState.front.stencilOpStencilFail;
-    outKey.stencilFrontDepthFailOperation = request.stencilState.front.stencilOpDepthFail;
-    outKey.stencilFrontPassOperation = request.stencilState.front.stencilOpDepthStencilPass;
-    outKey.stencilWrite = toUint8(request.stencilState.stencilWrite);
-    outKey.stencilFrontReadMask = request.stencilState.front.readMask;
-    outKey.stencilFrontWriteMask = request.stencilState.front.writeMask;
-    outKey.stencilBackCompare = request.stencilState.back.stencilFunc;
-    outKey.stencilBackFailOperation = request.stencilState.back.stencilOpStencilFail;
-    outKey.stencilBackDepthFailOperation = request.stencilState.back.stencilOpDepthFail;
-    outKey.stencilBackPassOperation = request.stencilState.back.stencilOpDepthStencilPass;
-    outKey.cullingMode = request.rasterState.culling;
-    outKey.inverseFrontFaces = toUint8(request.rasterState.inverseFrontFaces);
-    outKey.depthWriteEnabled = toUint8(request.rasterState.depthWrite);
-    outKey.depthCompare = request.rasterState.depthFunc;
-    outKey.depthClamp = toUint8(request.rasterState.depthClamp);
-    outKey.colorWrite = toUint8(request.rasterState.colorWrite);
-    outKey.alphaToCoverageEnabled = toUint8(request.rasterState.alphaToCoverage);
-    outKey.colorBlendOperation = request.rasterState.blendEquationRGB;
-    outKey.colorBlendSourceFactor = request.rasterState.blendFunctionSrcRGB;
-    outKey.colorBlendDestinationFactor = request.rasterState.blendFunctionDstRGB;
-    outKey.alphaBlendOperation = request.rasterState.blendEquationAlpha;
-    outKey.alphaBlendSourceFactor = request.rasterState.blendFunctionSrcAlpha;
-    outKey.alphaBlendDestinationFactor = request.rasterState.blendFunctionDstAlpha;
-    outKey.targetRenderFlags = request.targetRenderFlags;
+    outKey.targetDepthStencilFlags =
+            (requestedDepth ? uint8_t{ 1 } : uint8_t{ 0 }) |
+            (requestedStencil ? uint8_t{ 2 } : uint8_t{ 0 });
     outKey.multisampleCount = request.multisampleCount;
-    outKey.depthStencilFormat = request.depthStencilFormat;
-    assert_invariant(request.colorFormatCount <= MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT);
-    outKey.colorFormatCount = request.colorFormatCount;
-    for (size_t colorIndex{ 0 }; colorIndex < request.colorFormatCount; colorIndex++) {
-        outKey.colorFormats[colorIndex] = request.colorFormats[colorIndex];
+
+    // Canonicalize RasterState fields that createRenderPipeline() ignores in the current pass
+    // so differing unused state does not create duplicate pipelines.
+    RasterState rs = request.rasterState;
+    if (!requestedDepth) {
+        rs.depthWrite = false;
+        rs.depthFunc = SamplerCompareFunc::LE;
     }
-    // vertex buffers...
-    assert_invariant(request.vertexBufferSlots.size() <= MAX_VERTEX_BUFFER_COUNT);
-    for (size_t slotIndex{ 0 }; slotIndex < request.vertexBufferSlots.size(); slotIndex++) {
-        outKey.vertexBuffers[slotIndex].stride =
-                static_cast<uint32_t>(request.vertexBufferLayouts[slotIndex].arrayStride);
-        outKey.vertexBuffers[slotIndex].offset = request.vertexBufferSlots[slotIndex].bufferOffset;
+    if (request.multisampleCount <= 1) {
+        rs.alphaToCoverage = false;
     }
-    // vertex attributes...
-    uint8_t currentAttributeIndex{ 0 };
-    for (size_t bufferIndex{ 0 }; bufferIndex < request.vertexBufferSlots.size(); bufferIndex++) {
+    if (!hasFragmentColorTargets) {
+        rs.colorWrite = false;
+        rs.disableBlending();
+    }
+    outKey.rasterState = rs.u;
+
+    if (depthOrStencilRequested) {
+        outKey.depthStencilFormat = packTextureFormat(request.depthStencilFormat);
+    }
+    if (requestedDepth) {
+        outKey.depthBias = depthBiasRound(request.polygonOffset.constant);
+        // Normalize -0.0f to +0.0f for bytewise hashing and memcmp equality.
+        outKey.depthBiasSlopeScale =
+                (request.polygonOffset.slope == 0.0f) ? 0.0f : request.polygonOffset.slope;
+    }
+    if (requestedStencil) {
+        outKey.stencilOps = packStencilOps(request.stencilState);
+        outKey.stencilReadMask = request.stencilState.front.readMask;
+        outKey.stencilWriteMask =
+                request.stencilState.stencilWrite ? request.stencilState.front.writeMask : 0u;
+    }
+
+    if (request.fragmentShaderModule != nullptr) {
+        assert_invariant(request.colorFormatCount <= MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT);
+        outKey.colorFormatCount = request.colorFormatCount;
+        for (size_t colorIndex{ 0 }; colorIndex < request.colorFormatCount; colorIndex++) {
+            outKey.colorFormats[colorIndex] = packTextureFormat(request.colorFormats[colorIndex]);
+        }
+    }
+
+    // Vertex buffer layouts and attributes.
+    // Note: physical buffer offsets are bound dynamically via SetVertexBuffer() and are not part
+    // of the pipeline state, so they must not be included in the key.
+    assert_invariant(request.vertexBufferLayoutCount <= MAX_VERTEX_BUFFER_COUNT);
+    outKey.vertexBufferCount = static_cast<uint8_t>(request.vertexBufferLayoutCount);
+    for (size_t slotIndex{ 0 }; slotIndex < request.vertexBufferLayoutCount; slotIndex++) {
         wgpu::VertexBufferLayout const& vertexBufferLayout{
-            request.vertexBufferLayouts[bufferIndex]
+            request.vertexBufferLayouts[slotIndex]
         };
+        assert_invariant(vertexBufferLayout.stepMode == wgpu::VertexStepMode::Vertex);
+        assert_invariant((vertexBufferLayout.arrayStride & 3u) == 0 &&
+                         (vertexBufferLayout.arrayStride >> 2u) <=
+                                 std::numeric_limits<uint8_t>::max());
+        outKey.vertexBufferStridesDiv4[slotIndex] =
+                static_cast<uint8_t>(vertexBufferLayout.arrayStride >> 2u);
+
         for (size_t attributeIndex{ 0 }; attributeIndex < vertexBufferLayout.attributeCount;
                 attributeIndex++) {
-            assert_invariant(attributeIndex < MAX_VERTEX_ATTRIBUTE_COUNT);
             wgpu::VertexAttribute const& vertexAttribute{
                 vertexBufferLayout.attributes[attributeIndex]
             };
-            outKey.vertexAttributes[currentAttributeIndex].bufferIndex = bufferIndex;
-            outKey.vertexAttributes[currentAttributeIndex].offset =
-                    static_cast<uint16_t>(vertexAttribute.offset);
-            outKey.vertexAttributes[currentAttributeIndex].shaderLocation =
-                    static_cast<uint8_t>(vertexAttribute.shaderLocation);
-            outKey.vertexAttributes[currentAttributeIndex].format = vertexAttribute.format;
-            currentAttributeIndex++;
+            assert_invariant(vertexAttribute.shaderLocation < MAX_VERTEX_ATTRIBUTE_COUNT);
+            assert_invariant(vertexAttribute.offset <= std::numeric_limits<uint8_t>::max());
+            VertexAttribute& dst = outKey.vertexAttributes[vertexAttribute.shaderLocation];
+            assert_invariant(dst.format == 0);
+            dst.bufferIndex = static_cast<uint8_t>(slotIndex);
+            dst.offset = static_cast<uint8_t>(vertexAttribute.offset);
+            dst.format = packVertexFormat(vertexAttribute.format);
         }
     }
 }
@@ -300,7 +346,7 @@ wgpu::RenderPipeline WebGPUPipelineCache::createRenderPipeline(
             // creating the shader module. Therefore, no constants are passed to the pipeline.
             .constantCount = 0,
             .constants = nullptr,
-            .bufferCount = request.vertexBufferSlots.size(),
+            .bufferCount = request.vertexBufferLayoutCount,
             .buffers = request.vertexBufferLayouts,
         },
         .primitive = {
