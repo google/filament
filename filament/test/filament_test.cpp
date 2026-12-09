@@ -31,6 +31,7 @@
 #include "details/InstanceBuffer.h"
 #include "details/Material.h"
 #include "details/MaterialInstance.h"
+#include "details/MorphTargetBuffer.h"
 #include "details/Renderer.h"
 #include "details/Scene.h"
 #include "details/SkinningBuffer.h"
@@ -51,6 +52,7 @@
 #include <filament/Frustum.h>
 #include <filament/IndexBuffer.h>
 #include <filament/InstanceBuffer.h>
+#include <filament/MorphTargetBuffer.h>
 #include <filament/RenderTarget.h>
 #include <filament/SkinningBuffer.h>
 #include <filament/SwapChain.h>
@@ -5391,6 +5393,119 @@ TEST_F(SceneCacheTest, SoaCacheEntityInstanceMapInvariants) {
     for (Entity const e : entities) {
         EXPECT_EQ(0xFFFFFFFFu, cache.getIndex(e));
     }
+}
+
+TEST_F(SceneCacheTest, DestroyMorphTargetBufferDetachesRenderable) {
+    Scene* scene = createScene();
+    View* view = createView();
+    view->setScene(scene);
+    createCamera(view);
+
+    MorphTargetBuffer* mtb = MorphTargetBuffer::Builder()
+            .vertexCount(3)
+            .count(1)
+            .withPositions(true)
+            .withTangents(false)
+            .build(*engine);
+    ASSERT_NE(mtb, nullptr);
+
+    Entity const e = createEntity();
+    engine->getTransformManager().create(e);
+    RenderableManager::Builder builder(1);
+    builder.boundingBox({{ -1, -1, -1 }, { 1, 1, 1 }});
+    setGeometry(builder, 0);
+    builder.morphing(mtb);
+    builder.build(*engine, e);
+    scene->addEntity(e);
+
+    // Frame 1 populates SceneCacheData and commits the per-renderable descriptor set.
+    ASSERT_TRUE(renderFrame(view));
+
+    auto& rcm = engine->getRenderableManager();
+    auto const ri = rcm.getInstance(e);
+    ASSERT_EQ(rcm.getMorphTargetBuffer(ri), mtb);
+
+    EXPECT_TRUE(engine->destroy(mtb));
+    EXPECT_EQ(rcm.getMorphTargetBuffer(ri), nullptr);
+    EXPECT_EQ(rcm.getMorphTargetCount(ri), 0u);
+
+    // Frame 2 must prepare and render cleanly without touching the destroyed MorphTargetBuffer.
+    ASSERT_TRUE(renderFrame(view));
+
+    // Destroying the engine's internal dummy MorphTargetBuffer must be rejected.
+    EXPECT_FALSE(engine->destroy(downcast(engine)->getDummyMorphTargetBuffer()));
+}
+
+TEST_F(SceneCacheTest, DestroyMaterialInstanceDetachesRenderableInRelaxedMode) {
+    engine->setFeatureFlag("engine.debug.assert_material_instance_in_use", false);
+
+    Scene* scene = createScene();
+    View* view = createView();
+    view->setScene(scene);
+    createCamera(view);
+
+    Material const* defaultMat = engine->getDefaultMaterial();
+    MaterialInstance* miA = defaultMat->createInstance("miA");
+    MaterialInstance* miB = defaultMat->createInstance("miB");
+    ASSERT_NE(miA, nullptr);
+    ASSERT_NE(miB, nullptr);
+
+    Entity const e = createEntity();
+    engine->getTransformManager().create(e);
+    RenderableManager::Builder builder(2);
+    builder.boundingBox({{ -1, -1, -1 }, { 1, 1, 1 }});
+    setGeometry(builder, 0);
+    setGeometry(builder, 1);
+    builder.material(0, miA);
+    builder.material(1, miB);
+    builder.build(*engine, e);
+    scene->addEntity(e);
+
+    ASSERT_TRUE(renderFrame(view));
+
+    auto& rcm = engine->getRenderableManager();
+    auto const ri = rcm.getInstance(e);
+    ASSERT_EQ(rcm.getMaterialInstanceAt(ri, 0), miA);
+    ASSERT_EQ(rcm.getMaterialInstanceAt(ri, 1), miB);
+
+    EXPECT_TRUE(engine->destroy(miA));
+    EXPECT_EQ(rcm.getMaterialInstanceAt(ri, 0), nullptr);
+    EXPECT_EQ(rcm.getMaterialInstanceAt(ri, 1), miB);
+
+    // Frame 2 must skip the detached primitive and still render the remaining primitive cleanly.
+    ASSERT_TRUE(renderFrame(view));
+
+    // Clean up remaining live material instance after destroying the entity.
+    engine->destroy(e);
+    EXPECT_TRUE(engine->destroy(miB));
+}
+
+TEST_F(SceneCacheTest, DestroyResourceAfterEntityDestroyedBeforeGc) {
+    engine->setFeatureFlag("engine.debug.assert_material_instance_in_use", true);
+
+    Material const* defaultMat = engine->getDefaultMaterial();
+    MaterialInstance* mi = defaultMat->createInstance("pending_gc_mi");
+    MorphTargetBuffer* mtb = MorphTargetBuffer::Builder()
+            .vertexCount(3)
+            .count(1)
+            .withPositions(true)
+            .withTangents(false)
+            .build(*engine);
+
+    Entity const e = engine->getEntityManager().create();
+    engine->getTransformManager().create(e);
+    RenderableManager::Builder builder(1);
+    builder.boundingBox({{ -1, -1, -1 }, { 1, 1, 1 }});
+    setGeometry(builder, 0);
+    builder.material(0, mi);
+    builder.morphing(mtb);
+    builder.build(*engine, e);
+
+    // Destroy entity via EntityManager only (component awaits gc()).
+    engine->getEntityManager().destroy(e);
+    EXPECT_TRUE(engine->destroy(mi));
+    EXPECT_TRUE(engine->destroy(mtb));
+    engine->flushAndWait();
 }
 
 int main(int argc, char** argv) {

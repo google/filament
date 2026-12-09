@@ -171,6 +171,7 @@ FMorphTargetBuffer::FMorphTargetBuffer(FEngine& engine, const Builder& builder)
 }
 
 void FMorphTargetBuffer::terminate(FEngine& engine) {
+    assert_invariant(mRenderableRefCount == 0);
     FEngine::DriverApi& driver = engine.getDriverApi();
     if (mTbHandle) {
         driver.destroyTexture(mTbHandle);

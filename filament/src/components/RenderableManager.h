@@ -250,6 +250,8 @@ public:
     void setMaterialInstanceAt(Instance instance, uint8_t level,
             size_t primitiveIndex, FMaterialInstance const* mi);
     void clearMaterialInstanceAt(Instance instance, uint8_t level, size_t primitiveIndex);
+    void detachMaterialInstance(FMaterialInstance const* mi, bool assertIfAlive);
+    void detachMorphTargetBuffer(FMorphTargetBuffer* mtb);
     MaterialInstance* getMaterialInstanceAt(Instance instance, uint8_t level, size_t primitiveIndex) const noexcept;
     void setGeometryAt(Instance instance, uint8_t level, size_t primitiveIndex,
             PrimitiveType type, FVertexBuffer const* vertices, FIndexBuffer const* indices,

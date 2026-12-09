@@ -25,6 +25,8 @@
 #include <backend/DriverEnums.h>
 #include <backend/Handle.h>
 
+#include <utils/debug.h>
+
 #include <math/vec3.h>
 #include <math/vec4.h>
 
@@ -80,6 +82,16 @@ public:
     }
 
 private:
+    friend class FEngine;
+    friend class FRenderableManager;
+
+    void addRenderableRef() const noexcept { ++mRenderableRefCount; }
+    void removeRenderableRef() const noexcept {
+        assert_invariant(mRenderableRefCount > 0);
+        --mRenderableRefCount;
+    }
+    uint32_t getRenderableRefCount() const noexcept { return mRenderableRefCount; }
+
     void updateDataAt(backend::DriverApi& driver, backend::Handle <backend::HwTexture> handle,
             backend::PixelDataFormat format, backend::PixelDataType type, const char* out,
             size_t elementSize, size_t targetIndex, size_t count, size_t offset);
@@ -89,6 +101,7 @@ private:
     backend::TextureHandle mTbHandle;
     uint32_t mVertexCount;
     uint32_t mCount;
+    mutable uint32_t mRenderableRefCount = 0;
 };
 
 FILAMENT_DOWNCAST(MorphTargetBuffer)

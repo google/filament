@@ -23,6 +23,8 @@
 #include "details/IndexBuffer.h"
 #include "details/InstanceBuffer.h"
 #include "details/Material.h"
+#include "details/MaterialInstance.h"
+#include "details/MorphTargetBuffer.h"
 #include "details/VertexBuffer.h"
 
 #include "ds/DescriptorSet.h"
@@ -528,6 +530,12 @@ RenderableManager::Builder::Result RenderableManager::Builder::build(Engine& eng
                    "count (" << bufferInstanceCount << ").";
     }
 
+    if (mImpl->mMorphTargetBuffer) {
+        FILAMENT_CHECK_PRECONDITION(downcast(engine).isValid(mImpl->mMorphTargetBuffer))
+                << "[entity=" << entity.getId()
+                << "] MorphTargetBuffer is invalid or already destroyed";
+    }
+
     for (size_t i = 0, c = mImpl->mEntries.size(); i < c; i++) {
         auto const& entry = mImpl->mEntries[i];
 
@@ -768,6 +776,9 @@ void FRenderableManager::create(
 
             Slice<FRenderPrimitive> const primitives = mManager[ci].primitives;
             mManager[ci].morphTargetBuffer = morphTargetBuffer;
+            if (morphTargetBuffer != mEngine.getDummyMorphTargetBuffer()) {
+                morphTargetBuffer->addRenderableRef();
+            }
             if (builder->mMorphTargetBuffer) {
                 for (size_t i = 0; i < entryCount; ++i) {
                     auto const& [offset] = builder->mEntries[i].morphing;
@@ -836,6 +847,13 @@ void FRenderableManager::destroyComponent(Instance const ci, DriverApi& driver) 
     if (morphWeights.handle) {
         driver.destroyBufferObject(morphWeights.handle);
     }
+
+    if (FMorphTargetBuffer* const mtb = manager[ci].morphTargetBuffer) {
+        if (mtb != mEngine.getDummyMorphTargetBuffer()) {
+            mtb->removeRenderableRef();
+        }
+        manager[ci].morphTargetBuffer = nullptr;
+    }
 }
 
 void FRenderableManager::destroyComponentPrimitives(
@@ -884,6 +902,87 @@ void FRenderableManager::clearMaterialInstanceAt(Instance const instance, uint8_
             primitives[primitiveIndex].setMaterialInstance(nullptr);
         }
     }
+}
+
+void FRenderableManager::detachMaterialInstance(FMaterialInstance const* const mi,
+        bool const assertIfAlive) {
+    assert_invariant(mi != nullptr);
+    EntityManager const& em = mEngine.getEntityManager();
+    size_t const count = mManager.getComponentCount();
+    if (assertIfAlive) {
+        for (size_t i = 0; i < count; ++i) {
+            Instance const ri = Instance(i + 1);
+            Entity const entity = mManager.getEntity(ri);
+            if (!em.isAlive(entity)) {
+                continue;
+            }
+            Slice<FRenderPrimitive> const primitives = mManager[ri].primitives;
+            for (size_t j = 0, c = primitives.size(); j < c; ++j) {
+                if (UTILS_VERY_UNLIKELY(primitives[j].getMaterialInstance() == mi)) {
+                    FILAMENT_CHECK_PRECONDITION(false)
+                            << "destroying MaterialInstance \"" << mi->getName()
+                            << "\" which is still in use by Renderable (entity=" << entity.getId()
+                            << ", instance=" << ri.asValue() << ", index=" << j << ")";
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < count && mi->getRenderableRefCount() > 0; ++i) {
+        Instance const ri = Instance(i + 1);
+        Slice<FRenderPrimitive> const primitives = mManager[ri].primitives;
+        for (size_t j = 0, c = primitives.size(); j < c; ++j) {
+            if (UTILS_VERY_UNLIKELY(primitives[j].getMaterialInstance() == mi)) {
+                Entity const entity = mManager.getEntity(ri);
+                if (em.isAlive(entity)) {
+                    LOG(ERROR) << "destroying MaterialInstance \"" << mi->getName()
+                               << "\" which is still in use by Renderable (entity="
+                               << entity.getId() << ", instance=" << ri.asValue()
+                               << ", index=" << j << "); detaching primitive.";
+                }
+                primitives[j].setMaterialInstance(nullptr);
+            }
+        }
+    }
+    assert_invariant(mi->getRenderableRefCount() == 0);
+}
+
+void FRenderableManager::detachMorphTargetBuffer(FMorphTargetBuffer* const mtb) {
+    assert_invariant(mtb != nullptr && mtb != mEngine.getDummyMorphTargetBuffer());
+    EntityManager const& em = mEngine.getEntityManager();
+    auto& manager = mManager;
+    FEngine::DriverApi& driver = mEngine.getDriverApi();
+
+    FMorphTargetBuffer** const buffers = manager.begin<MORPHTARGET_BUFFER>();
+    Entity const* const entities = manager.getEntities();
+    size_t const count = manager.getComponentCount();
+
+    for (size_t i = 0; i < count && mtb->getRenderableRefCount() > 0; ++i) {
+        if (UTILS_UNLIKELY(buffers[i] == mtb)) {
+            Instance const ci = Instance(i + 1);
+            Entity const entity = entities[i];
+            if (em.isAlive(entity)) {
+                LOG(ERROR) << "destroying MorphTargetBuffer which is still in use by Renderable "
+                           << "(entity=" << entity.getId() << ", instance=" << ci.asValue()
+                           << "); detaching from renderable.";
+            }
+
+            buffers[i] = nullptr;
+            mtb->removeRenderableRef();
+
+            Skinning& skinning = manager[ci].skinning;
+            skinning.morphType = RenderableManager::Builder::MorphType::NONE;
+            MorphWeights& morphWeights = manager[ci].morphWeights;
+            morphWeights.count = 0;
+
+            // Terminate committed per-renderable descriptor set before destroying the morph
+            // target textures so it is rebuilt cleanly on the next frame if needed.
+            DescriptorSet& descriptorSet = manager[ci].descriptorSet;
+            descriptorSet.terminate(driver);
+            manager.notifyChange(entity);
+        }
+    }
+    assert_invariant(mtb->getRenderableRefCount() == 0);
 }
 
 MaterialInstance* FRenderableManager::getMaterialInstanceAt(

@@ -205,6 +205,7 @@ FMaterialInstance* FMaterialInstance::duplicate(FMaterialInstance const* other,
 FMaterialInstance::~FMaterialInstance() noexcept = default;
 
 void FMaterialInstance::terminate(FEngine& engine) {
+    assert_invariant(mRenderableRefCount == 0);
     FEngine::DriverApi& driver = engine.getDriverApi();
     mDescriptorSet.terminate(driver);
     if (mUseUboBatching) {

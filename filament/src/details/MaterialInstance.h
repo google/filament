@@ -36,6 +36,7 @@
 #include <utils/BitmaskEnum.h>
 #include <utils/bitset.h>
 #include <utils/CString.h>
+#include <utils/debug.h>
 
 #include <tsl/robin_map.h>
 
@@ -285,8 +286,18 @@ public:
     using MaterialInstance::setConstant;
 
 private:
+    friend class FEngine;
     friend class FMaterial;
+    friend class FRenderPrimitive;
+    friend class FRenderableManager;
     friend class MaterialInstance;
+
+    void addRenderableRef() const noexcept { ++mRenderableRefCount; }
+    void removeRenderableRef() const noexcept {
+        assert_invariant(mRenderableRefCount > 0);
+        --mRenderableRefCount;
+    }
+    uint32_t getRenderableRefCount() const noexcept { return mRenderableRefCount; }
 
     // Cannot inline since it inspects the FMaterial class.
     LocalProgramCache const& getPrograms() const noexcept;
@@ -368,6 +379,7 @@ private:
     BufferAllocator::allocation_size_t mUboOffset = 0;
 
     uint64_t mMaterialSortingKey = 0;
+    mutable uint32_t mRenderableRefCount = 0;
 
     // Scissor rectangle is specified as: Left Bottom Width Height.
     backend::Viewport mScissorRect = { 0, 0,

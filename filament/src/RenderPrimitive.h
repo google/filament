@@ -39,6 +39,11 @@ class HwRenderPrimitiveFactory;
 class FRenderPrimitive {
 public:
     FRenderPrimitive() noexcept = default;
+    ~FRenderPrimitive() noexcept = default;
+    FRenderPrimitive(FRenderPrimitive const&) = delete;
+    FRenderPrimitive& operator=(FRenderPrimitive const&) = delete;
+    FRenderPrimitive(FRenderPrimitive&&) = delete;
+    FRenderPrimitive& operator=(FRenderPrimitive&&) = delete;
 
     void init(HwRenderPrimitiveFactory& factory, backend::DriverApi& driver,
             FRenderableManager::Entry const& entry) noexcept;
@@ -68,7 +73,17 @@ public:
     bool isGlobalBlendOrderEnabled() const noexcept { return mGlobalBlendOrderEnabled; }
     bool isIndexed() const noexcept { return mIsIndexed; }
 
-    void setMaterialInstance(FMaterialInstance const* mi) noexcept { mMaterialInstance = mi; }
+    void setMaterialInstance(FMaterialInstance const* mi) noexcept {
+        if (mMaterialInstance != mi) {
+            if (mMaterialInstance) {
+                mMaterialInstance->removeRenderableRef();
+            }
+            mMaterialInstance = mi;
+            if (mMaterialInstance) {
+                mMaterialInstance->addRenderableRef();
+            }
+        }
+    }
 
     void setBlendOrder(uint16_t const order) noexcept {
         mBlendOrder = static_cast<uint16_t>(order & 0x7FFF);

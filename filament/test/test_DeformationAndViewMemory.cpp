@@ -20,6 +20,7 @@
 #include "components/RenderableManager.h"
 
 #include "details/Engine.h"
+#include "details/MorphTargetBuffer.h"
 #include "details/Scene.h"
 #include "details/View.h"
 
@@ -87,11 +88,18 @@ struct PushConstantCall {
     PushConstantVariant value;
 };
 
+struct DescriptorSetTextureCall {
+    DescriptorSetHandle dsh;
+    descriptor_binding_t binding;
+    TextureHandle th;
+};
+
 struct BufferTrace {
     mutable Mutex lock;
     std::unordered_map<HandleBase::HandleId, uint32_t> liveBuffers UTILS_GUARDED_BY(lock);
     std::vector<uint32_t> dynamicUboSizes UTILS_GUARDED_BY(lock);
     std::vector<PushConstantCall> pushConstants UTILS_GUARDED_BY(lock);
+    std::vector<DescriptorSetTextureCall> descriptorSetTextures UTILS_GUARDED_BY(lock);
 };
 
 class TrackingDriver : public MockDriver {
@@ -132,6 +140,12 @@ public:
     void setPushConstant(ShaderStage stage, uint8_t index, PushConstantVariant value) {
         LockGuard const guard(mTrace->lock);
         mTrace->pushConstants.push_back({ stage, index, value });
+    }
+
+    void updateDescriptorSetTexture(DescriptorSetHandle dsh, descriptor_binding_t binding,
+            TextureHandle th, SamplerParams) {
+        LockGuard const guard(mTrace->lock);
+        mTrace->descriptorSetTextures.push_back({ dsh, binding, th });
     }
 
 private:
@@ -258,6 +272,32 @@ protected:
                 .build(*mEngine);
         mSkinningBuffers.push_back(sb);
         return sb;
+    }
+
+    Entity createMorphedRenderable(Scene* scene, MorphTargetBuffer* mtb) {
+        Entity const e = createEntity();
+        mEngine->getTransformManager().create(e);
+        RenderableManager::Builder(1)
+                .boundingBox({ { -1, -1, -1 }, { 1, 1, 1 } })
+                .geometry(0, RenderableManager::PrimitiveType::TRIANGLES,
+                        createBasicVertexBuffer(), createTriangleIndexBuffer(), 0, 3)
+                .morphing(mtb)
+                .morphing(0, 0, 0)
+                .build(*mEngine, e);
+        scene->addEntity(e);
+        return e;
+    }
+
+    TextureHandle findBoundTexture(DescriptorSetHandle dsh,
+            PerRenderableBindingPoints binding) const {
+        LockGuard const guard(mTrace.lock);
+        for (auto it = mTrace.descriptorSetTextures.rbegin();
+                it != mTrace.descriptorSetTextures.rend(); ++it) {
+            if (it->dsh == dsh && it->binding == +binding) {
+                return it->th;
+            }
+        }
+        return {};
     }
 
     void renderFrame(View* view) {
@@ -497,6 +537,85 @@ TEST_F(DeformationAndViewMemoryTest, MorphOnlyRenderableSkipsBoneUboAndBoneWeigh
             EXPECT_EQ(0, *intVal);
         }
     }
+}
+
+TEST_F(DeformationAndViewMemoryTest, DestroyedMorphTargetBufferBeforeFirstRenderFallsBackToDummy) {
+    Scene* const scene = createScene();
+    MorphTargetBuffer* const mtb1 = MorphTargetBuffer::Builder().vertexCount(4).count(1).build(*mEngine);
+    Entity const e = createMorphedRenderable(scene, mtb1);
+
+    // Allocate a second buffer and destroy mtb1 before any View renders.
+    ASSERT_NE(nullptr, createMorphTargetBuffer(1));
+    EXPECT_TRUE(mEngine->destroy(mtb1));
+
+    View* const view = createConfiguredView(scene);
+    renderFrame(view);
+
+    FEngine& fEngine = *downcast(mEngine);
+    FRenderableManager& rcm = fEngine.getRenderableManager();
+    auto const ci = rcm.getInstance(e);
+    FMorphTargetBuffer const* const dummyMtb = fEngine.getDummyMorphTargetBuffer();
+    DescriptorSetHandle const dsh = rcm.getDescriptorSet(ci).getHandle();
+
+    EXPECT_EQ(nullptr, rcm.getMorphTargetBuffer(ci));
+    EXPECT_EQ(0u, rcm.getMorphTargetCount(ci));
+    EXPECT_EQ(RenderableManager::Builder::MorphType::NONE, rcm.getSkinning(ci).morphType);
+    EXPECT_EQ(dummyMtb->getPositionsHandle(),
+            findBoundTexture(dsh, PerRenderableBindingPoints::MORPH_TARGET_POSITIONS));
+    EXPECT_EQ(dummyMtb->getTangentsHandle(),
+            findBoundTexture(dsh, PerRenderableBindingPoints::MORPH_TARGET_TANGENTS));
+}
+
+TEST_F(DeformationAndViewMemoryTest, DestroyedMorphTargetBufferAfterRenderRebindsToDummy) {
+    Scene* const scene = createScene();
+    View* const view = createConfiguredView(scene);
+    MorphTargetBuffer* const mtb = MorphTargetBuffer::Builder().vertexCount(3).count(2).build(*mEngine);
+    Entity const e = createMorphedRenderable(scene, mtb);
+
+    FEngine& fEngine = *downcast(mEngine);
+    FRenderableManager& rcm = fEngine.getRenderableManager();
+    auto const ci = rcm.getInstance(e);
+    FMorphTargetBuffer const* const dummyMtb = fEngine.getDummyMorphTargetBuffer();
+
+    renderFrame(view);
+    DescriptorSetHandle dsh = rcm.getDescriptorSet(ci).getHandle();
+    EXPECT_EQ(downcast(mtb)->getPositionsHandle(),
+            findBoundTexture(dsh, PerRenderableBindingPoints::MORPH_TARGET_POSITIONS));
+
+    EXPECT_TRUE(mEngine->destroy(mtb));
+    EXPECT_EQ(nullptr, rcm.getMorphTargetBuffer(ci));
+    EXPECT_EQ(0u, rcm.getMorphTargetCount(ci));
+    EXPECT_EQ(RenderableManager::Builder::MorphType::NONE, rcm.getSkinning(ci).morphType);
+
+    renderFrame(view);
+    dsh = rcm.getDescriptorSet(ci).getHandle();
+    EXPECT_EQ(dummyMtb->getPositionsHandle(),
+            findBoundTexture(dsh, PerRenderableBindingPoints::MORPH_TARGET_POSITIONS));
+    EXPECT_EQ(dummyMtb->getTangentsHandle(),
+            findBoundTexture(dsh, PerRenderableBindingPoints::MORPH_TARGET_TANGENTS));
+}
+
+TEST_F(DeformationAndViewMemoryTest, EngineRefusesToDestroyDummyMorphTargetBuffer) {
+    Scene* const scene = createScene();
+    View* const view = createConfiguredView(scene);
+    Entity const e = createEntity();
+    mEngine->getTransformManager().create(e);
+    RenderableManager::Builder(1)
+            .boundingBox({ { -1, -1, -1 }, { 1, 1, 1 } })
+            .geometry(0, RenderableManager::PrimitiveType::TRIANGLES,
+                    createBasicVertexBuffer(), createTriangleIndexBuffer(), 0, 3)
+            .morphing(2)
+            .build(*mEngine, e);
+    scene->addEntity(e);
+
+    FEngine& fEngine = *downcast(mEngine);
+    FRenderableManager& rcm = fEngine.getRenderableManager();
+    MorphTargetBuffer* const exposed = rcm.getMorphTargetBuffer(rcm.getInstance(e));
+    ASSERT_EQ(fEngine.getDummyMorphTargetBuffer(), downcast(exposed));
+
+    EXPECT_FALSE(mEngine->destroy(exposed));
+    EXPECT_TRUE(fEngine.isValid(fEngine.getDummyMorphTargetBuffer()));
+    renderFrame(view);
 }
 
 TEST_F(DeformationAndViewMemoryTest, SkinningBufferModePreservesDisabledSkinningAndSkipsInternalUbos) {

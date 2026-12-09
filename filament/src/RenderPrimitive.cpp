@@ -29,16 +29,21 @@
 
 #include <utils/debug.h>
 
+#include <type_traits>
+
 #include <stddef.h>
 
 namespace filament {
+
+static_assert(std::is_trivially_destructible_v<FRenderPrimitive>,
+        "FRenderPrimitive must remain trivially destructible to avoid new[] array cookies.");
 
 void FRenderPrimitive::init(HwRenderPrimitiveFactory& factory, backend::DriverApi& driver,
         FRenderableManager::Entry const& entry) noexcept {
 
     assert_invariant(entry.materialInstance);
 
-    mMaterialInstance = downcast(entry.materialInstance);
+    setMaterialInstance(downcast(entry.materialInstance));
     mBlendOrder = entry.blendOrder;
     mGlobalBlendOrderEnabled = entry.globalBlendOrderEnabled;
 
@@ -53,8 +58,10 @@ void FRenderPrimitive::init(HwRenderPrimitiveFactory& factory, backend::DriverAp
 }
 
 void FRenderPrimitive::terminate(HwRenderPrimitiveFactory& factory, backend::DriverApi& driver) {
+    setMaterialInstance(nullptr);
     if (mHandle) {
         factory.destroy(driver, mHandle);
+        mHandle.clear();
     }
 }
 
