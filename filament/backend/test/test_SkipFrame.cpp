@@ -63,7 +63,7 @@ using namespace filament::math;
 struct SkipFrameTestPeer {
 #if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
     static size_t stageCount(VulkanDriver const& driver) noexcept {
-        return driver.mStagePool.mStages.size();
+        return driver.mStagePool.mUploadStages.mStages.size();
     }
 
     static size_t freeStageImageCount(VulkanDriver const& driver) noexcept {
@@ -71,7 +71,7 @@ struct SkipFrameTestPeer {
     }
 
     static bool anyStageInUse(VulkanDriver const& driver) noexcept {
-        for (auto const& [remaining, stage] : driver.mStagePool.mStages) {
+        for (auto const& [remaining, stage] : driver.mStagePool.mUploadStages.mStages) {
             if (stage->currentOffset() > 0 || !stage->isSafeToReset()) {
                 return true;
             }
@@ -80,7 +80,7 @@ struct SkipFrameTestPeer {
     }
 
     static bool allStagesReset(VulkanDriver const& driver) noexcept {
-        for (auto const& [remaining, stage] : driver.mStagePool.mStages) {
+        for (auto const& [remaining, stage] : driver.mStagePool.mUploadStages.mStages) {
             if (stage->currentOffset() != 0 || !stage->isSafeToReset()) {
                 return false;
             }

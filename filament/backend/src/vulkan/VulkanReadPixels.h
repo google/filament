@@ -18,6 +18,8 @@
 #define TNT_FILAMENT_BACKEND_VULKANREADPIXELS_H
 
 
+#include "VulkanStagePool.h"
+
 #include "vulkan/memory/ResourcePointer.h"
 #include "vulkan/utils/TaskHandler.h"
 
@@ -40,7 +42,6 @@
 
 namespace filament::backend {
 
-struct VulkanContext;
 struct VulkanRenderTarget;
 struct VulkanTexture;
 
@@ -57,7 +58,7 @@ public:
     // queue; we assume protected content is never read back (see `run()`).
     // `cleanUpPbdFunc` is called (from the handler thread) to hand the pixel buffer back to the
     // client once the readback completed - or was abandoned.
-    VulkanReadPixels(VkDevice device, VulkanContext const& context, VkQueue graphicsQueue,
+    VulkanReadPixels(VkDevice device, VulkanStagePool& stagePool, VkQueue graphicsQueue,
             uint32_t graphicsQueueFamilyIndex, CleanUpPbdFunction&& cleanUpPbdFunc);
 
     // Must be called from the backend thread.
@@ -71,10 +72,10 @@ public:
     void run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, uint8_t level, uint16_t layer,
             uint32_t x, uint32_t y, uint32_t width, uint32_t height, PixelBufferDescriptor&& pbd);
 
-    // Releases the resources of the requests that the handler thread has retired: the Vulkan
-    // objects are destroyed and the reference to the source image is dropped. Must be called from
-    // the backend thread (see `Request`). This is cheap when there is nothing to collect, so it can
-    // be called every tick.
+    // Releases the resources of the requests that the handler thread has retired: the fence and
+    // command buffer are destroyed, and our references to the staging segment and source image are
+    // dropped. Must be called from the backend thread (see `Request`). This is cheap when there is
+    // nothing to collect, so it can be called every tick.
     void gc();
 
     // This method will block until all of the in-flight requests are complete, and collects their
@@ -84,11 +85,10 @@ public:
 private:
     // Everything a single readback owns. This is only ever touched on the backend thread: the
     // Vulkan objects are allocated there and VkCommandPool is externally synchronized, and
-    // `srcTexture`'s refcount is not atomic. The handler thread therefore never holds a Request -
-    // it hands one back by fence via `retire()`, and `gc()` releases it.
+    // `srcTexture`'s and `stagingSegment`'s refcounts are not atomic. The handler thread therefore
+    // never holds a Request - it hands one back by fence via `retire()`, and `gc()` releases it.
     struct Request {
-        VkBuffer stagingBuffer = VK_NULL_HANDLE;
-        VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+        fvkmemory::resource_ptr<VulkanStage::Segment> stagingSegment;
         VkFence fence = VK_NULL_HANDLE;
         VkCommandBuffer cmdbuffer = VK_NULL_HANDLE;
         // Nothing else keeps the source image alive while the copy is in flight: `run()`'s argument
@@ -108,7 +108,7 @@ private:
     void retire(VkFence fence);
 
     VkDevice mDevice = VK_NULL_HANDLE;
-    VulkanContext const& mContext;
+    VulkanStagePool& mStagePool;
     VkQueue const mQueue;
     // Only used to create the command pool.
     uint32_t const mGraphicsQueueFamilyIndex;

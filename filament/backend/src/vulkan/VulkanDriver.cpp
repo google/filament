@@ -274,7 +274,10 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mPipelineLayoutCache(mPlatform->getDevice()),
           mPipelineCache(*this, *mPlatform, mContext),
           mStagePool(mAllocator, &mResourceManager, &mCommands, mPlatform->getPhysicalDevice(),
-                  &mContext.getPhysicalDeviceLimits()),
+                  &mContext.getPhysicalDeviceLimits(),
+                  std::chrono::milliseconds(
+                          mPlatform->getCustomization().timeBeforeEvictionReadPixelsStageMs),
+                  mPlatform->getCustomization().maxIdleReadPixelsStageBytes),
           mBufferCache(mContext, mResourceManager, mAllocator),
           mSmallImagePool(mAllocator, mContext),
           mFramebufferCache(mPlatform->getDevice(),
@@ -282,7 +285,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mYcbcrConversionCache(mPlatform->getDevice()),
           mSamplerCache(mPlatform->getDevice()),
           mBlitter(mPlatform->getPhysicalDevice(), &mCommands),
-          mReadPixels(mPlatform->getDevice(), mContext, mPlatform->getGraphicsQueue(),
+          mReadPixels(mPlatform->getDevice(), mStagePool, mPlatform->getGraphicsQueue(),
                   mPlatform->getGraphicsQueueFamilyIndex(),
                   [this](PixelBufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); }),
           mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
@@ -489,6 +492,7 @@ void VulkanDriver::collectGarbage() {
 
     // Command buffers need to be submitted and completed before other resources can be gc'd.
     mCommands.gc();
+    mReadPixels.gc();
     mDescriptorSetCache.gc();
     mStagePool.gc();
     mBufferCache.gc();
