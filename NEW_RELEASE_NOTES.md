@@ -10,3 +10,7 @@ appropriate header in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
 - materials: `variantFilter: [vsm]` now keeps the color pass shaders. In `VSM`, `DPCF` and `PCSS`
   views these materials are drawn without received shadows instead of failing with a missing
   variant
+- engine: `Renderer::skipFrame()` takes a new `Renderer::SkipFrameHint` (`IDLE`, `SPURIOUS`,
+  `DISPLAY_STUFFED` or `RECLAIM_MEMORY`) that tells Filament why the frame is skipped, so it can
+  keep transient caches warm, defer amortized asynchronous work, or free transient memory
+  immediately. The hint is also available in Java and JavaScript.
