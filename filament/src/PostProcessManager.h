@@ -51,6 +51,7 @@
 #include <tsl/robin_map.h>
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <random>
 #include <string_view>
@@ -60,6 +61,7 @@
 
 namespace filament {
 
+class ColorPassDescriptorSet;
 class FColorGrading;
 class FEngine;
 class FMaterial;
@@ -143,6 +145,7 @@ public:
     FrameGraphId<FrameGraphTexture> ssr(FrameGraph& fg,
             RenderPassBuilder const& passBuilder,
             FrameHistory const& frameHistory,
+            TypedUniformBuffer<PerViewUib>& frameUniforms,
             FrameGraphId<FrameGraphTexture> structure,
             FrameGraphTexture::Descriptor const& desc) noexcept;
 
@@ -324,6 +327,15 @@ public:
             backend::SamplerMagFilter filterMag,
             backend::SamplerMinFilter filterMin) noexcept;
 
+#ifdef FILAMENT_ENABLE_MULTIVIEW
+    // Multiview color blitter. Copies each layer of `input` into the same layer of a layered
+    // output, so the result can be forwarded to a multiview render target.
+    FrameGraphId<FrameGraphTexture> blitMultiview(FrameGraph& fg, bool translucent,
+            FrameGraphId<FrameGraphTexture> input,
+            FrameGraphTexture::Descriptor const& outDesc,
+            ColorPassDescriptorSet const& colorPassDescriptorSet) noexcept;
+#endif
+
     // depth blitter using shaders
     FrameGraphId<FrameGraphTexture> blitDepth(FrameGraph& fg,
             FrameGraphId<FrameGraphTexture> input) noexcept;
@@ -460,9 +472,7 @@ public:
 
     StructureDescriptorSet& getStructureDescriptorSet() const noexcept { return mStructureDescriptorSet; }
 
-    MotionVectorsDescriptorSet& getMotionVectorsDescriptorSet() const noexcept {
-        return mMotionVectorsDescriptorSet;
-    }
+    MotionVectorsDescriptorSet& getMotionVectorsDescriptorSet() const noexcept;
 
     void resetForRender() noexcept;
 
@@ -503,6 +513,8 @@ public:
 
 private:
     UboManager* getUboManager() const noexcept;
+    SsrPassDescriptorSet& getSsrPassDescriptorSet() const noexcept;
+    backend::Handle<backend::HwTexture> getStarburstTexture() noexcept;
 
     backend::RenderPrimitiveHandle mFullScreenQuadRph;
     backend::VertexBufferInfoHandle mFullScreenQuadVbih;
@@ -518,10 +530,10 @@ private:
     backend::FeatureLevel mFeatureLevel;
     bool mDepthStencilResolveSupported;
     bool mDepthStencilBlitSupported;
-    mutable SsrPassDescriptorSet mSsrPassDescriptorSet;
+    mutable std::unique_ptr<SsrPassDescriptorSet> mSsrPassDescriptorSet;
     mutable PostProcessDescriptorSet mPostProcessDescriptorSet;
     mutable StructureDescriptorSet mStructureDescriptorSet;
-    mutable MotionVectorsDescriptorSet mMotionVectorsDescriptorSet;
+    mutable std::unique_ptr<MotionVectorsDescriptorSet> mMotionVectorsDescriptorSet;
 
     struct BilateralPassConfig {
         uint8_t kernelSize = 11;
@@ -561,7 +573,7 @@ private:
 
     static const JitterSequence<4> sRGSS4;
     static const JitterSequence<4> sUniformHelix4;
-    static const JitterSequence<32> sHaltonSamples;
+    static const JitterSequence<128> sHaltonSamples;
 
     bool mWorkaroundSplitEasu : 1;
     bool mWorkaroundAllowReadOnlyAncillaryFeedbackLoop : 1;

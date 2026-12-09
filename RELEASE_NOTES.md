@@ -7,6 +7,18 @@ A new header is inserted each time a *tag* is created.
 Instead, if you are authoring a PR for the main branch, add your release note to
 [NEW_RELEASE_NOTES.md](./NEW_RELEASE_NOTES.md).
 
+## v1.81.2
+
+- filagui: fix `ImGuiHelper` drawing nothing with Dear ImGui 1.92.9, which no longer updates the
+  obsolete `ImDrawData::CmdListsCount` in `ImGui::Render()`
+- resgen, bluegl: generated ELF assembly and the BlueGL Linux trampolines now carry a
+  `.note.GNU-stack` section, so linking Filament's static libraries with GNU ld no longer marks
+  the output as needing an executable stack
+- gltfio: `AssetLoader::destroyAsset()` now destroys each instance root's transform component
+  directly rather than relying on `Engine` garbage collection (#10852)
+- filamentapp: `HeadlessDisplayManager` now waits before retrying a declined frame, so headless
+  runs are no longer dominated by retries of skipped frames
+
 ## v1.81.1
 
 - utils: `bitset` is no longer over-aligned to 16 bytes, which fixes a crash (SIGBUS) creating

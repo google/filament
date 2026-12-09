@@ -1,10 +1,15 @@
-# Upscaler Qualification Benchmark — User Guide
+# Upscaler Qualification & GPU Performance Benchmark — User Guide
 
-`taa_harness --benchmark` evaluates Temporal Anti-Aliasing (TAA) and temporal upscaling
-configurations across still scenes, sub-pixel geometry, slow camera drift, rigid motion, skeletal
-animation, and screen-space reflections. It summarizes visual quality into **three headline scores**
-so you can compare different TAA implementations or configuration presets side by side and choose
-the best fit for your application.
+`taa_harness` evaluates Temporal Anti-Aliasing (TAA) upscalers across
+both **visual quality** (`--benchmark` / `-b`) and **isolated GPU execution cost** (`--perf`).
+- `--benchmark` (`-b`) evaluates still scenes, sub-pixel geometry, slow camera drift, rigid motion,
+  skeletal animation, and screen-space reflections, summarizing visual quality into **three headline
+  dB scores** (higher is better).
+- `--perf` measures the **isolated GPU cost of the upscaler in milliseconds** (lower is better) at a
+  target display resolution (`1920x1080` by default) with zero pixel readback during the timed
+  window, paired differential baseline subtraction, and CTS anti-cheat checks.
+- Combining `-b --perf` produces a **four-axis scorecard** so you can evaluate quality and GPU cost
+  together on the same device.
 
 ---
 
@@ -16,7 +21,7 @@ the best fit for your application.
 ./build.sh release taa_harness
 ```
 
-### 2. Run the benchmark
+### 2. Run the benchmark on an upscaler
 
 Run from the repository root (or any build directory; the tool locates its test assets
 automatically):
@@ -25,14 +30,14 @@ automatically):
 H=./out/cmake-release/tools/taa/taa_harness
 
 # Benchmark Filament's default built-in TAA at 2x upscaling (~30s)
-$H -b --label "Filament TAA" -o bench_default.json
+$H -b -a vulkan --label "Filament TAA" -o bench_default.json
 ```
 
 By default, `-b` (`--benchmark`) runs headlessly at **2x upscaling** (`256x256 -> 512x512`) using a
 fast reference filter (`-F box`) and prints a scorecard to the terminal while saving the full
 results to JSON.
 
-### 3. Benchmark alternative presets
+### 3. Benchmark alternative TAA presets
 
 **Test a custom `TemporalAntiAliasingOptions` preset (`-s`):**
 
@@ -48,7 +53,7 @@ cat > adaptive.json <<'EOF'
 }
 EOF
 
-$H -b -s adaptive.json --label "TAA (Adaptive)" -o bench_adaptive.json
+$H -b -a vulkan -s adaptive.json --label "TAA (Adaptive)" -o bench_adaptive.json
 ```
 
 ### 4. Compare configurations side by side
@@ -79,12 +84,13 @@ $H --compare bench_default.json,bench_adaptive.json
        - Unmodeled Motion (dB)             24.22 dB *         21.05 dB  
        Dynamic Edge RMSE                     0.0614             0.0708  
 ========================================================================
-  (* marks best dB score on each axis; higher dB is always better)
+  (* marks best score: highest dB on quality axes 1-3, lowest ms on GPU performance)
 ```
 
-> **Important:** Only compare runs generated with the **same upscaling factor (`-u`)** and **same
-> reference filter (`-F`)**. `--compare` automatically checks this and refuses to mix mismatched
-> configurations.
+> **Important:** `--compare` verifies that compared JSON files share compatible parameters
+> (reference filter, resolution, warmup/capture frame counts, reference sample count, perf
+> resolution/frame counts, and matching upscaling factors). Attempting to compare mismatched
+> runs exits with status `1` and reports the mismatched parameter.
 
 ---
 
@@ -110,7 +116,8 @@ percentages) so you can see *why* an upscaler scored higher or lower.
 ### 1. Spatial Quality (dB)
 
 Measures **how sharp, accurate, and artifact-free still scenes look** once the upscaler has
-converged.
+converged. The headline dB score combines silhouette edge MSE (`0.50`) and whole-frame MSE (`0.50`)
+on `fox_static` and `helmet_static`.
 
 - **`Static Spatial RMSE`** *(lower is better; `0.0` = identical to ground truth)*
   Average linear-light pixel error on detailed static 3D scenes. Increases when an upscaler blurs
@@ -154,29 +161,113 @@ these metrics focus specifically on the pixels that actually shimmer.
 
 Measures **how cleanly the upscaler handles moving cameras, moving objects, animations, and
 reflections** without leaving ghost trails, smearing detail, or locking onto stale history after
-motion stops.
+motion stops. The headline dB score combines dynamic silhouette `edge_rmse_mean` (`0.50`),
+`edge_ghost_peak` (`0.35`), and post-motion `edge_tail_error` (`0.15`).
 
 Because upscalers behave very differently depending on whether moving pixels carry accurate motion
 vectors, this score is split into two sub-scores:
 
 - **`Tracked Motion (dB)`** *(higher is better)*
   Quality when every moving pixel has an accurate motion vector — orbiting cameras, camera dollies
-  with foreground/background parallax, and rigidly translating or spinning 3D objects (with
-  `motionVectors` enabled). Tests reprojection accuracy and how quickly newly uncovered background
-  regions (disocclusions) clean up.
+  with foreground/background parallax, rigidly translating or spinning 3D objects, and articulated
+  multi-node glTF animations (`BusterDrone.glb`, with `motionVectors` enabled). Tests reprojection
+  accuracy and how quickly newly uncovered background regions (disocclusions) clean up.
 - **`Unmodeled Motion (dB)`** *(higher is better)*
   Quality when pixels change on screen **without** matching motion vectors — such as skinned
   character animations when vertex-skinning motion vectors are unavailable, animated textures/UVs,
   particles, or sliding specular reflections (SSR) on static floors. Tests whether the upscaler
   rejects outdated history fast enough to prevent ghost trails.
 - **`Dynamic Edge RMSE`** *(lower is better)*
-  Average linear-light pixel error around moving silhouettes across all motion tests.
+  Combined dynamic error across moving silhouettes, transient ghost peaks, and post-motion recovery
+  tails.
+
+---
+
+### 4. GPU Performance (ms, with `--perf`)
+
+Measures **how long the GPU takes to execute the upscaler workload in milliseconds** (lower is
+better) at a realistic display viewport (`--perf-resolution 1920x1080` by default) with **zero pixel
+readback** inside the timed window.
+
+Because TAA executes inside the frame alongside scene rendering, `--perf`
+runs a **paired differential benchmark** across five representative GPU workloads (`perf_fox_skinned_run`,
+`perf_helmet_cam_dolly`, `perf_helmet_obj_spin`, `perf_ssr_reflection`, `perf_buster_drone_anim`):
+1. **Render-Resolution Baseline** (`W/u x H/u`, `taa.enabled = false`, `disable_subpasses = true`
+   so tonemap remains an out-of-subpass render pass matching the upscaler's render-pass layout on
+   tile-based mobile GPUs).
+2. **Upscaled Run** (`W x H` output, `W/u x H/u` internal render resolution, `taa.enabled = true`,
+   `taa.upscaling = u`, `motionVectors = true`).
+
+The scorecard reports:
+- **`Upscaler GPU Time p50 / p90 (ms)`** *(lower is better)*
+  Differential GPU cost isolated to the upscaler (`max(0, Full Frame GPU Time - Baseline GPU Time)`).
+- **`Full Frame GPU Time p50 (ms)`** *(lower is better)*
+  Median total GPU frame duration with the upscaler enabled, measured via hardware GPU timestamp
+  queries (`Renderer::getFrameInfoHistory()`).
+- **`Render-Res Baseline p50 (ms)`**
+  Median GPU frame duration of the matching render-resolution baseline pass.
+- **`Frame-to-Frame IQR (ms)`** *(lower is better)*
+  Interquartile range (`p75 - p25`) of GPU frame times during the timed window — verifies clock
+  stability under Android Fixed Performance Mode.
+- **`CTS Anti-Cheat Status`** (`PASS` / `FAIL`)
+  Combines four tamper-detection checks so OEM/driver results can be audited:
+  1. **Hardware vs Wall-Clock Cross-Check (`timing_discrepancy_ms <= 0.25 ms`)**: detects driver
+     spoofing of `VK_QUERY_TYPE_TIMESTAMP` results by comparing the sum of hardware GPU durations
+     against steady-state wall-clock/fence intervals over a GPU-drained timed window.
+  2. **Post-Window Output Audit (`post_check_passed`)**: reads back two consecutive post-window drain
+     frames and verifies that the output is neither blank/constant nor a trivial 1-tap blit that
+     skipped temporal jitter accumulation.
+  3. **Android ADPF Fixed Performance Mode (`fixed_performance_mode`)**: verifies `cmd power
+     set-fixed-performance-mode-enabled true` is active on Android.
+  4. **Thermal Stability (`thermal_status_end <= 1`)**: verifies the device did not throttle past
+     `ADPF_THERMAL_STATUS_LIGHT` during the run.
+
+---
+
+## Running on Android with Fixed Performance Mode & Systrace Verification
+
+On Android, `taa_harness` is packaged as the `:samples:sample-taa-harness` APK
+(`android/samples/sample-taa-harness`), which bundles `libtaa_harness.so`, IBL lighting assets, and
+the 5 benchmark glTF models (`Fox.glb`, `DamagedHelmet.glb`, `SubpixelStar.glb`,
+`SSRReflection.glb`, `BusterDrone.glb`), running on standard `user` and `userdebug` builds via
+`am instrument -w` without requiring root or private APIs.
+
+```bash
+# 1. Build and install libtaa_harness.so for Android arm64-v8a
+ninja -C out/cmake-android-release-aarch64 taa_harness install
+
+# 2. Assemble the sample-taa-harness APK
+cd android && ./gradlew \
+    -Pcom.google.android.filament.dist-dir="$PWD/../out/android-release/filament" \
+    -Pcom.google.android.filament.tools-dir="$PWD/../out/release/filament" \
+    -Pcom.google.android.filament.abis=arm64-v8a \
+    :samples:sample-taa-harness:assembleDebug && cd ..
+
+# 3. Run GPU performance benchmark on the connected Android device
+python3 tools/taa/run_android_benchmark.py
+
+# 4. Run both quality (--quality) and GPU performance, plus Systrace ground-truth verification
+python3 tools/taa/run_android_benchmark.py --quality --verify-systrace
+```
+
+`run_android_benchmark.py` automatically:
+1. Installs `sample-taa-harness-debug.apk` onto the target device (`adb install -r -t`).
+2. Checks `dumpsys thermalservice` thermal headroom and enables **ADPF Fixed Performance Mode**
+   (`adb shell cmd power set-fixed-performance-mode-enabled true`), restoring it in a `finally`
+   block on exit.
+3. Runs `default` (plus any `-s` settings presets) sequentially via `am instrument -w`, pulls the
+   JSON files from `/sdcard/Android/data/com.google.android.filament.taaharness/files/`, and prints
+   a side-by-side `--compare` table on the host when comparing multiple presets.
+4. When `--verify-systrace` is passed, captures a simultaneous Perfetto trace (`atrace` `gfx`, `view`,
+   `power`, `gpu_renderstages`, `gpu_frequency`) and queries it via Perfetto's `trace_processor` SQL
+   engine to verify that `taa_harness`'s self-reported JSON metrics match the Systrace ground truth
+   within `max(0.15 ms, 5%)`.
 
 ---
 
 ## Reading the Per-Scenario Table
 
-When you run `-b` on a single upscaler, the terminal also prints the 10 individual scenarios that
+When you run `-b` on a single upscaler, the terminal also prints the 11 individual scenarios that
 feed into the three headline scores:
 
 | Column | Meaning |
@@ -187,12 +278,13 @@ feed into the three headline scores:
 | **`Ghost Peak`** | Worst single-frame ghosting/smearing spike during motion, with the static error floor subtracted out (lower = fainter/shorter ghost trails). |
 | **`End RMSE`** | Residual silhouette error several frames *after* motion stops (lower = faster recovery; high values mean ghost trails linger on screen). |
 
-The 10 scenarios cover:
+The 11 scenarios cover:
 - **Static & Stability**: `fox_static` (hard silhouettes), `helmet_static` (normal maps & specular
   highlights), `star_static` (sub-pixel thin lines), `fox_drift` (slow `0.1` tx/frame camera creep).
 - **Tracked Motion**: `helmet_cam_rotate` (fast camera orbit), `helmet_cam_dolly` (pure parallax
   dolly), `fox_obj_translate` (moving object with motion vectors), `helmet_obj_spin` (spinning
-  specular object with motion vectors).
+  specular object with motion vectors), `buster_drone_anim` (articulated multi-node rigid glTF
+  animation with per-object motion vectors).
 - **Unmodeled Motion**: `fox_skinned_run` (running skeletal character without skinning motion
   vectors), `ssr_reflection` (camera dolly where a reflected pillar slides across a static floor).
 
@@ -227,7 +319,11 @@ Use your application's workload to decide which axis matters most:
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-b`, `--benchmark` | off | Run the 10-scenario upscaler qualification benchmark (headless). |
+| `-b`, `--benchmark` | off | Run the 11-scenario upscaler qualification benchmark (headless). |
+| `--perf` | off | Run the GPU performance benchmark (paired differential timing, zero readback in timed window); combine with `-b` for a 4-axis scorecard. |
+| `--perf-resolution <WxH>` | `1920x1080` | Output viewport resolution for `--perf` runs (`render = W/u x H/u`). |
+| `--perf-warmup <N>` | `64` | Untimed warmup frames per `--perf` run. |
+| `--perf-frames <N>` | `128` | Timed frames per `--perf` run. |
 | `--label <name>` | auto | Display name for this configuration in scorecards and `--compare`. |
 | `--compare <a.json,b.json,...>` | off | Print a side-by-side comparison table from saved benchmark JSON files. |
 | `-a`, `--api <backend>` | default | Rendering backend: `opengl`, `vulkan`, or `metal`. |
@@ -239,10 +335,27 @@ Use your application's workload to decide which axis matters most:
 | `-d`, `--dump <dir>` | none | Save rendered PNG frames, references, and amplified error heatmaps for visual inspection. |
 | `-q`, `--quiet` | auto | Hide the terminal progress bar. |
 
-### Visual Inspection Tip (`--dump`)
+### Visual Inspection & Interactive Browser Viewer (`--dump` + `taa_viewer.py`)
 
 Whenever a benchmark score surprises you and you want to see the artifact with your own eyes, pass
 `-d /tmp/bench_frames/`. Inside that directory, each scenario gets its own subfolder containing the
-upscaled `capture_NN.png` frames, the `reference_NN.png` ground truth, and `diff_NN.png` (an 8x
-amplified error image showing exactly which pixels caused the error).
+upscaled `capture_NN.png` frames, the `reference_NN.png` ground truth, `diff_NN.png`, `mask.png`,
+and a self-describing `results.json`.
+
+To scrub sequences across multiple configurations side-by-side in your browser (with synchronized
+pan/zoom, `Split A|B` wipe, `1..9` instant flip, live thresholded error / signed-bias / temporal-flicker
+heatmaps, silhouette mask overlays, metric-linked timeline scrubbing, and a `16x16` pixel loupe):
+
+```bash
+python3 tools/taa/taa_viewer.py /tmp/bench_default.json /tmp/bench_adaptive.json
+```
+
+On Android, pass `--dump` (and optionally `--no-perf` for fast visual iteration) to
+`run_android_benchmark.py` to automatically `adb pull` frame dumps and JSONs into an output folder
+ready for `taa_viewer.py`:
+
+```bash
+python3 tools/taa/run_android_benchmark.py --dump --no-perf --output-dir /tmp/android_taa
+python3 tools/taa/taa_viewer.py /tmp/android_taa
+```
 

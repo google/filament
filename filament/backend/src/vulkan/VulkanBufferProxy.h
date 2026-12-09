@@ -23,6 +23,9 @@
 #include "VulkanMemory.h"
 #include "VulkanStagePool.h"
 
+#include "vulkan/memory/Resource.h"
+#include "vulkan/utils/CommandBufferAgeCounter.h"
+
 #include <backend/DriverEnums.h>
 
 namespace filament::backend {
@@ -38,12 +41,21 @@ public:
             VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, VulkanBufferBinding binding,
             BufferUsage usage, uint32_t numBytes);
 
-    void loadFromCpu(VulkanCommandBuffer& commands, const void* cpuData, uint32_t byteOffset,
-            uint32_t numBytes);
+    // Uploads `numBytes` of `cpuData` at `byteOffset`. This either writes straight into the
+    // buffer's memory, or records a staging copy into the recording command buffer of `commands`.
+    // A command buffer is only started (via VulkanCommands::get()) for the staging copy. Returns
+    // the command buffer that the copy was recorded into, or nullptr if no GPU work was needed.
+    VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
+            uint32_t byteOffset, uint32_t numBytes);
 
     VkBuffer getVkBuffer() const noexcept;
 
-    void referencedBy(VulkanCommandBuffer& commands);
+    // Records that `commands` reads from this buffer: the command buffer holds the backing
+    // VulkanBuffer until it completes, and loadFromCpu() will not memcpy into it (and will issue a
+    // barrier) until then. Calling this repeatedly for the same command buffer is cheap, since the
+    // buffer is only acquired once per command buffer.
+    void referencedBy(VulkanCommandBuffer& commands,
+            fvkutils::CommandBufferAgeCounter const& ageCounter);
 
 private:
     VulkanBufferBinding getBinding() const noexcept;
@@ -55,8 +67,7 @@ private:
 
     fvkmemory::resource_ptr<VulkanBuffer> mBuffer;
 
-    uint32_t mLastReadAge;
-    BufferUsage mUsage;
+    BufferUsage const mUsage;
 };
 
 } // namespace filament::backend

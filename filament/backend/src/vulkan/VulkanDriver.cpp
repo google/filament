@@ -158,12 +158,27 @@ VmaAllocator createAllocator(VkInstance instance, VkPhysicalDevice physicalDevic
         .vkCreateImage = vkCreateImage,
         .vkDestroyImage = vkDestroyImage,
         .vkCmdCopyBuffer = vkCmdCopyBuffer,
-        .vkGetBufferMemoryRequirements2KHR = vkGetBufferMemoryRequirements2KHR,
-        .vkGetImageMemoryRequirements2KHR = vkGetImageMemoryRequirements2KHR,
-        .vkGetPhysicalDeviceMemoryProperties2KHR = vkGetPhysicalDeviceMemoryProperties2KHR,
-        .vkGetPhysicalDeviceProperties2KHR = vkGetPhysicalDeviceProperties2KHR,
+        // With vulkanApiVersion 1.1, VMA reads the core 1.1 functions from these *KHR slots.
+        .vkGetBufferMemoryRequirements2KHR = vkGetBufferMemoryRequirements2,
+        .vkGetImageMemoryRequirements2KHR = vkGetImageMemoryRequirements2,
+        .vkBindBufferMemory2KHR = vkBindBufferMemory2,
+        .vkBindImageMemory2KHR = vkBindImageMemory2,
+        .vkGetPhysicalDeviceMemoryProperties2KHR = vkGetPhysicalDeviceMemoryProperties2,
+        .vkGetPhysicalDeviceProperties2KHR = vkGetPhysicalDeviceProperties2,
 #endif
     };
+
+    // Target Vulkan 1.1, Filament's minimum, so VMA honors the driver's dedicated allocation hints.
+    // Disabled on ARM for now: Mali only flags transient attachments, which are already dedicated,
+    // and on a Pixel 6 Pro the hints left 90-280 MB of unused VMA block space versus about 23 MB
+    // without them.
+    VkPhysicalDeviceProperties physicalDeviceProperties;
+    vkGetPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
+    bool const isARM = physicalDeviceProperties.vendorID == 0x13B5;
+    uint32_t const vmaApiVersion = isARM ? VK_API_VERSION_1_0
+                                         : VK_MAKE_API_VERSION(0, FVK_REQUIRED_VERSION_MAJOR,
+                                                   FVK_REQUIRED_VERSION_MINOR, 0);
+
     VmaAllocatorCreateInfo const allocatorInfo{
         // Disable the internal VMA synchronization because the backend is singled threaded.
         // Improve CPU performance when using VMA functions. The backend will guarantee that all
@@ -173,6 +188,7 @@ VmaAllocator createAllocator(VkInstance instance, VkPhysicalDevice physicalDevic
         .device = device,
         .pVulkanFunctions = &funcs,
         .instance = instance,
+        .vulkanApiVersion = vmaApiVersion,
     };
     vmaCreateAllocator(&allocatorInfo, &allocator);
     return allocator;
@@ -261,6 +277,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mStagePool(mAllocator, &mResourceManager, &mCommands, mPlatform->getPhysicalDevice(),
                   &mContext.getPhysicalDeviceLimits()),
           mBufferCache(mContext, mResourceManager, mAllocator),
+          mSmallImagePool(mAllocator, mContext),
           mFramebufferCache(mPlatform->getDevice(),
                   mPlatform->getCustomization().timeBeforeEvictionFbo),
           mYcbcrConversionCache(mPlatform->getDevice()),
@@ -270,8 +287,9 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
                   mPlatform->getGraphicsQueueFamilyIndex(),
                   [this](PixelBufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); }),
           mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
-          mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager),
-          mQueryManager(mContext, mPlatform->getDevice()),
+          mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager,
+                  mCommands.getAgeCounter()),
+          mQueryManager(mContext, mPlatform->getDevice()),        
           mExternalImageManager(&mSamplerCache, &mYcbcrConversionCache, &mDescriptorSetCache,
                   &mDescriptorSetLayoutCache),
           mStreamedImageManager(&mExternalImageManager),
@@ -435,6 +453,10 @@ void VulkanDriver::terminate() {
     mResourceManager.print();
 #endif
 
+    // All textures must have been destroyed by now so that their allocations have been returned to
+    // the pool. The pool must be destroyed before the allocator.
+    mSmallImagePool.terminate();
+
     vmaDestroyAllocator(mAllocator);
 
     if (mDebugCallback) {
@@ -461,10 +483,15 @@ void VulkanDriver::tick(int) {
     // If the Renderer is skipping a lot of frames, it's possible for
     // commands to accumulate, since we only flush command buffers if
     // driver.flush() is called, or in endFrame(). This ensures that
-    // flush and gc run regularly, even during skipped frames.
+    // flush and fence-gated handle reclamation run regularly during
+    // skipped frames without advancing the frame-count eviction timers
+    // in mPipelineCache, mFramebufferCache, mBufferCache, and mStagePool
+    // while in-flight frames are still executing on the GPU.
     if (++mTicksSinceLastGc == MAX_TICKS_BETWEEN_GC) {
         flush();
-        collectGarbage(); // Resets mTicksSinceLastGc to 0.
+        mCommands.gc();
+        mResourceManager.gc();
+        mTicksSinceLastGc = 0;
     }
 }
 
@@ -638,6 +665,10 @@ void VulkanDriver::finish(int dummy) {
 
     // This wait() is still necessary to update the fence status.
     mCommands.wait();
+
+    // Every command buffer has completed, so reclaim them now. This releases their ages, which
+    // lets the buffer updates that follow finish() take the staging buffer bypass.
+    mCommands.gc();
 
     mReadPixels.runUntilComplete();
 }
@@ -833,7 +864,7 @@ void VulkanDriver::createTextureCommon(Handle<HwTexture> th, SamplerType target,
         TextureUsage usage, bool asynchronous, utils::ImmutableCString&& tag) {
     auto texture = resource_ptr<VulkanTexture>::make(&mResourceManager, th, mPlatform->getDevice(),
             mPlatform->getPhysicalDevice(), mContext, mAllocator, &mResourceManager, &mCommands,
-            target, levels, format, samples, w, h, depth, usage, mStagePool);
+            target, levels, format, samples, w, h, depth, usage, mStagePool, mSmallImagePool);
 
     // Do transition to default layout.
     VulkanCommandBuffer& commandsBuf = mCommands.get();
@@ -860,7 +891,7 @@ void VulkanDriver::createTextureAsyncR(Handle<HwTexture> th, SamplerType target,
         void* user, utils::ImmutableCString&& tag) {
     FVK_SYSTRACE_SCOPE();
 
-    // This directly allocate GPU memory (not via VMA) and is executed on the backend thread for now.
+    // Executed on the backend thread for now.
     // NOTE: We could improve this by using the JobQueue in Phase 2.
     createTextureCommon(th, target, levels, format, samples, w, h, depth, usage,
             /* asynchronous = */ true, std::move(tag));
@@ -1173,7 +1204,8 @@ void VulkanDriver::createRenderTargetR(Handle<HwRenderTarget> rth,
 
     auto rt = resource_ptr<VulkanRenderTarget>::make(&mResourceManager, rth, mPlatform->getDevice(),
             mPlatform->getPhysicalDevice(), mContext, &mResourceManager, mAllocator, &mCommands,
-            width, height, samples, colorTargets, depthStencil, mStagePool, layerCount);
+            width, height, samples, colorTargets, depthStencil, mStagePool, mSmallImagePool,
+            layerCount);
     rt.inc();
 
     mResourceManager.associateHandle(rth.getId(), std::move(tag));
@@ -2030,9 +2062,10 @@ void VulkanDriver::setVertexBufferObjectAsyncR(AsyncCallId jobId, Handle<HwVerte
 
 void VulkanDriver::updateIndexBufferCommon(resource_ptr<VulkanIndexBuffer> ib,
         BufferDescriptor&& p, uint32_t byteOffset) {
-    VulkanCommandBuffer& commands = mCommands.get();
-    commands.acquire(ib);
-    ib->loadFromCpu(commands, p.buffer, byteOffset, p.size);
+    // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
+    if (VulkanCommandBuffer* commands = ib->loadFromCpu(mCommands, p.buffer, byteOffset, p.size)) {
+        commands->acquire(ib);
+    }
     scheduleDestroy(std::move(p));
 }
 
@@ -2064,9 +2097,11 @@ void VulkanDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuff
 
 void VulkanDriver::updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo,
         BufferDescriptor&& bd, uint32_t byteOffset) {
-    VulkanCommandBuffer& commands = mCommands.get();
-    commands.acquire(bo);
-    bo->loadFromCpu(commands, bd.buffer, byteOffset, bd.size);
+    // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
+    if (VulkanCommandBuffer* commands =
+                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
+        commands->acquire(bo);
+    }
     scheduleDestroy(std::move(bd));
 }
 
@@ -2098,11 +2133,13 @@ void VulkanDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferOb
 
 void VulkanDriver::updateBufferObjectUnsynchronized(Handle<HwBufferObject> boh,
         BufferDescriptor&& bd, uint32_t byteOffset) {
-    VulkanCommandBuffer& commands = mCommands.get();
     auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
-    commands.acquire(bo);
     // TODO: implement unsynchronized version
-    bo->loadFromCpu(commands, bd.buffer, byteOffset, bd.size);
+    // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
+    if (VulkanCommandBuffer* commands =
+                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
+        commands->acquire(bo);
+    }
     scheduleDestroy(std::move(bd));
 }
 
@@ -2802,7 +2839,8 @@ void VulkanDriver::bindPipeline(PipelineState const& pipelineState) {
                 return resource_ptr<VulkanDescriptorSetLayout>::cast(&mResourceManager, handle);
             });
 
-    constexpr uint8_t descriptorSetMaskTable[4] = {0x1, 0x3, 0x7, 0xF};
+    constexpr uint8_t descriptorSetMaskTable[5] = {0x0, 0x1, 0x3, 0x7, 0xF};
+    static_assert(MAX_DESCRIPTOR_SET_COUNT + 1 == sizeof(descriptorSetMaskTable));
     fvkutils::DescriptorSetMask const descriptorSetMask =
             fvkutils::DescriptorSetMask(descriptorSetMaskTable[layoutCount]);
 
@@ -2925,6 +2963,15 @@ void VulkanDriver::bindRenderPrimitive(Handle<HwRenderPrimitive> rph) {
     VkCommandBuffer cmdbuffer = commands->buffer();
     commands->acquire(prim);
 
+    // Record that this command buffer reads the vertex and index buffers. This keeps their memory
+    // alive while the command buffer is in flight, and tells loadFromCpu() not to memcpy into them
+    // (and to issue a barrier) until the command buffer is done.
+    auto const& ageCounter = mCommands.getAgeCounter();
+    prim->vertexBuffer->referencedBy(*commands, ageCounter);
+    if (prim->indexBuffer) {
+        prim->indexBuffer->referencedBy(*commands, ageCounter);
+    }
+
     // This *must* match the VulkanVertexBufferInfo that was bound in bindPipeline(). But we want
     // to allow to call this before bindPipeline(), so the validation can only happen in draw()
     auto vbi = prim->vertexBuffer->vbi;
@@ -2991,15 +3038,16 @@ void VulkanDriver::prepareDraw() {
         // the external samplers.
         //
         // The final layouts of the descriptor sets are regenerated as needed at `bindDescriptorSet`.
-        VulkanDescriptorSetCache::DescriptorSetArray const& boundSets = mDescriptorSetCache.getBoundSets();
+        VulkanDescriptorSetCache::DescriptorSetArray const& stashedSets =
+                mDescriptorSetCache.getStashedSets();
         VulkanDescriptorSetLayout::DescriptorSetLayoutArray vklayouts;
-        for (size_t i = 0; i < boundSets.size(); i++) {
-            if (!boundSets[i]) {
+        for (size_t i = 0; i < stashedSets.size(); i++) {
+            if (!stashedSets[i]) {
                 vklayouts[i] = VK_NULL_HANDLE;
                 continue;
             }
 
-            vklayouts[i] = boundSets[i]->boundLayout;
+            vklayouts[i] = stashedSets[i]->boundLayout;
         }
         auto program =
                 resource_ptr<VulkanProgram>::cast(&mResourceManager, bundle.pipelineState.program);
@@ -3014,7 +3062,8 @@ void VulkanDriver::prepareDraw() {
         }
         mPipelineState.bindInDraw.first = false;
     }
-    mDescriptorSetCache.commit(mCurrentRenderPass.commandBuffer, mPipelineState.pipelineLayout,
+    VulkanCommandBuffer* commands = mCurrentRenderPass.commandBuffer;
+    mDescriptorSetCache.commit(commands, mPipelineState.pipelineLayout,
             mPipelineState.descriptorSetMask);
 }
 

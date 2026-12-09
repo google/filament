@@ -83,8 +83,14 @@ constexpr std::pair<ChunkType, ChunkType> shaderLanguageToTags(ShaderLanguage co
 
 MaterialParser::MaterialParserDetails::MaterialParserDetails(
         FixedCapacityVector<ShaderLanguage> preferredLanguages, const void* data,
-        size_t const size)
-    : mManagedBuffer(data, size),
+        size_t const size, bool const copyPayload)
+    // Binary dictionary chunks (SPIR-V SMOL-V and MetalLibrary) pad blobs to 8-byte offsets
+    // relative to the start of the package and expect 8-byte pointer alignment. Built-in resgen
+    // packages are 8-byte aligned; fall back to an aligned heap copy if a caller supplies an
+    // unaligned buffer while parsing shader chunks (keeping language-less cache probes zero-copy).
+    : mManagedBuffer(data, size,
+              copyPayload || (!preferredLanguages.empty() &&
+                              reinterpret_cast<uintptr_t>(data) % 8u != 0u)),
       mChunkContainer(mManagedBuffer.data(), mManagedBuffer.size()),
       mPreferredLanguages(std::move(preferredLanguages)),
       mMaterialChunk(mChunkContainer) {
@@ -103,13 +109,20 @@ bool MaterialParser::MaterialParserDetails::getFromSimpleChunk(
     return false;
 }
 
-MaterialParser::MaterialParserDetails::ManagedBuffer::ManagedBuffer(const void* start, size_t const size)
-        : mStart(malloc(size)), mSize(size) {
-    memcpy(mStart, start, size);
+MaterialParser::MaterialParserDetails::ManagedBuffer::ManagedBuffer(
+        const void* start, size_t const size, bool const copyPayload)
+        : mStart(copyPayload ? malloc(size) : const_cast<void*>(start)),
+          mSize(size),
+          mOwnsBuffer(copyPayload) {
+    if (copyPayload && size > 0) {
+        memcpy(mStart, start, size);
+    }
 }
 
 MaterialParser::MaterialParserDetails::ManagedBuffer::~ManagedBuffer() noexcept {
-    free(mStart);
+    if (mOwnsBuffer) {
+        free(mStart);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -141,8 +154,8 @@ bool MaterialParser::get(typename T::Container* container) const noexcept {
 }
 
 MaterialParser::MaterialParser(FixedCapacityVector<ShaderLanguage> preferredLanguages,
-        const void* data, size_t const size)
-    : mImpl(std::move(preferredLanguages), data, size) {
+        const void* data, size_t const size, bool const copyPayload)
+    : mImpl(std::move(preferredLanguages), data, size, copyPayload) {
 }
 
 ChunkContainer& MaterialParser::getChunkContainer() noexcept {
@@ -151,6 +164,10 @@ ChunkContainer& MaterialParser::getChunkContainer() noexcept {
 
 ChunkContainer const& MaterialParser::getChunkContainer() const noexcept {
     return mImpl.mChunkContainer;
+}
+
+bool MaterialParser::parseChunkContainer() noexcept {
+    return getChunkContainer().parse();
 }
 
 MaterialParser::ParseResult MaterialParser::parse() noexcept {
@@ -255,27 +272,33 @@ bool MaterialParser::getSourceShader(CString* cstring) const noexcept {
     }
 
     // Get the bound and decompress it.
-    const size_t decompressBound =
+    unsigned long long const frameContentSize =
             ZSTD_getFrameContentSize(compressed, compressedSize);
-    if (ZSTD_isError(decompressBound)) {
+    if (frameContentSize == ZSTD_CONTENTSIZE_ERROR ||
+            frameContentSize == ZSTD_CONTENTSIZE_UNKNOWN) {
         return false;
     }
     // Reject implausibly large declared sizes to prevent unbounded allocation
     // from attacker-controlled .filamat files (decompression bomb).
     static constexpr size_t MAX_ZSTD_DECOMPRESSED_SIZE = 256u * 1024u * 1024u; // 256 MiB
-    if (UTILS_UNLIKELY(decompressBound > MAX_ZSTD_DECOMPRESSED_SIZE)) {
+    if (UTILS_UNLIKELY(frameContentSize > MAX_ZSTD_DECOMPRESSED_SIZE)) {
         return false;
     }
+    size_t const decompressBound = static_cast<size_t>(frameContentSize);
 
-    auto dst_buffer = std::make_unique<char[]>(decompressBound);
+    CString dst(decompressBound);
+    char emptyDummy = 0;
+    void* const dstBuffer = decompressBound > 0
+            ? static_cast<void*>(dst.data())
+            : static_cast<void*>(&emptyDummy);
     const size_t decompressed =
             ZSTD_decompress(
-                    dst_buffer.get(), decompressBound,
+                    dstBuffer, decompressBound,
                     compressed, compressedSize);
-    if (ZSTD_isError(decompressed)) {
+    if (ZSTD_isError(decompressed) || decompressed != decompressBound) {
         return false;
     }
-    *cstring = CString { dst_buffer.get(), decompressed };
+    *cstring = std::move(dst);
 
     return true;
 }
@@ -570,6 +593,46 @@ constexpr bool isValidPrecision(uint8_t const value) noexcept {
     return false;
 }
 
+constexpr bool isValidSamplerType(uint8_t const value) noexcept {
+    switch (SamplerType(value)) {
+        case SamplerType::SAMPLER_2D:
+        case SamplerType::SAMPLER_2D_ARRAY:
+        case SamplerType::SAMPLER_CUBEMAP:
+        case SamplerType::SAMPLER_EXTERNAL:
+        case SamplerType::SAMPLER_3D:
+        case SamplerType::SAMPLER_CUBEMAP_ARRAY:
+            return true;
+    }
+    return false;
+}
+
+constexpr bool isValidSamplerFormat(uint8_t const value) noexcept {
+    switch (SamplerFormat(value)) {
+        case SamplerFormat::INT:
+        case SamplerFormat::UINT:
+        case SamplerFormat::FLOAT:
+        case SamplerFormat::SHADOW:
+            return true;
+    }
+    return false;
+}
+
+constexpr bool isValidSamplerTypeAndFormat(
+        SamplerType const type, SamplerFormat const format) noexcept {
+    switch (type) {
+        case SamplerType::SAMPLER_2D:
+        case SamplerType::SAMPLER_2D_ARRAY:
+        case SamplerType::SAMPLER_CUBEMAP:
+        case SamplerType::SAMPLER_CUBEMAP_ARRAY:
+            return true;
+        case SamplerType::SAMPLER_3D:
+            return format != SamplerFormat::SHADOW;
+        case SamplerType::SAMPLER_EXTERNAL:
+            return format == SamplerFormat::FLOAT;
+    }
+    return false;
+}
+
 constexpr bool isValidDescriptorType(uint8_t const value) noexcept {
     switch (DescriptorType(value)) {
         case DescriptorType::SAMPLER_2D_FLOAT:
@@ -699,7 +762,14 @@ bool ChunkSamplerInterfaceBlock::unflatten(Unflattener& unflattener,
     if (!unflattener.read(&numFields)) {
         return false;
     }
+    if (UTILS_UNLIKELY(numFields > MAX_DESCRIPTOR_COUNT)) {
+        return false;
+    }
+    if (UTILS_UNLIKELY(numFields > 0 && name.empty())) {
+        return false;
+    }
 
+    bitset64 seenBindings;
     for (uint64_t i = 0; i < numFields; i++) {
         static_assert(sizeof(descriptor_binding_t) == sizeof(uint8_t));
         CString fieldName;
@@ -711,7 +781,7 @@ bool ChunkSamplerInterfaceBlock::unflatten(Unflattener& unflattener,
         bool fieldMultisample = false;
         CString fieldTransformName;
 
-        if (!unflattener.read(&fieldName)) {
+        if (!unflattener.read(&fieldName) || fieldName.empty()) {
             return false;
         }
 
@@ -722,16 +792,31 @@ bool ChunkSamplerInterfaceBlock::unflatten(Unflattener& unflattener,
         if (fieldBinding >= MAX_DESCRIPTOR_COUNT) {
             return false;
         }
+        if (seenBindings[fieldBinding]) {
+            return false;
+        }
+        seenBindings.set(fieldBinding);
 
         if (!unflattener.read(&fieldType)) {
+            return false;
+        }
+        if (UTILS_UNLIKELY(!isValidSamplerType(fieldType))) {
             return false;
         }
 
         if (!unflattener.read(&fieldFormat)) {
             return false;
         }
+        if (UTILS_UNLIKELY(!isValidSamplerFormat(fieldFormat) ||
+                !isValidSamplerTypeAndFormat(
+                        SamplerType(fieldType), SamplerFormat(fieldFormat)))) {
+            return false;
+        }
 
         if (!unflattener.read(&fieldPrecision)) {
+            return false;
+        }
+        if (UTILS_UNLIKELY(!isValidPrecision(fieldPrecision))) {
             return false;
         }
 

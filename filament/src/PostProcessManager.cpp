@@ -37,6 +37,7 @@
 #include "details/Texture.h"
 #include "details/VertexBuffer.h"
 
+#include "ds/ColorPassDescriptorSet.h"
 #include "ds/DescriptorSet.h"
 #include "ds/SsrPassDescriptorSet.h"
 #include "ds/TypedUniformBuffer.h"
@@ -174,7 +175,7 @@ UTILS_NOINLINE
 void PostProcessManager::PostProcessMaterial::loadMaterial(FEngine& engine) const noexcept {
     // TODO: After all materials using this class have been converted to the post-process material
     //       domain, load both OPAQUE and TRANSPARENT variants here.
-    auto builder = Material::Builder();
+    auto builder = FMaterial::StaticMaterialBuilder();
     builder.package(mData, mSize);
     // PostProcessMaterials are lazily loaded on first use during FrameGraph execution, after
     // UboManager::beginFrame() has already run in FRenderer::beginFrame(). Any SURFACE-domain
@@ -226,8 +227,8 @@ static constexpr auto halton() {
     return h;
 }
 
-const PostProcessManager::JitterSequence<32>
-        PostProcessManager::sHaltonSamples = { halton<32>() };
+const PostProcessManager::JitterSequence<128>
+        PostProcessManager::sHaltonSamples = { halton<128>() };
 
 PostProcessManager::PostProcessManager(FEngine& engine) noexcept
         : mEngine(engine),
@@ -241,7 +242,22 @@ PostProcessManager::~PostProcessManager() noexcept = default;
 void PostProcessManager::setFrameUniforms(DriverApi& driver,
         TypedUniformBuffer<PerViewUib>& uniforms) noexcept {
     mPostProcessDescriptorSet.setFrameUniforms(driver, uniforms);
-    mSsrPassDescriptorSet.setFrameUniforms(mEngine, uniforms);
+}
+
+SsrPassDescriptorSet& PostProcessManager::getSsrPassDescriptorSet() const noexcept {
+    if (UTILS_UNLIKELY(!mSsrPassDescriptorSet)) {
+        mSsrPassDescriptorSet = std::make_unique<SsrPassDescriptorSet>();
+        mSsrPassDescriptorSet->init(mEngine);
+    }
+    return *mSsrPassDescriptorSet;
+}
+
+MotionVectorsDescriptorSet& PostProcessManager::getMotionVectorsDescriptorSet() const noexcept {
+    if (UTILS_UNLIKELY(!mMotionVectorsDescriptorSet)) {
+        mMotionVectorsDescriptorSet = std::make_unique<MotionVectorsDescriptorSet>();
+        mMotionVectorsDescriptorSet->init(mEngine);
+    }
+    return *mMotionVectorsDescriptorSet;
 }
 
 void PostProcessManager::bindPostProcessDescriptorSet(DriverApi& driver) const noexcept {
@@ -303,6 +319,9 @@ static const PostProcessManager::StaticMaterialInfo sMaterialListFeatureLevel0[]
 static const PostProcessManager::StaticMaterialInfo sMaterialList[] = {
         { "blitArray",                  MATERIAL(MATERIALS, BLITARRAY) },
         { "blitDepth",                  MATERIAL(MATERIALS, BLITDEPTH) },
+#ifdef FILAMENT_ENABLE_MULTIVIEW
+        { "blitMultiview",              MATERIAL(MATERIALS, BLITMULTIVIEW_MULTIVIEW) },
+#endif
         { "clearDepth",                 MATERIAL(MATERIALS, CLEARDEPTH) },
         { "separableGaussianBlur1",     MATERIAL(MATERIALS, SEPARABLEGAUSSIANBLUR),
                 { {"arraySampler", false}, {"componentCount", 1} } },
@@ -367,10 +386,8 @@ void PostProcessManager::init() noexcept {
             +PerRenderableBindingPoints::BONES_INDICES_AND_WEIGHTS, engine.getZeroTexture(),
             {});
 
-    mSsrPassDescriptorSet.init(engine);
     mPostProcessDescriptorSet.init(engine);
     mStructureDescriptorSet.init(engine);
-    mMotionVectorsDescriptorSet.init(engine);
 
     mWorkaroundSplitEasu =
             driver.isWorkaroundNeeded(Workaround::SPLIT_EASU);
@@ -430,26 +447,18 @@ void PostProcessManager::init() noexcept {
     }
 
     if (engine.hasFeatureLevel(FeatureLevel::FEATURE_LEVEL_1)) {
-        mStarburstTexture = driver.createTexture(SamplerType::SAMPLER_2D, 1,
-                TextureFormat::R8, 1, 256, 1, 1, TextureUsage::DEFAULT);
-
-        PixelBufferDescriptor dataStarburst(driver.allocate(256), 256,
-                PixelDataFormat::R, PixelDataType::UBYTE);
-        std::generate_n((uint8_t*)dataStarburst.buffer, 256,
-                [&dist = mUniformDistribution, &gen = mEngine.getRandomEngine()]() {
-                    float const r = 0.5f + 0.5f * dist(gen);
-                    return uint8_t(r * 255.0f);
-                });
-
-        driver.update3DImage(mStarburstTexture,
-                0, 0, 0, 0, 256, 1, 1,
-                std::move(dataStarburst));
+        // Preserve the Engine PRNG sequence across lazy starburst texture creation: previously
+        // mStarburstTexture was populated unconditionally here using 256 draws from
+        // mEngine.getRandomEngine(), which shares state with temporalNoise in ColorGrading and TAA.
+        mEngine.getRandomEngine().discard(256);
     }
 }
 
 void PostProcessManager::terminate(DriverApi& driver) noexcept {
     FEngine& engine = mEngine;
-    driver.destroyTexture(mStarburstTexture);
+    if (mStarburstTexture) {
+        driver.destroyTexture(mStarburstTexture);
+    }
 
     driver.destroyDescriptorSet(mDummyPerRenderableDsh);
 
@@ -464,9 +473,39 @@ void PostProcessManager::terminate(DriverApi& driver) noexcept {
     }
 
     mPostProcessDescriptorSet.terminate(engine.getDescriptorSetLayoutFactory(), driver);
-    mSsrPassDescriptorSet.terminate(driver);
+    if (mSsrPassDescriptorSet) {
+        mSsrPassDescriptorSet->terminate(driver);
+        mSsrPassDescriptorSet.reset();
+    }
     mStructureDescriptorSet.terminate(driver);
-    mMotionVectorsDescriptorSet.terminate(driver);
+    if (mMotionVectorsDescriptorSet) {
+        mMotionVectorsDescriptorSet->terminate(driver);
+        mMotionVectorsDescriptorSet.reset();
+    }
+}
+
+Handle<HwTexture> PostProcessManager::getStarburstTexture() noexcept {
+    if (UTILS_UNLIKELY(!mStarburstTexture)) {
+        assert_invariant(mEngine.hasFeatureLevel(FeatureLevel::FEATURE_LEVEL_1));
+        DriverApi& driver = mEngine.getDriverApi();
+        mStarburstTexture = driver.createTexture(SamplerType::SAMPLER_2D, 1,
+                TextureFormat::R8, 1, 256, 1, 1, TextureUsage::DEFAULT);
+
+        PixelBufferDescriptor dataStarburst(driver.allocate(256), 256,
+                PixelDataFormat::R, PixelDataType::UBYTE);
+        std::default_random_engine starburstRandomEngine;
+        std::uniform_real_distribution<float> uniformDistribution{ 0.0f, 1.0f };
+        std::generate_n(static_cast<uint8_t*>(dataStarburst.buffer), 256,
+                [&dist = uniformDistribution, &gen = starburstRandomEngine]() {
+                    float const r = 0.5f + 0.5f * dist(gen);
+                    return uint8_t(r * 255.0f);
+                });
+
+        driver.update3DImage(mStarburstTexture,
+                0, 0, 0, 0, 256, 1, 1,
+                std::move(dataStarburst));
+    }
+    return mStarburstTexture;
 }
 
 Handle<HwTexture> PostProcessManager::getOneTexture() const noexcept {
@@ -889,6 +928,7 @@ void PostProcessManager::readbackMotionVectors(FrameGraph& fg,
 FrameGraphId<FrameGraphTexture> PostProcessManager::ssr(FrameGraph& fg,
         RenderPassBuilder const& passBuilder,
         FrameHistory const& frameHistory,
+        TypedUniformBuffer<PerViewUib>& frameUniforms,
         FrameGraphId<FrameGraphTexture> const structure,
         FrameGraphTexture::Descriptor const& desc) noexcept {
 
@@ -943,20 +983,23 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::ssr(FrameGraph& fg,
                     data.history = builder.sample(history);
                 }
             },
-            [this, passBuilder = passBuilder](FrameGraphResources const& resources,
+            [this, &frameUniforms, passBuilder = passBuilder](FrameGraphResources const& resources,
                     auto const& data, DriverApi& driver) mutable {
+                SsrPassDescriptorSet& ssrDs = getSsrPassDescriptorSet();
+                ssrDs.setFrameUniforms(mEngine, frameUniforms);
+
                 // set structure sampler
-                mSsrPassDescriptorSet.prepareStructure(mEngine, data.structure ?
+                ssrDs.prepareStructure(mEngine, data.structure ?
                         resources.getTexture(data.structure) : getOneTexture());
 
                 // the history sampler is a regular texture2D
                 TextureHandle const history = data.history ?
                         resources.getTexture(data.history) : getZeroTexture();
-                mSsrPassDescriptorSet.prepareHistorySSR(mEngine, history);
+                ssrDs.prepareHistorySSR(mEngine, history);
 
-                mSsrPassDescriptorSet.commit(mEngine);
+                ssrDs.commit(mEngine);
 
-                mSsrPassDescriptorSet.bind(driver);
+                ssrDs.bind(driver);
 
                 bindPerRenderableDescriptorSet(driver);
 
@@ -2883,7 +2926,7 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::colorGrading(FrameGraph& fg,
             starburst = fg.import("starburst", {
                     .width = 256, .height = 1, .format = TextureFormat::R8
             }, FrameGraphTexture::Usage::SAMPLEABLE,
-                    FrameGraphTexture{ .handle = mStarburstTexture });
+                    FrameGraphTexture{ .handle = getStarburstTexture() });
         }
     }
 
@@ -3095,7 +3138,8 @@ void PostProcessManager::TaaJitterCamera(
             ? taaOptions.motionHoldFrames
             : std::max(0.0f, previous.motionHoldRemaining - 1.0f);
 
-    auto jitterPosition = [pattern = taaOptions.jitterPattern](size_t const frameIndex) -> float2 {
+    auto jitterPosition = [pattern = taaOptions.jitterPattern,
+                           upscaling = taaOptions.upscaling](size_t const frameIndex) -> float2 {
         using JitterPattern = TemporalAntiAliasingOptions::JitterPattern;
         switch (pattern) {
             case JitterPattern::RGSS_X4:
@@ -3107,7 +3151,13 @@ void PostProcessManager::TaaJitterCamera(
             case JitterPattern::HALTON_23_X16:
                 return sHaltonSamples(frameIndex % 16);
             case JitterPattern::HALTON_23_X32:
-                return sHaltonSamples(frameIndex);
+                return sHaltonSamples(frameIndex % 32);
+            case JitterPattern::HALTON_23_SCALED: {
+                float const u = std::max(1.0f, upscaling);
+                size_t const phaseCount = std::clamp(
+                        size_t(std::ceil(8.0f * u * u)), size_t(8), size_t(128));
+                return sHaltonSamples(frameIndex % phaseCount);
+            }
         }
         return { 0.0f, 0.0f };
     };
@@ -3909,6 +3959,71 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::blit(FrameGraph& fg, bool co
     return ppQuadBlit->output;
 }
 
+#ifdef FILAMENT_ENABLE_MULTIVIEW
+FrameGraphId<FrameGraphTexture> PostProcessManager::blitMultiview(FrameGraph& fg,
+        bool const translucent, FrameGraphId<FrameGraphTexture> const input,
+        FrameGraphTexture::Descriptor const& outDesc,
+        ColorPassDescriptorSet const& colorPassDescriptorSet) noexcept {
+
+    assert_invariant(fg.getDescriptor(input).type == SamplerType::SAMPLER_2D_ARRAY);
+    assert_invariant(fg.getDescriptor(input).depth == outDesc.depth);
+    assert_invariant(fg.getSubResourceDescriptor(input).layer == 0);
+    assert_invariant(fg.getSubResourceDescriptor(input).level == 0);
+
+    struct QuadBlitData {
+        FrameGraphId<FrameGraphTexture> input;
+        FrameGraphId<FrameGraphTexture> output;
+    };
+
+    auto const& ppQuadBlit = fg.addPass<QuadBlitData>("blitting multiview",
+            [&](FrameGraph::Builder& builder, auto& data) {
+                data.input = builder.sample(input);
+                data.output = builder.createTexture("blit multiview output", outDesc);
+                data.output = builder.write(data.output,
+                        FrameGraphTexture::Usage::COLOR_ATTACHMENT);
+                builder.declareRenderPass(builder.getName(data.output), {
+                        .attachments = { .color = { data.output }},
+                        .layerCount = uint8_t(outDesc.depth) });
+            },
+            [=, this, &colorPassDescriptorSet](FrameGraphResources const& resources,
+                    auto const& data, DriverApi& driver) {
+                // blitMultiview is an unlit surface material, so it needs the view's color pass
+                // set.
+                colorPassDescriptorSet[ColorPassDescriptorSet::getIndex(false, false, false)]
+                        .bind(driver, DescriptorSetBindingPoints::PER_VIEW);
+                bindPerRenderableDescriptorSet(driver);
+                auto color = resources.getTexture(data.input);
+                auto out = resources.getRenderPassInfo();
+
+                PostProcessMaterial const& material = getPostProcessMaterial("blitMultiview");
+                FMaterial const* const ma = material.getMaterial(mEngine);
+                auto* mi = getMaterialInstance(driver, ma, Variant::STE);
+                mi->setParameter("color", color, SamplerParams{
+                        .filterMag = SamplerMagFilter::NEAREST,
+                        .filterMin = SamplerMinFilter::NEAREST
+                });
+                mi->commit(driver, getUboManager());
+                mi->use(driver);
+
+                auto pipeline = getPipelineState(mi, Variant::STE);
+                // Only the set for the view's current shadow type is committed.
+                pipeline.pipelineLayout.setLayout[+DescriptorSetBindingPoints::PER_VIEW] =
+                        ma->getPerViewDescriptorSetLayout(Variant{ Variant::STE },
+                                colorPassDescriptorSet.isVSM()).getHandle();
+                if (translucent) {
+                    pipeline.rasterState.blendFunctionSrcRGB = BlendFunction::ONE;
+                    pipeline.rasterState.blendFunctionSrcAlpha = BlendFunction::ONE;
+                    pipeline.rasterState.blendFunctionDstRGB = BlendFunction::ONE_MINUS_SRC_ALPHA;
+                    pipeline.rasterState.blendFunctionDstAlpha = BlendFunction::ONE_MINUS_SRC_ALPHA;
+                }
+                renderFullScreenQuad(out, pipeline, driver);
+                unbindAllDescriptorSets(driver);
+            });
+
+    return ppQuadBlit->output;
+}
+#endif
+
 FrameGraphId<FrameGraphTexture> PostProcessManager::blitDepth(FrameGraph& fg,
         FrameGraphId<FrameGraphTexture> const input) noexcept {
     auto const& inputDesc = fg.getDescriptor(input);
@@ -4207,8 +4322,6 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::debugCombineArrayTexture(Fra
                         float(vp.width) / inputDesc.width,
                         float(vp.height) / inputDesc.height
                     });
-                mi->commit(driver, getUboManager());
-                mi->use(driver);
 
                 auto pipeline = getPipelineState(mi);
                 if (translucent) {
@@ -4225,6 +4338,7 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::debugCombineArrayTexture(Fra
                 for (uint32_t i = 0; i < inputTextureDesc.depth; ++i) {
                     mi->setParameter("layerIndex", i);
                     mi->commit(driver, getUboManager());
+                    mi->use(driver);
                     renderFullScreenQuad(out, pipeline, driver);
                     DescriptorSet::unbind(driver, DescriptorSetBindingPoints::PER_MATERIAL);
                     // From the second draw, don't clear the targetbuffer.

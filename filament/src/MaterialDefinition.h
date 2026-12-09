@@ -17,6 +17,7 @@
 #define TNT_FILAMENT_MATERIALDEFINITION_H
 
 #include "DynamicSpecConstKey.h"
+#include "ProgramSlotMap.h"
 #include "ProgramSpecialization.h"
 
 #include "ds/DescriptorSetLayout.h"
@@ -37,6 +38,8 @@
 #include <utils/compiler.h>
 
 #include <tsl/robin_set.h>
+
+#include <mutex>
 
 namespace filament {
 
@@ -97,6 +100,12 @@ struct MaterialDefinition {
 
     utils::Slice<const Variant> getVariants() const noexcept;
     utils::Slice<const Variant> getDepthVariants() const noexcept;
+
+    static utils::Slice<const Variant> getVariantsFor(MaterialDomain materialDomain,
+            bool isVariantLit) noexcept;
+    static utils::Slice<const Variant> getDepthVariantsFor(MaterialDomain materialDomain) noexcept;
+
+    ProgramSlotMap const& getProgramSlotMap() const noexcept { return mProgramSlotMap; }
 
     // Checks whether a given combination of Variant and DynamicSpecConstKey produces a valid and
     // compiled shader program for this material under the specified shader model and platform
@@ -262,7 +271,8 @@ struct MaterialDefinition {
             pushConstants;
 
     utils::CString name;
-    utils::CString source;
+
+    utils::CString const& getSource() const noexcept;
 
     // Keys the program cache. Ids are never reused, so a stale program entry can't match a new
     // definition. Reloading the same content after its definition is freed gets a new id.
@@ -274,7 +284,7 @@ private:
 
     static std::unique_ptr<MaterialParser> createParser(backend::Backend const backend,
             utils::FixedCapacityVector<backend::ShaderLanguage> languages,
-            const void* UTILS_NONNULL data, size_t size);
+            const void* UTILS_NONNULL data, size_t size, bool copyPayload = true);
 
     static std::unique_ptr<MaterialDefinition> create(FEngine& engine,
             std::unique_ptr<MaterialParser> parser);
@@ -300,6 +310,9 @@ private:
             Variant fragmentVariant) const;
 
     std::unique_ptr<MaterialParser> mMaterialParser;
+    ProgramSlotMap mProgramSlotMap;
+    mutable std::once_flag mSourceOnce;
+    mutable utils::CString mSource;
 };
 
 } // namespace filament
