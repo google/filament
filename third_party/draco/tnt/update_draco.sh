@@ -74,7 +74,7 @@ echo "Replacing existing draco with new version..."
 rm -rf draco_new
 mv "${EXTRACTED_DIR}" draco_new
 
-rsync -a --delete --exclude=tnt/ --exclude=testdata/ --exclude=unity/ --exclude=maya/ draco_new/ draco/
+rsync -a --delete --exclude=tnt/ --exclude=testdata/ --exclude=unity/ --exclude=maya/ --exclude=docs/ draco_new/ draco/
 
 echo "Applying patch..."
 patch -p2 < draco/tnt/ply_property_reader.patch

@@ -162,6 +162,7 @@ public:
     void resetProgram() noexcept { state.program.use = 0; }
 
     void unbindEverything() noexcept;
+    void rebindSharedObjects() noexcept;
     void synchronizeStateAndCache(size_t index);
 
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2

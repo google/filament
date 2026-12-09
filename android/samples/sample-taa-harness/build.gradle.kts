@@ -8,13 +8,13 @@ val generatedJniLibsDir = layout.buildDirectory.dir("generated/jniLibs")
 
 filament {
     iblInputFile.set(
-        project.layout.projectDirectory.file("../../../third_party/environments/lightroom_14b.hdr")
+        project.layout.projectDirectory.file("../../../third_party/environments/parking_garage_2k.hdr")
     )
     iblOutputDir.set(generatedAssetsDir.map { it.dir("ibl") })
     cmgenArgs.set(
         generatedAssetsDir.map {
             "--quiet --format=ktx --size=256 --extract-blur=0.1 -x " +
-                it.dir("ibl/lightroom_14b").asFile.absolutePath
+                it.dir("ibl/parking_garage_2k").asFile.absolutePath
         }
     )
 }
@@ -22,8 +22,8 @@ filament {
 val stageHarnessModels = tasks.register<Copy>("stageHarnessModels") {
     from("../../../") {
         include("third_party/models/Fox/Fox.glb")
-        include("third_party/models/DamagedHelmet/DamagedHelmet.glb")
-        include("third_party/models/BusterDrone/BusterDrone.glb")
+        include("third_party/models/BoomBox/BoomBox.glb")
+        include("tools/taa/models/ArticulatedClockwork/ArticulatedClockwork.glb")
         include("tools/taa/models/SubpixelStar/SubpixelStar.glb")
         include("tools/taa/models/SSRReflection/SSRReflection.glb")
     }

@@ -56,7 +56,7 @@ jobs:
       # Main only, to keep branch-scoped entries that nothing could read out of the repository's
       # shared cache quota. The ccache action documents why.
       - name: Save ccache
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.available == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.ccache.outputs.cache-path }}
@@ -120,7 +120,7 @@ jobs:
       # See the note on the linux job above: main only, to keep unreadable branch-scoped entries
       # out of the repository's shared cache quota.
       - name: Save ccache
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.available == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.ccache.outputs.cache-path }}
@@ -251,7 +251,7 @@ jobs:
         with:
           show-disk-usage: 'true'
       - name: Save ccache
-        if: ${{ always() && github.ref == 'refs/heads/main' }}
+        if: ${{ always() && github.ref == 'refs/heads/main' && steps.ccache.outputs.available == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.ccache.outputs.cache-path }}
@@ -299,7 +299,7 @@ jobs:
         with:
           show-disk-usage: 'true'
       - name: Save ccache
-        if: ${{ always() && github.ref == 'refs/heads/main' }}
+        if: ${{ always() && github.ref == 'refs/heads/main' && steps.ccache.outputs.available == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.ccache.outputs.cache-path }}
@@ -341,7 +341,7 @@ jobs:
       # See the note on the linux job above: main only, to keep unreadable branch-scoped entries
       # out of the repository's shared cache quota.
       - name: Save ccache
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.available == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.ccache.outputs.cache-path }}
@@ -370,9 +370,11 @@ jobs:
       - uses: ./.github/actions/ccache-stats
         if: ${{ !cancelled() }}
       # See the note on the linux job above: main only, to keep unreadable branch-scoped entries
-      # out of the repository's shared cache quota.
+      # out of the repository's shared cache quota. The ccache action fails this job rather than
+      # build without ccache (only pull requests may fall back), so the availability check is a
+      # backstop against uploading an empty or stale cache under a new key.
       - name: Save ccache
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.available == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.ccache.outputs.cache-path }}
