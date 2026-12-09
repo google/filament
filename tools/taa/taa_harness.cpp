@@ -1074,8 +1074,8 @@ void buildSchedule(App* app) {
         return;
     }
 
-    // Benchmark suite: 11 curated scenarios grouped by asset (0 = Fox, 1 = DamagedHelmet,
-    // 2 = SubpixelStar, 3 = SSRReflection, 4 = BusterDrone) to minimize scene switches while
+    // Benchmark suite: 11 curated scenarios grouped by asset (0 = Fox, 1 = BoomBox,
+    // 2 = SubpixelStar, 3 = SSRReflection, 4 = ArticulatedClockwork) to minimize scene switches while
     // covering all three axes of the TAA trilemma (Spatial Quality, Temporal Stability, and
     // Tracked/Unmodeled Motion).
     if (o.benchmark) {
@@ -1115,23 +1115,23 @@ void buildSchedule(App* app) {
                 addScheduledRun(app, cfg);
             }
 
-            // Asset 1: DamagedHelmet.glb (normal maps, specular highlights, camera & spin motion)
-            addScheduledRun(app, makeBase("helmet_static", 1, Regime::STATIC));
+            // Asset 1: BoomBox.glb (normal maps, specular highlights, camera & spin motion)
+            addScheduledRun(app, makeBase("boombox_static", 1, Regime::STATIC));
             {
-                RunConfig cfg = makeBase("helmet_cam_rotate", 1, Regime::CAMERA);
+                RunConfig cfg = makeBase("boombox_cam_rotate", 1, Regime::CAMERA);
                 cfg.cameraMotion = CameraMotion::ROTATE;
                 cfg.cameraRotateSpeedDegPerSec = 90.0;
                 addScheduledRun(app, cfg);
             }
             {
-                RunConfig cfg = makeBase("helmet_cam_dolly", 1, Regime::CAMERA);
+                RunConfig cfg = makeBase("boombox_cam_dolly", 1, Regime::CAMERA);
                 cfg.cameraMotion = CameraMotion::TRANSLATE;
                 cfg.cameraTexelsPerFrame = 3.5;
                 cfg.cameraTranslationAlign = TranslationAlign::SUBPIXEL;
                 addScheduledRun(app, cfg);
             }
             {
-                RunConfig cfg = makeBase("helmet_obj_spin", 1, Regime::OBJECT);
+                RunConfig cfg = makeBase("boombox_obj_spin", 1, Regime::OBJECT);
                 cfg.objectMotion = ObjectMotion::SPIN;
                 cfg.objectSpeed = 90.0;
                 addScheduledRun(app, cfg);
@@ -1150,13 +1150,13 @@ void buildSchedule(App* app) {
                 addScheduledRun(app, cfg);
             }
 
-            // Asset 4: BusterDrone.glb (articulated multi-node rigid animation with per-object MVs)
+            // Asset 4: ArticulatedClockwork.glb (articulated multi-node rigid animation with MVs)
             {
-                RunConfig cfg = makeBase("buster_drone_anim", 4, Regime::OBJECT);
+                RunConfig cfg = makeBase("clockwork_anim", 4, Regime::OBJECT);
                 cfg.objectMotion = ObjectMotion::ANIMATION;
                 cfg.animation = 0;
-                cfg.animationStartTime = 10.0;
-                cfg.objectSpeed = 2.0;
+                cfg.animationStartTime = 0.0;
+                cfg.objectSpeed = 1.0;
                 addScheduledRun(app, cfg);
             }
         }
@@ -1206,17 +1206,17 @@ void buildSchedule(App* app) {
                 cfg.objectSpeed = 1.0;
                 addScheduledPerfPair(app, cfg);
             }
-            // 2. Sub-texel camera dolly (Asset 1: DamagedHelmet.glb)
+            // 2. Sub-texel camera dolly (Asset 1: BoomBox.glb)
             {
-                RunConfig cfg = makePerfBase("perf_helmet_cam_dolly", 1, Regime::CAMERA);
+                RunConfig cfg = makePerfBase("perf_boombox_cam_dolly", 1, Regime::CAMERA);
                 cfg.cameraMotion = CameraMotion::TRANSLATE;
                 cfg.cameraTexelsPerFrame = 3.5;
                 cfg.cameraTranslationAlign = TranslationAlign::SUBPIXEL;
                 addScheduledPerfPair(app, cfg);
             }
-            // 3. Per-object rigid motion vectors (Asset 1: DamagedHelmet.glb)
+            // 3. Per-object rigid motion vectors (Asset 1: BoomBox.glb)
             {
-                RunConfig cfg = makePerfBase("perf_helmet_obj_spin", 1, Regime::OBJECT);
+                RunConfig cfg = makePerfBase("perf_boombox_obj_spin", 1, Regime::OBJECT);
                 cfg.objectMotion = ObjectMotion::SPIN;
                 cfg.objectSpeed = 90.0;
                 addScheduledPerfPair(app, cfg);
@@ -1230,13 +1230,13 @@ void buildSchedule(App* app) {
                 cfg.ssrEnabled = true;
                 addScheduledPerfPair(app, cfg);
             }
-            // 5. Articulated multi-node rigid animation + motion vectors (Asset 4: BusterDrone.glb)
+            // 5. Articulated multi-node rigid animation + motion vectors (Asset 4: ArticulatedClockwork.glb)
             {
-                RunConfig cfg = makePerfBase("perf_buster_drone_anim", 4, Regime::OBJECT);
+                RunConfig cfg = makePerfBase("perf_clockwork_anim", 4, Regime::OBJECT);
                 cfg.objectMotion = ObjectMotion::ANIMATION;
                 cfg.animation = 0;
-                cfg.animationStartTime = 10.0;
-                cfg.objectSpeed = 2.0;
+                cfg.animationStartTime = 0.0;
+                cfg.objectSpeed = 1.0;
                 addScheduledPerfPair(app, cfg);
             }
         }
@@ -1897,12 +1897,12 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
             s.hasQuality = true;
 
             // 1. Spatial Quality: static converged L2 accuracy on real content
-            // (`fox_static`, `helmet_static`) + phase-correlated Laplacian detail across all
+            // (`fox_static`, `boombox_static`) + phase-correlated Laplacian detail across all
             // static scenes. (`star_static` is excluded from raw L2 MSE because its sub-texel
             // Siemens star core lies past the 2x-upscaling Nyquist limit, where a 0.5 grey blur
             // beats sharp reconstruction in L2 by 2x, whereas phase-correlated `detailTransferMean`
             // cancels out Moire cleanly.)
-            char const* const kSpatialMseRuns[] = { "fox_static", "helmet_static" };
+            char const* const kSpatialMseRuns[] = { "fox_static", "boombox_static" };
             double spatialMseSum = 0.0;
             int spatialMseCount = 0;
             for (char const* name: kSpatialMseRuns) {
@@ -1919,7 +1919,7 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
             }
 
             char const* const kStaticDetailRuns[] = {
-                "fox_static", "helmet_static", "star_static"
+                "fox_static", "boombox_static", "star_static"
             };
             double detailSum = 0.0;
             double spuriousSum = 0.0;
@@ -1939,7 +1939,7 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
             // 2. Temporal Stability: top-1% temporal shimmer on real scenes + dedicated sub-pixel
             // ring flicker (`0.22-0.80 px`) on `SubpixelStar` + slow `0.1` tx/frame camera drift.
             char const* const kStabilityRuns[] = {
-                "fox_static", "helmet_static", "star_static", "fox_drift"
+                "fox_static", "boombox_static", "star_static", "fox_drift"
             };
             double stabilityVarSum = 0.0;
             int stabilityCount = 0;
@@ -1974,11 +1974,11 @@ std::vector<BenchmarkSummary> computeBenchmarkSummaries(App const* app,
             };
 
             char const* const kTrackedRuns[] = {
-                "helmet_cam_rotate",
-                "helmet_cam_dolly",
+                "boombox_cam_rotate",
+                "boombox_cam_dolly",
                 "fox_obj_translate",
-                "helmet_obj_spin",
-                "buster_drone_anim"
+                "boombox_obj_spin",
+                "clockwork_anim"
             };
             double trackedSum = 0.0;
             int trackedCount = 0;
@@ -3147,10 +3147,10 @@ void setup(Engine* engine, View* view, Scene* scene) {
     if (app->options.benchmark || (app->options.perf && app->options.model.isEmpty())) {
         char const* const kBenchmarkModels[] = {
             "third_party/models/Fox/Fox.glb",
-            "third_party/models/DamagedHelmet/DamagedHelmet.glb",
+            "third_party/models/BoomBox/BoomBox.glb",
             "tools/taa/models/SubpixelStar/SubpixelStar.glb",
             "tools/taa/models/SSRReflection/SSRReflection.glb",
-            "third_party/models/BusterDrone/BusterDrone.glb",
+            "tools/taa/models/ArticulatedClockwork/ArticulatedClockwork.glb",
         };
         for (char const* rel: kBenchmarkModels) {
             Path const resolved = resolveRepoAsset(rel);
@@ -3759,7 +3759,7 @@ std::unique_ptr<FilamentApp2> createSampleApp(SampleConfig config,
     }
 
     if (config.iblDirectory.empty()) {
-        config.iblDirectory = CString("assets/ibl/lightroom_14b");
+        config.iblDirectory = CString("assets/ibl/parking_garage_2k");
     }
     uint32_t const maxW = o.perf ? std::max(o.qualityWidth, o.perfWidth) : o.qualityWidth;
     uint32_t const maxH = o.perf ? std::max(o.qualityHeight, o.perfHeight) : o.qualityHeight;
@@ -3925,9 +3925,9 @@ extern "C" int taa_harness_main(int const argc, char* argv[]) {
     Path const exeDir = Path::getCurrentExecutable().getParent();
     Path const cwd = Path::getCurrentDirectory();
     if (config.assetsPath.empty()) {
-        if ((cwd + "assets/ibl/lightroom_14b").exists()) {
+        if ((cwd + "assets/ibl/parking_garage_2k").exists()) {
             config.assetsPath = CString(cwd.c_str());
-        } else if ((exeDir + "assets/ibl/lightroom_14b").exists()) {
+        } else if ((exeDir + "assets/ibl/parking_garage_2k").exists()) {
             config.assetsPath = CString(exeDir.c_str());
         } else {
             config.assetsPath = CString((exeDir + "../../samples").c_str());
