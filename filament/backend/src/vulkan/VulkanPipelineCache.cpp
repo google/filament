@@ -603,7 +603,7 @@ VkPipeline VulkanPipelineCache::createPipeline(
         enabledDynamicStates[numDynamicStates++] = VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT;
     }
 
-    if (mHasColorWriteEnable && mStaticPipelineKey.rasterState.colorTargetCount > 0) {
+    if (mHasColorWriteEnable && key.rasterState.colorTargetCount > 0) {
         enabledDynamicStates[numDynamicStates++] = VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT;
     }
 
