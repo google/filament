@@ -160,6 +160,15 @@ std::unique_ptr<MaterialDefinition> MaterialDefinition::create(FEngine& engine,
         return nullptr;
     }
 
+    BufferInterfaceBlock uniformInterfaceBlock;
+    if (!parser->getUIB(&uniformInterfaceBlock)) {
+        CString name;
+        parser->getName(&name);
+        LOG(ERROR) << "The material '" << name.c_str_safe()
+                   << "' has an invalid uniform interface block.";
+        return nullptr;
+    }
+
     // ChunkDescriptorBindingsInfo and ChunkDescriptorSetLayoutInfo are independent chunks.
     // Every binding declared for the program's per-material set must exist in the layout with
     // the same type.
@@ -251,7 +260,8 @@ std::unique_ptr<MaterialDefinition> MaterialDefinition::create(FEngine& engine,
         }
     }
 
-    auto definition = std::make_unique<MaterialDefinition>(engine, std::move(parser));
+    auto definition = std::make_unique<MaterialDefinition>(engine, std::move(parser),
+            std::move(samplerInterfaceBlock), std::move(uniformInterfaceBlock));
     if (engine.features.material.check_device_sampler_limits &&
             !definition->checkSamplerLimits(engine)) {
         definition->terminate(engine);
@@ -357,8 +367,11 @@ void MaterialDefinition::terminate(FEngine& engine) {
 }
 
 MaterialDefinition::MaterialDefinition(FEngine& engine,
-        std::unique_ptr<MaterialParser> materialParser)
-        : uniqueId(engine.getMaterialCache().allocateDefinitionId()),
+        std::unique_ptr<MaterialParser> materialParser,
+        SamplerInterfaceBlock sib, BufferInterfaceBlock uib)
+        : samplerInterfaceBlock(std::move(sib)),
+          uniformInterfaceBlock(std::move(uib)),
+          uniqueId(engine.getMaterialCache().allocateDefinitionId()),
           mMaterialParser(std::move(materialParser)) {
 
     processMain();
@@ -429,12 +442,6 @@ void MaterialDefinition::processMain() {
     }();
 
     UTILS_UNUSED_IN_RELEASE bool success;
-
-    success = mMaterialParser->getSIB(&samplerInterfaceBlock);
-    assert_invariant(success);
-
-    success = mMaterialParser->getUIB(&uniformInterfaceBlock);
-    assert_invariant(success);
 
     if (UTILS_UNLIKELY(mMaterialParser->getShaderLanguage() == ShaderLanguage::ESSL1)) {
         success = mMaterialParser->getAttributeInfo(&attributeInfo);
