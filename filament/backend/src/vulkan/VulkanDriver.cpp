@@ -288,7 +288,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
           mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager,
                   mCommands.getAgeCounter()),
-          mQueryManager(mContext, mPlatform->getDevice()),        
+          mQueryManager(mContext, mPlatform->getDevice()),
           mExternalImageManager(&mSamplerCache, &mYcbcrConversionCache, &mDescriptorSetCache,
                   &mDescriptorSetLayoutCache),
           mStreamedImageManager(&mExternalImageManager),
@@ -2410,24 +2410,24 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     // Create the VkRenderPass or fetch it from cache.
 
-    VulkanFboCache::RenderPassKey rpkey = rt->getRenderPassKey();
-    rpkey.clear = clearVal;
-    rpkey.discardStart = discardStart;
-    rpkey.discardEnd = discardEndVal;
-    rpkey.initialDepthStencilLayout = currentDepthStencilLayout;
-    rpkey.subpassMask = uint8_t(params.subpassMask);
+    VulkanFboCache::RenderPassKey const rpkey {
+        .base = rt->getBaseRenderPassKey(params.subpassMask),
+        .clear = clearVal,
+        .discardStart = discardStart,
+        .discardEnd = discardEndVal,
+        .initialDepthStencilLayout = currentDepthStencilLayout,
+        .usesLazilyAllocatedMemory = rt->getUsesLazilyAllocatedMemory(),
+    };
 
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass =
             mFramebufferCache.getRenderPass(rpkey, &mResourceManager);
-    mPipelineCache.bindRenderPass(renderPass, 0);
 
-    // Create the VkFramebuffer or fetch it from cache.
-    VulkanFboCache::FboKey fbkey = rt->getFboKey();
-    fbkey.renderPass = renderPass->getVkRenderPass();
-    fbkey.layers = 1;
+    mPipelineCache.bindRenderPass(renderPass, 0);
 
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
+    // Create the VkFramebuffer or fetch it from cache.
+    VulkanFboCache::FboAttachments const& fboAttachments = rt->getFboAttachments();
     fvkmemory::resource_ptr<VulkanFramebuffer> vkfb;
     if (swapchain) {
         // Swapchain framebuffers are owned by the swapchain so that they are never evicted. One is
@@ -2437,11 +2437,12 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
             // Cached framebuffers retain the render target to keep their VkImageView cache keys
             // valid. Swapchain framebuffers are uncached and cleared when attachments change, so
             // they do not need a render target reference.
-            vkfb = mFramebufferCache.createFramebuffer(fbkey, &mResourceManager, {});
+            vkfb = mFramebufferCache.createFramebuffer(fboAttachments, renderPass,
+                    &mResourceManager, {});
             swapchain->setCurrentFramebuffer(vkfb);
         }
     } else {
-        vkfb = mFramebufferCache.getFramebuffer(fbkey, &mResourceManager, rt);
+        vkfb = mFramebufferCache.getFramebuffer(rt, renderPass, &mResourceManager);
     }
 
     // Assign a label to the framebuffer for debugging purposes.
@@ -2484,7 +2485,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         // actually clearing that particular target.
         uint32_t colorIdx = 0;
         for (int i = 0; i < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; i++) {
-            if (fbkey.color[i]) {
+            if (fboAttachments.color[i]) {
                 VkClearValue &clearValue = clearValues[renderPassInfo.clearValueCount++];
                 // VkClearColorValue is a union the driver reads according to the attachment's
                 // format. Dispatch on the kind cached on the render target at construction time.
@@ -2516,11 +2517,11 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         }
         // Resolve attachments are not cleared but still have entries in the list, so skip over them.
         for (int i = 0; i < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; i++) {
-            if (rpkey.needsResolveMask & (1u << i)) {
+            if (rpkey.base.needsResolveMask & (1u << i)) {
                 renderPassInfo.clearValueCount++;
             }
         }
-        if (fbkey.depthStencil) {
+        if (fboAttachments.depthStencil) {
             VkClearValue &clearValue = clearValues[renderPassInfo.clearValueCount++];
             clearValue.depthStencil = {(float) params.clearDepth, params.clearStencil};
         }
@@ -2571,6 +2572,7 @@ void VulkanDriver::endRenderPass(int) {
     mCurrentRenderPass.commandBuffer = nullptr;
 
     mPipelineCache.resetBoundDynamicState();
+    mPipelineCache.unbindRenderPass();
 }
 
 void VulkanDriver::nextSubpass(int) {
