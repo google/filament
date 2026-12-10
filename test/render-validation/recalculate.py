@@ -102,9 +102,9 @@ def check_pixel_tree(H, W, r_data, g_data, config, blur_cache_g, blur_cache_r):
         
     return np.zeros((H, W), dtype=bool)
 
-def evaluate_tolerance(rendered_img: Image.Image, golden_img: Image.Image, tolerance: dict) -> bool:
+def evaluate_tolerance(rendered_img: Image.Image, golden_img: Image.Image, tolerance: dict) -> tuple[bool, int]:
     if rendered_img.size != golden_img.size:
-        return False
+        return False, 0
         
     r_data = (np.array(rendered_img).astype(np.float32) / 255.0)
     g_data = (np.array(golden_img).astype(np.float32) / 255.0)
@@ -130,10 +130,10 @@ def evaluate_tolerance(rendered_img: Image.Image, golden_img: Image.Image, toler
         diff = np.abs(r_data - g_data)
         pass_tree = np.all(diff == 0, axis=-1)
         
-    failing_pixels = np.sum(~pass_tree)
+    failing_pixels = int(np.sum(~pass_tree))
     max_fraction = tolerance.get("maxFailingPixelsFraction", 0.0) if tolerance else 0.0
     
-    return failing_pixels <= (max_fraction * H * W)
+    return bool(failing_pixels <= (max_fraction * H * W)), failing_pixels
 
 def get_new_tolerance(heuristics_data, test_name):
     test_id = test_name.split('.')[0] if '.' in test_name else test_name
@@ -171,6 +171,13 @@ def parse_json_with_comments_from_str(content):
     content = re.sub(r'//.*', '', content)
     return json.loads(content)
 
+def _get_models(node):
+    models = list(node.get("models") or [])
+    gltf_test = node.get("gltf_test")
+    if isinstance(gltf_test, dict):
+        models.extend(gltf_test.get("models") or [])
+    return models
+
 def is_test_expected(config, full_test_name):
     parts = full_test_name.split('.')
     if not parts: return False
@@ -186,17 +193,50 @@ def is_test_expected(config, full_test_name):
     if not test_node:
         return False
         
-    expected_models = set(test_node.get("models", []))
+    expected_models = set(_get_models(test_node))
     for preset_name in test_node.get("apply_presets", []):
         for preset in config.get("presets", []):
             if preset.get("name") == preset_name:
-                expected_models.update(preset.get("models", []))
+                expected_models.update(_get_models(preset))
                 
     if model_name:
         if model_name not in expected_models:
             return False
             
     return True
+
+def update_bundle_config(bundle_zip, applied_tolerances):
+    config_path = "default_test/config.json"
+    try:
+        config_bytes = bundle_zip.read(config_path)
+        config = parse_json_with_comments_from_str(config_bytes.decode('utf-8'))
+    except (KeyError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+    for test in config.get("tests", []):
+        test_id = test.get("name")
+        backends = test.get("backends", [])
+        if len(backends) == 1 and (test_id, backends[0]) in applied_tolerances:
+            key = (test_id, backends[0])
+        elif test_id in applied_tolerances:
+            key = test_id
+        else:
+            continue
+
+        tolerance = applied_tolerances[key]
+        if tolerance is not None:
+            test["tolerance"] = tolerance
+        else:
+            test.pop("tolerance", None)
+
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(out_buf, 'w', compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in bundle_zip.infolist():
+            if item.filename == config_path:
+                zout.writestr(item.filename, json.dumps(config, indent=4))
+            else:
+                zout.writestr(item, bundle_zip.read(item.filename))
+    return out_buf.getvalue()
 
 def process_single_zip(input_zip_path, output_zip_path, heuristics_data):
     with zipfile.ZipFile(input_zip_path, 'r') as zin:
@@ -212,8 +252,10 @@ def process_single_zip(input_zip_path, output_zip_path, heuristics_data):
         except KeyError:
             bundle_zip = None
 
+        updated_bundle_bytes = None
         if results_data and bundle_zip:
             filtered_results = []
+            applied_tolerances = {}
             for test_result in results_data.get("results", []):
                 test_name = test_result.get("test_name")
                 
@@ -247,17 +289,31 @@ def process_single_zip(input_zip_path, output_zip_path, heuristics_data):
                     continue
                     
                 # Evaluate
-                passed = bool(evaluate_tolerance(r_img, g_img, tolerance))
+                passed, failing_pixels = evaluate_tolerance(r_img, g_img, tolerance)
                 test_result["passed"] = passed
+                test_result["diff_metric"] = failing_pixels
                 filtered_results.append(test_result)
+
+                parts = test_name.split('.')
+                test_id = parts[0]
+                applied_tolerances[test_id] = tolerance
+                if len(parts) > 1:
+                    applied_tolerances[(test_id, parts[1])] = tolerance
                 
             results_data["results"] = filtered_results
+            if applied_tolerances:
+                updated_bundle_bytes = update_bundle_config(bundle_zip, applied_tolerances)
+
+        if bundle_zip:
+            bundle_zip.close()
 
         # Write output zip
         with zipfile.ZipFile(output_zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
                 if item.filename == "results.json" and results_data:
-                    zout.writestr(item, json.dumps(results_data, indent=2))
+                    zout.writestr(item.filename, json.dumps(results_data, indent=2))
+                elif item.filename == "bundle.zip" and updated_bundle_bytes is not None:
+                    zout.writestr(item.filename, updated_bundle_bytes)
                 else:
                     zout.writestr(item, zin.read(item.filename))
 
