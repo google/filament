@@ -31,7 +31,7 @@
 namespace filament {
 
 // update this when a new version of filament wouldn't work with older materials
-static constexpr size_t MATERIAL_VERSION = 82;
+static constexpr size_t MATERIAL_VERSION = 83;
 
 // Those are the api levels that are used in the source material file (.mat)
 //
@@ -319,15 +319,21 @@ enum class UTILS_APIGEN_FLAGS UserVariantFilterBit : UserVariantFilterMask {
      */
     DYNAMIC_LIGHTING = 0x02,
 
-    SHADOW_RECEIVER = 0x04,      //!< Shadow receiver
+    /**
+     * Shadow receiver
+     *
+     * \note Filtering this bit removes the shadow receiving code from offline compiled materials
+     * (.filamat), so the material never receives shadows. It also prevents shadow receiver
+     * specializations from being compiled at runtime.
+     */
+    SHADOW_RECEIVER = 0x04,
     SKINNING = 0x08,             //!< Skinning
 
     /**
      * Fog
      *
-     * \note Since fog was migrated to specialization constants, filtering this bit no longer
-     * removes shader variants. It removes the fog code (and its sampler) from offline compiled
-     * materials (.filamat), and prevents fog specializations from being compiled at runtime.
+     * \note Filtering this bit removes the fog code (and its sampler) from offline compiled
+     * materials (.filamat). It also prevents fog specializations from being compiled at runtime.
      */
     FOG = 0x10,
     VSM = 0x20,                  //!< Variance shadow maps

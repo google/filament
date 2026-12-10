@@ -394,7 +394,7 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::render(FEngine& engine, FrameG
                 auto& passList = data.passList;
 
                 // Directional, cascaded shadow maps
-                // if the view has shadowing enabled, the SRE variant could be used, so we must
+                // if the view has shadowing enabled, renderables could receive shadows, so we must
                 // generate the shadow maps
                 if (view.needsDirectionalShadowMaps()) {
                     auto const directionalShadowCastersRange = view.getVisibleDirectionalShadowCasters();
@@ -412,7 +412,7 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::render(FEngine& engine, FrameG
                 }
 
                 // Point lights and Spotlight shadow maps
-                // if the view has shadowing enabled, the SRE variant could be used, so we must
+                // if the view has shadowing enabled, renderables could receive shadows, so we must
                 // generate the shadow maps
                 if (view.needsPointShadowMaps()) {
                     auto const spotShadowCastersRange = view.getVisibleSpotShadowCasters();
