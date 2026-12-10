@@ -342,10 +342,10 @@ VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipelin
         pipeline.lastUsed = mCurrentTime;
         FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
                 "Pipeline(Hit)", "program", mBoundProgram.c_str_safe());
-        
+
         // if on, store the binary size. Note outBinarySize is allowed to be null
         // for the prewarm use case where we don't cache the info about the pipeline
-        if ((pipeline.binarySize == 0) && 
+        if ((pipeline.binarySize == 0) &&
             mContext.getPipelineCacheEvictionPolicy() == PipelineCacheEvictionPolicy::SIZE) {
             pipeline.binarySize = queryPipelineBinarySize(mDevice, pipeline.handle);
             mTotalPipelineBinarySize += pipeline.binarySize;
@@ -358,7 +358,7 @@ VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipelin
         .handle = VK_NULL_HANDLE,
         .lastUsed = mCurrentTime,
     };
-    cacheEntry.handle = createPipeline(mStaticPipelineKey, &cacheEntry.binarySize);
+    cacheEntry.handle = createPipeline(mStaticPipelineKey, mBoundRenderPass, &cacheEntry.binarySize);
 
     assert_invariant(cacheEntry.handle != VK_NULL_HANDLE && "Pipeline handle is VK_NULL_HANDLE");
     return &mPipelines.emplace(mStaticPipelineKey, cacheEntry).first.value();
@@ -415,7 +415,7 @@ void VulkanPipelineCache::asyncPrewarmCache(
             vprogram->getFragmentShader(),
         },
         // We're using dynamic rendering, so this should be empty.
-        .renderPass = VK_NULL_HANDLE,
+        .compatibleRenderPassHash = 0,
         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
         .subpassIndex = 0,
         // Prewarming targets unprotected rendering.
@@ -489,7 +489,7 @@ void VulkanPipelineCache::asyncPrewarmCache(
                 return;
             }
 
-            VkPipeline pipeline = createPipeline(key, dynamicOptions, nullptr);
+            VkPipeline pipeline = createPipeline(key, VK_NULL_HANDLE, dynamicOptions, nullptr);
             mCallbackManager.put(cmh);
             // We don't actually need this pipeline, we just wanted to force the
             // driver to cache the pipeline's information.
@@ -502,11 +502,12 @@ void VulkanPipelineCache::asyncPrewarmCache(
         });
 }
 
-VkPipeline VulkanPipelineCache::createPipeline(
-        const PipelineKey& key, const PipelineDynamicOptions& dynamicOptions,
-        size_t* outBinarySize) noexcept {
+VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderPass renderPass,
+        const PipelineDynamicOptions& dynamicOptions, size_t* outBinarySize) noexcept {
     assert_invariant(key.shaders[0] && "Vertex shader is not bound.");
     assert_invariant(key.layout && "No pipeline layout specified");
+    assert_invariant((dynamicOptions.useDynamicRenderPasses || renderPass != VK_NULL_HANDLE) &&
+            "Render pass is required when dynamic rendering is not used.");
 
     VkPipelineShaderStageCreateInfo shaderStages[SHADER_MODULE_COUNT];
     shaderStages[0] = {
@@ -679,7 +680,7 @@ VkPipeline VulkanPipelineCache::createPipeline(
         .pColorBlendState = &colorBlendState,
         .pDynamicState = &dynamicState,
         .layout = key.layout,
-        .renderPass = key.renderPass,
+        .renderPass = renderPass,
         .subpass = key.subpassIndex,
     };
 
@@ -771,10 +772,10 @@ VkPipeline VulkanPipelineCache::createPipeline(
         return VK_NULL_HANDLE;
     }
 
-    // If outBinarySize is passed down, store the binary size. Note outBinarySize 
-    // is allowed to be null for the prewarm use case where we don't cache 
+    // If outBinarySize is passed down, store the binary size. Note outBinarySize
+    // is allowed to be null for the prewarm use case where we don't cache
     // the info about the pipeline.
-    if ((outBinarySize != nullptr) && 
+    if ((outBinarySize != nullptr) &&
         mContext.getPipelineCacheEvictionPolicy() == PipelineCacheEvictionPolicy::SIZE) {
         *outBinarySize = queryPipelineBinarySize(mDevice, pipeline);
         mTotalPipelineBinarySize += *outBinarySize;
@@ -844,11 +845,16 @@ void VulkanPipelineCache::bindStencilState(StencilState const& stencilState) noe
 }
 
 void VulkanPipelineCache::bindRenderPass(
-        fvkmemory::resource_ptr<VulkanRenderPass> renderPass,
-        int subpassIndex) noexcept {
-    mStaticPipelineKey.renderPass = renderPass->getVkRenderPass();
+        fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass, int subpassIndex) noexcept {
+    assert_invariant(renderPass);
+    mBoundRenderPass = renderPass->getVkRenderPass();
+    mStaticPipelineKey.compatibleRenderPassHash = renderPass->getCompatibleHash();
     assert_invariant(subpassIndex >= 0 && subpassIndex <= 0xff);
     mStaticPipelineKey.subpassIndex = uint8_t(subpassIndex);
+}
+
+void VulkanPipelineCache::unbindRenderPass() noexcept {
+    mBoundRenderPass = VK_NULL_HANDLE;
 }
 
 void VulkanPipelineCache::bindPrimitiveTopology(VkPrimitiveTopology topology) noexcept {
@@ -908,6 +914,7 @@ void VulkanPipelineCache::terminate() noexcept {
     }
     mPipelines.clear();
     resetBoundPipeline();
+    unbindRenderPass();
 
     mCallbackManager.terminate();
     mCompilerThreadPool.terminate();
@@ -1021,7 +1028,7 @@ void VulkanPipelineCache::gc() noexcept {
         };
 
         if (policy == PipelineCacheEvictionPolicy::SIZE) {
-            // Sort expired candidates oldest-first and evict enough to get back to 
+            // Sort expired candidates oldest-first and evict enough to get back to
             // below FVK_MAX_PIPELINE_CACHE_SIZE
             std::sort(expiredCandidates.begin(), expiredCandidates.end(), oldestFirst);
 

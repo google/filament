@@ -969,10 +969,6 @@ bool MaterialBuilder::generateShaders(JobSystem& jobSystem, const std::vector<Va
                 }
             }
 
-            // SRE is a spec constant, determineSurfaceVariants() never emits it.
-            assert_invariant(!isSurfaceDomain ||
-                    !filament::Variant::isShadowReceiverVariant(v.variant));
-
             if (params.featureLevel == FeatureLevel::FEATURE_LEVEL_0 && isSurfaceDomain) {
                 assert_invariant(params.shaderModel == ShaderModel::MOBILE);
                 assert_invariant(params.targetApi == TargetApi::OPENGL);
