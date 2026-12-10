@@ -24,6 +24,9 @@
 
 #include <utils/Log.h>
 
+#include <cstddef>
+#include <cstdint>
+
 namespace filament::backend {
 
 struct VulkanTexture;
@@ -106,6 +109,44 @@ uint8_t reduceSampleCount(uint8_t sampleCount, VkSampleCountFlags mask);
 Platform::ExternalImageHandle createExternalImageFromRaw(filament::backend::VulkanPlatform* platform,
         void* image,
         bool sRGB);
+
+struct Yuv420StagingLayout {
+    // Even-aligned (>= 2) dimensions matching VK_FORMAT_G8_B8R8_2PLANE_420_UNORM requirements.
+    uint32_t imageWidth = 0;
+    uint32_t imageHeight = 0;
+    uint32_t chromaWidth = 0;
+    uint32_t chromaHeight = 0;
+    uint32_t yRowStride = 0;
+    uint32_t uvRowStride = 0;
+    VkDeviceSize yPlaneSize = 0;
+    VkDeviceSize uvPlaneOffset = 0;
+    VkDeviceSize uvPlaneSize = 0;
+    VkDeviceSize totalBufferSize = 0;
+
+    bool valid() const noexcept { return totalBufferSize > 0; }
+};
+
+Yuv420StagingLayout computeYuv420StagingLayout(uint32_t width, uint32_t height,
+        uint32_t maxExtent = 65536u) noexcept;
+
+struct Yuv420SourcePlanes {
+    uint8_t const* yData = nullptr;
+    uint32_t yRowStride = 0;
+    uint32_t yPixelStride = 1;
+    uint8_t const* uData = nullptr;
+    uint32_t uRowStride = 0;
+    uint32_t uPixelStride = 0;
+    uint8_t const* vData = nullptr;
+    uint32_t vRowStride = 0;
+    uint32_t vPixelStride = 0;
+    // Samples per row and number of rows that the U and V planes are known to hold. A 4:2:0
+    // picture has ceil(n / 2) of them, but an allocator may only provide floor(n / 2).
+    uint32_t chromaWidth = 0;
+    uint32_t chromaHeight = 0;
+};
+
+bool packYuv420ToNv12(Yuv420SourcePlanes const& src, uint32_t srcWidth, uint32_t srcHeight,
+        void* dstData, size_t dstSize, Yuv420StagingLayout const& layout) noexcept;
 } // namespace fvkutils
 
 } // namespace filament::backend

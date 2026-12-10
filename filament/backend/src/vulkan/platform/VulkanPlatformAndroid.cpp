@@ -164,6 +164,12 @@ uint32_t selectMemoryTypeForExternalImage(VkPhysicalDevice physicalDevice, VkDev
     return memoryTypeIndex;
 }
 
+uint32_t getMaxImageDimension2D(VkPhysicalDevice physicalDevice) {
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(physicalDevice, &properties);
+    return properties.limits.maxImageDimension2D;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -218,57 +224,70 @@ VulkanPlatformAndroid::ExternalImageDescAndroid VulkanPlatformAndroid::getExtern
 }
 
 bool VulkanPlatformAndroid::copyExternalImageToMemoryYUV(
-        ExternalImageHandleRef image, void* dstData, uint32_t w, uint32_t h) const {
+        ExternalImageHandleRef image, void* dstData, size_t dstSize,
+        uint32_t w, uint32_t h) const {
+    if (!image || !dstData || dstSize == 0 || w == 0 || h == 0) {
+        return false;
+    }
 
     auto const* fvkExternalImage = static_cast<ExternalImageVulkanAndroid const*>(image.get());
     AHardwareBuffer* buffer = fvkExternalImage->aHardwareBuffer;
-    if (!buffer) return false;
+    if (!buffer) {
+        return false;
+    }
 
-    uint32_t const yPlaneSize = w * h;
-    uint32_t const chromaWidth = w / 2;
-    uint32_t const chromaHeight = h / 2;
-
-    uint8_t* dstBytes = static_cast<uint8_t*>(dstData);
-    uint8_t* yDst = dstBytes;
-    uint8_t* uvDst = dstBytes + yPlaneSize;
-
-    //https://developer.android.com/ndk/reference/group/a-hardware-buffer#ahardwarebuffer_lockplanes:
+    // https://developer.android.com/ndk/reference/group/a-hardware-buffer#ahardwarebuffer_lockplanes:
     // YUV formats are always represented by three separate planes of data, one for each color plane.
     // The order of planes in the array is guaranteed such that plane #0 is always Y,
     // plane #1 is always U (Cb), and plane #2 is always V (Cr).
     // All other formats are represented by a single plane.
     if (__builtin_available(android 29, *)) {
-        AHardwareBuffer_Planes planes;
-        if (AHardwareBuffer_lockPlanes(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &planes) == 0) {
+        AHardwareBuffer_Desc desc = {};
+        AHardwareBuffer_describe(buffer, &desc);
+        uint32_t const srcWidth = std::min(w, desc.width);
+        uint32_t const srcHeight = std::min(h, desc.height);
+        uint32_t const maxDim = getMaxImageDimension2D(getPhysicalDevice());
+        auto const layout = fvkutils::computeYuv420StagingLayout(w, h, maxDim);
+        if (!layout.valid() || srcWidth == 0 || srcHeight == 0 ||
+                dstSize < layout.totalBufferSize) {
+            LOG(ERROR) << "[VulkanPlatformAndroid::copyExternalImageToMemoryYUV] invalid "
+                       << "dimensions or staging buffer capacity (w=" << w << ", h=" << h
+                       << ", ahb=" << desc.width << "x" << desc.height
+                       << ", dstSize=" << dstSize << ")";
+            return false;
+        }
 
-            // Copy luminance
-            uint8_t* ySrc = static_cast<uint8_t*>(planes.planes[0].data);
-            uint32_t yRowStride = planes.planes[0].rowStride;
-            for (uint32_t row = 0; row < h; ++row) {
-                memcpy(yDst + (row * w), ySrc + (row * yRowStride), w);
-            }
-
-            // Encode packed Cb/Cr based on NV12 spec
-            uint8_t* uSrc = static_cast<uint8_t*>(planes.planes[1].data);
-            uint32_t uRowStride = planes.planes[1].rowStride;
-            uint32_t uPixelStride = planes.planes[1].pixelStride;
-
-            uint8_t* vSrc = static_cast<uint8_t*>(planes.planes[2].data);
-            uint32_t vRowStride = planes.planes[2].rowStride;
-            uint32_t vPixelStride = planes.planes[2].pixelStride;
-
-            for (uint32_t row = 0; row < chromaHeight; ++row) {
-                uint8_t* uvRowDst = uvDst + (row * w);
-                uint8_t* uRowSrc = uSrc + (row * uRowStride);
-                uint8_t* vRowSrc = vSrc + (row * vRowStride);
-
-                for (uint32_t col = 0; col < chromaWidth; ++col) {
-                    uvRowDst[col * 2 + 0] = uRowSrc[col * uPixelStride];
-                    uvRowDst[col * 2 + 1] = vRowSrc[col * vPixelStride];
+        AHardwareBuffer_Planes planes = {};
+        if (AHardwareBuffer_lockPlanes(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr,
+                    &planes) == 0) {
+            bool ok = false;
+            if (planes.planeCount >= 3) {
+                fvkutils::Yuv420SourcePlanes const srcPlanes = {
+                    .yData = static_cast<uint8_t const*>(planes.planes[0].data),
+                    .yRowStride = planes.planes[0].rowStride,
+                    .yPixelStride = planes.planes[0].pixelStride,
+                    .uData = static_cast<uint8_t const*>(planes.planes[1].data),
+                    .uRowStride = planes.planes[1].rowStride,
+                    .uPixelStride = planes.planes[1].pixelStride,
+                    .vData = static_cast<uint8_t const*>(planes.planes[2].data),
+                    .vRowStride = planes.planes[2].rowStride,
+                    .vPixelStride = planes.planes[2].pixelStride,
+                    // YV12 only guarantees floor(n / 2) chroma samples.
+                    .chromaWidth = std::max(1u, desc.width / 2u),
+                    .chromaHeight = std::max(1u, desc.height / 2u),
+                };
+                ok = fvkutils::packYuv420ToNv12(srcPlanes, srcWidth, srcHeight, dstData, dstSize,
+                        layout);
+                if (!ok) {
+                    LOG(ERROR) << "[VulkanPlatformAndroid::copyExternalImageToMemoryYUV] "
+                               << "failed to pack YUV420 planes";
                 }
+            } else {
+                LOG(ERROR) << "[VulkanPlatformAndroid::copyExternalImageToMemoryYUV] "
+                           << "unexpected planeCount=" << planes.planeCount;
             }
             AHardwareBuffer_unlock(buffer, nullptr);
-            return true;
+            return ok;
         }
         LOG(ERROR) << "[VulkanPlatformAndroid::copyExternalImageToMemoryYUV] AHardwareBuffer_lockPlanes failed";
     } else {
@@ -389,14 +408,6 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
         ExternalImageHandleRef externalImage,
         uint32_t logicalWidth, uint32_t logicalHeight) const {
     auto metadata = extractExternalImageMetadata(externalImage);
-    if(metadata.isStagingRequired) {
-        // Note: This might be contencious since we need to know who we can trust,
-        // is it the ExternalImageHandleRef or the caller to the Filament API?
-        // What is clear is that in the software decoded path, on Android, the
-        // ExternalImageHandleRef advertises the padded width allocation.
-        metadata.width = logicalWidth;
-        metadata.height = logicalHeight;
-    }
 
     auto const* fvkExternalImage =
             static_cast<ExternalImageVulkanAndroid const*>(externalImage.get());
@@ -507,8 +518,8 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
         return memory;
     };
 
-    // Software Decoded (Staging) Path Lambdas (following desing pattern from buildImage)
-    auto buildStagingBuffer = [&](uint32_t size) {
+    // Software Decoded (Staging) Path Lambdas (following design pattern from buildImage)
+    auto buildStagingBuffer = [&](VkDeviceSize size) {
         // Staging buffer used as a source for the buffer to image blit AND AHB* cpu copy
         VkBufferCreateInfo const bufferInfo = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -599,19 +610,33 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
 
     VulkanPlatform::ImageData::Bundle internal = {}, external = {};
     if (metadata.isStagingRequired) {
-        uint32_t const w = metadata.width;
-        uint32_t const h = metadata.height;
-        uint32_t const yPlaneSize = w * h;
-        uint32_t const chromaPlaneSize = (w / 2) * (h / 2);
-        uint32_t const totalBufferSize = yPlaneSize + (chromaPlaneSize * 2);
+        // In the software-decoded path on Android, the AHardwareBuffer may carry padded dimensions;
+        // clamp requested logical dimensions to the actual AHB bounds and align to even extents.
+        uint32_t const effectiveWidth = (logicalWidth > 0 && logicalWidth <= metadata.width)
+                ? logicalWidth
+                : metadata.width;
+        uint32_t const effectiveHeight = (logicalHeight > 0 && logicalHeight <= metadata.height)
+                ? logicalHeight
+                : metadata.height;
+        auto const layout = fvkutils::computeYuv420StagingLayout(effectiveWidth, effectiveHeight,
+                getMaxImageDimension2D(physicalDevice));
+        FILAMENT_CHECK_POSTCONDITION(layout.valid())
+                << "Unsupported software YUV AHardwareBuffer dimensions: " << effectiveWidth << "x"
+                << effectiveHeight;
+
+        metadata.width = layout.imageWidth;
+        metadata.height = layout.imageHeight;
 
         // Build and pack the results
-        internal.stagingBuffer = buildStagingBuffer(totalBufferSize);
+        internal.stagingBuffer = buildStagingBuffer(layout.totalBufferSize);
         internal.stagingMemory = allocStagingBufferMem(internal.stagingBuffer);
-        
+
         internal.image = buildStagingImage(metadata);
         internal.memory = allocStagingImageMem(internal.image);
 
+        internal.stagingBufferSize = layout.totalBufferSize;
+        internal.stagingWidth = effectiveWidth;
+        internal.stagingHeight = effectiveHeight;
     } else {
         // Fall in this case for hardware decoded frames
         auto img = buildImage(metadata);
