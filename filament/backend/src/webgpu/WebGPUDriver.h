@@ -50,6 +50,10 @@
 #define FILAMENT_WEBGPU_HANDLE_ARENA_SIZE_IN_MB 8
 #endif
 
+namespace test {
+struct SkipFrameTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 class WebGPUProgram;
@@ -153,6 +157,7 @@ private:
      */
     template<typename T>
     friend class ConcreteDispatcher;
+    friend struct ::test::SkipFrameTestPeer;
 
 #define DECL_DRIVER_API(methodName, paramsDecl, params)                                            \
     UTILS_ALWAYS_INLINE inline void methodName(paramsDecl);

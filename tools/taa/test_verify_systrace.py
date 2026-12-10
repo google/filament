@@ -180,13 +180,13 @@ class VerifySystraceTest(unittest.TestCase):
                 "window_wall_frame_ms": 3.10,
             },
             {
-                "regime": "perf_helmet_cam_dolly_baseline",
+                "regime": "perf_boombox_cam_dolly_baseline",
                 "upscaling": 2.0,
                 "frame_gpu_ms": [1.80] * 8,
                 "window_wall_frame_ms": 1.95,
             },
             {
-                "regime": "perf_helmet_cam_dolly",
+                "regime": "perf_boombox_cam_dolly",
                 "upscaling": 2.0,
                 "frame_gpu_ms": [3.15] * 8,
                 "window_wall_frame_ms": 3.30,
@@ -247,7 +247,7 @@ class VerifySystraceTest(unittest.TestCase):
             trace_path.write_text(build_systrace_text(self.scenarios), encoding="utf-8")
             data = build_benchmark_json(self.scenarios)
             for rec in data["records"]:
-                if rec["regime"] == "perf_helmet_cam_dolly" and rec["metric"] == "frame_gpu_ms_p50":
+                if rec["regime"] == "perf_boombox_cam_dolly" and rec["metric"] == "frame_gpu_ms_p50":
                     rec["value"] = 1.90  # actual in trace is 3.15 ms
 
             json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")

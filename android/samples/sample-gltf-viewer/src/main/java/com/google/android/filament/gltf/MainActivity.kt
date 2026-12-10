@@ -540,6 +540,8 @@ class MainActivity : Activity() {
         // Cancel pending loads before the view detaches and ModelViewer destroys the engine.
         activityScope.cancel()
         remoteServer?.close()
+        modelViewer.view.colorGrading = null
+        automation.destroy(modelViewer.engine, modelViewer.scene)
     }
 
     fun loadModelData(message: RemoteServer.ReceivedMessage) {

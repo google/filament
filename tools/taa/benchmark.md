@@ -117,7 +117,7 @@ percentages) so you can see *why* an upscaler scored higher or lower.
 
 Measures **how sharp, accurate, and artifact-free still scenes look** once the upscaler has
 converged. The headline dB score combines silhouette edge MSE (`0.50`) and whole-frame MSE (`0.50`)
-on `fox_static` and `helmet_static`.
+on `fox_static` and `boombox_static`.
 
 - **`Static Spatial RMSE`** *(lower is better; `0.0` = identical to ground truth)*
   Average linear-light pixel error on detailed static 3D scenes. Increases when an upscaler blurs
@@ -170,7 +170,7 @@ vectors, this score is split into two sub-scores:
 - **`Tracked Motion (dB)`** *(higher is better)*
   Quality when every moving pixel has an accurate motion vector — orbiting cameras, camera dollies
   with foreground/background parallax, rigidly translating or spinning 3D objects, and articulated
-  multi-node glTF animations (`BusterDrone.glb`, with `motionVectors` enabled). Tests reprojection
+  multi-node glTF animations (`ArticulatedClockwork.glb`, with `motionVectors` enabled). Tests reprojection
   accuracy and how quickly newly uncovered background regions (disocclusions) clean up.
 - **`Unmodeled Motion (dB)`** *(higher is better)*
   Quality when pixels change on screen **without** matching motion vectors — such as skinned
@@ -191,7 +191,7 @@ readback** inside the timed window.
 
 Because TAA executes inside the frame alongside scene rendering, `--perf`
 runs a **paired differential benchmark** across five representative GPU workloads (`perf_fox_skinned_run`,
-`perf_helmet_cam_dolly`, `perf_helmet_obj_spin`, `perf_ssr_reflection`, `perf_buster_drone_anim`):
+`perf_boombox_cam_dolly`, `perf_boombox_obj_spin`, `perf_ssr_reflection`, `perf_clockwork_anim`):
 1. **Render-Resolution Baseline** (`W/u x H/u`, `taa.enabled = false`, `disable_subpasses = true`
    so tonemap remains an out-of-subpass render pass matching the upscaler's render-pass layout on
    tile-based mobile GPUs).
@@ -227,9 +227,9 @@ The scorecard reports:
 ## Running on Android with Fixed Performance Mode & Systrace Verification
 
 On Android, `taa_harness` is packaged as the `:samples:sample-taa-harness` APK
-(`android/samples/sample-taa-harness`), which bundles `libtaa_harness.so`, IBL lighting assets, and
-the 5 benchmark glTF models (`Fox.glb`, `DamagedHelmet.glb`, `SubpixelStar.glb`,
-`SSRReflection.glb`, `BusterDrone.glb`), running on standard `user` and `userdebug` builds via
+(`android/samples/sample-taa-harness`), which bundles `libtaa_harness.so`, CC0 `parking_garage_2k` IBL lighting assets, and
+the 5 benchmark glTF models (`Fox.glb`, `BoomBox.glb`, `SubpixelStar.glb`,
+`SSRReflection.glb`, `ArticulatedClockwork.glb`), running on standard `user` and `userdebug` builds via
 `am instrument -w` without requiring root or private APIs.
 
 ```bash
@@ -279,11 +279,11 @@ feed into the three headline scores:
 | **`End RMSE`** | Residual silhouette error several frames *after* motion stops (lower = faster recovery; high values mean ghost trails linger on screen). |
 
 The 11 scenarios cover:
-- **Static & Stability**: `fox_static` (hard silhouettes), `helmet_static` (normal maps & specular
+- **Static & Stability**: `fox_static` (hard silhouettes), `boombox_static` (normal maps & specular
   highlights), `star_static` (sub-pixel thin lines), `fox_drift` (slow `0.1` tx/frame camera creep).
-- **Tracked Motion**: `helmet_cam_rotate` (fast camera orbit), `helmet_cam_dolly` (pure parallax
-  dolly), `fox_obj_translate` (moving object with motion vectors), `helmet_obj_spin` (spinning
-  specular object with motion vectors), `buster_drone_anim` (articulated multi-node rigid glTF
+- **Tracked Motion**: `boombox_cam_rotate` (fast camera orbit), `boombox_cam_dolly` (pure parallax
+  dolly), `fox_obj_translate` (moving object with motion vectors), `boombox_obj_spin` (spinning
+  specular object with motion vectors), `clockwork_anim` (articulated multi-node rigid glTF
   animation with per-object motion vectors).
 - **Unmodeled Motion**: `fox_skinned_run` (running skeletal character without skinning motion
   vectors), `ssr_reflection` (camera dolly where a reflected pillar slides across a static floor).

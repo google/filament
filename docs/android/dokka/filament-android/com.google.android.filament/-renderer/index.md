@@ -42,6 +42,7 @@ engine->destroy(&renderer);
 | [DisplayInfo](-display-info/index.md) | [main]<br>open class [DisplayInfo](-display-info/index.md)<br>Use DisplayInfo to set important Display properties. |
 | [FrameInfo](-frame-info/index.md) | [main]<br>open class [FrameInfo](-frame-info/index.md)<br>Timing information about a frame |
 | [FrameRateOptions](-frame-rate-options/index.md) | [main]<br>open class [FrameRateOptions](-frame-rate-options/index.md)<br>Use FrameRateOptions to set the desired frame rate and control how quickly the system reacts to GPU load changes. |
+| [SkipFrameHint](-skip-frame-hint/index.md) | [main]<br>enum [SkipFrameHint](-skip-frame-hint/index.md)<br>Hints informing Filament why a frame is being skipped so it can adjust cache eviction and asynchronous background work accordingly. |
 
 ## Properties
 
@@ -84,6 +85,6 @@ engine->destroy(&renderer);
 | [setRenderingDeadline](set-rendering-deadline.md) | [main]<br>open fun [setRenderingDeadline](set-rendering-deadline.md)(monotonic_clock_ns: [Long](https://kotlinlang.org/api/latest/jvm/stdlib/kotlin-stdlib/kotlin/-long/index.html))<br>Set the deadline time point on the steady clock by which CPU and GPU rendering must complete for the buffer to meet its target display latching window. |
 | [setVsyncTime](set-vsync-time.md) | [main]<br>open fun [setVsyncTime](set-vsync-time.md)(steadyClockTimeNano: [Long](https://kotlinlang.org/api/latest/jvm/stdlib/kotlin-stdlib/kotlin/-long/index.html))<br>The use of this method is optional. |
 | [shouldRenderFrame](should-render-frame.md) | [main]<br>open fun [shouldRenderFrame](should-render-frame.md)(): [Boolean](https://kotlinlang.org/api/latest/jvm/stdlib/kotlin-stdlib/kotlin/-boolean/index.html)<br>Returns true if the current frame should be rendered. |
-| [skipFrame](skip-frame.md) | [main]<br>open fun [skipFrame](skip-frame.md)()<br>open fun [skipFrame](skip-frame.md)(vsyncSteadyClockTimeNano: [Long](https://kotlinlang.org/api/latest/jvm/stdlib/kotlin-stdlib/kotlin/-long/index.html))<br>Call skipFrame when momentarily skipping frames, for instance if the content of the scene doesn't change. |
+| [skipFrame](skip-frame.md) | [main]<br>open fun [skipFrame](skip-frame.md)()<br>open fun [skipFrame](skip-frame.md)(vsyncSteadyClockTimeNano: [Long](https://kotlinlang.org/api/latest/jvm/stdlib/kotlin-stdlib/kotlin/-long/index.html))<br>open fun [skipFrame](skip-frame.md)(vsyncSteadyClockTimeNano: [Long](https://kotlinlang.org/api/latest/jvm/stdlib/kotlin-stdlib/kotlin/-long/index.html), hint: [Renderer.SkipFrameHint](-skip-frame-hint/index.md))<br>Call skipFrame when momentarily skipping frames, for instance if the content of the scene doesn't change. |
 | [skipNextFrames](skip-next-frames.md) | [main]<br>open fun [skipNextFrames](skip-next-frames.md)(frameCount: [Int](https://kotlinlang.org/api/latest/jvm/stdlib/kotlin-stdlib/kotlin/-int/index.html))<br>Requests the next frameCount frames to be skipped. |
 | [wrap](wrap.md) | [main]<br>open fun [wrap](wrap.md)(nativeObject: [Long](https://kotlinlang.org/api/latest/jvm/stdlib/kotlin-stdlib/kotlin/-long/index.html), engine: [Engine](../-engine/index.md)): [Renderer](index.md) |

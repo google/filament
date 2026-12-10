@@ -128,6 +128,7 @@ function(add_envmap SOURCE TARGET)
 endfunction()
 
 add_envmap("third_party/environments/lightroom_14b.hdr" "lightroom_14b")
+add_envmap("third_party/environments/parking_garage_2k.hdr" "parking_garage_2k")
 
 # ==================================================================================================
 # Build suzanne resources

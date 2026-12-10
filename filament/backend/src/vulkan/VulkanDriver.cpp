@@ -66,7 +66,6 @@ namespace filament::backend {
 
 namespace {
 
-static constexpr uint8_t MAX_TICKS_BETWEEN_GC = 3;
 void updateYUVStagingTexture(VulkanPlatform* platform, VulkanCommandBuffer& commands,
         resource_ptr<VulkanTexture> texture) {
     Platform::ExternalImageHandle externalHandle = texture->getYUVStagingHandle();
@@ -289,7 +288,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
           mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager,
                   mCommands.getAgeCounter()),
-          mQueryManager(mContext, mPlatform->getDevice()),        
+          mQueryManager(mContext, mPlatform->getDevice()),
           mExternalImageManager(&mSamplerCache, &mYcbcrConversionCache, &mDescriptorSetCache,
                   &mDescriptorSetLayoutCache),
           mStreamedImageManager(&mExternalImageManager),
@@ -479,20 +478,6 @@ void VulkanDriver::tick(int) {
 
     // Destroy the resources of the readbacks that completed on the readPixels thread.
     mReadPixels.gc();
-
-    // If the Renderer is skipping a lot of frames, it's possible for
-    // commands to accumulate, since we only flush command buffers if
-    // driver.flush() is called, or in endFrame(). This ensures that
-    // flush and fence-gated handle reclamation run regularly during
-    // skipped frames without advancing the frame-count eviction timers
-    // in mPipelineCache, mFramebufferCache, mBufferCache, and mStagePool
-    // while in-flight frames are still executing on the GPU.
-    if (++mTicksSinceLastGc == MAX_TICKS_BETWEEN_GC) {
-        flush();
-        mCommands.gc();
-        mResourceManager.gc();
-        mTicksSinceLastGc = 0;
-    }
 }
 
 // Garbage collection should not occur too frequently, only about once per frame. Internally, the
@@ -501,7 +486,6 @@ void VulkanDriver::tick(int) {
 // been destroyed for safe destruction, due to outstanding command buffers and triple buffering.
 void VulkanDriver::collectGarbage() {
     FVK_SYSTRACE_SCOPE();
-    mTicksSinceLastGc = 0;
 
     // Command buffers need to be submitted and completed before other resources can be gc'd.
     mCommands.gc();
@@ -564,10 +548,61 @@ void VulkanDriver::endFrame(uint32_t frameId) {
     }
 }
 
-void VulkanDriver::skipFrame(int) {
-    if (getJobWorker()) {
+void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
+    assert_invariant(!(any(flags & SkipFrameFlags::KEEP_CACHES) &&
+                       any(flags & SkipFrameFlags::EVICT_CACHES)));
+
+    // Run amortized async jobs before flushing and reclaiming so any commands or staging
+    // allocations they record are submitted below and any async dec() jobs are reclaimed.
+    if (none(flags & SkipFrameFlags::DEFER_ASYNC_WORK) && getJobWorker()) {
         getJobWorker()->processFrame();
     }
+
+    // Submit any pending transfer or transition commands recorded outside a frame.
+    endCommandRecording();
+
+    // Fence polling, readback cleanup, command buffer recycling, and resetting the transient
+    // descriptor-set stash do not evict reusable caches or advance frame-aging counters. Run them
+    // unconditionally so completed GPU work and explicitly destroyed handles can be reclaimed
+    // regardless of flags, and before mResourceManager.gc()/drain() below.
+    mCommands.updateFences();
+    mReadPixels.gc();
+    mCommands.gc();
+    mDescriptorSetCache.gc();
+
+    if (any(flags & SkipFrameFlags::KEEP_CACHES)) {
+        mResourceManager.gc();
+        mStagePool.reclaimCompleted();
+    } else if (any(flags & SkipFrameFlags::EVICT_CACHES)) {
+        // Evict framebuffers first, then drain ResourceManager so retired staging segments,
+        // stage images, pooled buffers, and framebuffer -> render target -> texture chains are
+        // all freed before pool eviction runs.
+        mFramebufferCache.evictAll();
+        mResourceManager.drain();
+        mStagePool.evictAll();
+        mBufferCache.evictAll();
+    } else {
+        // Free what the retired command buffers released so the stage pool sees completed
+        // segments as empty, then age out ref-counted transient caches.
+        mResourceManager.gc();
+        mStagePool.gc();
+        mBufferCache.gc();
+        mFramebufferCache.gcFramebuffers();
+        mResourceManager.gc();
+    }
+
+    // Do not advance mPipelineCache (or render passes in mFramebufferCache, which mPipelineCache
+    // keys on by raw VkRenderPass handle) during skipFrame(): unlike ref-counted resources
+    // retained by VulkanCommandBuffer, VkPipeline objects rely on FVK_MAX_PIPELINE_AGE command
+    // buffer submissions to know they are no longer in flight, so unthrottled skips without GPU
+    // progress would destroy pipelines still referenced by in-flight command buffers.
+    // TODO: Make VkPipeline ref-counted (like VulkanFramebuffer and VulkanRenderPass) and
+    // acquired by VulkanCommandBuffer so pipeline eviction can be gated on command buffer
+    // completion.
+
+#if FVK_ENABLED(FVK_DEBUG_RESOURCE_LEAK)
+    mResourceManager.print();
+#endif
 }
 
 void VulkanDriver::updateDescriptorSetBuffer(
@@ -2375,24 +2410,24 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     // Create the VkRenderPass or fetch it from cache.
 
-    VulkanFboCache::RenderPassKey rpkey = rt->getRenderPassKey();
-    rpkey.clear = clearVal;
-    rpkey.discardStart = discardStart;
-    rpkey.discardEnd = discardEndVal;
-    rpkey.initialDepthStencilLayout = currentDepthStencilLayout;
-    rpkey.subpassMask = uint8_t(params.subpassMask);
+    VulkanFboCache::RenderPassKey const rpkey {
+        .base = rt->getBaseRenderPassKey(params.subpassMask),
+        .clear = clearVal,
+        .discardStart = discardStart,
+        .discardEnd = discardEndVal,
+        .initialDepthStencilLayout = currentDepthStencilLayout,
+        .usesLazilyAllocatedMemory = rt->getUsesLazilyAllocatedMemory(),
+    };
 
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass =
             mFramebufferCache.getRenderPass(rpkey, &mResourceManager);
-    mPipelineCache.bindRenderPass(renderPass, 0);
 
-    // Create the VkFramebuffer or fetch it from cache.
-    VulkanFboCache::FboKey fbkey = rt->getFboKey();
-    fbkey.renderPass = renderPass->getVkRenderPass();
-    fbkey.layers = 1;
+    mPipelineCache.bindRenderPass(renderPass, 0);
 
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
+    // Create the VkFramebuffer or fetch it from cache.
+    VulkanFboCache::FboAttachments const& fboAttachments = rt->getFboAttachments();
     fvkmemory::resource_ptr<VulkanFramebuffer> vkfb;
     if (swapchain) {
         // Swapchain framebuffers are owned by the swapchain so that they are never evicted. One is
@@ -2402,11 +2437,12 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
             // Cached framebuffers retain the render target to keep their VkImageView cache keys
             // valid. Swapchain framebuffers are uncached and cleared when attachments change, so
             // they do not need a render target reference.
-            vkfb = mFramebufferCache.createFramebuffer(fbkey, &mResourceManager, {});
+            vkfb = mFramebufferCache.createFramebuffer(fboAttachments, renderPass,
+                    &mResourceManager, {});
             swapchain->setCurrentFramebuffer(vkfb);
         }
     } else {
-        vkfb = mFramebufferCache.getFramebuffer(fbkey, &mResourceManager, rt);
+        vkfb = mFramebufferCache.getFramebuffer(rt, renderPass, &mResourceManager);
     }
 
     // Assign a label to the framebuffer for debugging purposes.
@@ -2449,7 +2485,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         // actually clearing that particular target.
         uint32_t colorIdx = 0;
         for (int i = 0; i < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; i++) {
-            if (fbkey.color[i]) {
+            if (fboAttachments.color[i]) {
                 VkClearValue &clearValue = clearValues[renderPassInfo.clearValueCount++];
                 // VkClearColorValue is a union the driver reads according to the attachment's
                 // format. Dispatch on the kind cached on the render target at construction time.
@@ -2481,11 +2517,11 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         }
         // Resolve attachments are not cleared but still have entries in the list, so skip over them.
         for (int i = 0; i < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; i++) {
-            if (rpkey.needsResolveMask & (1u << i)) {
+            if (rpkey.base.needsResolveMask & (1u << i)) {
                 renderPassInfo.clearValueCount++;
             }
         }
-        if (fbkey.depthStencil) {
+        if (fboAttachments.depthStencil) {
             VkClearValue &clearValue = clearValues[renderPassInfo.clearValueCount++];
             clearValue.depthStencil = {(float) params.clearDepth, params.clearStencil};
         }
@@ -2536,6 +2572,7 @@ void VulkanDriver::endRenderPass(int) {
     mCurrentRenderPass.commandBuffer = nullptr;
 
     mPipelineCache.resetBoundDynamicState();
+    mPipelineCache.unbindRenderPass();
 }
 
 void VulkanDriver::nextSubpass(int) {

@@ -20,6 +20,7 @@
 #include "MaterialParser.h"
 #include "RenderPrimitive.h"
 #include "ShadowMapManager.h"
+#include "TextureCache.h"
 #include "UniformBuffer.h"
 
 #include "components/RenderableManager.h"
@@ -1932,6 +1933,58 @@ TEST(FilamentTest, BufferInterfaceBlockRejectsOffsetWrap) {
     EXPECT_DEATH(buildWrappedUib(), "exceeds maximum supported size");
     EXPECT_DEATH(buildMulOverflowUib(), "exceeds maximum supported size");
 #endif
+
+    BufferInterfaceBlock::Builder wrappedBuilder;
+    wrappedBuilder.name("WrappedUib");
+    wrappedBuilder.add({
+            { "pad", 4000, BufferInterfaceBlock::Type::MAT4 },
+            { "_maskThreshold", 0, BufferInterfaceBlock::Type::FLOAT },
+            { "wrap", 100, BufferInterfaceBlock::Type::MAT4 },
+    });
+    BufferInterfaceBlock out;
+    BufferInterfaceBlock::Builder validBuilder;
+    validBuilder.name("ValidUib");
+    validBuilder.add({{ "x", 0, BufferInterfaceBlock::Type::FLOAT }});
+    EXPECT_TRUE(validBuilder.tryBuild(&out));
+    EXPECT_EQ(out.getName(), "ValidUib");
+    EXPECT_TRUE(out.hasField("x"));
+    EXPECT_EQ(out.getFieldOffset("x", 0), 0);
+
+    EXPECT_FALSE(wrappedBuilder.tryBuild(&out));
+    EXPECT_EQ(out.getName(), "ValidUib");
+    EXPECT_TRUE(out.hasField("x"));
+    EXPECT_EQ(out.getFieldOffset("x", 0), 0);
+
+    // Pre-field alignment padding pushes offset from 65533 to 65536 (> UINT16_MAX).
+    BufferInterfaceBlock::Builder paddingOverflowBuilder;
+    paddingOverflowBuilder.name("PaddingOverflowUib");
+    paddingOverflowBuilder.add({
+            { "a", 16383, BufferInterfaceBlock::Type::FLOAT4 },
+            { "b", 0, BufferInterfaceBlock::Type::FLOAT },
+            { "c", 0, BufferInterfaceBlock::Type::FLOAT4 },
+    });
+    EXPECT_FALSE(paddingOverflowBuilder.tryBuild(&out));
+
+    // Variable-size array not last, variable-size array on UNIFORM, and std430 on UNIFORM.
+    {
+        BufferInterfaceBlock::Builder b;
+        b.target(BufferInterfaceBlock::Target::SSBO)
+                .addVariableSizedArray({ "v", 0, BufferInterfaceBlock::Type::FLOAT })
+                .add({{ "after", 0, BufferInterfaceBlock::Type::FLOAT }});
+        EXPECT_FALSE(b.tryBuild(&out));
+    }
+    {
+        BufferInterfaceBlock::Builder b;
+        b.addVariableSizedArray({ "v", 0, BufferInterfaceBlock::Type::FLOAT });
+        EXPECT_FALSE(b.tryBuild(&out));
+    }
+    {
+        BufferInterfaceBlock::Builder b;
+        b.alignment(BufferInterfaceBlock::Alignment::std430)
+                .add({{ "x", 0, BufferInterfaceBlock::Type::FLOAT }});
+        EXPECT_FALSE(b.tryBuild(&out));
+    }
+    EXPECT_EQ(out.getName(), "ValidUib");
 }
 
 TEST(FilamentTest, ChunkUniformInterfaceBlockUnflattenValidation) {
@@ -2007,6 +2060,33 @@ TEST(FilamentTest, ChunkUniformInterfaceBlockUnflattenValidation) {
     // Invalid fieldPrecision is rejected.
     {
         auto buf = makeUibChunk(1, 0, uint8_t(BufferInterfaceBlock::Type::FLOAT), 0xFF);
+        filaflat::Unflattener unflattener(buf.data(), buf.data() + buf.size());
+        EXPECT_FALSE(ChunkUniformInterfaceBlock::unflatten(unflattener, &uib));
+    }
+    // MAT4[4095] fits in uint16_t words, MAT4[4096] overflows.
+    {
+        auto buf = makeUibChunk(1, 4095, uint8_t(BufferInterfaceBlock::Type::MAT4),
+                uint8_t(BufferInterfaceBlock::Precision::DEFAULT));
+        filaflat::Unflattener unflattener(buf.data(), buf.data() + buf.size());
+        EXPECT_TRUE(ChunkUniformInterfaceBlock::unflatten(unflattener, &uib));
+    }
+    {
+        auto buf = makeUibChunk(1, 4096, uint8_t(BufferInterfaceBlock::Type::MAT4),
+                uint8_t(BufferInterfaceBlock::Precision::DEFAULT));
+        filaflat::Unflattener unflattener(buf.data(), buf.data() + buf.size());
+        EXPECT_FALSE(ChunkUniformInterfaceBlock::unflatten(unflattener, &uib));
+    }
+    // MAT3[5462] overflows uint16_t words despite passing the per-field cap.
+    {
+        auto buf = makeUibChunk(1, 5462, uint8_t(BufferInterfaceBlock::Type::MAT3),
+                uint8_t(BufferInterfaceBlock::Precision::DEFAULT));
+        filaflat::Unflattener unflattener(buf.data(), buf.data() + buf.size());
+        EXPECT_FALSE(ChunkUniformInterfaceBlock::unflatten(unflattener, &uib));
+    }
+    // Multiple fields whose individual sizes fit still fail when combined size overflows.
+    {
+        auto buf = makeUibChunk(2, 10000, uint8_t(BufferInterfaceBlock::Type::FLOAT4),
+                uint8_t(BufferInterfaceBlock::Precision::DEFAULT));
         filaflat::Unflattener unflattener(buf.data(), buf.data() + buf.size());
         EXPECT_FALSE(ChunkUniformInterfaceBlock::unflatten(unflattener, &uib));
     }
@@ -3435,6 +3515,89 @@ TEST(FilamentTest, FrameHistoryStreamTest) {
     engine->destroy(swapChain);
     engine->destroy(renderer);
     Engine::destroy(&engine);
+}
+
+TEST(FilamentTest, RendererSkipFrameHints) {
+    Engine* engine = Engine::create(Engine::Backend::NOOP);
+    SwapChain* swapChain = engine->createSwapChain(nullptr);
+    Renderer* renderer = engine->createRenderer();
+    FrameHistoryStream history(renderer);
+
+    auto submitRenderedFrame = [&](uint64_t vsyncTime) {
+        renderer->setVsyncTime(vsyncTime);
+        ASSERT_TRUE(renderer->beginFrame(swapChain));
+        renderer->endFrame();
+    };
+
+    uint64_t constexpr kFrameDurationNs = 16666666ull;
+    uint64_t vsync = kFrameDurationNs;
+
+    // Default arguments (vsync = 0, hint = IDLE) and explicit vsync (hint = IDLE).
+    submitRenderedFrame(vsync);
+    engine->flushAndWait();
+    downcast(renderer)->waitForFrameHistory();
+    renderer->skipFrame();
+    vsync += kFrameDurationNs;
+    renderer->skipFrame(vsync);
+
+    // SPURIOUS, DISPLAY_STUFFED, and RECLAIM_MEMORY hints.
+    vsync += kFrameDurationNs;
+    renderer->skipFrame(vsync, Renderer::SkipFrameHint::SPURIOUS);
+    vsync += kFrameDurationNs;
+    renderer->skipFrame(vsync, Renderer::SkipFrameHint::DISPLAY_STUFFED);
+    vsync += kFrameDurationNs;
+    renderer->skipFrame(vsync, Renderer::SkipFrameHint::RECLAIM_MEMORY);
+
+    vsync += kFrameDurationNs;
+    submitRenderedFrame(vsync);
+    engine->flushAndWait();
+    downcast(renderer)->waitForFrameHistory();
+
+    // Advance one more frame so FrameInfoManager publishes the second rendered frame into user history.
+    vsync += kFrameDurationNs;
+    submitRenderedFrame(vsync);
+    engine->flushAndWait();
+    downcast(renderer)->waitForFrameHistory();
+
+    size_t validCount = 0;
+    size_t missingCount = 0;
+    for (auto const& frame : history.getNewFrames()) {
+        if (frame) {
+            ++validCount;
+        } else {
+            ++missingCount;
+        }
+    }
+
+    EXPECT_EQ(validCount, 2u);
+    EXPECT_EQ(missingCount, 5u);
+
+    engine->destroy(swapChain);
+    engine->destroy(renderer);
+    Engine::destroy(&engine);
+}
+
+TEST(FilamentTest, RendererSkipFrameHintPolicy) {
+    using Hint = Renderer::SkipFrameHint;
+    using CachePolicy = TextureCache::CachePolicy;
+    using Flags = backend::SkipFrameFlags;
+
+    FRenderer::SkipFramePolicy const idle = FRenderer::getSkipFramePolicy(Hint::IDLE);
+    EXPECT_EQ(idle.cachePolicy, CachePolicy::AGE);
+    EXPECT_EQ(idle.skipFlags, Flags::NONE);
+
+    FRenderer::SkipFramePolicy const spurious = FRenderer::getSkipFramePolicy(Hint::SPURIOUS);
+    EXPECT_EQ(spurious.cachePolicy, CachePolicy::KEEP);
+    EXPECT_EQ(spurious.skipFlags, Flags::KEEP_CACHES);
+
+    FRenderer::SkipFramePolicy const stuffed =
+            FRenderer::getSkipFramePolicy(Hint::DISPLAY_STUFFED);
+    EXPECT_EQ(stuffed.cachePolicy, CachePolicy::KEEP);
+    EXPECT_EQ(stuffed.skipFlags, Flags::KEEP_CACHES | Flags::DEFER_ASYNC_WORK);
+
+    FRenderer::SkipFramePolicy const reclaim = FRenderer::getSkipFramePolicy(Hint::RECLAIM_MEMORY);
+    EXPECT_EQ(reclaim.cachePolicy, CachePolicy::EVICT_ALL);
+    EXPECT_EQ(reclaim.skipFlags, Flags::EVICT_CACHES);
 }
 
 TEST(FilamentTest, FlushAndWaitDispatchesCallbacksOfPendingCommands) {
