@@ -4072,8 +4072,9 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::blitDepth(FrameGraph& fg,
             "Depth Blit (Shader)",
             [&](FrameGraph::Builder& builder, auto& data) {
                 data.input = builder.sample(input);
-                // Note that this is a same size/format blit.
-                auto const& outputDesc = inputDesc;
+                // Note that this is a same size/format blit of the base level only.
+                auto outputDesc = inputDesc;
+                outputDesc.levels = 1;
                 data.output = builder.createTexture("depth blit output", outputDesc);
                 data.output =
                         builder.write(data.output, FrameGraphTexture::Usage::DEPTH_ATTACHMENT);

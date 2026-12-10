@@ -39,6 +39,8 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
+#include <unordered_map>
 
 using namespace filament;
 using namespace backend;
@@ -66,11 +68,14 @@ public:
     void destroyRenderTarget(RenderTargetHandle h) noexcept override {
     }
 
+    std::unordered_map<std::string, TextureUsage> createdUsages;
+
     TextureHandle createTexture(utils::StaticString name, SamplerType target,
             uint8_t levels,
             TextureFormat format, uint8_t samples, uint32_t width, uint32_t height,
             uint32_t depth, std::array<TextureSwizzle, 4>,
             TextureUsage usage) noexcept override {
+        createdUsages[name.c_str()] = usage;
         return TextureHandle(++handle);
     }
 
@@ -1144,4 +1149,52 @@ TEST_F(FrameGraphTest, BackendCustomResource) {
 
     EXPECT_TRUE(BackendResource::sCreated);
     EXPECT_TRUE(BackendResource::sDestroyed);
+}
+
+TEST_F(FrameGraphTest, MultiPassAttachmentNotTransient) {
+    struct Pass1Data {
+        FrameGraphId<FrameGraphTexture> singlePassDepth;
+        FrameGraphId<FrameGraphTexture> multiPassDepth;
+    };
+    auto const& pass1 = fg.addPass<Pass1Data>("Pass1",
+            [&](FrameGraph::Builder& builder, auto& data) {
+                data.singlePassDepth = builder.createTexture("singlePassDepth", {
+                        .width = 64, .height = 64, .format = TextureFormat::DEPTH32F });
+                data.singlePassDepth = builder.write(data.singlePassDepth,
+                        FrameGraphTexture::Usage::DEPTH_ATTACHMENT);
+                data.multiPassDepth = builder.createTexture("multiPassDepth", {
+                        .width = 64, .height = 64, .format = TextureFormat::DEPTH32F });
+                data.multiPassDepth = builder.write(data.multiPassDepth,
+                        FrameGraphTexture::Usage::DEPTH_ATTACHMENT);
+                builder.declareRenderPass("Pass1 RT", {
+                        .attachments = { .depth = data.multiPassDepth } });
+                builder.sideEffect();
+            },
+            [](FrameGraphResources const&, auto const&, DriverApi&) {});
+
+    struct Pass2Data {
+        FrameGraphId<FrameGraphTexture> multiPassDepth;
+    };
+    fg.addPass<Pass2Data>("Pass2",
+            [&](FrameGraph::Builder& builder, auto& data) {
+                data.multiPassDepth = builder.read(pass1->multiPassDepth,
+                        FrameGraphTexture::Usage::DEPTH_ATTACHMENT);
+                builder.declareRenderPass("Pass2 RT", {
+                        .attachments = { .depth = data.multiPassDepth } });
+                builder.sideEffect();
+            },
+            [](FrameGraphResources const&, auto const&, DriverApi&) {});
+
+    fg.compile();
+    fg.execute(driverApi);
+
+    // Single-pass attachment-only texture remains attachment-only (transient-eligible).
+    ASSERT_TRUE(resourceAllocator.createdUsages.count("singlePassDepth"));
+    EXPECT_TRUE(none(resourceAllocator.createdUsages["singlePassDepth"] &
+                     ~TextureUsage::ALL_ATTACHMENTS));
+
+    // Multi-pass attachment-only texture must not be transient-only.
+    ASSERT_TRUE(resourceAllocator.createdUsages.count("multiPassDepth"));
+    EXPECT_FALSE(none(resourceAllocator.createdUsages["multiPassDepth"] &
+                      ~TextureUsage::ALL_ATTACHMENTS));
 }

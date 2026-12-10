@@ -635,6 +635,15 @@ namespace filament::backend {
                      wgpu::TextureUsage::TextureBinding);
     }
 
+    constexpr TextureUsage DEPTH_STENCIL_USAGE =
+            TextureUsage::DEPTH_ATTACHMENT | TextureUsage::STENCIL_ATTACHMENT;
+    // Depth resolve cannot use transient attachment because it uses a custom shader.
+    // TODO: see VulkanDriver::isDepthStencilResolveSupported() to know when to remove this
+    // restriction.
+    // Note that the custom shader does not resolve stencil. We do need to move to vk 1.2
+    // and above to be able to support stencil resolve (along with depth).
+    bool const isMultisampledDepthStencil = any(fUsage & DEPTH_STENCIL_USAGE) && samples > 1;
+
     wgpu::TextureUsage transientAttachmentNeeded{ wgpu::TextureUsage::None };
     bool const useTransientAttachment =
             deviceSupportsTransientAttachments &&
@@ -643,12 +652,7 @@ namespace filament::backend {
             none(fUsage & ~TextureUsage::ALL_ATTACHMENTS) &&
             // Usage contains at least one attachment flag.
             any(fUsage & TextureUsage::ALL_ATTACHMENTS) &&
-            // Depth resolve cannot use transient attachment because it uses a custom shader.
-            // TODO: see VulkanDriver::isDepthStencilResolveSupported() to know when to remove this
-            // restriction.
-            // Note that the custom shader does not resolve stencil. We do need to move to vk 1.2
-            // and above to be able to support stencil resolve (along with depth).
-            !(any(fUsage & TextureUsage::DEPTH_ATTACHMENT) && samples > 1);
+            !isMultisampledDepthStencil;
 
     if (useTransientAttachment) {
 #if !defined(__EMSCRIPTEN__)

@@ -180,6 +180,12 @@ VkImageUsageFlags getUsage(VulkanContext const& context, uint8_t samples,
 
     constexpr TextureUsage DEPTH_STENCIL_USAGE =
             TextureUsage::DEPTH_ATTACHMENT | TextureUsage::STENCIL_ATTACHMENT;
+    // Depth resolve cannot use transient attachment because it uses a custom shader.
+    // TODO: see VulkanDriver::isDepthStencilResolveSupported() to know when to remove this
+    // restriction.
+    // Note that the custom shader does not resolve stencil. We do need to move to vk 1.2
+    // and above to be able to support stencil resolve (along with depth).
+    const bool isMultisampledDepthStencil = any(tusage & DEPTH_STENCIL_USAGE) && samples > 1;
 
     // Determine if we can use the transient usage flag combined with lazily allocated memory.
     const bool useTransientAttachment =
@@ -189,12 +195,7 @@ VkImageUsageFlags getUsage(VulkanContext const& context, uint8_t samples,
             none(tusage & ~TextureUsage::ALL_ATTACHMENTS) &&
             // Usage contains at least one attachment flag.
             any(tusage & TextureUsage::ALL_ATTACHMENTS) &&
-            // Depth resolve cannot use transient attachment because it uses a custom shader.
-            // TODO: see VulkanDriver::isDepthStencilResolveSupported() to know when to remove this
-            // restriction.
-            // Note that the custom shader does not resolve stencil. We do need to move to vk 1.2
-            // and above to be able to support stencil resolve (along with depth).
-            (!any(tusage & DEPTH_STENCIL_USAGE) || samples == 1);
+            !isMultisampledDepthStencil;
 
     const VkImageUsageFlags transientFlag =
        useTransientAttachment ? VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT : 0U;

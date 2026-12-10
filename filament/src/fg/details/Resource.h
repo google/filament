@@ -34,6 +34,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace filament {
 
@@ -247,7 +248,21 @@ protected:
 
     void devirtualize(ResourceCreationContext const& context) noexcept override {
         if (!isSubResource()) {
-            ResourceAllocator<RESOURCE>::create(resource, context, name, descriptor, usage);
+            Usage effectiveUsage = usage;
+            if constexpr (std::is_same_v<RESOURCE, FrameGraphTexture>) {
+                bool const spansMultiplePasses = first != last;
+                bool const isSingleSampled = descriptor.samples <= 1;
+                bool const isAttachmentOnly =
+                        none(effectiveUsage & ~FrameGraphTexture::Usage::ALL_ATTACHMENTS) &&
+                        any(effectiveUsage & FrameGraphTexture::Usage::ALL_ATTACHMENTS);
+                if (spansMultiplePasses && isSingleSampled && isAttachmentOnly) {
+                    // Backends (Vulkan, WebGPU) treat attachment-only textures as transient
+                    // (lazily-allocated / memoryless) and discard them at endRenderPass().
+                    // A resource spanning multiple passes must persist across render passes.
+                    effectiveUsage |= FrameGraphTexture::Usage::BLIT_SRC;
+                }
+            }
+            ResourceAllocator<RESOURCE>::create(resource, context, name, descriptor, effectiveUsage);
         } else {
             // resource is guaranteed to be initialized before we are by construction
             resource = static_cast<Resource const*>(parent)->resource;
