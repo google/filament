@@ -19,6 +19,7 @@
 #include <math/scalar.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -288,6 +289,27 @@ void computeDistributionStats(std::vector<double> values, double* outP50, double
         varSum += d * d;
     }
     *outStddev = std::sqrt(varSum / double(values.size()));
+}
+
+double computeTimingDiscrepancyMs(double const frameGpuMsMean, double const baselineGpuMsMean,
+        double const windowWallFrameMs, double const windowWallBaselineMs) noexcept {
+    // Compare per-frame GPU means against per-frame flushed window wall-clock means so bimodal
+    // mid-window clock steps (where p50 diverges from the window mean) do not fabricate error:
+    // 1. Under-reporting upscaler GPU cost causes wall-clock delta to exceed timer-query delta.
+    // 2. Over-reporting baseline or upscaler GPU time above total wall-clock frame time is
+    //    physically impossible across a flushed N-frame window.
+    double const upscalerGpuMsMean = frameGpuMsMean - baselineGpuMsMean;
+    double const windowWallUpscalerMs = windowWallFrameMs - windowWallBaselineMs;
+    double const underReportDiscrepancy =
+            std::max(0.0, windowWallUpscalerMs - upscalerGpuMsMean);
+    double const overReportBaselineDiscrepancy =
+            std::max(0.0, baselineGpuMsMean - windowWallBaselineMs);
+    double const overReportUpscalerDiscrepancy =
+            std::max(0.0, frameGpuMsMean - windowWallFrameMs);
+    return std::max({
+            underReportDiscrepancy,
+            overReportBaselineDiscrepancy,
+            overReportUpscalerDiscrepancy });
 }
 
 double rmse(LinearImage const& a, LinearImage const& b,
@@ -689,6 +711,53 @@ bool writeNpyFile(char const* const path, char const* const descr,
     }
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     return writeNpy(out, descr, shape, data, byteSize);
+}
+
+bool writeTextFile(utils::Path const& path, std::string_view const content,
+        std::string* const outError) {
+    if (path.isEmpty()) {
+        if (outError) {
+            *outError = "empty output path";
+        }
+        return false;
+    }
+    utils::Path const parent = path.getParent();
+    if (!parent.isEmpty()) {
+        errno = 0;
+        if (!parent.mkdirRecursive()) {
+            if (outError) {
+                int const err = errno;
+                *outError = "failed to create parent directory '" + parent.getPath() + "'"
+                        + (err != 0 ? std::string(": ") + std::strerror(err) : std::string());
+            }
+            return false;
+        }
+    }
+    errno = 0;
+    std::ofstream out(path.c_str(), std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        if (outError) {
+            int const err = errno;
+            *outError = "failed to open '" + path.getPath() + "' for writing"
+                    + (err != 0 ? std::string(": ") + std::strerror(err) : std::string());
+        }
+        return false;
+    }
+    if (!content.empty()) {
+        out.write(content.data(), std::streamsize(content.size()));
+    }
+    out.flush();
+    bool const writeOk = out.good();
+    out.close();
+    if (!writeOk || !out.good()) {
+        if (outError) {
+            int const err = errno;
+            *outError = "failed while writing '" + path.getPath() + "'"
+                    + (err != 0 ? std::string(": ") + std::strerror(err) : std::string());
+        }
+        return false;
+    }
+    return true;
 }
 
 namespace {

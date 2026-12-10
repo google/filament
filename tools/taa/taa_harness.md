@@ -54,7 +54,8 @@ energy, `+6 dB` = 2x lower RMS error) alongside their direct physical units:
    - **Unmodeled Motion** (`fox_skinned_run` skeletal animation clip `-A 2`, and `ssr_reflection`
      sliding specular reflection with SSR enabled)
 4. **`GPU Performance` (ms, when `--perf` is passed; lower is better)** — Isolated GPU cost of the
-   upscaler dispatch in milliseconds (`upscaler_gpu_ms_p50`, `upscaler_gpu_ms_p90`), measured at a
+   upscaler dispatch in milliseconds (`upscaler_gpu_ms_p50`, `upscaler_gpu_ms_p95`; aggregated in
+   `benchmark_summary` as `perf_upscaler_gpu_ms`, `perf_upscaler_gpu_p95_ms`), measured at a
    realistic target viewport (`--perf-resolution 1920x1080` by default) with zero pixel readback
    during the timed window. Differential GPU cost is computed by pairing an identical render-res
    baseline pass (`taa.enabled = false`, `motionVectors = true`, `disable_subpasses = true` so tonemap
@@ -405,17 +406,30 @@ Fox and quietly puts the third column back up near `defaults` has broken it.
 - **`aliased_*`** (only meaningful for `--camera-motion rotate --jitter-pattern helix4` at 2:1) —
   exactness check against a plain non-antialiased render at output resolution. Only interpretable
   in that specific configuration; ignore it otherwise.
-- **`upscaler_gpu_ms_p50`** / **`upscaler_gpu_ms_p90`** (with `--perf`) — differential GPU cost of
-  the upscaler in milliseconds (`max(0.0, frame_gpu_ms_p50 - baseline_gpu_ms_p50)`). Lower is
-  better.
-- **`frame_gpu_ms_p50`** / **`baseline_gpu_ms_p50`** / **`frame_gpu_ms_iqr`** (with `--perf`) —
+- **`upscaler_gpu_ms_p50`** / **`upscaler_gpu_ms_p95`** (with `--perf`; aggregated in
+  `benchmark_summary` and `benchmark` records as **`perf_upscaler_gpu_ms`** /
+  **`perf_upscaler_gpu_p95_ms`**) — differential GPU cost of the upscaler in milliseconds
+  (`frame_gpu_ms_p50 - baseline_gpu_ms_p50` for p50, `frame_gpu_ms_p95 - baseline_gpu_ms_p50`
+  for p95). Lower is better.
+- **`frame_gpu_ms_p50`** / **`baseline_gpu_ms_p50`** / **`frame_gpu_ms_iqr`** (with `--perf`;
+  aggregated as `perf_frame_gpu_ms`, `perf_baseline_gpu_ms`, `perf_frame_gpu_iqr_ms`) —
   median full-frame GPU time with upscaler enabled, median render-resolution baseline GPU time, and
   interquartile range (`p75 - p25`, noise/stability indicator).
-- **`timing_discrepancy_ms`** / **`post_check_passed`** / **`cts_valid`** (with `--perf`) — CTS
-  anti-cheat metrics: `timing_discrepancy_ms` compares hardware timer queries against wall-clock /
-  completion-fence intervals (`<= 0.25 ms` required), `post_check_passed` verifies non-trivial jitter
-  accumulation on post-window drain frames (`1.0` = pass), and `cts_valid` combines these with
-  Android ADPF Fixed Performance Mode and thermal stability (`<= LIGHT`).
+- **`timing_discrepancy_ms`** / **`post_check_passed`** / **`cts_valid`** (with `--perf`;
+  aggregated as `perf_timing_discrepancy_ms`, `perf_post_check_passed`, `perf_cts_valid` /
+  `cts_valid`) — CTS anti-cheat metrics: `timing_discrepancy_ms` is the largest of three flushed
+  N-frame window checks comparing per-frame hardware GPU **means** against per-frame window
+  wall-clock **means** (under-reported upscaler mean vs incremental wall-clock mean, over-reported
+  baseline mean, and over-reported frame mean); validity requires `perf_frame_gpu_ms > 0` and
+  `perf_timing_discrepancy_ms <= max(0.5 ms, 25% of mean frame GPU time)` (where `perf_frame_gpu_ms`
+  remains the mean across scenarios of median frame GPU time).
+  `post_check_passed` (`1.0` = pass) captures the upscaled output on drain frame 0 and a
+  native-resolution aliased render at the identical final pose on drain frame 1, verifying exact
+  output dimensions, all finite RGB pixels, mean luma `> 1e-4`, and `RMSE < 0.25` against the
+  aliased native render. `cts_valid` combines these with Android ADPF Fixed Performance Mode
+  (required on Android) and thermal stability, requiring the worst (maximum) thermal status
+  observed across startup and the start/end of every timed window (recorded in
+  `thermal_status_end`) to be `<= LIGHT` (`<= 1`).
 
 ## CLI cheat sheet (defaults as of this file; `--help` is authoritative)
 

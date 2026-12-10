@@ -1970,21 +1970,17 @@ void appendPerfMetrics(App* app, Run& run, std::vector<Record>* records) {
     run.summary.windowWallUpscalerMs =
             run.summary.windowWallFrameMs - run.summary.windowWallBaselineMs;
 
-    // Cross-validation against timestamp spoofing:
+    // Cross-validation against timestamp spoofing (mean vs. mean across the flushed N-frame
+    // window, keeping upscalerGpuMsP50/P95 unchanged as the reported output metrics):
     // 1. Under-reporting the upscaler's GPU cost causes wall-clock delta to exceed timer-query
-    //    delta when GPU-bound (`windowWallUpscalerMs - upscalerGpuMsP50`).
+    //    delta when GPU-bound (`windowWallUpscalerMs - upscalerGpuMsMean`).
     // 2. Over-reporting the baseline or upscaler timer query above total wall-clock frame time is
     //    physically impossible across a flushed N-frame window.
-    double const underReportDiscrepancy =
-            std::max(0.0, run.summary.windowWallUpscalerMs - run.summary.upscalerGpuMsP50);
-    double const overReportBaselineDiscrepancy =
-            std::max(0.0, run.summary.baselineGpuMsP50 - run.summary.windowWallBaselineMs);
-    double const overReportUpscalerDiscrepancy =
-            std::max(0.0, run.summary.frameGpuMsP50 - run.summary.windowWallFrameMs);
-    run.summary.timingDiscrepancyMs = std::max({
-            underReportDiscrepancy,
-            overReportBaselineDiscrepancy,
-            overReportUpscalerDiscrepancy });
+    run.summary.timingDiscrepancyMs = computeTimingDiscrepancyMs(
+            run.summary.frameGpuMsMean,
+            run.summary.baselineGpuMsMean,
+            run.summary.windowWallFrameMs,
+            run.summary.windowWallBaselineMs);
 
     // Post-window output verification: verify that the upscaled output captured on drain frame 0
     // is non-empty, finite, non-black, and structurally consistent with the native aliased render
@@ -2527,23 +2523,34 @@ std::string serializeBenchmarkJson(App* app, std::vector<Record> const& records,
     return json.str();
 }
 
-void writeJson(App* app, std::vector<Record> const& records,
+bool writeJson(App* app, std::vector<Record> const& records,
         std::vector<BenchmarkSummary> const& summaries) {
     Options const& o = app->options;
-    std::string const dumpField = computeDumpDirForJson(o.output, o.dumpDirectory);
+    bool const hasDumpDir = !o.dumpDirectory.isEmpty() && o.dumpDirectory.exists();
+    std::string const dumpField = hasDumpDir
+            ? computeDumpDirForJson(o.output, o.dumpDirectory)
+            : std::string();
     std::string const mainPayload = serializeBenchmarkJson(app, records, summaries, dumpField);
 
-    std::ofstream out(o.output.c_str(), std::ios::trunc);
-    out << mainPayload;
+    std::string err;
+    if (!writeTextFile(o.output, mainPayload, &err)) {
+        fprintf(stderr, "taa_harness: ERROR: %s\n", err.c_str());
+        return false;
+    }
     printf("taa_harness: wrote %zu records to %s\n", records.size(), o.output.c_str());
 
-    if (!o.dumpDirectory.isEmpty()) {
+    if (hasDumpDir) {
         Path const dumpJson = o.dumpDirectory.concat("results.json");
         if (dumpJson.getAbsolutePath().getPath() != o.output.getAbsolutePath().getPath()) {
-            std::ofstream dumpOut(dumpJson.c_str(), std::ios::trunc);
-            dumpOut << serializeBenchmarkJson(app, records, summaries, ".");
+            std::string dumpErr;
+            if (!writeTextFile(dumpJson, serializeBenchmarkJson(app, records, summaries, "."),
+                        &dumpErr)) {
+                fprintf(stderr, "taa_harness: ERROR: %s\n", dumpErr.c_str());
+                return false;
+            }
         }
     }
+    return true;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3821,10 +3828,10 @@ void captureDevFrame(App* app, Renderer* renderer, Run& run, Shot const& shot) {
     run.devFrames.push_back(std::move(rec));
 }
 
-void writeDevFramesJson(App const* app, Run& run) {
+bool writeDevFramesJson(App const* app, Run& run) {
     Options const& o = app->options;
     if (o.dumpDirectory.isEmpty() || run.devFrames.empty() || run.devManifestWritten) {
-        return;
+        return true;
     }
     Path const runDir = Path(o.dumpDirectory + runDumpDirName(run));
     Path const devDir = Path(runDir + "dev");
@@ -4000,14 +4007,15 @@ void writeDevFramesJson(App const* app, Run& run) {
     out << "  ]\n}\n";
 
     Path const manifestPath = Path(devDir + "dev_frames.json");
-    std::ofstream file(manifestPath.c_str(), std::ios::binary | std::ios::trunc);
-    if (file) {
-        std::string const str = out.str();
-        file.write(str.data(), std::streamsize(str.size()));
-    }
     run.devManifestWritten = true;
+    std::string err;
+    if (!writeTextFile(manifestPath, out.str(), &err)) {
+        fprintf(stderr, "taa_harness: ERROR: %s\n", err.c_str());
+        return false;
+    }
     printf("taa_harness: wrote %s (%zu warmup + %zu capture dev frames)\n",
             manifestPath.c_str(), warmupCount, captureCount);
+    return true;
 }
 
 void postRender(Engine* engine, View* view, Scene*, Renderer* renderer) {
@@ -4109,7 +4117,9 @@ void postRender(Engine* engine, View* view, Scene*, Renderer* renderer) {
         run.metricsAppended = true;
     }
     if (runEnded && !run.devFrames.empty() && !run.devManifestWritten) {
-        writeDevFramesJson(app, run);
+        if (!writeDevFramesJson(app, run) && app->exitCode == 0) {
+            app->exitCode = 1;
+        }
     }
 
     if (app->nextShot >= app->shots.size()) {
@@ -4131,7 +4141,9 @@ void cleanup(Engine* engine, View*, Scene*) {
         std::vector<Record> records = std::move(app->completedRecords);
         for (Run& run: app->runs) {
             if (!run.devFrames.empty() && !run.devManifestWritten) {
-                writeDevFramesJson(app, run);
+                if (!writeDevFramesJson(app, run) && app->exitCode == 0) {
+                    app->exitCode = 1;
+                }
             }
             if (run.config.kind == RunKind::QUALITY) {
                 if (!run.metricsAppended) {
@@ -4143,10 +4155,13 @@ void cleanup(Engine* engine, View*, Scene*) {
             }
         }
         std::vector<BenchmarkSummary> const summaries = computeBenchmarkSummaries(app, &records);
-        writeJson(app, records, summaries);
+        bool const wroteJson = writeJson(app, records, summaries);
+        if (!wroteJson && app->exitCode == 0) {
+            app->exitCode = 1;
+        }
         if (app->options.benchmark || app->options.perf) {
             printBenchmarkScorecard(app, summaries);
-            if (!app->options.compareFiles.empty()) {
+            if (wroteJson && !app->options.compareFiles.empty()) {
                 std::vector<Path> files = app->options.compareFiles;
                 std::string const selfPath = app->options.output.getAbsolutePath().getPath();
                 bool alreadyListed = false;

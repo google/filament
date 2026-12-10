@@ -18,6 +18,8 @@
 
 #include <image/LinearImage.h>
 
+#include <utils/Path.h>
+
 #include <math/scalar.h>
 #include <math/vec2.h>
 #include <math/vec3.h>
@@ -27,7 +29,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -535,6 +540,86 @@ TEST(TaaMetricsTest, DevPreviewRenderersAndNanDetection) {
     EXPECT_GT(luma(mvImg.getPixelRef(1, 0)), 0.01f);
     EXPECT_GT(mvStats.maxVal, 4.0);
 
+}
+
+TEST(TaaMetricsTest, ComputeTimingDiscrepancyMsBimodalAndSpoofing) {
+    // Bimodal clock step mid-window: 76 frames at 8.8 ms then 52 frames at 22.2 ms. Median stays
+    // at 8.8 ms while window mean (and wall-clock per frame) is ~14.24 ms. Mean-vs-mean
+    // cross-check must pass instead of fabricating a >5 ms discrepancy from p50 vs wall mean.
+    std::vector<double> bimodalFrame(76, 8.8);
+    bimodalFrame.insert(bimodalFrame.end(), 52, 22.2);
+    std::vector<double> steadyBase(128, 0.72);
+    double fP50 = 0.0, fP95 = 0.0, fIqr = 0.0, fMean = 0.0, fStd = 0.0;
+    double bP50 = 0.0, bP95 = 0.0, bIqr = 0.0, bMean = 0.0, bStd = 0.0;
+    computeDistributionStats(bimodalFrame, &fP50, &fP95, &fIqr, &fMean, &fStd);
+    computeDistributionStats(steadyBase, &bP50, &bP95, &bIqr, &bMean, &bStd);
+    EXPECT_NEAR(fP50, 8.8, 1e-6);
+    EXPECT_GT(fMean - fP50, 5.0);
+    double const bimodalDisc = computeTimingDiscrepancyMs(fMean, bMean, fMean + 0.05, bMean + 0.08);
+    EXPECT_NEAR(bimodalDisc, 0.0, 1e-6);
+    EXPECT_LE(bimodalDisc, std::max(0.5, 0.25 * fP50));
+
+    // Slightly higher upscaled wall overhead still stays well within tolerance.
+    EXPECT_NEAR(computeTimingDiscrepancyMs(fMean, bMean, fMean + 0.15, bMean + 0.05), 0.10, 1e-6);
+
+    // All three spoofing directions are caught when means disagree with wall-clock means:
+    // 1. Under-reported upscaler GPU cost vs incremental wall time.
+    EXPECT_NEAR(computeTimingDiscrepancyMs(4.0, 1.0, 10.0, 1.2), 5.8, 1e-6);
+    // 2. Over-reported baseline GPU time above baseline wall time.
+    EXPECT_NEAR(computeTimingDiscrepancyMs(8.0, 3.5, 7.5, 1.5), 2.0, 1e-6);
+    // 3. Over-reported upscaled frame GPU time above upscaled wall time.
+    EXPECT_NEAR(computeTimingDiscrepancyMs(12.0, 1.0, 9.0, 1.1), 3.0, 1e-6);
+}
+
+TEST(TaaMetricsTest, WriteTextFileCreatesParentsAndFailsOnUnwritablePath) {
+    namespace fs = std::filesystem;
+    char const* const tmpEnv = std::getenv("TMPDIR");
+    fs::path const baseDir = (tmpEnv && tmpEnv[0] != '\0')
+            ? fs::path(tmpEnv)
+            : fs::current_path();
+    fs::path const rootDir = baseDir / "test_taa_metrics_write_text_file";
+    std::error_code ec;
+    fs::remove_all(rootDir, ec);
+    ASSERT_TRUE(fs::create_directories(rootDir, ec));
+
+    // Nested non-existent parent directories are created and exact contents are written.
+    fs::path const nestedFile = rootDir / "nested" / "sub" / "dir" / "out.json";
+    std::string const payload = "{\n  \"ok\": true\n}\n";
+    std::string err;
+    EXPECT_TRUE(writeTextFile(utils::Path(nestedFile.string()), payload, &err)) << err;
+    EXPECT_TRUE(err.empty());
+    ASSERT_TRUE(fs::is_regular_file(nestedFile));
+    {
+        std::ifstream in(nestedFile, std::ios::binary);
+        std::string const readBack(
+                (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(readBack, payload);
+    }
+
+    // Empty output path fails cleanly.
+    err.clear();
+    EXPECT_FALSE(writeTextFile(utils::Path(""), payload, &err));
+    EXPECT_FALSE(err.empty());
+
+    // Parent component that is an existing regular file fails cleanly (both direct and nested).
+    fs::path const blocker = rootDir / "blocker_file";
+    ASSERT_TRUE(writeTextFile(utils::Path(blocker.string()), "x", &err)) << err;
+
+    err.clear();
+    EXPECT_FALSE(writeTextFile(utils::Path((blocker / "out.json").string()), payload, &err));
+    EXPECT_FALSE(err.empty());
+
+    err.clear();
+    EXPECT_FALSE(writeTextFile(
+            utils::Path((blocker / "deeper" / "out.json").string()), payload, &err));
+    EXPECT_FALSE(err.empty());
+
+    // Existing directory as target file fails cleanly.
+    err.clear();
+    EXPECT_FALSE(writeTextFile(utils::Path((rootDir / "nested").string()), payload, &err));
+    EXPECT_FALSE(err.empty());
+
+    fs::remove_all(rootDir, ec);
 }
 
 } // namespace

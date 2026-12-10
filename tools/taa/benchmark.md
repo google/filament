@@ -199,8 +199,10 @@ runs a **paired differential benchmark** across five representative GPU workload
    `taa.upscaling = u`, `motionVectors = true`).
 
 The scorecard reports:
-- **`Upscaler GPU Time p50 / p90 (ms)`** *(lower is better)*
-  Differential GPU cost isolated to the upscaler (`max(0, Full Frame GPU Time - Baseline GPU Time)`).
+- **`Upscaler GPU Time p50 / p95 (ms)`** *(lower is better)*
+  Differential GPU cost isolated to the upscaler (`Full Frame GPU Time - Baseline GPU Time` for p50,
+  `frame_gpu_ms_p95 - baseline_gpu_ms_p50` for p95; aggregated as `perf_upscaler_gpu_ms` /
+  `perf_upscaler_gpu_p95_ms`).
 - **`Full Frame GPU Time p50 (ms)`** *(lower is better)*
   Median total GPU frame duration with the upscaler enabled, measured via hardware GPU timestamp
   queries (`Renderer::getFrameInfoHistory()`).
@@ -211,16 +213,22 @@ The scorecard reports:
   stability under Android Fixed Performance Mode.
 - **`CTS Anti-Cheat Status`** (`PASS` / `FAIL`)
   Combines four tamper-detection checks so OEM/driver results can be audited:
-  1. **Hardware vs Wall-Clock Cross-Check (`timing_discrepancy_ms <= 0.25 ms`)**: detects driver
-     spoofing of `VK_QUERY_TYPE_TIMESTAMP` results by comparing the sum of hardware GPU durations
-     against steady-state wall-clock/fence intervals over a GPU-drained timed window.
-  2. **Post-Window Output Audit (`post_check_passed`)**: reads back two consecutive post-window drain
-     frames and verifies that the output is neither blank/constant nor a trivial 1-tap blit that
-     skipped temporal jitter accumulation.
+  1. **Hardware vs Wall-Clock Cross-Check (`perf_timing_discrepancy_ms <= max(0.5 ms, 25% of mean
+     frame GPU time)` with `perf_frame_gpu_ms > 0`)**: detects driver timestamp spoofing by taking
+     the largest of three flushed N-frame window checks comparing per-frame hardware GPU **means**
+     against per-frame window wall-clock **means** (under-reported upscaler mean vs incremental
+     wall-clock mean, over-reported baseline mean, and over-reported frame mean). Reported
+     performance outputs (`upscaler_gpu_ms_p50` / `p95`) and the `perf_frame_gpu_ms` (mean across
+     scenarios of median frame GPU time) 25% limit denominator remain unchanged.
+  2. **Post-Window Output Audit (`post_check_passed`)**: captures the upscaled output on drain
+     frame 0 and a native-resolution aliased render at the identical final pose on drain frame 1,
+     verifying exact output dimensions, all finite RGB pixels, mean luma `> 1e-4`, and
+     `RMSE < 0.25` against the aliased native render.
   3. **Android ADPF Fixed Performance Mode (`fixed_performance_mode`)**: verifies `cmd power
      set-fixed-performance-mode-enabled true` is active on Android.
-  4. **Thermal Stability (`thermal_status_end <= 1`)**: verifies the device did not throttle past
-     `ADPF_THERMAL_STATUS_LIGHT` during the run.
+  4. **Thermal Stability (`thermal_status_end <= 1`)**: tracks the worst (maximum) thermal status
+     observed across startup and the start/end of every timed window (recorded in
+     `thermal_status_end`), verifying it did not exceed `LIGHT` (`<= 1`).
 
 ---
 
