@@ -870,9 +870,11 @@ void FAssetLoader::createRenderable(const cgltf_node* node, Entity const entity,
     // is not.
     size_t morphingVertexCount = 0;
     for (cgltf_size index = 0; index < primitiveCount; ++index, ++outputPrim, ++inputPrim) {
-        RenderableManager::PrimitiveType primType;
+        RenderableManager::PrimitiveType primType = RenderableManager::PrimitiveType::TRIANGLES;
         if (!getPrimitiveType(inputPrim->type, &primType)) {
             slog.e << "Unsupported primitive type in " << name << io::endl;
+            mError = true;
+            continue;
         }
 
         if (rawNumMorphTargets != inputPrim->targets_count) {
