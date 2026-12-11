@@ -351,101 +351,104 @@ public:
         /**
          * The Filament texture format.
          */
-        TextureFormat filamentFormat;
+        TextureFormat filamentFormat = TextureFormat::UNUSED;
 
         /**
          * The Filament texture usage.
          */
-        TextureUsage filamentUsage;
+        TextureUsage filamentUsage = TextureUsage::NONE;
 
         /**
          * The width of the external image
          */
-        uint32_t width;
+        uint32_t width = 0;
 
         /**
          * The height of the external image
          */
-        uint32_t height;
+        uint32_t height = 0;
 
         /**
          * The number of mipmap levels of the external image
          */
-        uint32_t mipLevels;
+        uint32_t mipLevels = 0;
 
         /**
          * The layer count of the external image
          */
-        uint32_t layers;
+        uint32_t layers = 0;
 
         /**
          * The numbers of samples per texel
          */
-        VkSampleCountFlagBits samples;
+        VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
 
         /**
          * The format of the external image
          */
-        VkFormat format;
+        VkFormat format = VK_FORMAT_UNDEFINED;
 
         /**
          * The type of external format (opaque int) if used.
          */
-        uint64_t externalFormat;
+        uint64_t externalFormat = 0;
 
         /**
          * Image usage
          */
-        VkImageUsageFlags usage;
+        VkImageUsageFlags usage = 0;
 
         /**
          * Allocation size
          */
-        VkDeviceSize allocationSize;
+        VkDeviceSize allocationSize = 0;
 
         /**
          * Heap information
          */
-        uint32_t memoryTypeBits;
+        uint32_t memoryTypeBits = 0;
 
         /**
          * Ycbcr conversion components
          */
-        VkComponentMapping ycbcrConversionComponents;
+        VkComponentMapping ycbcrConversionComponents = {};
 
         /**
          * Ycbcr model
          */
-        VkSamplerYcbcrModelConversion ycbcrModel;
+        VkSamplerYcbcrModelConversion ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
 
         /**
          * Ycbcr range
          */
-        VkSamplerYcbcrRange ycbcrRange;
+        VkSamplerYcbcrRange ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
 
         /**
          * Ycbcr x chroma offset
          */
-        VkChromaLocation xChromaOffset;
+        VkChromaLocation xChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
 
         /**
          * Ycbcr y chroma offset
          */
-        VkChromaLocation yChromaOffset;
+        VkChromaLocation yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
 
         /*
          * YUV is software decoded (YV12 or 8Cb8Cr8_420) for use to
          * copy from staging to a GPU sampleable tiled YUV image
          */
-       bool isStagingRequired;
+        bool isStagingRequired = false;
 
-       /*
-        * Adding an explicit field for chroma conversion
-        * requirement.
-        * Per Vulkan requirement all YUV texture require the creation of a VkSamplerYcbcrModelConversion
-        * https://docs.vulkan.org/refpages/latest/refpages/source/VkSamplerYcbcrModelConversion.html
-        */
-       bool isChromaConversionRequired;
+        /*
+         * Adding an explicit field for chroma conversion requirement. Per Vulkan requirement all
+         * YUV textures require the creation of a VkSamplerYcbcrModelConversion.
+         * https://docs.vulkan.org/refpages/latest/refpages/source/VkSamplerYcbcrModelConversion.html
+         */
+        bool isChromaConversionRequired = false;
+
+        inline bool valid() const noexcept {
+            return width > 0 && height > 0 && mipLevels > 0 && layers > 0;
+        }
     };
 
 
@@ -573,6 +576,16 @@ protected:
      * Query if transient attachments are supported by the backend.
      */
     bool isTransientAttachmentSupported() const noexcept;
+
+    /**
+     * Query if protected memory is supported by the backend.
+     */
+    bool isProtectedMemorySupported() const noexcept;
+
+    /**
+     * Query the selected physical device limits.
+     */
+    VkPhysicalDeviceLimits const& getPhysicalDeviceLimits() const noexcept;
 
     /**
      * Query if RenderDoc capture mode is enabled for the backend.

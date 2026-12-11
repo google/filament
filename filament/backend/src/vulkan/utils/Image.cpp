@@ -253,6 +253,70 @@ filament::backend::Platform::ExternalImageHandle createExternalImageFromRaw(
 
 }
 
+bool validateAndroidExternalImageDesc(AndroidExternalImageDesc const& desc,
+        uint32_t const maxImageDimension2D, bool const protectedMemorySupported) noexcept {
+    if (desc.width == 0 || desc.height == 0 ||
+            desc.width > maxImageDimension2D || desc.height > maxImageDimension2D) {
+        LOG(ERROR) << "Unsupported AHardwareBuffer dimensions: " << desc.width << "x" << desc.height
+                   << " (maxImageDimension2D=" << maxImageDimension2D << ")";
+        return false;
+    }
+    if (desc.layers != 1) {
+        LOG(ERROR) << "Unsupported AHardwareBuffer layer count: " << desc.layers;
+        return false;
+    }
+    if (desc.isBlobFormat) {
+        LOG(ERROR) << "AHARDWAREBUFFER_FORMAT_BLOB is not supported as an external image.";
+        return false;
+    }
+    if (desc.hasGpuDataBufferUsage) {
+        LOG(ERROR) << "AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER is not supported as an external "
+                   << "image.";
+        return false;
+    }
+    if (desc.hasGpuCubeMapUsage) {
+        LOG(ERROR) << "AHARDWAREBUFFER_USAGE_GPU_CUBE_MAP is not supported as an external image.";
+        return false;
+    }
+    if (desc.isProtected && !protectedMemorySupported) {
+        LOG(ERROR) << "Protected AHardwareBuffer requested without protected memory support.";
+        return false;
+    }
+    if (desc.isStagingRequired && desc.isProtected) {
+        LOG(ERROR) << "Protected AHardwareBuffer cannot use CPU YUV staging.";
+        return false;
+    }
+    return true;
+}
+
+bool validateExternalImageProperties(VulkanPlatform::ExternalImageMetadata const& metadata,
+        bool const hasGpuSampledUsage, uint64_t const driverExternalFormat) noexcept {
+    if (metadata.isStagingRequired) {
+        return true;
+    }
+    if (metadata.isChromaConversionRequired) {
+        if (driverExternalFormat == 0 || !hasGpuSampledUsage ||
+                metadata.allocationSize == 0 || metadata.memoryTypeBits == 0) {
+            LOG(ERROR) << "Unsupported external format AHardwareBuffer properties "
+                       << "(externalFormat=" << driverExternalFormat
+                       << ", hasGpuSampledUsage=" << hasGpuSampledUsage
+                       << ", allocationSize=" << metadata.allocationSize
+                       << ", memoryTypeBits=" << metadata.memoryTypeBits << ")";
+            return false;
+        }
+        return true;
+    }
+    if (metadata.format == VK_FORMAT_UNDEFINED || metadata.usage == 0 ||
+            metadata.allocationSize == 0 || metadata.memoryTypeBits == 0) {
+        LOG(ERROR) << "Unsupported AHardwareBuffer Vulkan properties "
+                   << "(format=" << metadata.format << ", usage=" << metadata.usage
+                   << ", allocationSize=" << metadata.allocationSize
+                   << ", memoryTypeBits=" << metadata.memoryTypeBits << ")";
+        return false;
+    }
+    return true;
+}
+
 } // namespace filament::backend::fvkutils
 
 bool operator<(const VkImageSubresourceRange& a, const VkImageSubresourceRange& b) {

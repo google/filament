@@ -19,8 +19,6 @@
 #include "vulkan/utils/Conversion.h"
 #include "vulkan/VulkanConstants.h"
 
-#include <utils/Panic.h>
-
 #if defined(__ANDROID__)
 #include <vulkan/vulkan_android.h>  // for VkExternalFormatANDROID
 #endif
@@ -66,11 +64,13 @@ VkSamplerYcbcrConversion VulkanYcbcrConversionCache::getConversion(
     }
 #endif
 
-    VkSamplerYcbcrConversion conversion;
-    VkResult result =
+    VkSamplerYcbcrConversion conversion = VK_NULL_HANDLE;
+    VkResult const result =
             vkCreateSamplerYcbcrConversion(mDevice, &conversionInfo, nullptr, &conversion);
-    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS) << "Unable to create Ycbcr Conversion."
-                                                       << " error=" << static_cast<int32_t>(result);
+    if (result != VK_SUCCESS) {
+        FVK_LOGE << "Unable to create Ycbcr Conversion. error=" << static_cast<int32_t>(result);
+        return VK_NULL_HANDLE;
+    }
 
     mCache.insert({ params, conversion });
     return conversion;

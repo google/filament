@@ -1074,6 +1074,14 @@ bool VulkanPlatform::isTransientAttachmentSupported() const noexcept {
     return mImpl->mContext.isLazilyAllocatedMemorySupported();
 }
 
+bool VulkanPlatform::isProtectedMemorySupported() const noexcept {
+    return mImpl->mContext.isProtectedMemorySupported();
+}
+
+VkPhysicalDeviceLimits const& VulkanPlatform::getPhysicalDeviceLimits() const noexcept {
+    return mImpl->mContext.getPhysicalDeviceLimits();
+}
+
 void VulkanPlatform::registerPipelineCachePrewarmExternalFormat(
         const ExternalYcbcrFormat& format) noexcept {
     mImpl->mContext.addPipelineCachePrewarmExternalFormat(format);
