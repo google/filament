@@ -66,6 +66,64 @@ namespace filament::backend {
 
 namespace {
 
+void destroyExternalImageData(VkDevice device, VulkanPlatform::ImageData const& data) noexcept {
+    auto destroyBundle = [device](VulkanPlatform::ImageData::Bundle const& bundle) noexcept {
+        if (bundle.image != VK_NULL_HANDLE) {
+            vkDestroyImage(device, bundle.image, VKALLOC);
+        }
+        if (bundle.memory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, bundle.memory, VKALLOC);
+        }
+        if (bundle.stagingBuffer != VK_NULL_HANDLE) {
+            vkDestroyBuffer(device, bundle.stagingBuffer, VKALLOC);
+        }
+        if (bundle.stagingMemory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, bundle.stagingMemory, VKALLOC);
+        }
+    };
+    destroyBundle(data.internal);
+    destroyBundle(data.external);
+}
+
+struct ResolvedExternalImage {
+    VkFormat vkformat = VK_FORMAT_UNDEFINED;
+    VkImage vkimage = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkSamplerYcbcrConversion conversion = VK_NULL_HANDLE;
+};
+
+bool resolveExternalImageBinding(VkDevice device,
+        VulkanExternalImageManager& externalImageManager,
+        VulkanPlatform::ExternalImageMetadata const& metadata,
+        VulkanPlatform::ImageData const& imgData,
+        ResolvedExternalImage& out) noexcept {
+    if (!imgData.internal.valid() && !imgData.external.valid()) {
+        destroyExternalImageData(device, imgData);
+        return false;
+    }
+
+    VulkanPlatform::ExternalImageMetadata conversionMetadata = metadata;
+    out.vkformat = metadata.format;
+    if (imgData.internal.valid()) {
+        conversionMetadata.externalFormat = 0;
+        out.vkimage = imgData.internal.image;
+        out.memory = imgData.internal.memory;
+    } else { // imgData.external.valid()
+        out.vkformat = VK_FORMAT_UNDEFINED;
+        out.vkimage = imgData.external.image;
+        out.memory = imgData.external.memory;
+    }
+
+    bool const requiresYcbcrConversion = conversionMetadata.externalFormat != 0 ||
+            fvkutils::isVKYcbcrConversionFormat(out.vkformat);
+    out.conversion = externalImageManager.getVkSamplerYcbcrConversion(conversionMetadata);
+    if (requiresYcbcrConversion && out.conversion == VK_NULL_HANDLE) {
+        destroyExternalImageData(device, imgData);
+        return false;
+    }
+    return true;
+}
+
 void updateYUVStagingTexture(VulkanPlatform* platform, VulkanCommandBuffer& commands,
         resource_ptr<VulkanTexture> texture) {
     Platform::ExternalImageHandle externalHandle = texture->getYUVStagingHandle();
@@ -407,6 +465,7 @@ void VulkanDriver::terminate() {
 
     mCurrentSwapChain = {};
     mDefaultRenderTarget = {};
+    mFallbackExternalTexture = {};
     mPipelineState = {};
 
     mQueryManager.terminate();
@@ -975,43 +1034,58 @@ void VulkanDriver::createTextureViewSwizzleAsyncR(Handle<HwTexture> th, Handle<H
     scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
+resource_ptr<VulkanTexture> VulkanDriver::getOrCreateFallbackExternalTexture() {
+    if (!mFallbackExternalTexture) {
+        mFallbackExternalTexture = resource_ptr<VulkanTexture>::construct(&mResourceManager,
+                mPlatform->getDevice(), mPlatform->getPhysicalDevice(), mContext, mAllocator,
+                &mResourceManager, &mCommands, SamplerType::SAMPLER_2D, /*levels=*/1,
+                TextureFormat::RGBA8, /*samples=*/1, /*w=*/1, /*h=*/1, /*depth=*/1,
+                TextureUsage::SAMPLEABLE | TextureUsage::UPLOADABLE, mStagePool, mSmallImagePool);
+        auto& commands = mCommands.get();
+        VkImageSubresourceRange const range = mFallbackExternalTexture->getPrimaryViewRange();
+        mFallbackExternalTexture->transitionLayout(&commands, range, VulkanLayout::TRANSFER_DST);
+        VkClearColorValue const clearColor = {{ 0.0f, 0.0f, 0.0f, 1.0f }};
+        vkCmdClearColorImage(commands.buffer(), mFallbackExternalTexture->getVkImage(),
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearColor, 1, &range);
+        mFallbackExternalTexture->transitionLayout(&commands, range, VulkanLayout::FRAG_READ);
+        commands.acquire(mFallbackExternalTexture);
+    }
+    return mFallbackExternalTexture;
+}
+
 void VulkanDriver::createTextureExternalImage2R(Handle<HwTexture> th, backend::SamplerType target,
         backend::TextureFormat format, uint32_t width, uint32_t height, backend::TextureUsage usage,
         Platform::ExternalImageHandleRef externalImage, utils::ImmutableCString&& tag) {
     FVK_SYSTRACE_SCOPE();
+    auto bindFallback = [&]() {
+        auto fallback = getOrCreateFallbackExternalTexture();
+        auto texture = resource_ptr<VulkanTexture>::make(&mResourceManager, th,
+                mPlatform->getDevice(), mPlatform->getPhysicalDevice(), mContext, mAllocator,
+                &mCommands, fallback, /*baseLevel=*/0, /*levelCount=*/1);
+        texture.inc();
+        mResourceManager.associateHandle(th.getId(), std::move(tag));
+    };
+
     auto metadata = mPlatform->extractExternalImageMetadata(externalImage);
-
-    assert_invariant(width == metadata.width);
-    assert_invariant(height == metadata.height);
-
-    // We do not check the format since AHB could return both a known format and an external format.
-    // In which case, we choose one or the other, but this choice is not known to the client.
-    // Therefore the following lines are commented out.
-    // assert_invariant(format == metadata.filamentFormat);
-    // assert_invariant(fvkutils::getVkFormat(format) == metadata.format);
-
-    auto imgData = mPlatform->createVkImageFromExternal(externalImage, width, height);
-
-    assert_invariant(imgData.internal.valid() || imgData.external.valid());
-
-    VkFormat vkformat = metadata.format;
-    VkImage vkimage = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    if (imgData.internal.valid()) {
-        metadata.externalFormat = 0;
-        vkimage = imgData.internal.image;
-        memory = imgData.internal.memory;
-    } else { // imgData.external.valid()
-        vkformat = VK_FORMAT_UNDEFINED;
-        vkimage = imgData.external.image;
-        memory = imgData.external.memory;
+    if (!metadata.valid()) {
+        FVK_LOGE << "Invalid external image metadata; binding fallback texture.";
+        bindFallback();
+        return;
     }
 
-    VkSamplerYcbcrConversion const conversion =
-            mExternalImageManager.getVkSamplerYcbcrConversion(metadata);
+    auto imgData = mPlatform->createVkImageFromExternal(externalImage, width, height);
+    ResolvedExternalImage resolved;
+    if (!resolveExternalImageBinding(mPlatform->getDevice(), mExternalImageManager, metadata,
+                imgData, resolved)) {
+        FVK_LOGE << "Failed to bind external image; binding fallback texture.";
+        bindFallback();
+        return;
+    }
+
     auto texture = resource_ptr<VulkanTexture>::make(&mResourceManager, th, mContext,
-            mPlatform->getDevice(), mAllocator, &mResourceManager, &mCommands, vkimage, memory,
-            vkformat, conversion, imgData.internal.stagingMemory, imgData.internal.stagingBuffer,
+            mPlatform->getDevice(), mAllocator, &mResourceManager, &mCommands, resolved.vkimage,
+            resolved.memory, resolved.vkformat, resolved.conversion,
+            imgData.internal.stagingMemory, imgData.internal.stagingBuffer,
             externalImage, static_cast<uint8_t>(metadata.mipLevels), metadata.samples,
             metadata.width, metadata.height, metadata.layers, usage, mStagePool);
     auto& commands = mCommands.get();
@@ -1136,6 +1210,9 @@ void VulkanDriver::createProgramR(Handle<HwProgram> ph, Program&& program, utils
         // more devices, this may change.
         VkSamplerYcbcrConversion vkConversion = mYcbcrConversionCache.getConversion(
             getYcbcrConversionParams(format));
+        if (vkConversion == VK_NULL_HANDLE) {
+            continue;
+        }
         VkSampler externalSampler = mSamplerCache.getSampler({.sampler = {}, .conversion = vkConversion});
 
         // Update all layouts to use the external samplers.
@@ -1686,31 +1763,28 @@ void VulkanDriver::updateStreams(CommandStream* driver) {
                 if (!texture) {
                     auto externalImage =
                             fvkutils::createExternalImageFromRaw(mPlatform, image, false);
+                    if (!externalImage) {
+                        FVK_LOGE << "Failed to wrap streamed external image; skipping frame.";
+                        return;
+                    }
                     auto metadata = mPlatform->extractExternalImageMetadata(externalImage);
+                    if (!metadata.valid()) {
+                        FVK_LOGE << "Invalid streamed external image metadata; skipping frame.";
+                        return;
+                    }
                     auto imgData = mPlatform->createVkImageFromExternal(externalImage,
                             metadata.width, metadata.height);
-
-                    assert_invariant(imgData.internal.valid() || imgData.external.valid());
-
-                    VkFormat vkformat = metadata.format;
-                    VkImage vkimage = VK_NULL_HANDLE;
-                    VkDeviceMemory memory = VK_NULL_HANDLE;
-                    if (imgData.internal.valid()) {
-                        metadata.externalFormat = 0;
-                        vkimage = imgData.internal.image;
-                        memory = imgData.internal.memory;
-                    } else {
-                        vkformat = VK_FORMAT_UNDEFINED;
-                        vkimage = imgData.external.image;
-                        memory = imgData.external.memory;
+                    ResolvedExternalImage resolved;
+                    if (!resolveExternalImageBinding(mPlatform->getDevice(), mExternalImageManager,
+                                metadata, imgData, resolved)) {
+                        FVK_LOGE << "Failed to bind streamed external image; skipping frame.";
+                        return;
                     }
-
-                    VkSamplerYcbcrConversion const conversion =
-                            mExternalImageManager.getVkSamplerYcbcrConversion(metadata);
 
                     auto newTexture = resource_ptr<VulkanTexture>::construct(&mResourceManager,
                             mContext, mPlatform->getDevice(), mAllocator, &mResourceManager,
-                            &mCommands, vkimage, memory, vkformat, conversion, VK_NULL_HANDLE,
+                            &mCommands, resolved.vkimage, resolved.memory, resolved.vkformat,
+                            resolved.conversion, VK_NULL_HANDLE,
                             VK_NULL_HANDLE, Platform::ExternalImageHandle(),
                             static_cast<uint8_t>(metadata.mipLevels), metadata.samples,
                             metadata.width, metadata.height, metadata.layers,

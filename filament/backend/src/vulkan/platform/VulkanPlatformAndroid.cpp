@@ -108,9 +108,6 @@ VkImageUsageFlags getVkUsage(const AHardwareBuffer_Desc& desc, VkFormat format, 
             usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }
     }
-    if (desc.usage & AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER) {
-        usage = VK_IMAGE_USAGE_STORAGE_BIT;
-    }
 
     return usage;
 }
@@ -140,7 +137,8 @@ uint32_t selectMemoryTypeForExternalImage(VkPhysicalDevice physicalDevice, VkDev
         vkGetImageMemoryRequirements(device, image, &imageMemoryRequirements);
 
         uint32_t const imageMemoryTypeBits = imageMemoryRequirements.memoryTypeBits;
-        bool const isMemoryTypeSupported = ((1 << memoryTypeIndex) & imageMemoryTypeBits) != 0;
+        bool const isMemoryTypeSupported = memoryTypeIndex < VK_MAX_MEMORY_TYPES &&
+                ((1u << memoryTypeIndex) & imageMemoryTypeBits) != 0;
         if (isMemoryTypeSupported) {
             return memoryTypeIndex;
         }
@@ -190,15 +188,17 @@ VulkanPlatformAndroid::~VulkanPlatformAndroid() noexcept {
 
 Platform::ExternalImageHandle VulkanPlatformAndroid::createExternalImage(
         AHardwareBuffer const* buffer, bool sRGB) noexcept {
+    if (!buffer) {
+        return Platform::ExternalImageHandle{};
+    }
     if (__builtin_available(android 26, *)) {
-        auto bufferImpl = const_cast<AHardwareBuffer*>(buffer);
-        AHardwareBuffer_acquire(bufferImpl);
-
-        AHardwareBuffer_Desc hardwareBufferDescription = {};
-        AHardwareBuffer_describe(buffer, &hardwareBufferDescription);
-
         auto* const p = new (std::nothrow) ExternalImageVulkanAndroid;
-        p->aHardwareBuffer = const_cast<AHardwareBuffer*>(buffer);
+        if (!p) {
+            return Platform::ExternalImageHandle{};
+        }
+        auto* const bufferImpl = const_cast<AHardwareBuffer*>(buffer);
+        AHardwareBuffer_acquire(bufferImpl);
+        p->aHardwareBuffer = bufferImpl;
         p->sRGB = sRGB;
         return Platform::ExternalImageHandle{ p };
     }
@@ -280,18 +280,42 @@ bool VulkanPlatformAndroid::copyExternalImageToMemoryYUV(
 VulkanPlatform::ExternalImageMetadata VulkanPlatformAndroid::extractExternalImageMetadata(
     ExternalImageHandleRef image) const {
     if (__builtin_available(android 26, *)) {
-        auto const *fvkExternalImage = static_cast<ExternalImageVulkanAndroid const *>(image.get());
-        AHardwareBuffer *buffer = fvkExternalImage->aHardwareBuffer;
+        if (!image) {
+            return {};
+        }
+        auto const* fvkExternalImage = static_cast<ExternalImageVulkanAndroid const*>(image.get());
+        AHardwareBuffer* buffer = fvkExternalImage->aHardwareBuffer;
+        if (!buffer) {
+            return {};
+        }
         ExternalImageMetadata metadata = {};
 
-        AHardwareBuffer_Desc bufferDesc;
+        AHardwareBuffer_Desc bufferDesc = {};
         AHardwareBuffer_describe(buffer, &bufferDesc);
+
+        bool const isStagingRequired = isSoftwareDecodedYUV(bufferDesc.format, bufferDesc.usage);
+        fvkutils::AndroidExternalImageDesc const validationDesc = {
+            .width = bufferDesc.width,
+            .height = bufferDesc.height,
+            .layers = bufferDesc.layers,
+            .isBlobFormat = bufferDesc.format == AHARDWAREBUFFER_FORMAT_BLOB,
+            .hasGpuDataBufferUsage =
+                    (bufferDesc.usage & AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER) != 0,
+            .hasGpuCubeMapUsage = (bufferDesc.usage & AHARDWAREBUFFER_USAGE_GPU_CUBE_MAP) != 0,
+            .isProtected = isProtectedFromUsage(bufferDesc.usage),
+            .isStagingRequired = isStagingRequired,
+        };
+        if (!fvkutils::validateAndroidExternalImageDesc(validationDesc,
+                    getPhysicalDeviceLimits().maxImageDimension2D,
+                    isProtectedMemorySupported())) {
+            return {};
+        }
 
         metadata.width = bufferDesc.width;
         metadata.height = bufferDesc.height;
         metadata.layers = bufferDesc.layers;
         metadata.samples = VK_SAMPLE_COUNT_1_BIT;
-        metadata.isStagingRequired = isSoftwareDecodedYUV(bufferDesc.format, bufferDesc.usage);
+        metadata.isStagingRequired = isStagingRequired;
 
         // Calculate mip levels. Use ilogbf (exact, exponent-based) instead of floor(log2(...)) to
         // avoid an off-by-one for power-of-two dimensions. Mirrors FTexture::maxLevelCount().
@@ -310,10 +334,13 @@ VulkanPlatform::ExternalImageMetadata VulkanPlatformAndroid::extractExternalImag
             .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
             .pNext = &formatInfo,
         };
-        VkResult result = vkGetAndroidHardwareBufferPropertiesANDROID(getDevice(), buffer, &properties);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkGetAndroidHardwareBufferProperties failed with error="
-            << static_cast<int32_t>(result);
+        VkResult const result =
+                vkGetAndroidHardwareBufferPropertiesANDROID(getDevice(), buffer, &properties);
+        if (result != VK_SUCCESS) {
+            LOG(ERROR) << "vkGetAndroidHardwareBufferPropertiesANDROID failed with error="
+                       << static_cast<int32_t>(result);
+            return {};
+        }
 
         VkFormat bufferPropertiesFormat = transformVkFormat(formatInfo.format, fvkExternalImage->sRGB);
         metadata.format = bufferPropertiesFormat;
@@ -354,25 +381,28 @@ VulkanPlatform::ExternalImageMetadata VulkanPlatformAndroid::extractExternalImag
         metadata.xChromaOffset = formatInfo.suggestedXChromaOffset;
         metadata.yChromaOffset = formatInfo.suggestedYChromaOffset;
 
-        // Although both HW and SW require YUV --> RGB conversion, the sw path relies on
-        // standards ones. The hardware path is more platform specific.
-        if (metadata.isStagingRequired) {
+        bool const hasGpuSampledUsage =
+                (bufferDesc.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE) != 0;
+        if (!fvkutils::validateExternalImageProperties(metadata, hasGpuSampledUsage,
+                    formatInfo.externalFormat)) {
+            return {};
+        }
 
-            // We use  metadata.usage when we crate the final image in the staged path
-            // so we do need to encode the VK_IMAGE_USAGE_TRANSFER_DST_BIT on top of usual SAMPLED_BIT
+        // Although both HW and SW require YUV --> RGB conversion, the sw path relies on
+        // standard ones. The hardware path is more platform specific.
+        if (metadata.isStagingRequired) {
+            // The staged path creates a private NV12 texture that is only copied into and sampled.
+            metadata.mipLevels = 1;
             metadata.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-            metadata.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            metadata.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
             metadata.externalFormat = 0;
         } else if (metadata.isChromaConversionRequired) {
-
-            // In the YUV hardware path we do not require the staging data so no T_DST
-            // also VkAndroidHardwareBufferFormatPropertiesANDROID supplies most of the conversion
-            // details.
+            // Vulkan requires externalFormat images to have mipLevels == 1 and SAMPLED usage only.
+            metadata.mipLevels = 1;
             metadata.format = VK_FORMAT_UNDEFINED;
-            metadata.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+            metadata.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
             metadata.externalFormat = formatInfo.externalFormat;
         } else {
-
             // Non YUV path
             metadata.externalFormat = 0;
         }
@@ -389,29 +419,34 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
         ExternalImageHandleRef externalImage,
         uint32_t logicalWidth, uint32_t logicalHeight) const {
     auto metadata = extractExternalImageMetadata(externalImage);
-    if(metadata.isStagingRequired) {
-        // Note: This might be contencious since we need to know who we can trust,
-        // is it the ExternalImageHandleRef or the caller to the Filament API?
-        // What is clear is that in the software decoded path, on Android, the
-        // ExternalImageHandleRef advertises the padded width allocation.
-        metadata.width = logicalWidth;
-        metadata.height = logicalHeight;
+    if (!metadata.valid()) {
+        return {};
     }
-
     auto const* fvkExternalImage =
             static_cast<ExternalImageVulkanAndroid const*>(externalImage.get());
     AHardwareBuffer* buffer = fvkExternalImage->aHardwareBuffer;
+    if (metadata.isStagingRequired) {
+        // In the software decoded path on Android, the AHardwareBuffer advertises the padded
+        // allocation; clamp the requested logical size to the actual AHB bounds.
+        if (logicalWidth > 0 && logicalWidth <= metadata.width) {
+            metadata.width = logicalWidth;
+        }
+        if (logicalHeight > 0 && logicalHeight <= metadata.height) {
+            metadata.height = logicalHeight;
+        }
+    }
 
     VkDevice const device = getDevice();
     VkPhysicalDevice const physicalDevice = getPhysicalDevice();
     bool const renderDocCaptureEnabled = isRenderDocCaptureEnabled();
-    auto buildImage = [&](ExternalImageMetadata const& metadata) {
-        bool const isExternalFormat = metadata.isChromaConversionRequired &&
-            !metadata.isStagingRequired;
+
+    auto buildImage = [&](ExternalImageMetadata const& meta) -> VkImage {
+        bool const isExternalFormat = meta.isChromaConversionRequired &&
+                !meta.isStagingRequired;
         VkExternalFormatANDROID const externalFormat = {
             .sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,
             .pNext = nullptr,
-            .externalFormat = metadata.externalFormat,
+            .externalFormat = meta.externalFormat,
         };
         VkExternalMemoryImageCreateInfo externalCreateInfo = {
             .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -427,16 +462,16 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
             .pViewFormats = formats,
         };
 
-        if (isFormatSrgb(metadata.format)) {
-            formats[0] = metadata.format;
-            formats[1] = transformVkFormat(metadata.format, /*sRGB=*/false);
+        if (isFormatSrgb(meta.format)) {
+            formats[0] = meta.format;
+            formats[1] = transformVkFormat(meta.format, /*sRGB=*/false);
             imageFormatListInfo.pNext = externalCreateInfo.pNext;
             externalCreateInfo.pNext = &imageFormatListInfo;
         }
 
         VkImageCreateFlags imageFlags =
-                (isFormatSrgb(metadata.format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) |
-                (any(metadata.filamentUsage & TextureUsage::PROTECTED)
+                (isFormatSrgb(meta.format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) |
+                (any(meta.filamentUsage & TextureUsage::PROTECTED)
                                 ? VK_IMAGE_CREATE_PROTECTED_BIT
                                 : 0u);
         VkImageCreateInfo const imageInfo = {
@@ -446,27 +481,30 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
             .imageType = VK_IMAGE_TYPE_2D,
             // For non external images, use the same format as the AHB, which isn't in SRGB
             // Fix VUID-VkMemoryAllocateInfo-pNext-02387
-            .format = transformVkFormat(metadata.format, /*sRGB=*/false),
+            .format = transformVkFormat(meta.format, /*sRGB=*/false),
             .extent = {
-                metadata.width,
-                metadata.height,
+                meta.width,
+                meta.height,
                 1u,
             },
-            .mipLevels = metadata.mipLevels,
-            .arrayLayers = metadata.layers,
-            .samples = metadata.samples,
-            .usage = metadata.usage,
+            .mipLevels = meta.mipLevels,
+            .arrayLayers = meta.layers,
+            .samples = meta.samples,
+            .usage = meta.usage,
         };
-        VkImage image;
-        VkResult result = vkCreateImage(device, &imageInfo, VKALLOC, &image);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkCreateImage failed with error=" << static_cast<int32_t>(result);
+        VkImage image = VK_NULL_HANDLE;
+        VkResult const result = vkCreateImage(device, &imageInfo, VKALLOC, &image);
+        if (result != VK_SUCCESS) {
+            LOG(ERROR) << "vkCreateImage failed for external image with error="
+                       << static_cast<int32_t>(result);
+            return VK_NULL_HANDLE;
+        }
         return image;
     };
 
-    auto allocMem = [&](VkImage image, ExternalImageMetadata const& metadata) {
-    bool const isExternalFormat = metadata.isChromaConversionRequired &&
-            !metadata.isStagingRequired;
+    auto allocMem = [&](VkImage image, ExternalImageMetadata const& meta) -> VkDeviceMemory {
+        bool const isExternalFormat = meta.isChromaConversionRequired &&
+                !meta.isStagingRequired;
         VkImportAndroidHardwareBufferInfoANDROID const androidHardwareBufferInfo = {
             .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
             .buffer = buffer,
@@ -479,36 +517,48 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
         };
 
         VkMemoryPropertyFlags requiredMemoryFlags =
-                !isExternalFormat && any(metadata.filamentUsage & TextureUsage::UPLOADABLE)
+                !isExternalFormat && any(meta.filamentUsage & TextureUsage::UPLOADABLE)
                         ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
                         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
-        if (any(metadata.filamentUsage & TextureUsage::PROTECTED)) {
+        if (any(meta.filamentUsage & TextureUsage::PROTECTED)) {
             requiredMemoryFlags |= VK_MEMORY_PROPERTY_PROTECTED_BIT;
         }
 
         uint32_t const memoryTypeIndex = selectMemoryTypeForExternalImage(physicalDevice, device,
-                image, metadata.memoryTypeBits, requiredMemoryFlags, renderDocCaptureEnabled);
+                image, meta.memoryTypeBits, requiredMemoryFlags, renderDocCaptureEnabled);
+        if (memoryTypeIndex == VK_MAX_MEMORY_TYPES) {
+            LOG(ERROR) << "Unable to select memory type for external image (memoryTypeBits="
+                       << meta.memoryTypeBits << ", requiredFlags=" << requiredMemoryFlags << ")";
+            return VK_NULL_HANDLE;
+        }
 
         VkMemoryAllocateInfo const allocInfo = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .pNext = &memoryDedicatedAllocateInfo,
-            .allocationSize = metadata.allocationSize,
+            .allocationSize = meta.allocationSize,
             .memoryTypeIndex = memoryTypeIndex,
         };
-        VkDeviceMemory memory;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
         VkResult result = vkAllocateMemory(device, &allocInfo, VKALLOC, &memory);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkAllocateMemory failed with error=" << static_cast<int32_t>(result);
+        if (result != VK_SUCCESS) {
+            LOG(ERROR) << "vkAllocateMemory failed for external image with error="
+                       << static_cast<int32_t>(result);
+            return VK_NULL_HANDLE;
+        }
         result = vkBindImageMemory(device, image, memory, 0);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkBindImageMemory error=" << static_cast<int32_t>(result);
+        if (result != VK_SUCCESS) {
+            LOG(ERROR) << "vkBindImageMemory failed for external image with error="
+                       << static_cast<int32_t>(result);
+            vkFreeMemory(device, memory, VKALLOC);
+            return VK_NULL_HANDLE;
+        }
 
         return memory;
     };
 
-    // Software Decoded (Staging) Path Lambdas (following desing pattern from buildImage)
-    auto buildStagingBuffer = [&](uint32_t size) {
+    // Software Decoded (Staging) Path Lambdas (following design pattern from buildImage)
+    auto buildStagingBuffer = [&](uint32_t size) -> VkBuffer {
         // Staging buffer used as a source for the buffer to image blit AND AHB* cpu copy
         VkBufferCreateInfo const bufferInfo = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -516,40 +566,61 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
-        VkBuffer stagingBuffer;
-        VkResult result = vkCreateBuffer(device, &bufferInfo, VKALLOC, &stagingBuffer);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkCreateBuffer failed YUV staging with error=" << static_cast<int32_t>(result);
+        VkBuffer stagingBuffer = VK_NULL_HANDLE;
+        VkResult const result = vkCreateBuffer(device, &bufferInfo, VKALLOC, &stagingBuffer);
+        if (result != VK_SUCCESS) {
+            LOG(ERROR) << "vkCreateBuffer failed YUV staging with error="
+                       << static_cast<int32_t>(result);
+            return VK_NULL_HANDLE;
+        }
         return stagingBuffer;
     };
 
-    auto allocStagingBufferMem = [&](VkBuffer stagingBuffer) {
-        // Allocate standard Host-Visible memory for the buffer
-        VkMemoryRequirements bufMemReqs;
-        vkGetBufferMemoryRequirements(device, stagingBuffer, &bufMemReqs);
+    auto allocateStagingMem = [&](VkMemoryRequirements const& reqs, VkMemoryPropertyFlags flags,
+                                      char const* label) -> VkDeviceMemory {
         VkPhysicalDeviceMemoryProperties memoryProperties;
         vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
-        uint32_t const bufMemTypeIndex =
-                VulkanContext::selectMemoryType(memoryProperties, bufMemReqs.memoryTypeBits,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-
-        VkMemoryAllocateInfo const bufAllocInfo = {
+        uint32_t const memTypeIndex =
+                VulkanContext::selectMemoryType(memoryProperties, reqs.memoryTypeBits, flags);
+        if (memTypeIndex == VK_MAX_MEMORY_TYPES) {
+            LOG(ERROR) << "Unable to select memory type for " << label << ".";
+            return VK_NULL_HANDLE;
+        }
+        VkMemoryAllocateInfo const allocInfo = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = bufMemReqs.size,
-            .memoryTypeIndex = bufMemTypeIndex,
+            .allocationSize = reqs.size,
+            .memoryTypeIndex = memTypeIndex,
         };
-        VkDeviceMemory stagingMemory;
-        // @TODO: When this CL gets submitted to github, we need to revisit this
-        VkResult result = vkAllocateMemory(device, &bufAllocInfo, VKALLOC, &stagingMemory);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkAllocateMemory failed YUV staging with error=" << static_cast<int32_t>(result);
-        result = vkBindBufferMemory(device, stagingBuffer, stagingMemory, 0);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkBindBufferMemory failed YUV staging with error=" << static_cast<int32_t>(result);
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkResult const result = vkAllocateMemory(device, &allocInfo, VKALLOC, &memory);
+        if (result != VK_SUCCESS) {
+            LOG(ERROR) << "vkAllocateMemory failed for " << label
+                       << " with error=" << static_cast<int32_t>(result);
+            return VK_NULL_HANDLE;
+        }
+        return memory;
+    };
+
+    auto allocStagingBufferMem = [&](VkBuffer stagingBuffer) -> VkDeviceMemory {
+        VkMemoryRequirements bufMemReqs;
+        vkGetBufferMemoryRequirements(device, stagingBuffer, &bufMemReqs);
+        VkDeviceMemory const stagingMemory = allocateStagingMem(bufMemReqs,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                "YUV staging buffer");
+        if (stagingMemory == VK_NULL_HANDLE) {
+            return VK_NULL_HANDLE;
+        }
+        VkResult const result = vkBindBufferMemory(device, stagingBuffer, stagingMemory, 0);
+        if (result != VK_SUCCESS) {
+            LOG(ERROR) << "vkBindBufferMemory failed YUV staging with error="
+                       << static_cast<int32_t>(result);
+            vkFreeMemory(device, stagingMemory, VKALLOC);
+            return VK_NULL_HANDLE;
+        }
         return stagingMemory;
     };
 
-    auto buildStagingImage = [&](ExternalImageMetadata const& meta) {
+    auto buildStagingImage = [&](ExternalImageMetadata const& meta) -> VkImage {
         // metadata.format, will be packed accordingly if YV12 (in extractExternalImageMetadata)
         VkImageCreateInfo const imageInfo = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -565,35 +636,32 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
-        VkImage finalTextureImage;
-        VkResult result = vkCreateImage(device, &imageInfo, VKALLOC, &finalTextureImage);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkCreateImage failed with error=" << static_cast<int32_t>(result);
+        VkImage finalTextureImage = VK_NULL_HANDLE;
+        VkResult const result = vkCreateImage(device, &imageInfo, VKALLOC, &finalTextureImage);
+        if (result != VK_SUCCESS) {
+            LOG(ERROR) << "vkCreateImage failed for YUV staging image with error="
+                       << static_cast<int32_t>(result);
+            return VK_NULL_HANDLE;
+        }
         return finalTextureImage;
     };
 
-    auto allocStagingImageMem = [&](VkImage image) {
-        // The final image is a normal YUV sampled source extractExternalImageMetadata encoded the details
+    auto allocStagingImageMem = [&](VkImage image) -> VkDeviceMemory {
+        // The final image is a normal YUV sampled source; extractExternalImageMetadata set it up.
         VkMemoryRequirements imgMemReqs;
         vkGetImageMemoryRequirements(device, image, &imgMemReqs);
-        VkPhysicalDeviceMemoryProperties memoryProperties;
-        vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
-        uint32_t const imgMemTypeIndex =
-                VulkanContext::selectMemoryType(memoryProperties, imgMemReqs.memoryTypeBits,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-        VkMemoryAllocateInfo const imgAllocInfo = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = imgMemReqs.size,
-            .memoryTypeIndex = imgMemTypeIndex,
-        };
-        VkDeviceMemory finalTextureMem;
-        VkResult result = vkAllocateMemory(device, &imgAllocInfo, VKALLOC, &finalTextureMem);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkAllocateMemory failed YUV staging with error=" << static_cast<int32_t>(result);
-        result = vkBindImageMemory(device, image, finalTextureMem, 0);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkBindImageMemory failed YUV staging with error=" << static_cast<int32_t>(result);
+        VkDeviceMemory const finalTextureMem = allocateStagingMem(imgMemReqs,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "YUV staging image");
+        if (finalTextureMem == VK_NULL_HANDLE) {
+            return VK_NULL_HANDLE;
+        }
+        VkResult const result = vkBindImageMemory(device, image, finalTextureMem, 0);
+        if (result != VK_SUCCESS) {
+            LOG(ERROR) << "vkBindImageMemory failed YUV staging image with error="
+                       << static_cast<int32_t>(result);
+            vkFreeMemory(device, finalTextureMem, VKALLOC);
+            return VK_NULL_HANDLE;
+        }
         return finalTextureMem;
     };
 
@@ -605,17 +673,46 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
         uint32_t const chromaPlaneSize = (w / 2) * (h / 2);
         uint32_t const totalBufferSize = yPlaneSize + (chromaPlaneSize * 2);
 
-        // Build and pack the results
-        internal.stagingBuffer = buildStagingBuffer(totalBufferSize);
-        internal.stagingMemory = allocStagingBufferMem(internal.stagingBuffer);
-        
-        internal.image = buildStagingImage(metadata);
-        internal.memory = allocStagingImageMem(internal.image);
+        auto cleanupStaging = [&]() {
+            if (internal.image != VK_NULL_HANDLE) {
+                vkDestroyImage(device, internal.image, VKALLOC);
+            }
+            if (internal.memory != VK_NULL_HANDLE) {
+                vkFreeMemory(device, internal.memory, VKALLOC);
+            }
+            if (internal.stagingBuffer != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device, internal.stagingBuffer, VKALLOC);
+            }
+            if (internal.stagingMemory != VK_NULL_HANDLE) {
+                vkFreeMemory(device, internal.stagingMemory, VKALLOC);
+            }
+        };
 
+        internal.stagingBuffer = buildStagingBuffer(totalBufferSize);
+        if (internal.stagingBuffer != VK_NULL_HANDLE) {
+            internal.stagingMemory = allocStagingBufferMem(internal.stagingBuffer);
+        }
+        if (internal.stagingMemory != VK_NULL_HANDLE) {
+            internal.image = buildStagingImage(metadata);
+        }
+        if (internal.image != VK_NULL_HANDLE) {
+            internal.memory = allocStagingImageMem(internal.image);
+        }
+        if (internal.memory == VK_NULL_HANDLE) {
+            cleanupStaging();
+            return {};
+        }
     } else {
         // Fall in this case for hardware decoded frames
-        auto img = buildImage(metadata);
-        auto mem = allocMem(img, metadata);
+        VkImage const img = buildImage(metadata);
+        if (img == VK_NULL_HANDLE) {
+            return {};
+        }
+        VkDeviceMemory const mem = allocMem(img, metadata);
+        if (mem == VK_NULL_HANDLE) {
+            vkDestroyImage(device, img, VKALLOC);
+            return {};
+        }
 
         if (metadata.externalFormat == 0) {
             internal.image = img;

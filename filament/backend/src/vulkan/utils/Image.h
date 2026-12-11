@@ -24,6 +24,8 @@
 
 #include <utils/Log.h>
 
+#include <cstdint>
+
 namespace filament::backend {
 
 struct VulkanTexture;
@@ -106,6 +108,25 @@ uint8_t reduceSampleCount(uint8_t sampleCount, VkSampleCountFlags mask);
 Platform::ExternalImageHandle createExternalImageFromRaw(filament::backend::VulkanPlatform* platform,
         void* image,
         bool sRGB);
+
+// Platform-independent subset of AHardwareBuffer_Desc validated before Vulkan import.
+struct AndroidExternalImageDesc {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t layers = 0;
+    bool isBlobFormat = false;
+    bool hasGpuDataBufferUsage = false;
+    bool hasGpuCubeMapUsage = false;
+    bool isProtected = false;
+    bool isStagingRequired = false;
+};
+
+bool validateAndroidExternalImageDesc(AndroidExternalImageDesc const& desc,
+        uint32_t maxImageDimension2D, bool protectedMemorySupported) noexcept;
+
+bool validateExternalImageProperties(VulkanPlatform::ExternalImageMetadata const& metadata,
+        bool hasGpuSampledUsage, uint64_t driverExternalFormat) noexcept;
+
 } // namespace fvkutils
 
 } // namespace filament::backend
