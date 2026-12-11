@@ -175,16 +175,21 @@ public class Material {
          * for pruning unnecessary pipeline compilations at runtime.</p>
          */
         public static final int DYNAMIC_LIGHTING = 0x2;
-        /** Shadow receiver */
+        /**
+         * Shadow receiver
+         *
+         * <p>Filtering this bit removes the shadow receiving code from offline compiled materials
+         * (.filamat), so the material never receives shadows. It also prevents shadow receiver
+         * specializations from being compiled at runtime.</p>
+         */
         public static final int SHADOW_RECEIVER = 0x4;
         /** Skinning */
         public static final int SKINNING = 0x8;
         /**
          * Fog
          *
-         * <p>Since fog was migrated to specialization constants, filtering this bit no longer
-         * removes shader variants. It removes the fog code (and its sampler) from offline compiled
-         * materials (.filamat), and prevents fog specializations from being compiled at runtime.</p>
+         * <p>Filtering this bit removes the fog code (and its sampler) from offline compiled
+         * materials (.filamat). It also prevents fog specializations from being compiled at runtime.</p>
          */
         public static final int FOG = 0x10;
         /** Variance shadow maps */
