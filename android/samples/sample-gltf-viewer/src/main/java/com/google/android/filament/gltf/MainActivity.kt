@@ -33,6 +33,7 @@ import android.widget.Toast
 import com.google.android.filament.Fence
 import com.google.android.filament.IndirectLight
 import com.google.android.filament.Material
+import com.google.android.filament.Renderer
 import com.google.android.filament.Skybox
 import com.google.android.filament.SwapChain
 import com.google.android.filament.View
@@ -532,6 +533,13 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         frameScheduler.remove()
+
+        // We stop rendering while paused, so release the transient caches (FrameGraph textures,
+        // staging buffers, ...). Drain the GPU before and after so that resources still used by
+        // in-flight frames are reclaimed as well.
+        modelViewer.engine.flushAndWait()
+        modelViewer.renderer.skipFrame(0, Renderer.SkipFrameHint.RECLAIM_MEMORY)
+        modelViewer.engine.flushAndWait()
     }
 
     override fun onDestroy() {
@@ -540,6 +548,8 @@ class MainActivity : Activity() {
         // Cancel pending loads before the view detaches and ModelViewer destroys the engine.
         activityScope.cancel()
         remoteServer?.close()
+        modelViewer.view.colorGrading = null
+        automation.destroy(modelViewer.engine, modelViewer.scene)
     }
 
     fun loadModelData(message: RemoteServer.ReceivedMessage) {

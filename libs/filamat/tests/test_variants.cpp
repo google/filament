@@ -27,7 +27,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <vector>
 
@@ -82,34 +81,6 @@ TEST(Variant, UnlitDepthMomentsCanBeExplicitlyFiltered) {
     EXPECT_FALSE(containsVariant(withoutVsm, depthMoments, ShaderStage::FRAGMENT));
 }
 
-TEST(Variant, PunctualShadowReceiversDoNotAliasSsr) {
-    using V = filament::Variant;
-    constexpr std::array<V::type_t, 2> SAMPLERS = { 0, V::S2D };
-    constexpr std::array<V::type_t, 2> SKINNING_STATES = { 0, V::SKN };
-    constexpr std::array<V::type_t, 2> STEREO_STATES = { 0, V::STE };
-    constexpr UserVariantFilterMask SSR_FILTER = uint32_t(UserVariantFilterBit::SSR);
-
-    for (V::type_t const sampler : SAMPLERS) {
-        for (V::type_t const skinning : SKINNING_STATES) {
-            for (V::type_t const stereo : STEREO_STATES) {
-                V const requested(V::SRE | sampler | skinning | stereo);
-                V const filtered = V::filterVariant(requested, true);
-                V const expected(requested.key & ~V::SRE);
-
-                EXPECT_EQ(filtered, expected)
-                        << "filterVariant must only remove SRE from lit standard variants";
-                EXPECT_TRUE(V::isValidStandardVariant(filtered));
-                EXPECT_TRUE(V::isValidSurfaceVariant(filtered));
-                EXPECT_FALSE(V::isSSRVariant(filtered));
-                EXPECT_FALSE(V::isValidDepthVariant(filtered));
-                EXPECT_FALSE(V::isShadowReceiverVariant(filtered));
-                EXPECT_EQ(V::isShadowSampler2DVariant(filtered), sampler == V::S2D);
-                EXPECT_EQ(V::filterUserVariant(filtered, SSR_FILTER), filtered);
-            }
-        }
-    }
-}
-
 TEST(Variant, SpecialSsrVariantIsDistinctAndFilterable) {
     using V = filament::Variant;
     constexpr UserVariantFilterMask SSR_FILTER = uint32_t(UserVariantFilterBit::SSR);
@@ -120,8 +91,7 @@ TEST(Variant, SpecialSsrVariantIsDistinctAndFilterable) {
     constexpr UserVariantFilterMask MOTION_VECTORS_FILTER =
             uint32_t(UserVariantFilterBit::MOTION_VECTORS);
 
-    // The SSR sentinel is a reserved depth-variant encoding; it must stay clear of the
-    // shadow-receiver bit so it cannot be confused with a real shadow-receiving variant.
+    // The SSR sentinel is a reserved depth-variant encoding.
     EXPECT_EQ(V::SPECIAL_SSR_VARIANT, V::type_t(V::MNT | V::PCK | V::DEP | V::STE));
 
     V const ssr(V::SPECIAL_SSR_VARIANT);
@@ -131,7 +101,6 @@ TEST(Variant, SpecialSsrVariantIsDistinctAndFilterable) {
     EXPECT_FALSE(V::isValidStandardVariant(ssr));
     EXPECT_FALSE(V::isValidDepthVariant(ssr));
     EXPECT_FALSE(V::isMotionVectorsVariant(ssr));
-    EXPECT_FALSE(V::isShadowReceiverVariant(ssr));
     EXPECT_FALSE(V::isShadowSampler2DVariant(ssr));
     EXPECT_FALSE(V::isDepthMomentsVariant(ssr));
     EXPECT_FALSE(V::isPickingVariant(ssr));
@@ -244,12 +213,7 @@ TEST(Variant, SurfaceShaderEnumerationKeepsShadowVariantsWhenSsrIsFiltered) {
     constexpr UserVariantFilterMask SHADOW_RECEIVER_FILTER =
             uint32_t(UserVariantFilterBit::SHADOW_RECEIVER);
 
-    // SRE is a spec constant, so S2D no longer requires it.
     std::vector<Variant> const all = determineSurfaceVariants(0, true, false);
-    EXPECT_FALSE(containsVariant(all, V(V::SRE), filament::backend::ShaderStage::VERTEX));
-    EXPECT_FALSE(containsVariant(all, V(V::SRE), filament::backend::ShaderStage::FRAGMENT));
-    EXPECT_FALSE(containsVariant(
-            all, V(V::S2D | V::SRE), filament::backend::ShaderStage::FRAGMENT));
     EXPECT_TRUE(containsVariant(all, V(V::S2D), filament::backend::ShaderStage::FRAGMENT));
     EXPECT_TRUE(containsVariant(
             all, V(V::SPECIAL_SSR_VARIANT), filament::backend::ShaderStage::FRAGMENT));
@@ -302,9 +266,6 @@ TEST(Variant, RuntimeProgramEnumerationContainsShadowAndSsrVariants) {
     using V = filament::Variant;
     utils::Slice<const V> const lit = filament::VariantUtils::getLitVariants();
 
-    EXPECT_FALSE(containsVariant(lit, V(V::SRE)));
-    EXPECT_FALSE(containsVariant(lit, V(V::SRE | V::SKN)));
-    EXPECT_FALSE(containsVariant(lit, V(V::S2D | V::SRE)));
     EXPECT_TRUE(containsVariant(lit, V(V::NO_VARIANT)));
     EXPECT_TRUE(containsVariant(lit, V(V::SKN)));
     EXPECT_TRUE(containsVariant(lit, V(V::S2D)));
@@ -332,7 +293,6 @@ TEST(Variant, MotionVectorsVariantsAreValidDepthVariants) {
         EXPECT_FALSE(V::isDepthMomentsVariant(variant));
         EXPECT_FALSE(V::isPickingVariant(variant));
         EXPECT_FALSE(V::isStereoVariant(variant));
-        EXPECT_FALSE(V::isShadowReceiverVariant(variant));
         EXPECT_FALSE(V::isShadowSampler2DVariant(variant));
         EXPECT_EQ(V::filterVariant(variant, true), variant);
         EXPECT_EQ(V::filterVariant(variant, false), variant);
@@ -351,7 +311,6 @@ TEST(Variant, MotionVectorsVariantsAreValidDepthVariants) {
     EXPECT_FALSE(V::isMotionVectorsVariant(V(V::DEP | V::PCK)));
     EXPECT_FALSE(V::isMotionVectorsVariant(V(V::MOT)));
     EXPECT_FALSE(V::isMotionVectorsVariant(V(V::MOT | V::SKN)));
-    EXPECT_FALSE(V::isMotionVectorsVariant(V(V::MOT | V::SRE)));
 }
 
 TEST(Variant, MotionVectorsVariantsAreMonoOnlyAndExclusive) {
@@ -363,12 +322,6 @@ TEST(Variant, MotionVectorsVariantsAreMonoOnlyAndExclusive) {
         // (MNT | PCK | DEP | STE), with or without SKN, is an SSR variant.
         EXPECT_TRUE(V::isSSRVariant(stereo));
         EXPECT_FALSE(V::isReserved(stereo));
-
-        // MOT can't be combined with SRE either
-        V const variant(V::DEP | V::MOT | skinning | V::SRE);
-        EXPECT_FALSE(V::isMotionVectorsVariant(variant));
-        EXPECT_FALSE(V::isValidDepthVariant(variant));
-        EXPECT_TRUE(V::isReserved(variant));
     }
 }
 
@@ -389,8 +342,8 @@ TEST(Variant, VariantCountsIncludeMotionVectors) {
             ++motionVectorsCount;
         }
     }
-    // 16 standard + 2 SSR + 12 depth + 2 motion vectors
-    EXPECT_EQ(validCount, 32u);
+    // 8 standard + 2 SSR + 12 depth + 2 motion vectors
+    EXPECT_EQ(validCount, 24u);
     EXPECT_EQ(depthCount, 14u);
     EXPECT_EQ(motionVectorsCount, 2u);
 
@@ -423,14 +376,13 @@ TEST(Variant, MotionVectorsUserVariantFilter) {
     EXPECT_EQ(V::filterUserVariant(skinnedMot, MOTION_VECTORS_FILTER), V(V::DEP | V::SKN));
     EXPECT_EQ(V::filterUserVariant(V(V::DEP | V::MNT), MOTION_VECTORS_FILTER), V(V::DEP | V::MNT));
     EXPECT_EQ(V::filterUserVariant(V(V::DEP | V::PCK), MOTION_VECTORS_FILTER), V(V::DEP | V::PCK));
-    EXPECT_EQ(V::filterUserVariant(V(V::S2D | V::SRE), MOTION_VECTORS_FILTER),
-            V(V::S2D | V::SRE));
+    EXPECT_EQ(V::filterUserVariant(V(V::S2D), MOTION_VECTORS_FILTER), V(V::S2D));
 
     // the VSM filter leaves the motion vectors variants alone despite sharing MNT
     EXPECT_EQ(V::filterUserVariant(mot, VSM_FILTER), mot);
     EXPECT_EQ(V::filterUserVariant(skinnedMot, VSM_FILTER), skinnedMot);
     EXPECT_EQ(V::filterUserVariant(V(V::DEP | V::MNT), VSM_FILTER), V(V::DEP));
-    EXPECT_EQ(V::filterUserVariant(V(V::S2D | V::SRE), VSM_FILTER), V(V::SRE));
+    EXPECT_EQ(V::filterUserVariant(V(V::S2D), VSM_FILTER), V(V::NO_VARIANT));
 
     // the SKINNING filter only removes the skinning bit
     EXPECT_EQ(V::filterUserVariant(skinnedMot, SKINNING_FILTER), mot);

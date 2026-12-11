@@ -48,6 +48,12 @@ class ValidationRunner(
     private var frameCounter = 0
     private var suiteStartTime: Long = 0
     private var modelViewer: ModelViewer? = null
+    @Volatile
+    private var runCounter = 0
+    @Volatile
+    private var comparisonThread: Thread? = null
+
+    private fun isRunActive(expectedRun: Int): Boolean = runCounter == expectedRun
 
     private val sortedTests: List<Pair<TestConfig, String>> by lazy {
         val filtered = config.tests.filter {
@@ -106,7 +112,9 @@ class ValidationRunner(
     var testFilter: String? = null
 
     fun start() {
+        runCounter++
         if (sortedTests.isEmpty()) {
+            currentState = State.IDLE
             callback?.onAllTestsFinished()
             return
         }
@@ -132,10 +140,27 @@ class ValidationRunner(
         startModel(modelName)
     }
 
-    public  fun cleanup() {
+    private fun destroyAutomationEngine() {
+        val engine = currentEngine ?: return
+        currentEngine = null
+        modelViewer?.let { mv ->
+            mv.view.colorGrading = null
+            engine.destroy(mv.engine, mv.scene)
+        }
+    }
+
+    public fun cleanup() {
         // When the runner ends, we need to destroy the resources to ensure that they are free for
         // another run.
+        runCounter++
+        currentState = State.IDLE
+        // Wait for an in-flight comparison so that it cannot write output images once a new run
+        // has started. It observes the runCounter change and stops at its next check.
+        comparisonThread?.join()
+        comparisonThread = null
+        destroyAutomationEngine()
         modelViewer?.destroy()
+        modelViewer = null
     }
 
     private fun recreateEngine(backendName: String) {
@@ -147,6 +172,7 @@ class ValidationRunner(
         // ModelViewer's detach listener will handle engine destruction when surface is detached,
         // but here we are still using the same surface. We need a way to swap the engine.
         // The easiest way is to recreate ModelViewer with a new Engine.
+        destroyAutomationEngine()
         modelViewer?.destroy()
 
         val engine = com.google.android.filament.Engine.create(backend)
@@ -229,16 +255,10 @@ class ValidationRunner(
             State.RUNNING_TEST -> {
                 currentEngine?.let { engine ->
                     modelViewer?.let { mv ->
-                        val content = AutomationEngine.ViewerContent()
-                        content.view = mv.view
-                        content.renderer = mv.renderer
-                        content.scene = mv.scene
-                        content.lightManager = mv.engine.lightManager
-                        content.sunlight = mv.light
-                        content.indirectLight = mv.scene.indirectLight
                         // Tick
                         val deltaTime = 1.0f / 60.0f
-                        engine.tick(mv.engine, content, deltaTime)
+                        engine.tick(mv.engine, buildViewerContent(mv), deltaTime)
+                        mv.view.colorGrading = engine.getColorGrading(mv.engine)
 
                         applyAnimation(mv, currentTestConfig!!.rendering)
 
@@ -279,12 +299,23 @@ class ValidationRunner(
         }
     }
 
+    private fun buildViewerContent(mv: ModelViewer): AutomationEngine.ViewerContent {
+        return AutomationEngine.ViewerContent().apply {
+            view = mv.view
+            renderer = mv.renderer
+            scene = mv.scene
+            lightManager = mv.engine.lightManager
+            sunlight = mv.light
+            indirectLight = mv.scene.indirectLight
+        }
+    }
+
     /**
-     * The AutomationEngine drives the ModelViewer sun and applies its own LightSettings defaults
-     * to it, which differ from the sun that ModelViewer creates. Put the ModelViewer sun values
-     * first in the spec so that a config that does not set them renders with the ModelViewer sun.
-     * The AutomationEngine applies "base" keys in order, so any sunlight value set by the config,
-     * flat or nested, comes later and wins.
+     * The AutomationEngine drives the ModelViewer sun (see [buildViewerContent]) and applies its
+     * own LightSettings defaults to it, which differ from the sun that ModelViewer creates. Put
+     * the ModelViewer sun values first in the spec so that a config that does not set them renders
+     * with the ModelViewer sun. The AutomationEngine applies "base" keys in order, so any sunlight
+     * value set by the config, flat or nested, comes later and wins.
      */
     private fun withModelViewerSunDefaults(rendering: JSONObject): JSONObject {
         // Keep these in sync with the sun built in the ModelViewer constructor.
@@ -303,25 +334,31 @@ class ValidationRunner(
     }
 
     private fun startAutomation() {
+        destroyAutomationEngine()
         val test = currentTestConfig!!
         val specJson = JSONObject()
         specJson.put("name", test.name)
         specJson.put("base", withModelViewerSunDefaults(test.rendering))
         val fullSpec = "[${specJson.toString()}]"
 
-        currentEngine = AutomationEngine(fullSpec)
+        val engine = AutomationEngine(fullSpec)
+        currentEngine = engine
         val options = AutomationEngine.Options()
         options.sleepDuration = 0.0f // Minimal sleep, let frames drive it
         options.minFrameCount = 15 // Ensure enough frames pass for temporal accumulation
-        currentEngine?.setOptions(options)
+        engine.setOptions(options)
 
         // Use batch mode to ensure shouldClose() works reliably
-        currentEngine?.startBatchMode()
-        currentEngine?.signalBatchMode() // Start immediately
+        engine.startBatchMode()
+        engine.signalBatchMode() // Start immediately
 
-        // Clear the frame history so that temporal effects (like SSR or TAA) don't bleed over
-        // or ghost from the visual output of the previous test.
+        // Apply settings (including ColorGrading and animation) before the first test frame is
+        // rendered, and clear frame history afterwards so temporal effects do not inherit
+        // pre-test frames.
         modelViewer?.let { mv ->
+            engine.tick(mv.engine, buildViewerContent(mv), 0.0f)
+            mv.view.colorGrading = engine.getColorGrading(mv.engine)
+            applyAnimation(mv, test.rendering)
             mv.view.clearFrameHistory(mv.engine)
         }
 
@@ -331,17 +368,34 @@ class ValidationRunner(
 
 
     private fun captureAndCompare() {
+        val expectedRun = runCounter
         callback?.onStatusChanged("Comparing ${currentTestConfig?.name} (${currentTestConfig?.backend})...")
+        if (!isRunActive(expectedRun)) {
+            return
+        }
         modelViewer?.debugGetNextFrameCallback { bitmap ->
-            compareCapturedImage(bitmap)
+            compareCapturedImage(bitmap, expectedRun)
         }
     }
 
-    private fun compareCapturedImage(bitmap: Bitmap) {
-         val testName = currentTestConfig!!.name
-         val modelName = currentModelName!!
-         val backend = currentTestConfig?.backend ?: "opengl"
+    private fun compareCapturedImage(bitmap: Bitmap, expectedRun: Int) {
+         if (!isRunActive(expectedRun)) {
+             bitmap.recycle()
+             return
+         }
+         val testConfig = currentTestConfig ?: run {
+             bitmap.recycle()
+             return
+         }
+         val modelName = currentModelName ?: run {
+             bitmap.recycle()
+             return
+         }
+         val testName = testConfig.name
+         val backend = testConfig.backend
          val testFullName = "${testName}.${backend}.${modelName}"
+         val shouldGenerateGoldens = generateGoldens
+         val tolJson = (testConfig.tolerance ?: JSONObject()).toString()
 
          // Golden path
          val modelFile = File(config.models.get(modelName)!!)
@@ -374,118 +428,179 @@ class ValidationRunner(
              Log.w("ValidationRunner", "Golden not found for $testFullName. Searched in: ${searchPaths.joinToString { it.absolutePath }}")
          }
 
-         Thread {
+         val worker = Thread {
+             // Bitmaps owned by this comparison. They are recycled in the finally block below,
+             // unless ownership is handed to the main-thread runnable that reports the result.
+             val ownedBitmaps = mutableListOf(bitmap)
+             var handedOff = false
              try {
+                if (!isRunActive(expectedRun)) {
+                    return@Thread
+                }
                 val flipped = bitmap
-
-                callback?.onImageResult("Rendered", flipped)
 
                 var passed = false
                 var diffMetric = 0f
 
-                if (generateGoldens) {
+                // Images and status reported on the main thread together with the result, so
+                // that a cancelled run cannot update the UI.
+                val images = mutableListOf<Pair<String, Bitmap>>()
+                var status: String? = null
+
+                if (shouldGenerateGoldens) {
                     val targetGolden = goldenFile ?: modelParent.parentFile?.resolve("golden/${testFullName}.png") ?: File(modelParent, "golden/${testFullName}.png")
+                    if (!isRunActive(expectedRun)) {
+                        return@Thread
+                    }
                     targetGolden.parentFile?.mkdirs()
                     FileOutputStream(targetGolden).use { out ->
                         flipped.compress(Bitmap.CompressFormat.PNG, 100, out)
                     }
                     passed = true // Generating goldens always passes if successful
-                    callback?.onStatusChanged("Golden generated")
-                } else {
-                    if (goldenFile != null && goldenFile.exists()) {
-                        val golden = android.graphics.BitmapFactory.decodeFile(goldenFile.absolutePath)
-                        if (golden != null) {
-                            callback?.onImageResult("Golden", golden)
+                    images.add("Rendered" to flipped)
+                    status = "Golden generated"
+                } else if (goldenFile != null && goldenFile.exists()) {
+                    val golden = android.graphics.BitmapFactory.decodeFile(goldenFile.absolutePath)
+                    if (golden != null) {
+                        ownedBitmaps.add(golden)
+                        if (!isRunActive(expectedRun)) {
+                            return@Thread
+                        }
+                        val result = ImageDiff.compare(golden, flipped, tolJson, null)
+                        passed = (result.status == ImageDiff.Result.Status.PASSED)
+                        diffMetric = result.failingPixelCount.toFloat()
 
-                            val tol = currentTestConfig?.tolerance ?: org.json.JSONObject()
-                            val tolJson = tol.toString()
-                            val result = ImageDiff.compare(golden, flipped, tolJson, null)
-                            passed = (result.status == ImageDiff.Result.Status.PASSED)
-                            diffMetric = result.failingPixelCount.toFloat()
+                        val diffImg = result.diffImage
+                        if (diffImg != null) {
+                            ownedBitmaps.add(diffImg)
+                        }
+                        var alphaDiffImg: Bitmap? = null
+                        if (!passed && diffImg != null) {
+                            val width = diffImg.width
+                            val height = diffImg.height
+                            val pixels = IntArray(width * height)
+                            diffImg.getPixels(pixels, 0, width, 0, 0, width, height)
 
-                            if (!passed) {
-                                if (result.diffImage != null) {
-                                    val diffImg = result.diffImage!!
-                                    val width = diffImg.width
-                                    val height = diffImg.height
-                                    val pixels = IntArray(width * height)
-                                    diffImg.getPixels(pixels, 0, width, 0, 0, width, height)
+                            var hasAlphaDiff = false
+                            val alphaPixels = IntArray(width * height)
 
-                                    var hasAlphaDiff = false
-                                    val alphaPixels = IntArray(width * height)
+                            for (i in pixels.indices) {
+                                val color = pixels[i]
 
-                                    for (i in pixels.indices) {
-                                        val color = pixels[i]
+                                val a = android.graphics.Color.alpha(color)
+                                val r = android.graphics.Color.red(color)
+                                val g = android.graphics.Color.green(color)
+                                val b = android.graphics.Color.blue(color)
 
-                                        val a = android.graphics.Color.alpha(color)
-                                        val r = android.graphics.Color.red(color)
-                                        val g = android.graphics.Color.green(color)
-                                        val b = android.graphics.Color.blue(color)
-
-                                        if (a > 0) {
-                                            hasAlphaDiff = true
-                                        }
-
-                                        // Map alpha diff to grayscale RGB
-                                        alphaPixels[i] = android.graphics.Color.argb(255, a, a, a)
-
-                                        // Force main diff image alpha to 255
-                                        pixels[i] = android.graphics.Color.argb(255, r, g, b)
-                                    }
-
-                                    // Apply updated pixels to diff image
-                                    diffImg.setPixels(pixels, 0, width, 0, 0, width, height)
-
-                                    // The C++ ImageDiff code sets isPremultiplied to false so Android
-                                    // doesn't erase RGB diff values when Alpha diff is 0. However, Android's
-                                    // Canvas will crash if we try to draw a non-premultiplied bitmap.
-                                    // Since we just forced all alpha values to 255 (fully opaque) in the
-                                    // loop above, we can safely mark it as premultiplied again here.
-                                    diffImg.isPremultiplied = true
-                                    callback?.onImageResult("Diff", diffImg)
-                                    resultManager.saveImage("${testFullName}_diff", diffImg)
-
-                                    if (hasAlphaDiff) {
-                                        val alphaDiffImg = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                                        alphaDiffImg.setPixels(alphaPixels, 0, width, 0, 0, width, height)
-                                        callback?.onImageResult("Alpha Diff", alphaDiffImg)
-                                        resultManager.saveImage("${testFullName}_alpha_diff", alphaDiffImg)
-                                        alphaDiffImg.recycle()
-                                    }
-                                    diffImg.recycle()
+                                if (a > 0) {
+                                    hasAlphaDiff = true
                                 }
-                             }
-                             golden.recycle()
-                        } else {
-                            callback?.onStatusChanged("Failed to load golden")
+
+                                // Map alpha diff to grayscale RGB
+                                alphaPixels[i] = android.graphics.Color.argb(255, a, a, a)
+
+                                // Force main diff image alpha to 255
+                                pixels[i] = android.graphics.Color.argb(255, r, g, b)
+                            }
+
+                            // Apply updated pixels to diff image
+                            diffImg.setPixels(pixels, 0, width, 0, 0, width, height)
+
+                            // The C++ ImageDiff code sets isPremultiplied to false so Android
+                            // doesn't erase RGB diff values when Alpha diff is 0. However, Android's
+                            // Canvas will crash if we try to draw a non-premultiplied bitmap.
+                            // Since we just forced all alpha values to 255 (fully opaque) in the
+                            // loop above, we can safely mark it as premultiplied again here.
+                            diffImg.isPremultiplied = true
+
+                            if (hasAlphaDiff) {
+                                val alphaImg = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+                                    setPixels(alphaPixels, 0, width, 0, 0, width, height)
+                                }
+                                ownedBitmaps.add(alphaImg)
+                                alphaDiffImg = alphaImg
+                            }
+                        }
+
+                        images.add("Rendered" to flipped)
+                        images.add("Golden" to golden)
+
+                        if (!passed && diffImg != null) {
+                            images.add("Diff" to diffImg)
+                            if (!isRunActive(expectedRun)) {
+                                return@Thread
+                            }
+                            resultManager.saveImage("${testFullName}_diff", diffImg)
+
+                            if (alphaDiffImg != null) {
+                                images.add("Alpha Diff" to alphaDiffImg)
+                                if (!isRunActive(expectedRun)) {
+                                    return@Thread
+                                }
+                                resultManager.saveImage("${testFullName}_alpha_diff", alphaDiffImg)
+                            }
                         }
                     } else {
-                        Log.w("ValidationRunner", "Golden not found: ${goldenFile?.absolutePath}")
-                        callback?.onStatusChanged("Golden not found")
+                        images.add("Rendered" to flipped)
+                        status = "Failed to load golden"
                     }
+                } else {
+                    Log.w("ValidationRunner", "Golden not found: ${goldenFile?.absolutePath}")
+                    images.add("Rendered" to flipped)
+                    status = "Golden not found"
                 }
 
+                if (!isRunActive(expectedRun)) {
+                    return@Thread
+                }
                 // Save output
                 resultManager.saveImage(testFullName, flipped)
 
                 val result = ValidationResult(testFullName, passed, diffMetric, goldenFile?.absolutePath)
-                resultManager.addResult(result)
-                callback?.onTestFinished(result)
 
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    nextTest()
+                if (!isRunActive(expectedRun)) {
+                    return@Thread
+                }
+                val resultBitmaps = ownedBitmaps.toList()
+                handedOff = android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    try {
+                        if (!isRunActive(expectedRun)) {
+                            return@post
+                        }
+                        images.forEach { (type, image) -> callback?.onImageResult(type, image) }
+                        status?.let { callback?.onStatusChanged(it) }
+                        resultManager.addResult(result)
+                        callback?.onTestFinished(result)
+                        nextTest(expectedRun)
+                    } finally {
+                        resultBitmaps.forEach { it.recycle() }
+                    }
                 }
 
              } catch (e: Throwable) {
                  Log.e("ValidationRunner", "Comparison failed", e)
-                 // Recycle even on error
-                 bitmap.recycle()
-                 android.os.Handler(android.os.Looper.getMainLooper()).post { nextTest() }
+                 if (isRunActive(expectedRun)) {
+                     android.os.Handler(android.os.Looper.getMainLooper()).post {
+                         if (isRunActive(expectedRun)) {
+                             nextTest(expectedRun)
+                         }
+                     }
+                 }
+             } finally {
+                 if (!handedOff) {
+                     ownedBitmaps.forEach { it.recycle() }
+                 }
              }
-         }.start()
+         }
+         comparisonThread = worker
+         worker.start()
     }
 
-    private fun nextTest() {
+    private fun nextTest(expectedRun: Int = runCounter) {
+        if (!isRunActive(expectedRun)) {
+            return
+        }
+        destroyAutomationEngine()
         currentTestIndex++
         if (currentTestIndex < sortedTests.size) {
             runTest(sortedTests[currentTestIndex])
