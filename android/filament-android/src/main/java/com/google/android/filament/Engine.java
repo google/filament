@@ -1183,7 +1183,7 @@ public class Engine {
      * @param priority Which priority queue to use, LOW or HIGH.
      * @param material The Material to compile.
      * @param view The View in which the material will be rendered.
-     * @param shadowReceiver Indicates whether to compile the shadow-receiving variants.
+     * @param shadowReceiver Indicates whether to compile the shadow receiver specializations.
      *                       Pass {@code FeatureState::INDETERMINATE} to compile both permutations.
      * @param skinning Indicates whether to compile the skinning variants.
      *                       Pass {@code FeatureState::INDETERMINATE} to compile both permutations.

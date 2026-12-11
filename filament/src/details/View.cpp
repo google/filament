@@ -1141,6 +1141,9 @@ void FView::updateUBOs(
         if (tcount >= MAX_STREAM_ALLOCATION_COUNT) {
             // use the heap allocator
             auto& bufferPoolAllocator = mSharedState->mBufferPoolAllocator;
+            static_assert(alignof(PerRenderableData) <=
+                    decltype(mSharedState->mBufferPoolAllocator)::getAlignment(),
+                    "mBufferPoolAllocator alignment must satisfy alignof(PerRenderableData)");
             return static_cast<PerRenderableData*>(bufferPoolAllocator.get(tcount * sizeof(PerRenderableData)));
         }
         // allocate space into the command stream directly

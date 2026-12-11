@@ -309,22 +309,29 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
 
     inline VulkanAttachment& getDepthStencil() const {
         assert_invariant(hasDepthStencil());
-        if (mInfo->fbkey.samples == 1) {
+        if (mInfo->baseRpKey.samples == 1) {
             return mInfo->attachments[mInfo->depthStencilIndex];
         }
         return mInfo->attachments[mInfo->msaaDepthStencilIndex];
     }
 
-    inline VulkanFboCache::RenderPassKey const& getRenderPassKey() const {
-        return mInfo->rpkey;
+    inline VulkanFboCache::CompatibleRenderPassKey getBaseRenderPassKey(
+            uint16_t subpassMask) const noexcept {
+        VulkanFboCache::CompatibleRenderPassKey key = mInfo->baseRpKey;
+        key.subpassMask = uint8_t(subpassMask);
+        return key;
     }
 
-    inline VulkanFboCache::FboKey const& getFboKey() const {
-        return mInfo->fbkey;
+    inline uint8_t getUsesLazilyAllocatedMemory() const noexcept {
+        return mInfo->usesLazilyAllocatedMemory;
+    }
+
+    inline VulkanFboCache::FboAttachments const& getFboAttachments() const noexcept {
+        return mInfo->fboAttachments;
     }
 
     inline uint8_t getSamples() const {
-        return mInfo->fbkey.samples;
+        return mInfo->baseRpKey.samples;
     }
 
     uint8_t getColorTargetCount(VulkanRenderPassContext const& pass) const;
@@ -360,12 +367,13 @@ private:
 
         explicit Auxiliary() noexcept = default;
 
-        VulkanFboCache::RenderPassKey rpkey = {};
-        VulkanFboCache::FboKey fbkey = {};
+        VulkanFboCache::CompatibleRenderPassKey baseRpKey = {};
+        VulkanFboCache::FboAttachments fboAttachments = {};
         std::vector<VulkanAttachment> attachments;
         // Parallel to attachments[0..colors.count()-1]: cached clear-kind per color attachment.
         std::array<ColorClearKind, MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT> colorClearKinds = {};
         utils::bitset32 colors;
+        uint8_t usesLazilyAllocatedMemory = 0;
         int8_t depthStencilIndex = UNDEFINED_INDEX;
         int8_t msaaDepthStencilIndex = UNDEFINED_INDEX;
         int8_t msaaIndex = UNDEFINED_INDEX;
@@ -548,16 +556,17 @@ private:
 };
 
 struct VulkanRenderPass : public fvkmemory::Resource {
-    VulkanRenderPass(VkDevice device, VkRenderPass renderPass);
+    VulkanRenderPass(VkDevice device, VkRenderPass renderPass, uint64_t compatibleHash);
     ~VulkanRenderPass();
 
-    inline VkRenderPass getVkRenderPass() const noexcept {
-        return mRenderPass;
-    }
+    inline VkRenderPass getVkRenderPass() const noexcept { return mRenderPass; }
+
+    inline uint64_t getCompatibleHash() const noexcept { return mCompatibleHash; }
 
 private:
     VkDevice mDevice;
     VkRenderPass mRenderPass;
+    uint64_t mCompatibleHash;
 };
 
 } // namespace filament::backend

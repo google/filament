@@ -451,9 +451,6 @@ TEST(Material, CompileLitMaterialWithShadowReceiverEnabled) {
     EXPECT_TRUE(definition.isValidProgram(
             Variant(Variant::S2D), dynamicLighting,
             fengine.getShaderModel(), fengine.isStereoSupported()));
-    EXPECT_FALSE(definition.isValidProgram(
-            Variant(Variant::S2D | Variant::SRE), dynamicLighting,
-            fengine.getShaderModel(), fengine.isStereoSupported()));
     EXPECT_TRUE(definition.isValidProgram(
             Variant(Variant::SPECIAL_SSR_VARIANT), DynamicSpecConstKey{},
             fengine.getShaderModel(), fengine.isStereoSupported()));
@@ -484,22 +481,21 @@ TEST(Material, CompileLitMaterialWithShadowReceiverEnabled) {
     Engine::destroy(engine);
 }
 
-TEST(MaterialVariant, DynamicLightingSpecKeySupportsPunctualShadowReceivers) {
+TEST(MaterialVariant, DynamicLightingSpecKeySupportsStandardVariants) {
     DynamicSpecConstKey dynamicLighting;
     dynamicLighting.setDynamicLighting(true);
 
-    constexpr Variant::type_t SHADOW_VARIANTS[] = {
-            Variant::SRE,
-            Variant::SRE | Variant::SKN,
-            Variant::S2D | Variant::SRE,
-            Variant::S2D | Variant::SRE | Variant::SKN,
-            Variant::S2D | Variant::SRE | Variant::STE,
+    constexpr Variant::type_t STANDARD_VARIANTS[] = {
+            0,
+            Variant::SKN,
+            Variant::S2D,
+            Variant::S2D | Variant::SKN,
+            Variant::S2D | Variant::STE,
     };
 
-    for (Variant::type_t const key : SHADOW_VARIANTS) {
+    for (Variant::type_t const key : STANDARD_VARIANTS) {
         Variant const variant(key);
         EXPECT_FALSE(Variant::isSSRVariant(variant));
-        EXPECT_TRUE(Variant::isShadowReceiverVariant(variant));
         EXPECT_TRUE(DynamicSpecConstKey::filterProgramSpecKey(
                 variant, dynamicLighting, MaterialDomain::SURFACE, true).hasDynamicLighting());
     }
@@ -511,7 +507,7 @@ TEST(MaterialVariant, DynamicLightingSpecKeySupportsPunctualShadowReceivers) {
             Variant(Variant::DEPTH_VARIANT), dynamicLighting,
             MaterialDomain::SURFACE, true).hasDynamicLighting());
     EXPECT_FALSE(DynamicSpecConstKey::filterProgramSpecKey(
-            Variant(Variant::S2D | Variant::SRE), dynamicLighting,
+            Variant(Variant::S2D), dynamicLighting,
             MaterialDomain::SURFACE, false).hasDynamicLighting());
 }
 
@@ -529,7 +525,7 @@ TEST(MaterialVariant, DirectionalLightingSpecKeyExcludesDepthAndSsr) {
             Variant(Variant::DEPTH_VARIANT), directionalLighting,
             MaterialDomain::SURFACE, true).hasDirectionalLighting());
     EXPECT_FALSE(DynamicSpecConstKey::filterProgramSpecKey(
-            Variant(Variant::S2D | Variant::SRE), directionalLighting,
+            Variant(Variant::S2D), directionalLighting,
             MaterialDomain::SURFACE, false).hasDirectionalLighting());
     EXPECT_FALSE(DynamicSpecConstKey::filterProgramSpecKey(
             Variant{}, directionalLighting,
@@ -537,7 +533,7 @@ TEST(MaterialVariant, DirectionalLightingSpecKeyExcludesDepthAndSsr) {
 
     // An ordinary lit surface variant keeps it, otherwise the assertions above prove nothing.
     EXPECT_TRUE(DynamicSpecConstKey::filterProgramSpecKey(
-            Variant(Variant::S2D | Variant::SRE), directionalLighting,
+            Variant(Variant::S2D), directionalLighting,
             MaterialDomain::SURFACE, true).hasDirectionalLighting());
 }
 
@@ -580,7 +576,7 @@ TEST(MaterialVariant, FogSpecKeyIsOnlyValidForColorSurfaceVariants) {
         EXPECT_TRUE(DynamicSpecConstKey::isValidProgramSpecKey(
                 Variant{}, fog, MaterialDomain::SURFACE, isLit));
         EXPECT_TRUE(DynamicSpecConstKey::isValidProgramSpecKey(
-                Variant(Variant::SRE | Variant::SKN), fog, MaterialDomain::SURFACE, isLit));
+                Variant(Variant::S2D | Variant::SKN), fog, MaterialDomain::SURFACE, isLit));
         EXPECT_TRUE(DynamicSpecConstKey::filterProgramSpecKey(
                 Variant{}, fog, MaterialDomain::SURFACE, isLit).hasFog());
     }
@@ -691,10 +687,6 @@ TEST(Material, SsrFilteredLitMaterialContainsPunctualShadowPrograms) {
                     fengine.isStereoSupported()))
                     << "variant=" << +key << " specKey=" << specKey.key;
         }
-        EXPECT_FALSE(definition.isValidProgram(
-                Variant(key | Variant::SRE), DynamicSpecConstKey{}, fengine.getShaderModel(),
-                fengine.isStereoSupported()))
-                << "variant=" << +key;
     }
     EXPECT_FALSE(definition.isValidProgram(
             Variant(Variant::SPECIAL_SSR_VARIANT), DynamicSpecConstKey{},
@@ -1016,7 +1008,7 @@ TEST(Material, CompileUnlitMaterialShadowMultiplierWithShadowReceiverEnabled) {
 
     builder.name("UnlitMaterial");
     builder.shading(Shading::UNLIT);
-    // This is necessary for the shadow receiver variant to be generated.
+    // Unlit materials only have shadowing code with a shadow multiplier.
     builder.shadowMultiplier(true);
 
     filamat::Package result = builder.build(engine->getJobSystem());
@@ -1846,6 +1838,102 @@ TEST(Material, DescriptorSetBoundsCheck) {
 
     largerLayout.terminate(factory, driver);
     smallLayout.terminate(factory, driver);
+    Engine::destroy(engine);
+}
+
+TEST(Material, RejectInvalidUniformInterfaceBlock) {
+    Engine* engine = Engine::create(Engine::Backend::NOOP);
+    ASSERT_NE(engine, nullptr);
+
+    filamat::MaterialBuilder builder;
+    builder.init();
+    builder.name("InvalidUibTest");
+    builder.shading(Shading::UNLIT);
+    builder.parameter("pad", 2, filamat::MaterialBuilder::UniformType::MAT4);
+    filamat::Package const pkg = builder.build(engine->getJobSystem());
+    ASSERT_TRUE(pkg.isValid());
+
+    Material* validMaterial =
+            Material::Builder().package(pkg.getData(), pkg.getSize()).build(*engine);
+    ASSERT_NE(validMaterial, nullptr);
+    engine->destroy(validMaterial);
+
+    auto const findPadField = [](std::vector<uint8_t>& bytes) -> uint8_t* {
+        filaflat::ChunkContainer cc(bytes.data(), bytes.size());
+        if (!cc.parse() || !cc.hasChunk(filamat::MaterialUib)) {
+            return nullptr;
+        }
+        auto const [start, end] = cc.getChunkRange(filamat::MaterialUib);
+        uint8_t* cur = bytes.data() + (start - bytes.data());
+        uint8_t* const limit = bytes.data() + (end - bytes.data());
+        while (cur < limit && *cur != '\0') {
+            ++cur;
+        }
+        if (cur >= limit) {
+            return nullptr;
+        }
+        ++cur;
+        if (size_t(limit - cur) < sizeof(uint64_t)) {
+            return nullptr;
+        }
+        uint64_t numFields = 0;
+        memcpy(&numFields, cur, sizeof(numFields));
+        cur += sizeof(numFields);
+        for (uint64_t i = 0; i < numFields; ++i) {
+            char const* fieldName = reinterpret_cast<char const*>(cur);
+            while (cur < limit && *cur != '\0') {
+                ++cur;
+            }
+            if (cur >= limit) {
+                return nullptr;
+            }
+            ++cur;
+            // fieldSize (8B), then type, precision, and associatedSampler (1B each).
+            if (size_t(limit - cur) < sizeof(uint64_t) + 3) {
+                return nullptr;
+            }
+            if (strcmp(fieldName, "pad") == 0) {
+                return cur;
+            }
+            cur += sizeof(uint64_t) + 3;
+        }
+        return nullptr;
+    };
+
+    // A valid size must still load, so the cases below fail only on the injected value.
+    {
+        std::vector<uint8_t> mutated(pkg.getData(), pkg.getData() + pkg.getSize());
+        uint8_t* fieldMeta = findPadField(mutated);
+        ASSERT_NE(fieldMeta, nullptr);
+        uint64_t const validSize = 3;
+        memcpy(fieldMeta, &validSize, sizeof(validSize));
+        Material* material =
+                Material::Builder().package(mutated.data(), mutated.size()).build(*engine);
+        ASSERT_NE(material, nullptr);
+        engine->destroy(material);
+    }
+
+    // Overflowing MAT4[4096] must return nullptr without terminating across noexcept getUIB().
+    {
+        std::vector<uint8_t> mutated(pkg.getData(), pkg.getData() + pkg.getSize());
+        uint8_t* fieldMeta = findPadField(mutated);
+        ASSERT_NE(fieldMeta, nullptr);
+        uint64_t const overflowingSize = 4096;
+        memcpy(fieldMeta, &overflowingSize, sizeof(overflowingSize));
+        EXPECT_EQ(Material::Builder().package(mutated.data(), mutated.size()).build(*engine),
+                nullptr);
+    }
+
+    // Invalid field type in MAT_UIB must return nullptr in both debug and release builds.
+    {
+        std::vector<uint8_t> mutated(pkg.getData(), pkg.getData() + pkg.getSize());
+        uint8_t* fieldMeta = findPadField(mutated);
+        ASSERT_NE(fieldMeta, nullptr);
+        fieldMeta[sizeof(uint64_t)] = uint8_t(backend::UniformType::STRUCT);
+        EXPECT_EQ(Material::Builder().package(mutated.data(), mutated.size()).build(*engine),
+                nullptr);
+    }
+
     Engine::destroy(engine);
 }
 
