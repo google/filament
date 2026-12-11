@@ -87,25 +87,32 @@ fragment {
 
 void dummy(){}
 
-vec4 resolveFragment() {
+vec4 fetchColorBuffer() {
 #ifdef TARGET_WEBGPU_ENVIRONMENT
-    //WebGPU Can not handle subpasses.
-    return vec4(0,0,0,1);
+    // WebGPU can not handle subpasses.
+    return vec4(0.0, 0.0, 0.0, 1.0);
 #else
+    return subpassLoad(materialParams_colorBuffer);
+#endif
+}
+
+vec4 resolveFragment(vec4 color) {
 #if POST_PROCESS_OPAQUE
-    return vec4(subpassLoad(materialParams_colorBuffer).rgb, 1.0);
+    return vec4(color.rgb, 1.0);
 #else
-    vec4 color = subpassLoad(materialParams_colorBuffer);
     color.rgb *= 1.0 / (color.a + FLT_EPS);
     return color;
-#endif
 #endif
 }
 
 void postProcess(inout PostProcessInputs postProcess) {
     highp vec2 uv = variable_vertex.xy;
 
-    vec4 color = resolveFragment();
+    vec4 rawColor = fetchColorBuffer();
+    // Preserve the HDR color buffer at location 0 (consumed by SSR history export).
+    postProcess.dummy = rawColor;
+
+    vec4 color = resolveFragment(rawColor);
 
     // Vignette
     if (materialParams.vignette.x < MEDIUMP_FLT_MAX) {
