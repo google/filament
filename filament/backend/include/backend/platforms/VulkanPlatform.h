@@ -455,9 +455,20 @@ public:
         return {};
     }
 
-    // We need a platform agnostic way to copy from ExternalImageHandleRef for the YUV staging path
+    /**
+     * Copies a CPU readable YUV 4:2:0 external image into dstData as NV12 (a Y plane followed by
+     * an interleaved CbCr plane), for the YUV staging path. Both planes are padded to even
+     * dimensions.
+     *
+     * @param image   the external image to read
+     * @param dstData destination, at least dstSize bytes
+     * @param dstSize ImageData::Bundle::stagingBufferSize
+     * @param width   ImageData::Bundle::stagingWidth
+     * @param height  ImageData::Bundle::stagingHeight
+     * @return true if dstData was filled, false to leave the texture unchanged.
+     */
     virtual bool copyExternalImageToMemoryYUV(ExternalImageHandleRef image, void* dstData,
-            uint32_t width, uint32_t height) const {
+            size_t dstSize, uint32_t width, uint32_t height) const {
         return false;
     }
 
@@ -468,6 +479,11 @@ public:
             // For CPU decoded YUV images we need a CPU staging buffer
             VkBuffer stagingBuffer = VK_NULL_HANDLE;
             VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+            // Required with stagingBuffer: its size in bytes, and the dimensions of the picture
+            // copied into it (before padding to even dimensions).
+            VkDeviceSize stagingBufferSize = 0;
+            uint32_t stagingWidth = 0;
+            uint32_t stagingHeight = 0;
 
             inline bool valid() const noexcept {
                 return image != VK_NULL_HANDLE;

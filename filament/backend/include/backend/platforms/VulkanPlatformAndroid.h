@@ -50,7 +50,7 @@ public:
     ExternalImageMetadata extractExternalImageMetadata(
             ExternalImageHandleRef image) const override;
     bool copyExternalImageToMemoryYUV(ExternalImageHandleRef image, void* dstData,
-                                   uint32_t width, uint32_t height) const override;
+            size_t dstSize, uint32_t width, uint32_t height) const override;
 
     ImageData createVkImageFromExternal(ExternalImageHandleRef image,
             uint32_t logicalWidth, uint32_t logicalHeight) const override;
