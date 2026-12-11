@@ -41,7 +41,9 @@ VulkanBufferProxy::VulkanBufferProxy(VulkanContext const& context, VmaAllocator 
           mStagePool(stagePool),
           mBufferCache(bufferCache),
           mBuffer(mBufferCache.acquire(binding, numBytes)),
-          mUsage(usage) {}
+          mUsage(usage),
+          mBinding(binding),
+          mNumBytes(numBytes) {}
 
 VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, const void* cpuData,
         uint32_t byteOffset, uint32_t numBytes) {
@@ -65,6 +67,14 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
 
     // If the buffer is marked as shared, it is guaranteed to be safe to do a memcpy.
     bool const isShared = any(mUsage & BufferUsage::SHARED_WRITE_BIT);
+
+    // This is a whole buffer update. If the current buffer *is not* being read, then we can update
+    // without conflict. If the current buffer *is* being read, just acquire another buffer. The
+    // buffer being read is now orphaned and will be recycled when it's done.
+    if (isBeingRead && byteOffset == 0 && numBytes == mNumBytes && canOrphan()) {
+        orphan();
+        isBeingRead = false;
+    }
 
     // Writing directly into a buffer that is not being read is gated behind the staging buffer
     // bypass feature flag.
@@ -196,14 +206,40 @@ void VulkanBufferProxy::referencedBy(VulkanCommandBuffer& commands,
         fvkutils::CommandBufferAgeCounter const& ageCounter) {
     // This is called on every draw that reads the buffer, and each acquire() appends to the command
     // buffer's resource list, so only acquire once per command buffer. An age is only recorded in
-    // mBuffer right after it was acquired into that command buffer (here or in loadFromCpu()), so a
-    // known age means the buffer is already held.
+    // mBuffer right after it was acquired into that command buffer (here or in loadFromCpu()), and
+    // orphan() swaps in a buffer with no ages, so a known age means the buffer is already held.
     uint64_t const age = commands.age();
     if (mBuffer->getAges().contains(age)) {
         return;
     }
     commands.acquire(mBuffer);
     mBuffer->markInFlight(ageCounter, age);
+}
+
+void VulkanBufferProxy::reset(fvkutils::CommandBufferAgeCounter const& ageCounter) {
+    // The contents are dead, so there is nothing to preserve. If no command buffer is using the
+    // buffer, the next update can already write it directly.
+    if (ageCounter.isInFlight(mBuffer->getAges()) && canOrphan()) {
+        orphan();
+    }
+}
+
+bool VulkanBufferProxy::canOrphan() const noexcept {
+    // Orphaning only pays off if the new buffer can then be written directly. We use
+    // `isMemcopyable` as a proxy for UMA support. A shared buffer is always written directly, so
+    // it never needs to be orphaned.
+    bool const isShared = any(mUsage & BufferUsage::SHARED_WRITE_BIT);
+    // This is limited to uniform buffers: descriptor sets detect the swap (see getGeneration()) and
+    // are re-pointed to the new VkBuffer, whereas other users cache the VkBuffer handle (e.g.
+    // VulkanVertexBuffer) and would be left with a dangling one.
+    return mStagingBufferBypassEnabled && mBuffer->isMemcopyable() && !isShared &&
+           mBinding == VulkanBufferBinding::UNIFORM;
+}
+
+void VulkanBufferProxy::orphan() {
+    mBuffer = mBufferCache.acquire(mBinding, mNumBytes);
+    // Descriptor sets that recorded an older generation now reference a stale VkBuffer.
+    mGeneration++;
 }
 
 } // namespace filament::backend

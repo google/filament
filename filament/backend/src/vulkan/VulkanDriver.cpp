@@ -2179,12 +2179,12 @@ void VulkanDriver::updateBufferObjectUnsynchronized(Handle<HwBufferObject> boh,
 }
 
 void VulkanDriver::resetBufferObject(Handle<HwBufferObject> boh) {
-    // TODO: implement resetBufferObject(). This is equivalent to calling
-    // destroyBufferObject() followed by createBufferObject() keeping the same handle.
-    // It is actually okay to keep a no-op implementation, the intention here is to "orphan" the
-    // buffer (and possibly return it to a pool) and allocate a new one (or get it from a pool),
-    // so that no further synchronization with the GPU is needed.
-    // This is only useful if updateBufferObjectUnsynchronized() is implemented unsynchronizedly.
+    // The frontend declares that the current contents are no longer needed, typically right
+    // before an update that does not cover the whole buffer. If the GPU may still be reading the
+    // buffer, it is orphaned (like glBufferData(nullptr) does on GL), so that the update can write
+    // into a fresh buffer instead of going through a staging copy.
+    auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
+    bo->reset(mCommands.getAgeCounter());
 }
 
 void VulkanDriver::update3DImageCommon(resource_ptr<VulkanTexture> texture, uint32_t level,
