@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "BackendTest.h"
+
 #include "vulkan/utils/Image.h"
 
 #include <gtest/gtest.h>
