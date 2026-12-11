@@ -722,10 +722,11 @@ void FRenderableManager::create(
 
                 if (builder->mUserBones) {
                     FSkinningBuffer::setBones(mEngine, bones.handle,
-                            builder->mUserBones, boneCount, 0);
+                            builder->mUserBones, boneCount, 0, false /* unsynchronizedUpdate */);
                 } else if (builder->mUserBoneMatrices) {
                     FSkinningBuffer::setBones(mEngine, bones.handle,
-                            builder->mUserBoneMatrices, boneCount, 0);
+                            builder->mUserBoneMatrices, boneCount, 0,
+                            false /* unsynchronizedUpdate */);
                 } else {
                     // initialize the bones to identity
                     auto* out = driver.allocatePod<PerRenderableBoneUib::BoneData>(boneCount);
@@ -1004,7 +1005,13 @@ void FRenderableManager::setBones(Instance const ci,
         assert_invariant(bones.handle && offset + boneCount <= bones.count);
         if (bones.handle) {
             boneCount = std::min(boneCount, bones.count - offset);
-            FSkinningBuffer::setBones(mEngine, bones.handle, transforms, boneCount, offset);
+            // Overwriting all active bones from offset 0; trailing padding up to
+            // CONFIG_MAX_BONE_COUNT is unused by shaders. Full-buffer uploads already orphan via
+            // updateBufferObject().
+            bool const unsynchronizedUpdate = (offset == 0 && boneCount == bones.count &&
+                    boneCount < CONFIG_MAX_BONE_COUNT);
+            FSkinningBuffer::setBones(mEngine, bones.handle, transforms, boneCount, offset,
+                    unsynchronizedUpdate);
         }
     }
 }
@@ -1030,7 +1037,13 @@ void FRenderableManager::setBones(Instance const ci,
         assert_invariant(bones.handle && offset + boneCount <= bones.count);
         if (bones.handle) {
             boneCount = std::min(boneCount, bones.count - offset);
-            FSkinningBuffer::setBones(mEngine, bones.handle, transforms, boneCount, offset);
+            // Overwriting all active bones from offset 0; trailing padding up to
+            // CONFIG_MAX_BONE_COUNT is unused by shaders. Full-buffer uploads already orphan via
+            // updateBufferObject().
+            bool const unsynchronizedUpdate = (offset == 0 && boneCount == bones.count &&
+                    boneCount < CONFIG_MAX_BONE_COUNT);
+            FSkinningBuffer::setBones(mEngine, bones.handle, transforms, boneCount, offset,
+                    unsynchronizedUpdate);
         }
     }
 }
@@ -1071,14 +1084,26 @@ void FRenderableManager::setSkinningBuffer(Instance const ci,
     }
 }
 
+// Uploads morph weights to `handle`.
+// When `unsynchronizedUpdate` is true, the buffer object is orphaned via resetBufferObject() and
+// updated with updateBufferObjectUnsynchronized() to avoid GPU synchronization. Callers should
+// pass true only for partial updates starting at offset 0 that overwrite all weights shaders can
+// read (full-buffer updates already orphan via updateBufferObject()).
 static void updateMorphWeights(FEngine& engine, Handle<HwBufferObject> handle,
-        float const* weights, size_t const count, size_t const offset) noexcept {
+        float const* weights, size_t const count, size_t const offset,
+        bool const unsynchronizedUpdate) noexcept {
     auto& driver = engine.getDriverApi();
     auto size = sizeof(float4) * count;
     auto* UTILS_RESTRICT out = static_cast<float4*>(driver.allocate(size));
     std::transform(weights, weights + count, out,
             [](float const value) { return float4(value, 0, 0, 0); });
-    driver.updateBufferObject(handle, { out, size }, sizeof(float4) * offset);
+    if (unsynchronizedUpdate) {
+        assert_invariant(offset == 0);
+        driver.resetBufferObject(handle);
+        driver.updateBufferObjectUnsynchronized(handle, { out, size }, 0);
+    } else {
+        driver.updateBufferObject(handle, { out, size }, sizeof(float4) * offset);
+    }
 }
 
 void FRenderableManager::setMorphWeights(Instance const instance, float const* weights,
@@ -1097,7 +1122,18 @@ void FRenderableManager::setMorphWeights(Instance const instance, float const* w
 
         MorphWeights const& morphWeights = mManager[instance].morphWeights;
         if (morphWeights.handle) {
-            updateMorphWeights(mEngine, morphWeights.handle, weights, count, offset);
+            // Standard morphing shaders only read [0, morphWeights.count). Legacy morphing (no
+            // MorphTargetBuffer, using the dummy fallback) unconditionally reads weights[0..3] in
+            // surface_main.vs, so require count >= 4 there to avoid uninitialized trailing weights.
+            bool const isLegacyMorphing =
+                    mManager[instance].morphTargetBuffer == mEngine.getDummyMorphTargetBuffer();
+            size_t const requiredCount = isLegacyMorphing
+                    ? std::max<size_t>(morphWeights.count, 4u)
+                    : morphWeights.count;
+            bool const unsynchronizedUpdate = (offset == 0 && count >= requiredCount &&
+                    count < CONFIG_MAX_MORPH_TARGET_COUNT);
+            updateMorphWeights(mEngine, morphWeights.handle, weights, count, offset,
+                    unsynchronizedUpdate);
         }
     }
 }

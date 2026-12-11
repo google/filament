@@ -160,6 +160,7 @@ Froxelizer::Froxelizer(FEngine& engine)
     }
 
     size_t const froxelBufferByteCount = getFroxelBufferByteCount(driverApi);
+    mFroxelBufferByteCount = uint32_t(froxelBufferByteCount);
     mFroxelBufferEntryCount = froxelBufferByteCount / sizeof(FroxelEntry);
     mFroxelBufferEntryCount &= ~0xF; // make sure it's a multiple of 16 (helps vectorizing)
     assert_invariant(mFroxelBufferEntryCount >= 16); // that's also needed elsewhere
@@ -627,9 +628,20 @@ std::pair<size_t, size_t> Froxelizer::clipToIndices(float2 const& clip) const no
 
 void Froxelizer::commit(DriverApi& driverApi, LinearAllocatorArena& arena) {
     assert_invariant(mFroxelsBuffer && mRecordsBuffer);
-    // send data to GPU
-    driverApi.updateBufferObject(mFroxelsBuffer,
-            { mFroxelBufferUser.data(), mFroxelBufferEntryCount * sizeof(FroxelEntry) }, 0);
+    // Send data to GPU. Both buffers are rewritten from offset 0 every frame. For full-buffer
+    // uploads, updateBufferObject() already orphans with a single glBufferData() on GL (avoiding
+    // a double glBufferData() when map-buffer updates are unavailable) and auto-orphans on Vulkan.
+    // Only orphan explicitly when the 16-entry alignment rounding leaves unread trailing bytes in
+    // mFroxelsBuffer, making the upload partial.
+    size_t const froxelUploadByteCount = mFroxelBufferEntryCount * sizeof(FroxelEntry);
+    if (UTILS_UNLIKELY(froxelUploadByteCount < mFroxelBufferByteCount)) {
+        driverApi.resetBufferObject(mFroxelsBuffer);
+        driverApi.updateBufferObjectUnsynchronized(mFroxelsBuffer,
+                { mFroxelBufferUser.data(), froxelUploadByteCount }, 0);
+    } else {
+        driverApi.updateBufferObject(mFroxelsBuffer,
+                { mFroxelBufferUser.data(), froxelUploadByteCount }, 0);
+    }
 
     driverApi.updateBufferObject(mRecordsBuffer,
             { mRecordBufferUser.data(), mFroxelRecordBufferEntryCount }, 0);

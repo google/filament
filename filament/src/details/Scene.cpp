@@ -824,7 +824,17 @@ void FScene::prepareDynamicLights(const CameraInfo& camera,
                 shadowInfo[i].castsShadows);
     }
 
-    driver.updateBufferObject(lightUbh, {lp, positionalLightCount * sizeof(LightsUib)}, 0);
+    // Positional lights are always packed contiguously from index 0, and froxels never reference
+    // entries past positionalLightCount, so the previous contents are dead. Orphan explicitly for
+    // partial uploads so they need no synchronization; full-buffer uploads already orphan via
+    // updateBufferObject().
+    size_t const byteCount = positionalLightCount * sizeof(LightsUib);
+    if (positionalLightCount < CONFIG_MAX_LIGHT_COUNT) {
+        driver.resetBufferObject(lightUbh);
+        driver.updateBufferObjectUnsynchronized(lightUbh, { lp, byteCount }, 0);
+    } else {
+        driver.updateBufferObject(lightUbh, { lp, byteCount }, 0);
+    }
 }
 
 bool FScene::hasContactShadows(SceneCacheData const& cache) const noexcept {
