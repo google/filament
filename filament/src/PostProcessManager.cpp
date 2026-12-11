@@ -320,7 +320,7 @@ static const PostProcessManager::StaticMaterialInfo sMaterialList[] = {
         { "blitArray",                  MATERIAL(MATERIALS, BLITARRAY) },
         { "blitDepth",                  MATERIAL(MATERIALS, BLITDEPTH) },
 #ifdef FILAMENT_ENABLE_MULTIVIEW
-        { "blitMultiview",              MATERIAL(MATERIALS, BLITMULTIVIEW_MULTIVIEW) },
+        { "blitMultiview",              MATERIAL(MATERIALS, BLITMULTIVIEW) },
 #endif
         { "clearDepth",                 MATERIAL(MATERIALS, CLEARDEPTH) },
         { "separableGaussianBlur1",     MATERIAL(MATERIALS, SEPARABLEGAUSSIANBLUR),

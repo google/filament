@@ -58,7 +58,6 @@ set(PRIVATE_HDRS
         src/GLSLPostProcessor.h
         src/MetalArgumentBuffer.h
         src/ShaderMinifier.h
-        src/SpirvFixup.h
         src/sca/ASTHelpers.h
         src/sca/GLSLTools.h
         src/sca/builtinResource.h)
@@ -73,8 +72,7 @@ set(SRCS
         src/sca/ASTHelpers.cpp
         src/sca/GLSLTools.cpp
         src/GLSLPostProcessor.cpp
-        src/ShaderMinifier.cpp
-        src/SpirvFixup.cpp)
+        src/ShaderMinifier.cpp)
 
 if (FILAMENT_SUPPORTS_WEBGPU)
     list(APPEND PRIVATE_HDRS src/WgslExternalTextures.h)
@@ -168,7 +166,6 @@ if (FILAMENT_BUILD_TESTING AND IS_HOST_PLATFORM)
     set(SRCS
             tests/test_filamat.cpp
             tests/test_argBufferFixup.cpp
-            tests/test_clipDistanceFixup.cpp
             tests/test_line_dictionary.cpp
             tests/test_variants.cpp)
 

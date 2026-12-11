@@ -165,9 +165,15 @@ public class Engine {
     public enum StereoscopicType {
         /** No stereoscopic rendering */
         NONE,
-        /** Stereoscopic rendering is performed using instanced rendering technique. */
+        /** @deprecated Instanced stereo is no longer supported. Use MULTIVIEW instead. */
+        @Deprecated
         INSTANCED,
-        /** Stereoscopic rendering is performed using the multiview feature from the graphics backend. */
+        /**
+         * Stereoscopic rendering is performed using the multiview feature from the graphics backend.
+         *
+         * <p>Requires building Filament with FILAMENT_ENABLE_MULTIVIEW, otherwise the
+         * Engine falls back to NONE.</p>
+         */
         MULTIVIEW;
 
         /** @return the value of this enum constant as used by the native Filament engine. */

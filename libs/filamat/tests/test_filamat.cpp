@@ -2005,6 +2005,56 @@ TEST_F(MaterialCompiler, VulkanSpirvHasCompactIds) {
     EXPECT_GT(shaderCount, 0u);
 }
 
+TEST_F(MaterialCompiler, InstancedStereoscopicTypeFails) {
+    MaterialBuilder builder;
+    builder.name("InstancedStereoTest")
+            .shading(MaterialBuilder::Shading::UNLIT)
+            .platform(MaterialBuilder::Platform::DESKTOP)
+            .targetApi(MaterialBuilder::TargetApi::OPENGL)
+            .stereoscopicType(MaterialBuilder::StereoscopicType::INSTANCED);
+    Package const pkg = builder.build(*jobSystem);
+    EXPECT_FALSE(pkg.isValid());
+}
+
+TEST_F(MaterialCompiler, DefaultStereoscopicTypeIsMultiview) {
+    MaterialBuilder builder;
+    builder.name("DefaultStereoTest")
+            .shading(MaterialBuilder::Shading::UNLIT)
+            .platform(MaterialBuilder::Platform::DESKTOP)
+            .targetApi(MaterialBuilder::TargetApi::OPENGL);
+    Package const pkg = builder.build(*jobSystem);
+    ASSERT_TRUE(pkg.isValid());
+
+    filaflat::ChunkContainer container(pkg.getData(), pkg.getSize());
+    ASSERT_TRUE(container.parse());
+    auto const [start, end] = container.getChunkRange(filamat::ChunkType::MaterialStereoscopicType);
+    ASSERT_EQ(end - start, 1);
+    EXPECT_EQ(*start, uint8_t(MaterialBuilder::StereoscopicType::MULTIVIEW));
+}
+
+TEST_F(MaterialCompiler, MetalSkipsStereoVariants) {
+    MaterialBuilder builder;
+    builder.name("MetalStereoSkipTest")
+            .shading(MaterialBuilder::Shading::UNLIT)
+            .platform(MaterialBuilder::Platform::MOBILE)
+            .targetApi(MaterialBuilder::TargetApi::METAL);
+    Package const pkg = builder.build(*jobSystem);
+    ASSERT_TRUE(pkg.isValid());
+
+    filaflat::ChunkContainer container(pkg.getData(), pkg.getSize());
+    ASSERT_TRUE(container.parse());
+    filaflat::MaterialChunk materialChunk(container);
+    ASSERT_TRUE(materialChunk.initialize(filamat::ChunkType::MaterialMetal));
+    bool sawVertex = false;
+    materialChunk.visitShaders([&](ShaderModel, filament::Variant variant, ShaderStage stage) {
+        if (stage == ShaderStage::VERTEX) {
+            sawVertex = true;
+        }
+        EXPECT_FALSE(filament::Variant::isStereoVariant(variant));
+    });
+    EXPECT_TRUE(sawVertex);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     const int rv = RUN_ALL_TESTS();

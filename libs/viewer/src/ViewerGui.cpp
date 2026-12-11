@@ -1172,17 +1172,14 @@ void ViewerGui::updateUserInterface() {
             ImGui::ListBox("Cameras", &mCurrentCamera, cstrings.data(), cstrings.size());
         }
 
-#if defined(FILAMENT_SAMPLES_STEREO_TYPE_INSTANCED)                                                \
-        || defined(FILAMENT_SAMPLES_STEREO_TYPE_MULTIVIEW)
+#ifdef FILAMENT_ENABLE_MULTIVIEW
         ImGui::Checkbox("Stereo mode", &mSettings.view.stereoscopicOptions.enabled);
-#if defined(FILAMENT_SAMPLES_STEREO_TYPE_MULTIVIEW)
         ImGui::Indent();
         if (bool* combineMultiviewImages =
                 debug.getPropertyAddress<bool>("d.stereo.combine_multiview_images")) {
             ImGui::Checkbox("Combine multiview Images", combineMultiviewImages);
         }
         ImGui::Unindent();
-#endif
         ImGui::SliderFloat("Ocular distance", &mSettings.camera.eyeOcularDistance, 0.0f, 1.0f);
 
         float toeInDegrees = mSettings.camera.eyeToeIn / f::PI * 180.0f;

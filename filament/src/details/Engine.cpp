@@ -504,21 +504,8 @@ void FEngine::init() {
             descriptor_sets::getPerRenderableLayout() };
 
     FMaterial::DefaultMaterialBuilder defaultMaterialBuilder;
-    switch (mConfig.stereoscopicType) {
-        case StereoscopicType::NONE:
-        case StereoscopicType::INSTANCED:
-            defaultMaterialBuilder.package(
-                    MATERIALS_DEFAULTMATERIAL_DATA, MATERIALS_DEFAULTMATERIAL_SIZE);
-            break;
-        case StereoscopicType::MULTIVIEW:
-#ifdef FILAMENT_ENABLE_MULTIVIEW
-            defaultMaterialBuilder.package(
-                    MATERIALS_DEFAULTMATERIAL_MULTIVIEW_DATA, MATERIALS_DEFAULTMATERIAL_MULTIVIEW_SIZE);
-#else
-            assert_invariant(false);
-#endif
-            break;
-    }
+    defaultMaterialBuilder.package(
+            MATERIALS_DEFAULTMATERIAL_DATA, MATERIALS_DEFAULTMATERIAL_SIZE);
     FMaterial* const defaultMaterial = downcast(defaultMaterialBuilder.build(*this));
     mDefaultMaterial = defaultMaterial;
 
@@ -2040,6 +2027,20 @@ Engine::Config Engine::BuilderDetails::validateConfig(Config config) noexcept {
 
     // This value gets validated during driver creation, so pass it through
     config.driverHandleArenaSizeMB = config.driverHandleArenaSizeMB;
+
+    if (config.stereoscopicType == StereoscopicType::INSTANCED) {
+        LOG(WARNING) << "Instanced stereoscopic rendering is no longer supported; disabling stereo.";
+        config.stereoscopicType = StereoscopicType::NONE;
+    }
+
+#ifndef FILAMENT_ENABLE_MULTIVIEW
+    // Built-in materials have no stereo variants without this build option.
+    if (config.stereoscopicType == StereoscopicType::MULTIVIEW) {
+        LOG(WARNING) << "Multiview stereoscopic rendering requires building Filament with "
+                        "FILAMENT_ENABLE_MULTIVIEW; disabling stereo.";
+        config.stereoscopicType = StereoscopicType::NONE;
+    }
+#endif
 
     config.stereoscopicEyeCount =
             std::clamp(config.stereoscopicEyeCount, uint8_t(1), CONFIG_MAX_STEREOSCOPIC_EYES);

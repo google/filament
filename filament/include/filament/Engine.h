@@ -372,6 +372,9 @@ public:
          *
          * Each view can enable stereoscopic rendering via the StereoscopicOptions::enable flag.
          *
+         * MULTIVIEW requires building Filament with FILAMENT_ENABLE_MULTIVIEW. Without it, the
+         * Engine logs a warning and uses NONE.
+         *
          * @see View::setStereoscopicOptions
          */
         StereoscopicType stereoscopicType = StereoscopicType::NONE;

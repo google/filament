@@ -29,14 +29,14 @@ void initObjectUniforms() {
     // instancing handled by the material
     if ((objectUniforms.data[0].flagsChannels & FILAMENT_OBJECT_INSTANCE_BUFFER_BIT) != 0) {
         // hybrid instancing, we have a instance buffer per object
-        i = logical_instance_index;
+        i = instance_index;
     } else {
         // fully manual instancing
         i = 0;
     }
 #   else
     // automatic instancing
-    i = logical_instance_index;
+    i = instance_index;
 #   endif
 #else
     // we don't support instancing (e.g. ES2)
@@ -56,7 +56,7 @@ void initObjectUniforms() {
 #if defined(FILAMENT_HAS_FEATURE_INSTANCING) && defined(MATERIAL_HAS_INSTANCES)
 /** @public-api */
 highp int getInstanceIndex() {
-    return logical_instance_index;
+    return instance_index;
 }
 #endif
 

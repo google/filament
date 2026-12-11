@@ -823,9 +823,8 @@ public:
     /**
      * Sets the stereoscopic rendering options for this view.
      *
-     * Currently, only one type of stereoscopic rendering is supported: side-by-side.
-     * Side-by-side stereo rendering splits the viewport into two halves: a left and right half.
-     * Eye 0 will render to the left half, while Eye 1 will render into the right half.
+     * Stereoscopic rendering uses multiview, rendering each eye into a separate layer of a
+     * layered render target.
      *
      * Currently, the following features are not supported with stereoscopic rendering:
      * - post-processing

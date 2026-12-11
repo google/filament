@@ -893,8 +893,9 @@ jobs:
           # FILAMENT_MATDBG_PORT or FILAMENT_FGVIEWER_PORT is set, so the unit tests below, which
           # run against this tree, behave the same. Build only matdbg, fgviewer, and the unit test
           # binaries listed in test_list.txt (skipping ~35 sample binaries); the postsubmit
-          # desktop-asan-debug warmer runs this exact command.
-          ./build.sh -b -d -t -p desktop debug matdbg fgviewer $(bash test/filament-unit-test/test.sh --list-targets)
+          # desktop-asan-debug warmer runs this exact command. -S multiview builds the stereo code
+          # and materials that FILAMENT_ENABLE_MULTIVIEW leaves out of every other presubmit build.
+          ./build.sh -b -d -t -S multiview -p desktop debug matdbg fgviewer $(bash test/filament-unit-test/test.sh --list-targets)
       - uses: ./.github/actions/ccache-stats
         if: ${{ !cancelled() && needs.check-verification.outputs.code-correctness == 'true' }}
       - name: Check - clang-tidy (exception escape)
