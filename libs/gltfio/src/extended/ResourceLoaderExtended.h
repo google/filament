@@ -26,7 +26,7 @@ namespace filament::gltfio {
 struct ResourceLoaderExtended {
     using BufferSlot = FFilamentAsset::ResourceInfoExtended::BufferSlot;
     static void loadResources(
-        std::vector<BufferSlot> const& slots, filament::Engine* engine,
+        std::vector<BufferSlot>& slots, filament::Engine* engine,
         std::vector<BufferObject*>& bufferObjects);
 };
 

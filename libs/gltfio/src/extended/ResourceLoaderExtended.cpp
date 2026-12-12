@@ -33,18 +33,20 @@ static const auto FREE_CALLBACK = [](void* mem, size_t, void*) {
 namespace filament::gltfio {
 
 
-void ResourceLoaderExtended::loadResources(std::vector<BufferSlot> const& slots,
+void ResourceLoaderExtended::loadResources(std::vector<BufferSlot>& slots,
         filament::Engine* engine, std::vector<BufferObject*>& bufferObjects) {
     for (auto& slot: slots) {
         size_t const byteCount = slot.sizeInBytes;
         if (slot.vertices) {
             BufferObject* bo = BufferObject::Builder().size(byteCount).build(*engine);
             bo->setBuffer(*engine, BufferDescriptor(slot.data, byteCount, FREE_CALLBACK));
+            slot.data = nullptr;
             slot.vertices->setBufferObjectAt(*engine, slot.slot, bo);
             bufferObjects.push_back(bo);
         }
         if (slot.indices) {
             slot.indices->setBuffer(*engine, BufferDescriptor(slot.data, byteCount, FREE_CALLBACK));
+            slot.data = nullptr;
         }
         if (slot.target) {
             // Tangent frames are only computed for lit materials, so tbn may be null.
@@ -59,6 +61,8 @@ void ResourceLoaderExtended::loadResources(std::vector<BufferSlot> const& slots,
 
             free(slot.targetData.positions);
             free(slot.targetData.tbn);
+            slot.targetData.positions = nullptr;
+            slot.targetData.tbn = nullptr;
         }
     }
 }
