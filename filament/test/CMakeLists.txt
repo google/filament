@@ -93,6 +93,12 @@ if (FILAMENT_BUILD_TESTING)
         endif()
 
         target_link_libraries(test_${TARGET} PRIVATE filamat filament gtest)
+        if (FILAMENT_SUPPORTS_UNIVERSAL_IR)
+            target_link_libraries(test_${TARGET} PRIVATE filair)
+        endif()
+        if (FILAMENT_SUPPORTS_OPENGL AND NOT IOS AND NOT ANDROID AND NOT WASM AND NOT FILAMENT_USE_EXTERNAL_GLES3)
+            target_link_libraries(test_${TARGET} PRIVATE bluegl)
+        endif()
         target_compile_options(test_${TARGET} PRIVATE ${COMPILER_FLAGS})
         target_include_directories(test_${TARGET} PRIVATE
                 ${RESOURCE_DIR}
@@ -109,6 +115,9 @@ if (FILAMENT_BUILD_TESTING)
             ${RESGEN_SOURCE}
     )
     target_link_libraries(test_material_parser PRIVATE filamat filament gtest)
+    if (FILAMENT_SUPPORTS_UNIVERSAL_IR)
+        target_link_libraries(test_material_parser PRIVATE filair)
+    endif()
     target_compile_options(test_material_parser PRIVATE ${COMPILER_FLAGS})
     target_include_directories(test_material_parser PRIVATE ${RESOURCE_DIR})
     set_target_properties(test_material_parser PROPERTIES FOLDER Tests)

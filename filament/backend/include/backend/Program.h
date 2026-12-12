@@ -25,12 +25,17 @@
 #include <utils/Slice.h>
 
 #include <array>
+#include <memory>
 #include <tuple>
 #include <utility>
 #include <variant>
 
 #include <stddef.h>
 #include <stdint.h>
+
+namespace filair {
+class UirPackageView;
+} // namespace filair
 
 namespace utils::io {
 class ostream;
@@ -72,6 +77,14 @@ public:
     using ShaderBlob = utils::FixedCapacityVector<uint8_t>;
     using ShaderSource = std::array<ShaderBlob, SHADER_TYPE_COUNT>;
 
+    struct StageIrRef {
+        std::shared_ptr<const filair::UirPackageView> package;
+        uint32_t entryIndex = 0;
+        uint64_t contentHash64 = 0;
+        explicit operator bool() const noexcept { return package != nullptr; }
+    };
+    using ShaderIrSources = std::array<StageIrRef, SHADER_TYPE_COUNT>;
+
     using AttributesInfo = utils::FixedCapacityVector<std::pair<utils::CString, uint8_t>>;
     using UniformInfo = utils::FixedCapacityVector<Uniform>;
     using BindingUniformsInfo = utils::FixedCapacityVector<
@@ -99,6 +112,10 @@ public:
     // null terminating character.
     Program& shader(ShaderStage shader, void const* data, size_t size);
     Program& shader(ShaderStage shader, ShaderBlob&& blob) noexcept;
+
+    // Sets one of the program's shader from a Universal IR (MAT_UIR) package entry.
+    // Mutually exclusive per-stage with shader().
+    Program& shaderIr(ShaderStage shader, StageIrRef&& ir) noexcept;
 
     // Sets the language of the shader sources provided with shader() (defaults to ESSL3)
     Program& shaderLanguage(ShaderLanguage shaderLanguage);
@@ -129,6 +146,11 @@ public:
 
     ShaderSource const& getShadersSource() const noexcept { return mShadersSource; }
     ShaderSource& getShadersSource() noexcept { return mShadersSource; }
+
+    ShaderIrSources const& getShadersIr() const noexcept { return mShadersIr; }
+    ShaderIrSources& getShadersIr() noexcept { return mShadersIr; }
+
+    bool hasShaderIr() const noexcept;
 
     utils::CString const& getName() const noexcept { return mName; }
     utils::CString& getName() noexcept { return mName; }
@@ -181,6 +203,7 @@ private:
     friend utils::io::ostream& operator<<(utils::io::ostream& out, const Program& builder);
 
     ShaderSource mShadersSource;
+    ShaderIrSources mShadersIr;
     ShaderLanguage mShaderLanguage = ShaderLanguage::ESSL3;
     utils::CString mName;
     CompilerPriorityQueue mPriorityQueue = CompilerPriorityQueue::HIGH;

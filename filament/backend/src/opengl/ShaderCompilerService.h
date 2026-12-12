@@ -17,6 +17,7 @@
 #ifndef TNT_FILAMENT_BACKEND_OPENGL_SHADERCOMPILERSERVICE_H
 #define TNT_FILAMENT_BACKEND_OPENGL_SHADERCOMPILERSERVICE_H
 
+#include "BlobCacheKey.h"
 #include "CallbackManager.h"
 #include "CompilerThreadPool.h"
 #include "OpenGLBlobCache.h"
@@ -100,6 +101,21 @@ public:
     void notifyWhenAllProgramsAreReady(
             CallbackHandler* handler, CallbackHandler::Callback callback, void* user);
 
+#if defined(TNT_DEV)
+    static uint64_t getGlslRehydrationCountForTesting() noexcept;
+    static void resetGlslRehydrationCountForTesting() noexcept;
+
+    struct CompileShadersTestResult {
+        bool rehydrationFailed = false;
+        shaders_t shadersAfterCompile{};
+        bool linked = false;
+        BlobCacheKey blobCacheKey;
+        Program::ShaderSource shaderSourceCode;
+    };
+    static CompileShadersTestResult compileShadersForTesting(
+            OpenGLDriver& driver, Program&& program, bool runLinkAndCache = false);
+#endif
+
 private:
     struct Job {
         template<typename FUNC>
@@ -163,10 +179,11 @@ private:
 
     void compileProgram(program_token_t const& token, Program&& program);
 
-    // Compile shaders with the given `shaderSource`. `gl.shaders` is always populated with valid
-    // shader IDs after this method. But this doesn't necessarily mean the shaders are successfully
-    // compiled. Errors can be checked by calling `checkCompileStatus` later.
+    // Compile shaders with the given `shadersSource` or `shadersIr`. `gl.shaders` is populated
+    // with compiled shader IDs after this method (unless UIR rehydration fails, in which case
+    // `rehydrationFailed` is set). Compilation errors can be checked via `checkCompileStatus`.
     static void compileShaders(OpenGLContext& context, Program::ShaderSource shadersSource,
+            Program::ShaderIrSources shadersIr,
             utils::FixedCapacityVector<Program::SpecializationConstant> const&
                     specializationConstants,
             bool multiview, program_token_t const& token);

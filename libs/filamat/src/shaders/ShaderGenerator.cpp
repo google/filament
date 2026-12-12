@@ -404,9 +404,10 @@ void ShaderGenerator::fixupExternalSamplers(ShaderModel const sm, std::string& s
 std::string ShaderGenerator::createSurfaceVertexProgram(ShaderModel const shaderModel,
         MaterialBuilder::TargetApi const targetApi, MaterialBuilder::TargetLanguage const targetLanguage,
         MaterialBuilder::FeatureLevel const featureLevel,
-        MaterialInfo const& material, const filament::Variant variant, Interpolation const interpolation,
-        VertexDomain const vertexDomain, UserVariantFilterMask const variantFilter,
-        const uint32_t apiLevel) const noexcept {
+        MaterialInfo const& material, const filament::Variant variant,
+        Interpolation const interpolation, VertexDomain const vertexDomain,
+        UserVariantFilterMask const variantFilter, const uint32_t apiLevel,
+        bool const universalIr) const noexcept {
 
     assert_invariant(filament::Variant::isValid(variant));
     assert_invariant(mMaterialDomain != MaterialBuilder::MaterialDomain::COMPUTE);
@@ -414,12 +415,12 @@ std::string ShaderGenerator::createSurfaceVertexProgram(ShaderModel const shader
     if (mMaterialDomain == MaterialBuilder::MaterialDomain::POST_PROCESS) {
         return createPostProcessVertexProgram(
                 shaderModel, targetApi,
-                targetLanguage, featureLevel, material, variant.key, apiLevel);
+                targetLanguage, featureLevel, material, variant.key, apiLevel, universalIr);
     }
 
     io::sstream vs;
 
-    const CodeGenerator cg(shaderModel, targetApi, targetLanguage, featureLevel);
+    const CodeGenerator cg(shaderModel, targetApi, targetLanguage, featureLevel, universalIr);
 
     cg.generateCommonProlog(vs, ShaderStage::VERTEX, material, variant, apiLevel);
 
@@ -547,17 +548,17 @@ std::string ShaderGenerator::createSurfaceFragmentProgram(ShaderModel const shad
         MaterialBuilder::FeatureLevel const featureLevel,
         MaterialInfo const& material, const filament::Variant variant,
         Interpolation const interpolation, UserVariantFilterMask const variantFilter,
-        const uint32_t apiLevel) const noexcept {
+        const uint32_t apiLevel, bool const universalIr) const noexcept {
 
     assert_invariant(filament::Variant::isValid(variant));
     assert_invariant(mMaterialDomain != MaterialBuilder::MaterialDomain::COMPUTE);
 
     if (mMaterialDomain == MaterialBuilder::MaterialDomain::POST_PROCESS) {
         return createPostProcessFragmentProgram(shaderModel, targetApi, targetLanguage,
-                                                featureLevel, material, variant.key, apiLevel);
+                featureLevel, material, variant.key, apiLevel, universalIr);
     }
 
-    const CodeGenerator cg(shaderModel, targetApi, targetLanguage, featureLevel);
+    const CodeGenerator cg(shaderModel, targetApi, targetLanguage, featureLevel, universalIr);
 
     io::sstream fs;
     cg.generateCommonProlog(fs, ShaderStage::FRAGMENT, material, variant, apiLevel);
@@ -741,10 +742,11 @@ std::string ShaderGenerator::createSurfaceComputeProgram(ShaderModel const shade
         MaterialBuilder::TargetLanguage const targetLanguage,
         MaterialBuilder::FeatureLevel const featureLevel,
         MaterialInfo const& material,
-        const uint32_t apiLevel) const noexcept {
+        const uint32_t apiLevel,
+        bool const universalIr) const noexcept {
     assert_invariant(mMaterialDomain == MaterialBuilder::MaterialDomain::COMPUTE);
     assert_invariant(featureLevel >= FeatureLevel::FEATURE_LEVEL_2);
-    const CodeGenerator cg(shaderModel, targetApi, targetLanguage, featureLevel);
+    const CodeGenerator cg(shaderModel, targetApi, targetLanguage, featureLevel, universalIr);
     io::sstream s;
 
     cg.generateCommonProlog(s, ShaderStage::COMPUTE, material, {}, apiLevel);
@@ -789,8 +791,9 @@ std::string ShaderGenerator::createPostProcessVertexProgram(ShaderModel const sm
         MaterialBuilder::FeatureLevel const featureLevel,
         MaterialInfo const& material,
         const filament::Variant::type_t variantKey,
-        const uint32_t apiLevel) const noexcept {
-    const CodeGenerator cg(sm, targetApi, targetLanguage, featureLevel);
+        const uint32_t apiLevel,
+        bool const universalIr) const noexcept {
+    const CodeGenerator cg(sm, targetApi, targetLanguage, featureLevel, universalIr);
     io::sstream vs;
     cg.generateCommonProlog(vs, ShaderStage::VERTEX, material, {}, apiLevel);
 
@@ -840,8 +843,9 @@ std::string ShaderGenerator::createPostProcessFragmentProgram(ShaderModel const 
         MaterialBuilder::FeatureLevel const featureLevel,
         MaterialInfo const& material,
         filament::Variant::type_t variantKey,
-        const uint32_t apiLevel) const noexcept {
-    const CodeGenerator cg(sm, targetApi, targetLanguage, featureLevel);
+        const uint32_t apiLevel,
+        bool const universalIr) const noexcept {
+    const CodeGenerator cg(sm, targetApi, targetLanguage, featureLevel, universalIr);
     io::sstream fs;
     cg.generateCommonProlog(fs, ShaderStage::FRAGMENT, material, {}, apiLevel);
 
@@ -883,8 +887,10 @@ std::string ShaderGenerator::createPostProcessFragmentProgram(ShaderModel const 
         CodeGenerator::generateValueDefine(fs, "HAS_CUSTOM_OUTPUT", 1u);
         for (const auto& output: mOutputs) {
             if (output.target == MaterialBuilder::OutputTarget::COLOR) {
+                // Only post_process_main.fs applies FRAG_OUTPUT_SWIZZLE (surface_main.fs does not),
+                // so widen float3 outputs for universal IR here without affecting surface shaders.
                 cg.generateOutput(fs, ShaderStage::FRAGMENT, output.name, output.location,
-                        output.qualifier, output.precision, output.type);
+                        output.qualifier, output.precision, output.type, universalIr);
             }
             if (output.target == MaterialBuilder::OutputTarget::DEPTH) {
                 CodeGenerator::generateValueDefine(fs, "FRAG_OUTPUT_DEPTH", 1u);

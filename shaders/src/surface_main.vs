@@ -8,6 +8,9 @@
 
 void main() {
 #if defined(FILAMENT_HAS_FEATURE_INSTANCING)
+#   if defined(FILAMENT_MAT_UIR)
+    instance_index = gl_InstanceIndex;
+#   else
 #   if defined(TARGET_METAL_ENVIRONMENT) || defined(TARGET_VULKAN_ENVIRONMENT) || defined(TARGET_WEBGPU_ENVIRONMENT)
     instance_index = gl_InstanceIndex;
 #   else
@@ -19,6 +22,7 @@ void main() {
     } else {
         instance_index = gl_InstanceID;
     }
+#   endif
 #   endif
     logical_instance_index = instance_index;
 #endif
@@ -267,6 +271,9 @@ void main() {
     FILAMENT_CLIPDISTANCE[1] = -rightClip;
 #endif
 
+#if defined(FILAMENT_MAT_UIR)
+    position = filament_uirClipSpaceFixup(position, frameUniforms.clipControl);
+#else
 #if defined(TARGET_VULKAN_ENVIRONMENT)
     // In Vulkan, clip space is Y-down. In OpenGL and Metal, clip space is Y-up.
     position.y = -position.y;
@@ -277,6 +284,7 @@ void main() {
     // (We don't use a dot() here because it workaround a spirv-opt optimization that in turn
     //  causes a crash on PowerVR, see #5118)
     position.z = position.z * frameUniforms.clipControl.x + position.w * frameUniforms.clipControl.y;
+#endif
 #endif
 
     // some PowerVR drivers crash when gl_Position is written more than once

@@ -38,8 +38,13 @@ LAYOUT_LOCATION(11) VARYING highp vec4 vertex_lightSpacePosition;
 
 #if defined(VARIANT_HAS_MOT)
 // Location 11 is free: motion vectors variants never have MATERIAL_HAS_SHADOWING
-LAYOUT_LOCATION(11) VARYING highp vec4 vertex_motionCurrClip;   // C_{t-1} * P_t
-LAYOUT_LOCATION(12) VARYING highp vec4 vertex_motionPrevClip;   // C_{t-1} * P_{t-1}
+#if defined(FILAMENT_VULKAN_SEMANTICS) || !defined(TARGET_MOBILE)
+layout(location = 11) VARYING highp vec4 vertex_motionCurrClip;   // C_{t-1} * P_t
+layout(location = 12) VARYING highp vec4 vertex_motionPrevClip;   // C_{t-1} * P_{t-1}
+#else
+LAYOUT_LOCATION(11) VARYING highp vec4 vertex_motionCurrClip;     // C_{t-1} * P_t
+LAYOUT_LOCATION(12) VARYING highp vec4 vertex_motionPrevClip;     // C_{t-1} * P_{t-1}
+#endif
 #endif
 
 // Note that fragColor is an output and is not declared here; see surface_main.fs and surface_depth_main.fs

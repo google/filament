@@ -94,6 +94,11 @@ vec3 decodeRGBM(vec4 c) {
 // texelFetch using the CONFIG_POWER_VR_SHADER_WORKAROUNDS specialization constant.
 
 #if !defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER) || defined(TARGET_VULKAN_ENVIRONMENT)
+#   define FILAMENT_EMULATE_TEXTURE_GATHER_HELPERS
+#elif defined(FILAMENT_MAT_UIR)
+#   define FILAMENT_EMULATE_TEXTURE_GATHER_HELPERS
+#endif
+#if defined(FILAMENT_EMULATE_TEXTURE_GATHER_HELPERS)
 // Emulates textureGather with four textureLodOffset samples. This is only equivalent to
 // textureGather when uv is already shifted by -0.5 texel and the sampler uses NEAREST filtering.
 vec4 filament_textureLodOffsetGather(const mediump sampler2D tex, const highp vec2 uv,
@@ -155,9 +160,10 @@ void filament_texelFetchGatherRGB(const mediump sampler2DArray tex, const highp 
     g = vec4(s01.g, s11.g, s10.g, s00.g);
     b = vec4(s01.b, s11.b, s10.b, s00.b);
 }
-#endif // !defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER) || defined(TARGET_VULKAN_ENVIRONMENT)
+#undef FILAMENT_EMULATE_TEXTURE_GATHER_HELPERS
+#endif // defined(FILAMENT_EMULATE_TEXTURE_GATHER_HELPERS)
 
-#if defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#if defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER) || defined(FILAMENT_MAT_UIR)
 vec4 filament_textureGather(const mediump sampler2D tex, const highp vec2 uv, const int comp) {
     vec4 result;
     switch (comp) {
@@ -176,12 +182,18 @@ vec4 filament_textureGather(const mediump sampler2D tex, const highp vec2 uv, co
     }
     return result;
 }
-#endif // defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#endif // defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER) || defined(FILAMENT_MAT_UIR)
 
 vec4 filament_textureGatherLodOffset(const mediump sampler2D tex, const highp vec2 uv,
         const int comp) {
     vec4 result;
-#if defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#if defined(FILAMENT_MAT_UIR)
+    if (FILAMENT_UIR_EMULATE_TEXTURE_GATHER || CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
+        result = filament_textureLodOffsetGather(tex, uv, comp);
+    } else {
+        result = filament_textureGather(tex, uv, comp);
+    }
+#elif defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
 #   if defined(TARGET_VULKAN_ENVIRONMENT)
     if (CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
         result = filament_textureLodOffsetGather(tex, uv, comp);
@@ -193,13 +205,21 @@ vec4 filament_textureGatherLodOffset(const mediump sampler2D tex, const highp ve
 #   endif // defined(TARGET_VULKAN_ENVIRONMENT)
 #else
     result = filament_textureLodOffsetGather(tex, uv, comp);
-#endif // defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#endif // defined(FILAMENT_MAT_UIR)
     return result;
 }
 
 void filament_textureGatherFetchRGB(const mediump sampler2DArray tex, const highp vec3 uv,
         out vec4 r, out vec4 g, out vec4 b) {
-#if defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#if defined(FILAMENT_MAT_UIR)
+    if (FILAMENT_UIR_EMULATE_TEXTURE_GATHER || CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
+        filament_texelFetchGatherRGB(tex, uv, r, g, b);
+    } else {
+        r = textureGather(tex, uv, 0);
+        g = textureGather(tex, uv, 1);
+        b = textureGather(tex, uv, 2);
+    }
+#elif defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
 #   if defined(TARGET_VULKAN_ENVIRONMENT)
     if (CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
         filament_texelFetchGatherRGB(tex, uv, r, g, b);
@@ -215,13 +235,19 @@ void filament_textureGatherFetchRGB(const mediump sampler2DArray tex, const high
 #   endif // defined(TARGET_VULKAN_ENVIRONMENT)
 #else
     filament_texelFetchGatherRGB(tex, uv, r, g, b);
-#endif // defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#endif // defined(FILAMENT_MAT_UIR)
 }
 
 vec4 filament_textureGatherFetch(const mediump sampler2D tex, const highp vec2 uv,
         const highp vec2 texSize, const int comp) {
     vec4 result;
-#if defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#if defined(FILAMENT_MAT_UIR)
+    if (FILAMENT_UIR_EMULATE_TEXTURE_GATHER || CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
+        result = filament_texelFetchGather(tex, uv, texSize, comp);
+    } else {
+        result = filament_textureGather(tex, uv, comp);
+    }
+#elif defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
 #   if defined(TARGET_VULKAN_ENVIRONMENT)
     if (CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
         result = filament_texelFetchGather(tex, uv, texSize, comp);
@@ -233,14 +259,20 @@ vec4 filament_textureGatherFetch(const mediump sampler2D tex, const highp vec2 u
 #   endif // defined(TARGET_VULKAN_ENVIRONMENT)
 #else
     result = filament_texelFetchGather(tex, uv, texSize, comp);
-#endif // defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#endif // defined(FILAMENT_MAT_UIR)
     return result;
 }
 
 vec4 filament_textureGatherFetch(const mediump sampler2D tex, const highp vec2 uv,
         const int comp) {
     vec4 result;
-#if defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#if defined(FILAMENT_MAT_UIR)
+    if (FILAMENT_UIR_EMULATE_TEXTURE_GATHER || CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
+        result = filament_texelFetchGather(tex, uv, vec2(textureSize(tex, 0)), comp);
+    } else {
+        result = filament_textureGather(tex, uv, comp);
+    }
+#elif defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
 #   if defined(TARGET_VULKAN_ENVIRONMENT)
     if (CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
         result = filament_texelFetchGather(tex, uv, vec2(textureSize(tex, 0)), comp);
@@ -252,13 +284,20 @@ vec4 filament_textureGatherFetch(const mediump sampler2D tex, const highp vec2 u
 #   endif // defined(TARGET_VULKAN_ENVIRONMENT)
 #else
     result = filament_texelFetchGather(tex, uv, vec2(textureSize(tex, 0)), comp);
-#endif // defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#endif // defined(FILAMENT_MAT_UIR)
     return result;
 }
 
 void filament_textureGatherFetchRG(const mediump sampler2D tex, const highp vec2 uv,
         out vec4 r, out vec4 g) {
-#if defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#if defined(FILAMENT_MAT_UIR)
+    if (FILAMENT_UIR_EMULATE_TEXTURE_GATHER || CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
+        filament_texelFetchGatherRG(tex, uv, r, g);
+    } else {
+        r = textureGather(tex, uv, 0);
+        g = textureGather(tex, uv, 1);
+    }
+#elif defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
 #   if defined(TARGET_VULKAN_ENVIRONMENT)
     if (CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
         filament_texelFetchGatherRG(tex, uv, r, g);
@@ -272,7 +311,7 @@ void filament_textureGatherFetchRG(const mediump sampler2D tex, const highp vec2
 #   endif // defined(TARGET_VULKAN_ENVIRONMENT)
 #else
     filament_texelFetchGatherRG(tex, uv, r, g);
-#endif // defined(FILAMENT_HAS_FEATURE_TEXTURE_GATHER)
+#endif // defined(FILAMENT_MAT_UIR)
 }
 
 #endif // MATERIAL_FEATURE_LEVEL > 0
@@ -284,11 +323,16 @@ void filament_textureGatherFetchRG(const mediump sampler2D tex, const highp vec2
 // returns the frag coord in the GL convention with (0, 0) at the bottom-left
 // resolution : width, height
 highp vec2 getFragCoord(const highp vec2 resolution) {
+#if defined(FILAMENT_MAT_UIR)
+    return FILAMENT_UIR_FLIP_RT_Y ?
+            vec2(gl_FragCoord.x, resolution.y - gl_FragCoord.y) : gl_FragCoord.xy;
+#else
 #if defined(TARGET_METAL_ENVIRONMENT) || defined(TARGET_VULKAN_ENVIRONMENT) || defined(TARGET_WEBGPU_ENVIRONMENT)
     return vec2(gl_FragCoord.x, resolution.y - gl_FragCoord.y);
 #else
     return gl_FragCoord.xy;
 #endif // defined(TARGET_METAL_ENVIRONMENT) || defined(TARGET_VULKAN_ENVIRONMENT) || defined(TARGET_WEBGPU_ENVIRONMENT)
+#endif
 }
 
 //------------------------------------------------------------------------------

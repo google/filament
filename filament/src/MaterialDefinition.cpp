@@ -922,50 +922,68 @@ Program MaterialDefinition::getProgramWithVariants(FEngine const& engine,
     const bool isNoop = engine.getBackend() == Backend::NOOP;
     const Variant variant = specialization.variant;
 
+    Program program;
+
+    auto const fetchStage = [sm](MaterialParser const& p, Variant const v,
+            ShaderStage const stage, Program& prog) -> bool {
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
+        if (p.hasUniversalIr()) {
+            Program::StageIrRef ir;
+            if (p.getShaderIr(ir, sm, v, stage) && bool(ir)) {
+                prog.shaderIr(stage, std::move(ir));
+                return true;
+            }
+            return false;
+        }
+#endif
+        filaflat::ShaderContent blob;
+        if (p.getShader(blob, sm, v, stage) && !blob.empty()) {
+            prog.shader(stage, std::move(blob));
+            return true;
+        }
+        return false;
+    };
+
     /*
      * Vertex shader
      */
 
-    filaflat::ShaderContent vsBuilder;
+    bool const vsOK = fetchStage(parser, vertexVariant, ShaderStage::VERTEX, program);
 
-    UTILS_UNUSED_IN_RELEASE bool const vsOK = parser.getShader(vsBuilder, sm,
-            vertexVariant, ShaderStage::VERTEX);
-
-    FILAMENT_CHECK_POSTCONDITION(isNoop || (vsOK && !vsBuilder.empty()))
+    FILAMENT_CHECK_POSTCONDITION(isNoop || vsOK)
             << "The material '" << name.c_str()
             << (parser.hasShader(sm, vertexVariant, ShaderStage::VERTEX)
                        ? "' failed to decode the vertex shader chunk (variant="
-                       : "' has not been compiled to include the required GLSL or SPIR-V chunks "
-                         "for the vertex shader (variant=")
+                       : "' has not been compiled to include the required GLSL, SPIR-V, or UIR "
+                         "chunks for the vertex shader (variant=")
             << variant << ", filtered=" << vertexVariant << ").";
 
     /*
      * Fragment shader
      */
 
-    filaflat::ShaderContent fsBuilder;
-
-    bool fsOK = parser.getShader(fsBuilder, sm, fragmentVariant, ShaderStage::FRAGMENT);
+    FMaterial const* defaultMaterial = nullptr;
+    bool fsOK = fetchStage(parser, fragmentVariant, ShaderStage::FRAGMENT, program);
     if (!fsOK && isMotionVectorsVariant(variant)) {
-        if (FMaterial const* const defaultMaterial = engine.getDefaultMaterial()) {
-            fsBuilder.clear();
-            fsOK = defaultMaterial->getDefinition().getMaterialParser().getShader(
-                    fsBuilder, sm, fragmentVariant, ShaderStage::FRAGMENT);
+        defaultMaterial = engine.getDefaultMaterial();
+        if (defaultMaterial) {
+            fsOK = fetchStage(defaultMaterial->getDefinition().getMaterialParser(),
+                    fragmentVariant, ShaderStage::FRAGMENT, program);
         }
     }
 
-    FILAMENT_CHECK_POSTCONDITION(isNoop || (fsOK && !fsBuilder.empty()))
+    FILAMENT_CHECK_POSTCONDITION(isNoop || fsOK)
             << "The material '" << name.c_str()
-            << (parser.hasShader(sm, fragmentVariant, ShaderStage::FRAGMENT)
+            << ((parser.hasShader(sm, fragmentVariant, ShaderStage::FRAGMENT) ||
+                        (defaultMaterial && defaultMaterial->getDefinition().getMaterialParser()
+                                                    .hasShader(sm, fragmentVariant,
+                                                            ShaderStage::FRAGMENT)))
                        ? "' failed to decode the fragment shader chunk (variant="
-                       : "' has not been compiled to include the required GLSL or SPIR-V chunks "
-                         "for the fragment shader (variant=")
+                       : "' has not been compiled to include the required GLSL, SPIR-V, or UIR "
+                         "chunks for the fragment shader (variant=")
             << variant << ", filtered=" << fragmentVariant << ").";
 
-    Program program;
-    program.shader(ShaderStage::VERTEX, std::move(vsBuilder))
-            .shader(ShaderStage::FRAGMENT, std::move(fsBuilder))
-            .shaderLanguage(parser.getShaderLanguage())
+    program.shaderLanguage(parser.getShaderLanguage())
             .diagnostics(name,
                     [variant, vertexVariant, fragmentVariant](CString const& name,
                             io::ostream& out) -> io::ostream& {

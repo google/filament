@@ -6,14 +6,18 @@ set(TARGET matinfo)
 # ==================================================================================================
 # Sources and headers
 # ==================================================================================================
-set(SRCS src/main.cpp)
+set(SRCS
+        src/main.cpp
+        src/UirInspector.cpp
+        src/UirInspector.h
+)
 
 # ==================================================================================================
 # Target definitions
 # ==================================================================================================
 add_executable(${TARGET} ${SRCS})
 
-target_link_libraries(${TARGET} matdbg filaflat backend_headers smol-v)
+target_link_libraries(${TARGET} matdbg filaflat filair backend_headers smol-v SPIRV-Headers)
 
 # glslang contains a copy of the SPIRV headers, so let's just use those. The leading ".." in the
 # following variable refers to the project name that we define in glslang/tnt, and the trailing ".."

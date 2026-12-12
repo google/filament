@@ -59,19 +59,22 @@ public:
             MaterialInfo const& material, filament::Variant variant,
             filament::Interpolation interpolation,
             filament::VertexDomain vertexDomain,
-            filament::UserVariantFilterMask variantFilter, uint32_t apiLevel) const noexcept;
+            filament::UserVariantFilterMask variantFilter, uint32_t apiLevel,
+            bool universalIr = false) const noexcept;
 
     std::string createSurfaceFragmentProgram(filament::backend::ShaderModel shaderModel,
             MaterialBuilder::TargetApi targetApi, MaterialBuilder::TargetLanguage targetLanguage,
             MaterialBuilder::FeatureLevel featureLevel,
             MaterialInfo const& material, filament::Variant variant,
             filament::Interpolation interpolation,
-            filament::UserVariantFilterMask variantFilter, uint32_t apiLevel) const noexcept;
+            filament::UserVariantFilterMask variantFilter, uint32_t apiLevel,
+            bool universalIr = false) const noexcept;
 
     std::string createSurfaceComputeProgram(filament::backend::ShaderModel shaderModel,
             MaterialBuilder::TargetApi targetApi, MaterialBuilder::TargetLanguage targetLanguage,
             MaterialBuilder::FeatureLevel featureLevel,
-            MaterialInfo const& material, uint32_t apiLevel) const noexcept;
+            MaterialInfo const& material, uint32_t apiLevel,
+            bool universalIr = false) const noexcept;
 
     /**
      * When a GLSL shader is optimized we run it through an intermediate SPIR-V
@@ -111,13 +114,13 @@ private:
             MaterialBuilder::TargetApi targetApi, MaterialBuilder::TargetLanguage targetLanguage,
             MaterialBuilder::FeatureLevel featureLevel,
             MaterialInfo const& material, filament::Variant::type_t variantKey,
-            uint32_t apiLevel) const noexcept;
+            uint32_t apiLevel, bool universalIr = false) const noexcept;
 
     std::string createPostProcessFragmentProgram(filament::backend::ShaderModel sm,
             MaterialBuilder::TargetApi targetApi, MaterialBuilder::TargetLanguage targetLanguage,
             MaterialBuilder::FeatureLevel featureLevel,
             MaterialInfo const& material, filament::Variant::type_t variantKey,
-            uint32_t apiLevel) const noexcept;
+            uint32_t apiLevel, bool universalIr = false) const noexcept;
 
     static void appendShader(utils::io::sstream& ss,
             const utils::CString& shader, size_t lineOffset) noexcept;

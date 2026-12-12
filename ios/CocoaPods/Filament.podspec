@@ -24,6 +24,7 @@ Pod::Spec.new do |spec|
         "lib/libbackend.xcframework",
         "lib/libfilabridge.xcframework",
         "lib/libfilaflat.xcframework",
+        "lib/libfilair.xcframework",
         "lib/libibl.xcframework",
         "lib/libgeometry.xcframework"
     ss.dependency "Filament/utils"

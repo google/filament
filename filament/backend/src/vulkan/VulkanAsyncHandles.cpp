@@ -17,20 +17,47 @@
 #include "VulkanAsyncHandles.h"
 
 #include "VulkanConstants.h"
+#include "VulkanContext.h"
 #include "VulkanFencePool.h"
 
 #include "vulkan/utils/Spirv.h"
 
 #include <backend/DriverEnums.h>
+#include <backend/Program.h>
 
+#if defined(Bool)
+// X11/Xlib.h (pulled in via BlueVK.h / vulkan.h on Linux Xlib builds) defines `Bool` as `int`,
+// colliding with filair::TypeKind::Bool and filair::ConstKind::Bool in <filair/Format.h>.
+#undef Bool
+#endif
+
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
+#include <filair/Format.h>
+#endif
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
+#include <filair/Reader.h>
+#endif
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
+#include <filair/Rehydrate.h>
+#endif
+
+#include <private/utils/Tracing.h>
+
+#include <utils/compiler.h>
 #include <utils/debug.h>
 #include <utils/ostream.h>
+#include <utils/Panic.h>
 #include <utils/sstream.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
+#include <variant>
+#include <vector>
 
 using namespace bluevk;
 
@@ -118,6 +145,7 @@ VulkanProgram::VulkanProgram(VulkanContext const& context, VkDevice device,
     programString = utils::CString(ss.c_str());
 
     Program::ShaderSource const& blobs = builder.getShadersSource();
+    Program::ShaderIrSources const& irSources = builder.getShadersIr();
     auto& modules = mInfo->shaders;
     auto const& specializationConstants = builder.getSpecializationConstants();
     std::vector<uint32_t> shader;
@@ -126,16 +154,102 @@ VulkanProgram::VulkanProgram(VulkanContext const& context, VkDevice device,
             static_cast<ShaderStage>(1) == ShaderStage::FRAGMENT &&
             MAX_SHADER_MODULES == 2);
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
+    bool uirOptsPrepared = false;
+    filair::RehydrateOptions uirOpts{};
+    filair::SpecConstOverride stackOverrides[64]{};
+    std::vector<filair::SpecConstOverride> heapOverrides;
+    auto const prepareUirOpts = [&]() {
+        if (uirOptsPrepared) {
+            return;
+        }
+        uirOptsPrepared = true;
+        uirOpts.specMode = filair::SpecConstMode::FOLD_AND_PRUNE;
+
+        // Must match ReservedSpecializationConstants::CONFIG_POWER_VR_SHADER_WORKAROUNDS in
+        // EngineEnums.h (backend cannot depend on filabridge).
+        constexpr size_t CONFIG_POWER_VR_SHADER_WORKAROUNDS = 5;
+        bool specConstPowerVr = false;
+        if (specializationConstants.size() > CONFIG_POWER_VR_SHADER_WORKAROUNDS) {
+            if (auto const* b = std::get_if<bool>(
+                    &specializationConstants[CONFIG_POWER_VR_SHADER_WORKAROUNDS])) {
+                specConstPowerVr = *b;
+            }
+        }
+        uirOpts.workaroundPowerVr =
+                (context.getPhysicalDeviceVendorId() == 0x1010u) || specConstPowerVr;
+
+        size_t const overrideCount = std::min<size_t>(specializationConstants.size(),
+                size_t(std::numeric_limits<uint16_t>::max()) + 1u);
+        filair::SpecConstOverride* overridesPtr = stackOverrides;
+        if (overrideCount > 64u) {
+            heapOverrides.resize(overrideCount);
+            overridesPtr = heapOverrides.data();
+        }
+        for (size_t id = 0; id < overrideCount; id++) {
+            overridesPtr[id].specId = static_cast<uint16_t>(id);
+            overridesPtr[id].value = std::visit(
+                    [](auto v) -> filair::SpecConstValue { return v; },
+                    specializationConstants[id]);
+        }
+        uirOpts.specOverrides = overrideCount > 0u ? overridesPtr : nullptr;
+        uirOpts.specOverrideCount = overrideCount;
+    };
+#endif
+
     for (size_t i = 0; i < MAX_SHADER_MODULES; i++) {
-        Program::ShaderBlob const& blob = blobs[i];
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
+        struct SpirvScratchGuard {
+            std::vector<uint32_t>* buf = nullptr;
+            ~SpirvScratchGuard() noexcept {
+                if (buf != nullptr) {
+                    if (buf->capacity() > 65536u) {
+                        std::vector<uint32_t>().swap(*buf);
+                    } else {
+                        buf->clear();
+                    }
+                }
+            }
+        } spirvScratchGuard;
+#endif
+        uint32_t const* data = nullptr;
+        size_t dataSize = 0;
 
-        uint32_t* data = (uint32_t*) blob.data();
-        size_t dataSize = blob.size();
+        if (irSources[i]) {
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR && defined(FILAIR_ENABLE_SPIRV)
+            prepareUirOpts();
+            static thread_local std::vector<uint32_t> sSpirvOut;
+            spirvScratchGuard.buf = &sSpirvOut;
+            auto const& ir = irSources[i];
+            bool ok = false;
+            if (UTILS_LIKELY(ir.package->valid() &&
+                    ir.entryIndex < ir.package->entryCount())) {
+                { // scope for systrace/Perfetto (avoids ___tracer shadowing)
+                    FILAMENT_TRACING_NAME(
+                            FILAMENT_TRACING_CATEGORY_FILAMENT, "filair::rehydrateSpirv");
+                    ok = filair::rehydrateSpirv(*ir.package, ir.entryIndex, uirOpts, sSpirvOut);
+                }
+            }
+            FILAMENT_CHECK_POSTCONDITION(ok && !sSpirvOut.empty())
+                    << "Unable to rehydrate UIR SPIR-V for "
+                    << builder.getName().c_str_safe() << " stage=" << i;
+            data = sSpirvOut.data();
+            dataSize = sSpirvOut.size() * sizeof(uint32_t);
+#else
+            FILAMENT_CHECK_POSTCONDITION(false)
+                    << "UIR SPIR-V rehydration is disabled for "
+                    << builder.getName().c_str_safe() << " stage=" << i;
+#endif
+        } else {
+            Program::ShaderBlob const& blob = blobs[i];
+            data = reinterpret_cast<uint32_t const*>(blob.data());
+            dataSize = blob.size();
 
-        if (!specializationConstants.empty()) {
-            fvkutils::workaroundSpecConstant(blob, specializationConstants, shader);
-            data = (uint32_t*) shader.data();
-            dataSize = shader.size() * 4;
+            if (!specializationConstants.empty()) {
+                fvkutils::workaroundSpecConstant(blob, specializationConstants, shader);
+                data = shader.data();
+                dataSize = shader.size() * sizeof(uint32_t);
+            }
         }
 
         VkShaderModule& module = modules[i];

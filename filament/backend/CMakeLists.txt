@@ -460,6 +460,9 @@ endif()
 
 target_link_libraries(${TARGET} PUBLIC math)
 target_link_libraries(${TARGET} PUBLIC utils)
+if (FILAMENT_SUPPORTS_UNIVERSAL_IR)
+    target_link_libraries(${TARGET} PRIVATE filair)
+endif()
 
 if (FILAMENT_USE_ABSEIL_LOGGING)
     target_link_libraries(${TARGET} PRIVATE absl::log)
@@ -677,6 +680,9 @@ if (FILAMENT_BUILD_TESTING)
             filamat
             SPIRV
             spirv-cross-glsl)
+        if (FILAMENT_SUPPORTS_UNIVERSAL_IR)
+            list(APPEND BACKEND_TEST_LIBS filair)
+        endif()
         if (FILAMENT_SUPPORTS_VULKAN)
             list(APPEND BACKEND_TEST_LIBS SPIRV-Headers)
         endif()

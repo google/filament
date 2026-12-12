@@ -32,6 +32,8 @@
 #include <utils/FixedCapacityVector.h>
 
 #include <array>
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -56,6 +58,7 @@ class MaterialParser {
 public:
     MaterialParser(utils::FixedCapacityVector<backend::ShaderLanguage> preferredLanguages,
             const void* data, size_t size, bool copyPayload = true);
+    ~MaterialParser() noexcept;
 
     MaterialParser(MaterialParser const& rhs) noexcept = delete;
     MaterialParser& operator=(MaterialParser const& rhs) noexcept = delete;
@@ -140,15 +143,18 @@ public:
     bool getShader(filaflat::ShaderContent& shader, backend::ShaderModel shaderModel,
             Variant variant, backend::ShaderStage stage) const noexcept;
 
-    bool hasShader(backend::ShaderModel const model,
-            Variant const variant, backend::ShaderStage const stage) const noexcept {
-        return getMaterialChunk().hasShader(model, variant, stage);
-    }
+    bool hasUniversalIr() const noexcept;
+
+    bool getShaderIr(backend::Program::StageIrRef& outIr, backend::ShaderModel shaderModel,
+            Variant variant, backend::ShaderStage stage) const noexcept;
+
+    bool hasShader(backend::ShaderModel model,
+            Variant variant, backend::ShaderStage stage) const noexcept;
 
     bool getSourceShader(utils::CString* cstring) const noexcept;
 
     filaflat::MaterialChunk const& getMaterialChunk() const noexcept {
-        return mImpl.mMaterialChunk;
+        return *mImpl.mMaterialChunk;
     }
 
 private:
@@ -160,6 +166,7 @@ private:
         MaterialParserDetails(
                 utils::FixedCapacityVector<backend::ShaderLanguage> preferredLanguages,
                 const void* data, size_t size, bool copyPayload);
+        ~MaterialParserDetails() noexcept;
 
         template<typename T>
         bool getFromSimpleChunk(filamat::ChunkType type, T* value) const noexcept;
@@ -167,10 +174,24 @@ private:
     private:
         friend class MaterialParser;
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
+        struct SharedUirPackage;
+#endif
+
         class ManagedBuffer {
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
+            friend class MaterialParser;
+#endif
             void* mStart = nullptr;
             size_t mSize = 0;
             bool mOwnsBuffer = true;
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
+            bool releaseOwnership() noexcept {
+                bool const owned = mOwnsBuffer;
+                mOwnsBuffer = false;
+                return owned;
+            }
+#endif
         public:
             explicit ManagedBuffer(const void* start, size_t size, bool copyPayload = true);
             ~ManagedBuffer() noexcept;
@@ -182,13 +203,18 @@ private:
             size_t size() const noexcept { return mSize; }
         };
 
+#if FILAMENT_SUPPORTS_UNIVERSAL_IR
+        // Declared FIRST so it is destroyed LAST (after mBlobDictionary, mMaterialChunk,
+        // mChunkContainer, and mManagedBuffer), keeping the buffer alive until all views drop.
+        std::shared_ptr<const SharedUirPackage> mUirPackage;
+#endif
         ManagedBuffer mManagedBuffer;
         filaflat::ChunkContainer mChunkContainer;
         utils::FixedCapacityVector<backend::ShaderLanguage> mPreferredLanguages;
-        backend::ShaderLanguage mChosenLanguage;
+        backend::ShaderLanguage mChosenLanguage = backend::ShaderLanguage::UNSPECIFIED;
 
         // Keep MaterialChunk alive between calls to getShader to avoid reload the shader index.
-        filaflat::MaterialChunk mMaterialChunk;
+        std::optional<filaflat::MaterialChunk> mMaterialChunk;
         filaflat::BlobDictionary mBlobDictionary;
     };
 

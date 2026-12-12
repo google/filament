@@ -27,6 +27,12 @@ function print_help {
     echo "        Enable fgviewer."
     echo "    -u"
     echo "        Enable utils::Mutex debugging (lock-order inversion and self-deadlock detection)."
+    echo "    -U mode"
+    echo "        Enable Universal Shader IR (MAT_UIR / filair) runtime support and compile built-in materials"
+    echo "        with it, where mode is one of [dual|only]."
+    echo "        'dual' emits MAT_UIR alongside legacy shader chunks; 'only' passes --no-legacy to omit"
+    echo "        legacy GLSL/SPIR-V/MSL chunks (retains WGSL and FL0 ESSL 1.0 when requested)."
+    echo "        Remember to add -f when changing this option."
     echo "    -f"
     echo "        Always invoke CMake before incremental builds."
     echo "    -g"
@@ -214,6 +220,8 @@ FGVIEWER_OPTION="-DFILAMENT_ENABLE_FGVIEWER=OFF"
 FGVIEWER_GRADLE_OPTION=""
 MUTEX_DEBUG_OPTION="-DFILAMENT_DEBUG_MUTEX=OFF"
 MUTEX_DEBUG_GRADLE_OPTION=""
+UNIVERSAL_IR_OPTION="-DFILAMENT_USE_UNIVERSAL_IR=OFF -DFILAMENT_UNIVERSAL_IR_NO_LEGACY=OFF"
+UNIVERSAL_IR_GRADLE_OPTION=""
 
 MATOPT_OPTION=""
 MATOPT_GRADLE_OPTION=""
@@ -333,6 +341,7 @@ function build_desktop_target {
             ${OSMESA_OPTION} \
             ${EXCEPTIONS_OPTION} \
             ${MUTEX_DEBUG_OPTION} \
+            ${UNIVERSAL_IR_OPTION} \
             ${architectures} \
             ../..
         ln -sf "out/cmake-${lc_target}/compile_commands.json" \
@@ -454,6 +463,7 @@ function build_wasm_with_target {
             ${BACKEND_DEBUG_FLAG_OPTION} \
             ${EXCEPTIONS_OPTION} \
             ${MUTEX_DEBUG_OPTION} \
+            ${UNIVERSAL_IR_OPTION} \
             ../..
         ln -sf "out/cmake-wasm-${lc_target}/compile_commands.json" \
            ../../compile_commands.json
@@ -539,6 +549,7 @@ function build_android_target {
             ${ENABLE_PERFETTO} \
             ${EXCEPTIONS_OPTION} \
             ${MUTEX_DEBUG_OPTION} \
+            ${UNIVERSAL_IR_OPTION} \
             ../..
         ln -sf "out/cmake-android-${lc_target}-${arch}/compile_commands.json" \
            ../../compile_commands.json
@@ -663,6 +674,7 @@ function build_android {
             ${FGVIEWER_GRADLE_OPTION} \
             ${MATOPT_GRADLE_OPTION} \
             ${MUTEX_DEBUG_GRADLE_OPTION} \
+            ${UNIVERSAL_IR_GRADLE_OPTION} \
             :filament-android:assembleDebug \
             :gltfio-android:assembleDebug \
             :filament-utils-android:assembleDebug \
@@ -713,6 +725,7 @@ function build_android {
             ${FGVIEWER_GRADLE_OPTION} \
             ${MATOPT_GRADLE_OPTION} \
             ${MUTEX_DEBUG_GRADLE_OPTION} \
+            ${UNIVERSAL_IR_GRADLE_OPTION} \
             :filament-android:assembleRelease \
             :gltfio-android:assembleRelease \
             :filament-utils-android:assembleRelease \
@@ -775,6 +788,7 @@ function build_ios_target {
             ${STEREOSCOPIC_OPTION} \
             ${EXCEPTIONS_OPTION} \
             ${MUTEX_DEBUG_OPTION} \
+            ${UNIVERSAL_IR_OPTION} \
             ../..
         ln -sf "out/cmake-${out_name}-${lc_target}-${arch}/compile_commands.json" \
            ../../compile_commands.json
@@ -1015,7 +1029,7 @@ function check_debug_release_build {
 
 pushd "$(dirname "$0")" > /dev/null
 
-while getopts ":hacCfgDimp:q:vWslwedtk:bVx:S:X:Py:ETu" opt; do
+while getopts ":hacCfgDimp:q:vWslwedtk:bVx:S:X:Py:ETuU:" opt; do
     case ${opt} in
         h)
             print_help
@@ -1045,6 +1059,24 @@ while getopts ":hacCfgDimp:q:vWslwedtk:bVx:S:X:Py:ETu" opt; do
             MUTEX_DEBUG_OPTION="-DFILAMENT_DEBUG_MUTEX=ON"
             MUTEX_DEBUG_GRADLE_OPTION="-Pcom.google.android.filament.mutexdebug"
             echo "Enabled utils::Mutex debugging"
+            ;;
+        U)  case $(echo "${OPTARG}" | tr '[:upper:]' '[:lower:]') in
+                dual)
+                    UNIVERSAL_IR_OPTION="-DFILAMENT_USE_UNIVERSAL_IR=ON -DFILAMENT_UNIVERSAL_IR_NO_LEGACY=OFF"
+                    UNIVERSAL_IR_GRADLE_OPTION="-Pcom.google.android.filament.universal-ir"
+                    echo "Enabled Universal Shader IR (MAT_UIR / filair, dual-chunk)"
+                    ;;
+                only)
+                    UNIVERSAL_IR_OPTION="-DFILAMENT_USE_UNIVERSAL_IR=ON -DFILAMENT_UNIVERSAL_IR_NO_LEGACY=ON"
+                    UNIVERSAL_IR_GRADLE_OPTION="-Pcom.google.android.filament.universal-ir"
+                    echo "Enabled Universal Shader IR (MAT_UIR / filair, no legacy chunks)"
+                    ;;
+                *)
+                    echo "Unknown universal IR mode ${OPTARG}"
+                    echo "Mode must be one of [dual|only]"
+                    echo ""
+                    exit 1
+            esac
             ;;
         f)
             ISSUE_CMAKE_ALWAYS=true

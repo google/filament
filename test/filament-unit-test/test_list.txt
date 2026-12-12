@@ -33,3 +33,5 @@ libs/filameshio/test_filameshio
 libs/camutils/test_camutils
 libs/ktxreader/test_ktxreader
 libs/gltfio/test_gltfio
+libs/filair/test_filair
+libs/filair/test_filair_fuzz

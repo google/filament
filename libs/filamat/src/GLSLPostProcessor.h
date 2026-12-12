@@ -87,6 +87,13 @@ public:
             std::string* outputMsl,
             std::string* outputWgsl);
 
+    // Compile GLSL directly to raw SPIR-V 1.3 (preserving OpName/OpMemberName, applying
+    // GLSLTools::textureLodBias uniformly for surface fragment shaders, and running
+    // fixupClipDistance when config.usesClipDistance is true) without running legacy
+    // spirv-opt or spirv-cross passes.
+    bool compileToRawSpirv(const std::string& inputShader, Config const& config,
+            SpirvBlob& outSpirv) const;
+
     // public so backend_test can also use it
     static void spirvToMsl(const SpirvBlob* spirv, std::string* outMsl,
             filament::backend::ShaderStage stage, filament::backend::ShaderModel shaderModel,
@@ -146,6 +153,10 @@ private:
     const bool mPrintShaders;
     const bool mGenerateDebugInfo;
 };
+
+namespace msl {
+void collectDescriptorSets(const GLSLPostProcessor::Config& config, DescriptorSets& sets);
+} // namespace msl
 
 } // namespace filamat
 
