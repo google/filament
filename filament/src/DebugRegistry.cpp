@@ -89,6 +89,10 @@ DebugRegistry::DataSource DebugRegistry::getDataSource(const char* name) const n
     return  downcast(this)->getDataSource(name);
 }
 
+void DebugRegistry::setTaaDebugCapture(TaaDebugCaptureTargets const& targets) noexcept {
+    downcast(this)->setTaaDebugCapture(targets);
+}
+
 
 } // namespace filament
 

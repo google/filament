@@ -36,6 +36,7 @@
           <button type="button" data-layout="grid" class="seg-btn active" title="Synchronized side-by-side grid (G)">Grid</button>
           <button type="button" data-layout="split" class="seg-btn" title="Draggable A|B split curtain (S)">Split A|B</button>
           <button type="button" data-layout="flip" class="seg-btn" title="Single full-stage instant flip (F, 1..9, R)">Flip</button>
+          <button type="button" data-layout="pipeline" id="btn-layout-pipeline" class="seg-btn hidden" title="Synchronized 6-tile Dev Pipeline Grid (P)">Pipeline</button>
         </div>
       </div>
 
@@ -53,6 +54,18 @@
         <button id="btn-flip-ab" type="button" class="btn btn-xs" title="Swap between first two sources (B)">Swap A/B</button>
       </div>
 
+      <div id="pipeline-controls" class="toolbar-group hidden">
+        <label class="toolbar-label" for="select-pipeline-source">Run</label>
+        <select id="select-pipeline-source" class="ctrl-select"></select>
+        <label class="toolbar-label" for="select-pipeline-slot6">Tile 6</label>
+        <select id="select-pipeline-slot6" class="ctrl-select">
+          <option value="heatmap">Error Heatmap</option>
+          <option value="dev_warp_err">Warp Residual</option>
+          <option value="signed">Signed Luma Bias</option>
+          <option value="reference">Ground Truth Ref</option>
+        </select>
+      </div>
+
       <div class="toolbar-group">
         <label class="toolbar-label" for="select-layer">Layer</label>
         <select id="select-layer" class="ctrl-select">
@@ -61,7 +74,63 @@
           <option value="signed">Signed Luma Bias (+/-)</option>
           <option value="flicker">Temporal Flicker (sigma_t)</option>
           <option value="diff_png">Harness Diff PNG</option>
+          <optgroup id="dev-layer-optgroup" label="Dev Inputs &amp; Diagnostics" disabled>
+            <option value="dev_color">Input HDR Color</option>
+            <option value="dev_depth">Depth (Reversed-Z)</option>
+            <option value="dev_mv">Motion Vectors (Flow)</option>
+            <option value="dev_output_hdr">Pre-Tonemap HDR Output</option>
+            <option value="dev_warp_mv">Warp Check: MV (k-1 -&gt; k)</option>
+            <option value="dev_warp_cam">Warp Check: Cam+Depth (k-1 -&gt; k)</option>
+            <option value="dev_warp_err">Warp Residual |Warp(k-1) - k|</option>
+          </optgroup>
         </select>
+      </div>
+
+      <div id="dev-controls" class="toolbar-group dev-controls hidden">
+        <span id="dev-hdr-controls" class="dev-sub-group hidden">
+          <label class="toolbar-label" for="slider-dev-ev">EV</label>
+          <input id="slider-dev-ev" type="range" min="-6" max="6" step="0.25" value="0" class="ctrl-slider ctrl-slider-short">
+          <span id="readout-dev-ev" class="mono-readout">+0.00</span>
+          <select id="select-dev-curve" class="ctrl-select ctrl-select-xs" title="HDR tone curve">
+            <option value="reinhard">Reinhard</option>
+            <option value="srgb">sRGB</option>
+            <option value="linear">Linear</option>
+          </select>
+          <button id="btn-dev-nan" type="button" class="btn btn-xs active" title="Highlight NaN/Inf texels in magenta">NaN/Inf</button>
+        </span>
+
+        <span id="dev-depth-controls" class="dev-sub-group hidden">
+          <label class="toolbar-label" for="select-dev-depth-mode">Depth</label>
+          <select id="select-dev-depth-mode" class="ctrl-select ctrl-select-xs">
+            <option value="auto">Auto P2-P98</option>
+            <option value="log_view_z">Log View-Z</option>
+            <option value="raw">Raw [0..1]</option>
+          </select>
+          <select id="select-dev-depth-cmap" class="ctrl-select ctrl-select-xs">
+            <option value="inferno">Inferno</option>
+            <option value="gray">Gray</option>
+          </select>
+        </span>
+
+        <span id="dev-mv-controls" class="dev-sub-group hidden">
+          <label class="toolbar-label" for="slider-dev-mv-scale">MV Max</label>
+          <input id="slider-dev-mv-scale" type="range" min="1" max="32" step="1" value="8" class="ctrl-slider ctrl-slider-short">
+          <span id="readout-dev-mv-scale" class="mono-readout">8px</span>
+          <button id="btn-dev-quiver" type="button" class="btn btn-xs active" title="Toggle motion vector arrow field">Quiver</button>
+        </span>
+
+        <span id="dev-warp-controls" class="dev-sub-group hidden">
+          <label class="toolbar-label" for="select-dev-warp-src">Warp</label>
+          <select id="select-dev-warp-src" class="ctrl-select ctrl-select-xs">
+            <option value="mv">MVs</option>
+            <option value="cam">Cam+Depth</option>
+          </select>
+          <label class="toolbar-label" for="slider-dev-warp-gain">Gain</label>
+          <input id="slider-dev-warp-gain" type="range" min="1" max="32" step="1" value="8" class="ctrl-slider ctrl-slider-short">
+          <span id="readout-dev-warp-gain" class="mono-readout">8x</span>
+        </span>
+
+        <button id="btn-dev-padding" type="button" class="btn btn-xs" title="Show full uncropped GuardBand / padded texture with active viewport border (V)">Padding</button>
       </div>
 
       <div id="heatmap-controls" class="toolbar-group hidden">
@@ -155,6 +224,8 @@
             <span id="frame-status" class="frame-status mono-readout">Frame 00 / 00</span>
 
             <div class="transport-options">
+              <button id="btn-include-warmup" type="button" class="btn btn-xs hidden" title="Include captured warmup frames in timeline (W)">Warmup</button>
+
               <label class="toolbar-label" for="select-loop-mode">Mode</label>
               <select id="select-loop-mode" class="ctrl-select ctrl-select-xs">
                 <option value="loop">Loop</option>
@@ -216,9 +287,14 @@
 
         <div class="inspector-section inspector-section-grow">
           <div class="inspector-header-row">
-            <span class="panel-heading">Scenario Metrics</span>
+            <div id="inspector-tabs" class="segmented">
+              <button type="button" data-tab="metrics" class="seg-btn active">Metrics</button>
+              <button type="button" data-tab="metadata" id="btn-tab-metadata" class="seg-btn hidden">Dispatch Meta</button>
+            </div>
+            <span id="inspector-tab-badge" class="mono-subtle"></span>
           </div>
           <div id="scenario-metrics-table" class="scenario-metrics-table"></div>
+          <div id="dev-metadata-panel" class="dev-metadata-panel hidden"></div>
         </div>
       </aside>
     </div>
@@ -234,12 +310,14 @@
         <div class="sc-key">Space</div><div class="sc-desc">Play / Pause sequence</div>
         <div class="sc-key">Left / Right</div><div class="sc-desc">Step backward / forward 1 frame</div>
         <div class="sc-key">Home / End</div><div class="sc-desc">Jump to first / last frame</div>
-        <div class="sc-key">G / S / F</div><div class="sc-desc">Switch layout: Grid / Split A|B / Flip</div>
+        <div class="sc-key">G / S / F / P</div><div class="sc-desc">Switch layout: Grid / Split A|B / Flip / Pipeline (Dev)</div>
         <div class="sc-key">1 .. 9</div><div class="sc-desc">Select run 1..9 in Flip mode (or toggle in Grid)</div>
         <div class="sc-key">R</div><div class="sc-desc">Switch to Ground Truth Reference (Flip mode)</div>
         <div class="sc-key">B</div><div class="sc-desc">Swap A / B sources in Flip or Split mode</div>
         <div class="sc-key">E</div><div class="sc-desc">Toggle Rendered Capture vs Thresholded Error Heatmap</div>
         <div class="sc-key">M</div><div class="sc-desc">Cycle Silhouette Mask (Off / Outline / Gate)</div>
+        <div class="sc-key">W</div><div class="sc-desc">Toggle Warmup frames in timeline (Dev mode)</div>
+        <div class="sc-key">V</div><div class="sc-desc">Toggle GuardBand / Padding view (Dev mode)</div>
         <div class="sc-key">Wheel / Drag</div><div class="sc-desc">Pixel-exact zoom around cursor / synchronized pan</div>
         <div class="sc-key">Click Canvas</div><div class="sc-desc">Pin / unpin pixel (x, y) for Loupe &amp; Luma trace</div>
         <div class="sc-key">0</div><div class="sc-desc">Reset zoom &amp; pan to Fit</div>

@@ -29,6 +29,7 @@ namespace filament {
 
 static const StaticMaterialInfo sMaterialList[] = {
         { "taa",                        MATERIAL(TAA, TAA) },
+        { "taaDebugCopy",               MATERIAL(TAA, TAADEBUGCOPY) },
 };
 
 utils::Slice<const StaticMaterialInfo> getTaaMaterialList() noexcept {

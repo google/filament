@@ -111,15 +111,17 @@
     categoryFilter: "all",
     scenarioSort: "default",
 
-    layout: "grid", // 'grid' | 'split' | 'flip'
+    layout: "grid", // 'grid' | 'split' | 'flip' | 'pipeline'
     splitSourceA: null,
     splitSourceB: null,
     splitVertical: true,
     splitRatio: 0.5,
     flipSource: null,
     flipAltSource: null,
+    pipelineSourceId: null,
+    pipelineSlot6: "heatmap",
 
-    layer: "capture", // 'capture' | 'heatmap' | 'signed' | 'flicker' | 'diff_png'
+    layer: "capture", // 'capture' | 'heatmap' | 'signed' | 'flicker' | 'diff_png' | 'dev_*'
     compareRefId: REF_SOURCE_ID,
     errorMode: "linear_rgb", // 'linear_rgb' | 'linear_luma' | 'srgb_lsb'
     flickerMode: "residual", // 'residual' | 'raw'
@@ -127,8 +129,24 @@
     gain: 8,
     maskMode: "off", // 'off' | 'outline' | 'gate'
 
+    // Dev Inspector controls
+    devEv: 0.0,
+    devCurve: "reinhard", // 'reinhard' | 'srgb' | 'linear'
+    devShowNan: true,
+    devDepthMode: "auto", // 'auto' | 'log_view_z' | 'raw'
+    devDepthCmap: "inferno", // 'inferno' | 'gray'
+    devMvScalePx: 8,
+    devShowQuiver: true,
+    devShowPadding: false,
+    devWarpSource: "mv", // 'mv' | 'cam'
+    devWarpGain: 8,
+    includeWarmup: false,
+    inspectorTab: "metrics", // 'metrics' | 'metadata'
+
     frameIndex: 0,
     frameCount: 1,
+    captureFrameCount: 1,
+    timelineEntries: [], // [{ kind: 'warmup'|'capture', index, devKey, label }]
     playing: false,
     playDirection: 1,
     loopMode: "loop",
@@ -145,24 +163,267 @@
     pinnedPixel: null, // {x, y}
     loupeSourceId: null,
 
-    // Per-scenario decoded RGBA cache
+    // Per-scenario decoded RGBA & Dev tensor caches
     scenarioCacheKey: null,
     loadGeneration: 0,
     imageWidth: 512,
     imageHeight: 512,
+    flipLegacyPngs: false,
     // Map<sourceId, { captures: Map<k, ImageEntry>, diffs: Map<k, ImageEntry> }>
     frameBuffers: new Map(),
     referenceBuffers: new Map(), // Map<k, ImageEntry>
     maskBuffer: null, // Uint8Array(W*H) 0 or 255
     flickerCache: new Map(),
     processedCanvasCache: new Map(),
+    devManifests: new Map(), // Map<sourceId, devFramesJson>
+    devTensorCache: new Map(), // LRU Map<cacheKey, ParsedNpy>
+    devTensorInflight: new Map(), // Map<cacheKey, Promise>
+    devRedrawQueued: false,
 
-    tileViews: [], // [{ sourceId, sourceIdB, canvas, badgeEl }]
+    tileViews: [], // [{ mode, sourceId, sourceIdB, forcedLayer, canvas, badgeEl }]
   };
 
   // Offscreen scratch canvas for decoding PNG -> ImageData
   const decodeCanvas = document.createElement("canvas");
   const decodeCtx = decodeCanvas.getContext("2d", { willReadFrequently: true });
+
+  // IEEE-754 float16 -> float32 decoder preserving subnormals, signed zero, Inf, and NaN
+  const _f32ScratchBuf = new ArrayBuffer(4);
+  const _u32ScratchView = new Uint32Array(_f32ScratchBuf);
+  const _f32ScratchView = new Float32Array(_f32ScratchBuf);
+
+  function halfToFloat(h) {
+    const sign = (h & 0x8000) << 16;
+    const exp = (h >> 10) & 0x1f;
+    const mant = h & 0x03ff;
+    if (exp === 0) {
+      if (mant === 0) {
+        _u32ScratchView[0] = sign;
+        return _f32ScratchView[0];
+      }
+      let m = mant;
+      let e = -14;
+      while ((m & 0x0400) === 0) {
+        m <<= 1;
+        e--;
+      }
+      m &= 0x03ff;
+      _u32ScratchView[0] = sign | ((e + 127) << 23) | (m << 13);
+      return _f32ScratchView[0];
+    }
+    if (exp === 31) {
+      _u32ScratchView[0] = sign | 0x7f800000 | (mant ? (mant << 13) | 0x00400000 : 0);
+      return _f32ScratchView[0];
+    }
+    _u32ScratchView[0] = sign | ((exp + 112) << 23) | (mant << 13);
+    return _f32ScratchView[0];
+  }
+
+  function parseNpy(arrayBuffer) {
+    if (!arrayBuffer || arrayBuffer.byteLength < 10) {
+      throw new Error("Truncated .npy buffer");
+    }
+    const bytes = new Uint8Array(arrayBuffer);
+    if (
+      bytes[0] !== 0x93 ||
+      bytes[1] !== 0x4e ||
+      bytes[2] !== 0x55 ||
+      bytes[3] !== 0x4d ||
+      bytes[4] !== 0x50 ||
+      bytes[5] !== 0x59
+    ) {
+      throw new Error("Invalid .npy magic");
+    }
+    const view = new DataView(arrayBuffer);
+    const major = view.getUint8(6);
+    const headerLen = major === 1 ? view.getUint16(8, true) : view.getUint32(8, true);
+    const preambleLen = major === 1 ? 10 : 12;
+    const dataOffset = preambleLen + headerLen;
+    if (dataOffset > arrayBuffer.byteLength) {
+      throw new Error("Invalid .npy header length");
+    }
+    const headerStr = new TextDecoder("latin1").decode(
+      new Uint8Array(arrayBuffer, preambleLen, headerLen)
+    );
+    const descrMatch = /'descr'\s*:\s*'([^']+)'/.exec(headerStr);
+    const shapeMatch = /'shape'\s*:\s*\(([^)]*)\)/.exec(headerStr);
+    if (!descrMatch || !shapeMatch) {
+      throw new Error("Malformed .npy header");
+    }
+    const descr = descrMatch[1];
+    const shape = shapeMatch[1]
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+      .map((s) => Number(s));
+    if (shape.length < 2 || shape.some((n) => !Number.isFinite(n) || n <= 0)) {
+      throw new Error("Invalid .npy shape");
+    }
+    let count = 1;
+    for (const d of shape) count *= d;
+
+    let data;
+    if (descr === "<f2" || descr === "f2") {
+      if (dataOffset + count * 2 > arrayBuffer.byteLength) {
+        throw new Error("Truncated float16 .npy payload");
+      }
+      data = new Float32Array(count);
+      for (let i = 0; i < count; i++) {
+        data[i] = halfToFloat(view.getUint16(dataOffset + i * 2, true));
+      }
+    } else if (descr === "<f4" || descr === "f4") {
+      if (dataOffset + count * 4 > arrayBuffer.byteLength) {
+        throw new Error("Truncated float32 .npy payload");
+      }
+      if (dataOffset % 4 === 0) {
+        data = new Float32Array(arrayBuffer, dataOffset, count);
+      } else {
+        data = new Float32Array(count);
+        for (let i = 0; i < count; i++) {
+          data[i] = view.getFloat32(dataOffset + i * 4, true);
+        }
+      }
+    } else if (descr === "|u1" || descr === "u1") {
+      if (dataOffset + count > arrayBuffer.byteLength) {
+        throw new Error("Truncated uint8 .npy payload");
+      }
+      data = new Uint8Array(arrayBuffer, dataOffset, count);
+    } else {
+      throw new Error(`Unsupported .npy dtype: ${descr}`);
+    }
+
+    return {
+      descr,
+      shape,
+      height: shape[0],
+      width: shape[1],
+      channels: shape.length >= 3 ? shape[2] : 1,
+      data,
+    };
+  }
+
+  function isDevLayer(layer) {
+    return typeof layer === "string" && layer.startsWith("dev_");
+  }
+
+  function mat4Mul(a, b) {
+    const out = new Float64Array(16);
+    for (let col = 0; col < 4; col++) {
+      const b0 = b[col * 4];
+      const b1 = b[col * 4 + 1];
+      const b2 = b[col * 4 + 2];
+      const b3 = b[col * 4 + 3];
+      for (let row = 0; row < 4; row++) {
+        out[col * 4 + row] =
+          a[row] * b0 + a[4 + row] * b1 + a[8 + row] * b2 + a[12 + row] * b3;
+      }
+    }
+    return out;
+  }
+
+  function mat4Invert(m) {
+    const a = new Float64Array(16);
+    const inv = new Float64Array(16);
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        a[r * 4 + c] = m[c * 4 + r];
+        inv[r * 4 + c] = r === c ? 1.0 : 0.0;
+      }
+    }
+    for (let col = 0; col < 4; col++) {
+      let pivot = col;
+      let maxAbs = Math.abs(a[col * 4 + col]);
+      for (let r = col + 1; r < 4; r++) {
+        const v = Math.abs(a[r * 4 + col]);
+        if (v > maxAbs) {
+          maxAbs = v;
+          pivot = r;
+        }
+      }
+      if (maxAbs < 1e-18) return null;
+      if (pivot !== col) {
+        for (let c = 0; c < 4; c++) {
+          const tA = a[col * 4 + c];
+          a[col * 4 + c] = a[pivot * 4 + c];
+          a[pivot * 4 + c] = tA;
+          const tI = inv[col * 4 + c];
+          inv[col * 4 + c] = inv[pivot * 4 + c];
+          inv[pivot * 4 + c] = tI;
+        }
+      }
+      const diag = a[col * 4 + col];
+      for (let c = 0; c < 4; c++) {
+        a[col * 4 + c] /= diag;
+        inv[col * 4 + c] /= diag;
+      }
+      for (let r = 0; r < 4; r++) {
+        if (r === col) continue;
+        const factor = a[r * 4 + col];
+        if (factor === 0) continue;
+        for (let c = 0; c < 4; c++) {
+          a[r * 4 + c] -= factor * a[col * 4 + c];
+          inv[r * 4 + c] -= factor * inv[col * 4 + c];
+        }
+      }
+    }
+    const out = new Float64Array(16);
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        out[c * 4 + r] = inv[r * 4 + c];
+      }
+    }
+    return out;
+  }
+
+  function reconstructViewDistance(depthVal, projMat) {
+    if (!Number.isFinite(depthVal) || !Array.isArray(projMat) || projMat.length < 16) {
+      return NaN;
+    }
+    const denom = depthVal * projMat[11] - projMat[10];
+    if (Math.abs(denom) < 1e-12) return Infinity;
+    const vz = (projMat[14] - depthVal * projMat[15]) / denom;
+    return Math.abs(vz);
+  }
+
+  function linearToSrgbByte(c) {
+    if (!Number.isFinite(c) || c <= 0) return 0;
+    const clamped = c >= 1 ? 1 : c;
+    const s = clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * Math.pow(clamped, 1.0 / 2.4) - 0.055;
+    return Math.min(255, Math.max(0, Math.round(s * 255)));
+  }
+
+  function toneMapHdrChannel(v, expMult, curve) {
+    const s = v * expMult;
+    if (curve === "linear") {
+      return Math.min(255, Math.max(0, Math.round(Math.min(1, Math.max(0, s)) * 255)));
+    }
+    if (curve === "srgb") {
+      return linearToSrgbByte(s);
+    }
+    const pos = s > 0 ? s / (1.0 + s) : 0;
+    return linearToSrgbByte(pos);
+  }
+
+  function hsvToRgbBytes(h, s, v) {
+    const hh = ((h % 1) + 1) % 1;
+    const i = Math.floor(hh * 6);
+    const f = hh * 6 - i;
+    const p = v * (1 - s);
+    const q = v * (1 - f * s);
+    const t = v * (1 - (1 - f) * s);
+    let r = 0,
+      g = 0,
+      b = 0;
+    switch (i % 6) {
+      case 0: r = v; g = t; b = p; break;
+      case 1: r = q; g = v; b = p; break;
+      case 2: r = p; g = v; b = t; break;
+      case 3: r = p; g = q; b = v; break;
+      case 4: r = t; g = p; b = v; break;
+      case 5: r = v; g = p; b = q; break;
+    }
+    return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)];
+  }
 
   function getRunColor(sourceId) {
     if (sourceId === REF_SOURCE_ID) return REF_COLOR;
@@ -200,10 +461,23 @@
     });
   }
 
-  async function decodeUrlToEntry(url) {
+  async function decodeUrlToEntry(url, flipY) {
     const img = await loadImageElement(url);
     const w = img.naturalWidth || img.width;
     const h = img.naturalHeight || img.height;
+    if (flipY) {
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.save();
+      ctx.translate(0, h);
+      ctx.scale(1, -1);
+      ctx.drawImage(img, 0, 0);
+      ctx.restore();
+      const imageData = ctx.getImageData(0, 0, w, h);
+      return { img: c, width: w, height: h, rgba: imageData.data };
+    }
     if (decodeCanvas.width !== w || decodeCanvas.height !== h) {
       decodeCanvas.width = w;
       decodeCanvas.height = h;
@@ -218,6 +492,237 @@
     state.processedCanvasCache.clear();
   }
 
+  function hasAnyActiveDevManifest() {
+    return state.devManifests.size > 0;
+  }
+
+  function getPrimaryDevSourceId() {
+    const candidates = [
+      state.layout === "pipeline" ? state.pipelineSourceId : null,
+      state.loupeSourceId,
+      state.flipSource,
+      ...state.runs.filter((r) => state.enabledRunIds.has(r.id)).map((r) => r.id),
+      ...state.runs.map((r) => r.id),
+    ];
+    for (const sid of candidates) {
+      if (sid && state.devManifests.has(sid)) return sid;
+    }
+    return null;
+  }
+
+  function getWarmupCountForPrimaryDev() {
+    const sid = getPrimaryDevSourceId();
+    if (!sid) return 0;
+    const dm = state.devManifests.get(sid);
+    if (!dm || !Array.isArray(dm.frames)) return 0;
+    return dm.frames.filter((f) => f.phase === "warmup").length;
+  }
+
+  function rebuildTimelineEntries(preserveCaptureIdx) {
+    const prevEntry = state.timelineEntries[state.frameIndex] || null;
+    const desiredKind = preserveCaptureIdx ? prevEntry?.kind || "capture" : "capture";
+    const desiredIdx = preserveCaptureIdx ? (prevEntry ? prevEntry.index : 0) : 0;
+
+    const entries = [];
+    const primaryDevId = getPrimaryDevSourceId();
+    const dm = primaryDevId ? state.devManifests.get(primaryDevId) : null;
+    if (state.includeWarmup && dm && Array.isArray(dm.frames)) {
+      for (const f of dm.frames) {
+        if (f.phase === "warmup") {
+          const pad = String(f.index).padStart(2, "0");
+          entries.push({ kind: "warmup", index: f.index, devKey: f.key, label: `W${pad}` });
+        }
+      }
+    }
+
+    const capCount = Math.max(1, state.captureFrameCount);
+    for (let k = 0; k < capCount; k++) {
+      const pad = String(k).padStart(2, "0");
+      entries.push({ kind: "capture", index: k, devKey: `capture_${pad}`, label: `C${pad}` });
+    }
+
+    state.timelineEntries = entries;
+    state.frameCount = Math.max(1, entries.length);
+
+    let nextIdx = entries.findIndex((e) => e.kind === desiredKind && e.index === desiredIdx);
+    if (nextIdx < 0) {
+      nextIdx = entries.findIndex((e) => e.kind === "capture");
+    }
+    state.frameIndex = Math.max(0, Math.min(state.frameCount - 1, nextIdx >= 0 ? nextIdx : 0));
+  }
+
+  function getTimelineEntry(timelineIdx) {
+    const idx = timelineIdx === undefined ? state.frameIndex : timelineIdx;
+    if (idx >= 0 && idx < state.timelineEntries.length) {
+      return state.timelineEntries[idx];
+    }
+    const pad = String(Math.max(0, idx)).padStart(2, "0");
+    return { kind: "capture", index: Math.max(0, idx), devKey: `capture_${pad}`, label: `C${pad}` };
+  }
+
+  function getCaptureIndexForTimeline(timelineIdx) {
+    const ent = getTimelineEntry(timelineIdx);
+    return ent.kind === "capture" ? ent.index : -1;
+  }
+
+  function getWarmupOffsetInTimeline() {
+    let n = 0;
+    for (const e of state.timelineEntries) {
+      if (e.kind === "warmup") n++;
+      else break;
+    }
+    return n;
+  }
+
+  function getDevFrameRecord(sourceId, devKey) {
+    const dm = state.devManifests.get(sourceId);
+    if (!dm || !Array.isArray(dm.frames)) return null;
+    for (let i = 0; i < dm.frames.length; i++) {
+      if (dm.frames[i].key === devKey) return dm.frames[i];
+    }
+    return null;
+  }
+
+  function getPreviousDevFrameRecord(sourceId, devKey) {
+    const dm = state.devManifests.get(sourceId);
+    if (!dm || !Array.isArray(dm.frames)) return null;
+    for (let i = 0; i < dm.frames.length; i++) {
+      if (dm.frames[i].key === devKey) {
+        return i > 0 ? dm.frames[i - 1] : null;
+      }
+    }
+    return null;
+  }
+
+  function scheduleDevRedraw() {
+    if (state.devRedrawQueued) return;
+    state.devRedrawQueued = true;
+    requestAnimationFrame(() => {
+      state.devRedrawQueued = false;
+      clearDerivedCaches();
+      renderAllViewports();
+      renderInspector();
+      if (state.inspectorTab === "metadata") {
+        renderDevMetadataPanel();
+      }
+    });
+  }
+
+  function devTensorCacheKey(sourceId, devKey, bufName) {
+    return `${state.scenarioCacheKey}|${sourceId}|${devKey}|${bufName}`;
+  }
+
+  function fetchDevTensor(sourceId, devKey, bufName) {
+    const cacheKey = devTensorCacheKey(sourceId, devKey, bufName);
+    if (state.devTensorCache.has(cacheKey)) {
+      return Promise.resolve(state.devTensorCache.get(cacheKey));
+    }
+    if (state.devTensorInflight.has(cacheKey)) {
+      return state.devTensorInflight.get(cacheKey);
+    }
+    const run = state.runsById.get(sourceId);
+    const sc = getScenarioEntry(run, state.selectedScenarioKey);
+    const frameRec = getDevFrameRecord(sourceId, devKey);
+    const fileInfo = frameRec?.files?.[bufName];
+    const prefix = sc?.assets?.dev?.tensor_url_prefix;
+    if (!prefix || !fileInfo || !fileInfo.npy) {
+      return Promise.resolve(null);
+    }
+    const gen = state.loadGeneration;
+    const url = `${prefix}${encodeURIComponent(fileInfo.npy)}`;
+    const promise = fetch(url, { cache: "force-cache" })
+      .then((resp) => {
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return resp.arrayBuffer();
+      })
+      .then((buf) => {
+        if (gen !== state.loadGeneration) return null;
+        const parsed = parseNpy(buf);
+        if (state.devTensorCache.size >= 64) {
+          const oldest = state.devTensorCache.keys().next().value;
+          state.devTensorCache.delete(oldest);
+        }
+        state.devTensorCache.set(cacheKey, parsed);
+        scheduleDevRedraw();
+        return parsed;
+      })
+      .catch(() => null)
+      .finally(() => {
+        state.devTensorInflight.delete(cacheKey);
+      });
+    state.devTensorInflight.set(cacheKey, promise);
+    return promise;
+  }
+
+  function getDevTensor(sourceId, devKey, bufName) {
+    const cacheKey = devTensorCacheKey(sourceId, devKey, bufName);
+    if (state.devTensorCache.has(cacheKey)) {
+      const val = state.devTensorCache.get(cacheKey);
+      state.devTensorCache.delete(cacheKey);
+      state.devTensorCache.set(cacheKey, val);
+      return { tensor: val, pending: false };
+    }
+    const frameRec = getDevFrameRecord(sourceId, devKey);
+    if (!frameRec?.files?.[bufName]?.npy) {
+      return { tensor: null, pending: false };
+    }
+    fetchDevTensor(sourceId, devKey, bufName);
+    return { tensor: null, pending: true };
+  }
+
+  function prefetchDevTensorsForCurrentFrame() {
+    if (!hasAnyActiveDevManifest()) return;
+    const entry = getTimelineEntry(state.frameIndex);
+    const sourcesToWarm =
+      state.layout === "pipeline" && state.pipelineSourceId
+        ? [state.pipelineSourceId]
+        : state.runs.filter((r) => state.enabledRunIds.has(r.id)).map((r) => r.id);
+    const bufs = ["color", "depth", "mv", "output_hdr"];
+    for (const sid of sourcesToWarm) {
+      if (!state.devManifests.has(sid)) continue;
+      const curRec = getDevFrameRecord(sid, entry.devKey);
+      if (curRec) {
+        for (const b of bufs) {
+          if (curRec.files?.[b]?.npy) fetchDevTensor(sid, entry.devKey, b);
+        }
+      }
+      const prevRec = getPreviousDevFrameRecord(sid, entry.devKey);
+      if (prevRec && prevRec.files?.color?.npy) {
+        fetchDevTensor(sid, prevRec.key, "color");
+      }
+    }
+  }
+
+  function syncDevControlsAvailability() {
+    const hasDev = hasAnyActiveDevManifest();
+    const pipelineBtn = document.getElementById("btn-layout-pipeline");
+    const devOptGroup = document.getElementById("dev-layer-optgroup");
+    const metaTabBtn = document.getElementById("btn-tab-metadata");
+    const warmupBtn = document.getElementById("btn-include-warmup");
+
+    pipelineBtn.classList.toggle("hidden", !hasDev);
+    devOptGroup.disabled = !hasDev;
+    metaTabBtn.classList.toggle("hidden", !hasDev);
+
+    const warmupCount = getWarmupCountForPrimaryDev();
+    warmupBtn.classList.toggle("hidden", !hasDev || warmupCount === 0);
+    warmupBtn.classList.toggle("active", state.includeWarmup);
+    warmupBtn.textContent = warmupCount > 0 ? `Warmup (${warmupCount})` : "Warmup";
+
+    if (!hasDev) {
+      if (state.layout === "pipeline") state.layout = "grid";
+      if (isDevLayer(state.layer)) {
+        state.layer = "capture";
+        document.getElementById("select-layer").value = "capture";
+      }
+      if (state.inspectorTab === "metadata") state.inspectorTab = "metrics";
+      if (state.includeWarmup) {
+        state.includeWarmup = false;
+        rebuildTimelineEntries(false);
+      }
+    }
+  }
+
   async function loadScenarioAssets(scenarioKey) {
     const gen = ++state.loadGeneration;
     state.scenarioCacheKey = scenarioKey;
@@ -225,9 +730,44 @@
     state.referenceBuffers.clear();
     state.maskBuffer = null;
     state.flickerCache.clear();
+    state.devManifests.clear();
+    state.devTensorCache.clear();
+    state.devTensorInflight.clear();
+    state.flipLegacyPngs = false;
     clearDerivedCaches();
 
-    // Determine frame count from series & assets across all runs
+    const loadingEl = document.getElementById("loading-indicator");
+    loadingEl.classList.remove("hidden");
+
+    // Step 1: Fetch dev_frames.json manifests first for orientation & warmup frames
+    const devManifestTasks = [];
+    for (const r of state.runs) {
+      const sc = getScenarioEntry(r, scenarioKey);
+      const manifestUrl = sc?.assets?.dev?.manifest_url;
+      if (!manifestUrl) continue;
+      devManifestTasks.push(
+        fetch(manifestUrl, { cache: "no-store" })
+          .then((resp) => (resp.ok ? resp.json() : null))
+          .then((dm) => {
+            if (gen !== state.loadGeneration || !dm) return;
+            state.devManifests.set(r.id, dm);
+          })
+          .catch(() => {})
+      );
+    }
+    if (devManifestTasks.length > 0) {
+      await Promise.all(devManifestTasks);
+      if (gen !== state.loadGeneration) return;
+    }
+
+    for (const dm of state.devManifests.values()) {
+      if (dm.origin === "top-left" && dm.capture_png_origin === "bottom-left") {
+        state.flipLegacyPngs = true;
+        break;
+      }
+    }
+
+    // Determine capture frame count from series, PNG assets, and dev manifests
     let maxFrames = 0;
     for (const r of state.runs) {
       const sc = getScenarioEntry(r, scenarioKey);
@@ -244,9 +784,21 @@
           if (Array.isArray(arr)) maxFrames = Math.max(maxFrames, arr.length);
         }
       }
+      const dm = state.devManifests.get(r.id);
+      if (dm && Array.isArray(dm.frames)) {
+        for (const f of dm.frames) {
+          if (f.phase === "capture" && typeof f.index === "number") {
+            maxFrames = Math.max(maxFrames, f.index + 1);
+          }
+        }
+        const firstDisp = dm.frames[0]?.dispatch;
+        if (firstDisp && Array.isArray(firstDisp.target_viewport) && firstDisp.target_viewport[2] > 0) {
+          state.imageWidth = firstDisp.target_viewport[2];
+          state.imageHeight = firstDisp.target_viewport[3];
+        }
+      }
     }
     if (maxFrames === 0) {
-      // Check if perf-only scenario
       for (const r of state.runs) {
         const sc = getScenarioEntry(r, scenarioKey);
         if (sc && sc.series && Array.isArray(sc.series.frame_gpu_ms)) {
@@ -254,15 +806,13 @@
         }
       }
     }
-    state.frameCount = Math.max(1, maxFrames);
-    if (state.frameIndex >= state.frameCount) {
-      state.frameIndex = 0;
-    }
+    state.captureFrameCount = Math.max(1, maxFrames);
+    rebuildTimelineEntries(false);
+    syncDevControlsAvailability();
+    syncPipelineSourceSelect();
     syncFrameControls();
 
-    const loadingEl = document.getElementById("loading-indicator");
-    loadingEl.classList.remove("hidden");
-
+    const flipY = state.flipLegacyPngs;
     const tasks = [];
     let refSourceAssets = null;
     for (const r of state.runs) {
@@ -281,7 +831,7 @@
           const k = Number(kStr);
           const url = capMap[kStr];
           tasks.push(
-            decodeUrlToEntry(url)
+            decodeUrlToEntry(url, flipY)
               .then((decoded) => {
                 if (gen !== state.loadGeneration) return;
                 state.imageWidth = decoded.width;
@@ -293,7 +843,7 @@
         }
       } else if (sc.assets.perf_capture) {
         tasks.push(
-          decodeUrlToEntry(sc.assets.perf_capture)
+          decodeUrlToEntry(sc.assets.perf_capture, flipY)
             .then((decoded) => {
               if (gen !== state.loadGeneration) return;
               state.imageWidth = decoded.width;
@@ -308,7 +858,7 @@
       for (const [kStr, url] of Object.entries(diffMap)) {
         const k = Number(kStr);
         tasks.push(
-          decodeUrlToEntry(url)
+          decodeUrlToEntry(url, flipY)
             .then((decoded) => {
               if (gen !== state.loadGeneration) return;
               runEntry.diffs.set(k, decoded);
@@ -325,7 +875,7 @@
         for (const kStr of refKeys) {
           const k = Number(kStr);
           tasks.push(
-            decodeUrlToEntry(refMap[kStr])
+            decodeUrlToEntry(refMap[kStr], flipY)
               .then((decoded) => {
                 if (gen !== state.loadGeneration) return;
                 state.imageWidth = decoded.width;
@@ -337,7 +887,7 @@
         }
       } else if (refSourceAssets.perf_aliased_reference) {
         tasks.push(
-          decodeUrlToEntry(refSourceAssets.perf_aliased_reference)
+          decodeUrlToEntry(refSourceAssets.perf_aliased_reference, flipY)
             .then((decoded) => {
               if (gen !== state.loadGeneration) return;
               state.referenceBuffers.set(0, decoded);
@@ -348,7 +898,7 @@
 
       if (refSourceAssets.mask) {
         tasks.push(
-          decodeUrlToEntry(refSourceAssets.mask)
+          decodeUrlToEntry(refSourceAssets.mask, flipY)
             .then((decoded) => {
               if (gen !== state.loadGeneration) return;
               const n = decoded.width * decoded.height;
@@ -369,14 +919,16 @@
     loadingEl.classList.add("hidden");
     state.flickerCache.clear();
     clearDerivedCaches();
+    prefetchDevTensorsForCurrentFrame();
     rebuildTiles();
     renderAll();
   }
 
-  function getCaptureEntry(sourceId, frameIdx) {
+  function getCaptureEntry(sourceId, captureIdx) {
+    if (captureIdx < 0) return null;
     if (sourceId === REF_SOURCE_ID) {
-      if (state.referenceBuffers.has(frameIdx)) {
-        return state.referenceBuffers.get(frameIdx);
+      if (state.referenceBuffers.has(captureIdx)) {
+        return state.referenceBuffers.get(captureIdx);
       }
       if (state.referenceBuffers.has(0)) {
         return state.referenceBuffers.get(0);
@@ -385,15 +937,16 @@
     }
     const runBuf = state.frameBuffers.get(sourceId);
     if (!runBuf) return null;
-    if (runBuf.captures.has(frameIdx)) return runBuf.captures.get(frameIdx);
+    if (runBuf.captures.has(captureIdx)) return runBuf.captures.get(captureIdx);
     if (runBuf.captures.has(0)) return runBuf.captures.get(0);
     return null;
   }
 
-  function getDiffEntry(sourceId, frameIdx) {
+  function getDiffEntry(sourceId, captureIdx) {
+    if (captureIdx < 0) return null;
     const runBuf = state.frameBuffers.get(sourceId);
     if (!runBuf) return null;
-    return runBuf.diffs.get(frameIdx) || runBuf.diffs.get(0) || null;
+    return runBuf.diffs.get(captureIdx) || runBuf.diffs.get(0) || null;
   }
 
   function linearLumaAt(rgba, offset) {
@@ -471,33 +1024,618 @@
     return res;
   }
 
-  // Synthesize displayable offscreen canvas for (sourceId, frameIdx) under current layer settings
-  function getProcessedSourceFrame(sourceId, frameIdx) {
-    const cap = getCaptureEntry(sourceId, frameIdx);
+  // Dev buffer viewport geometry & coordinate mapping helpers
+  function getDevBufferSubrect(frameRec, isOutput) {
+    const d = frameRec?.dispatch;
+    if (!d) return null;
+    const texSize = isOutput ? d.output_texture_size : d.source_texture_size;
+    const vp = isOutput ? d.target_viewport : d.source_viewport;
+    const vkOff = isOutput ? d.vk_target_view_offset : d.vk_source_view_offset;
+    const texW = Array.isArray(texSize) && texSize[0] > 0 ? texSize[0] : state.imageWidth;
+    const texH = Array.isArray(texSize) && texSize[1] > 0 ? texSize[1] : state.imageHeight;
+    const vx = Array.isArray(vkOff) ? Math.max(0, Math.min(texW - 1, vkOff[0])) : 0;
+    const vy = Array.isArray(vkOff) ? Math.max(0, Math.min(texH - 1, vkOff[1])) : 0;
+    const vw = Array.isArray(vp) && vp[2] > 0 ? Math.min(texW - vx, vp[2]) : texW - vx;
+    const vh = Array.isArray(vp) && vp[3] > 0 ? Math.min(texH - vy, vp[3]) : texH - vy;
+    return { vx, vy, vw, vh, texW, texH };
+  }
+
+  function buildReprojectionContext(curRec, prevRec) {
+    if (!curRec || !prevRec) return null;
+    const curMat = curRec.matrices;
+    const prevMat = prevRec.matrices;
+    if (
+      !Array.isArray(curMat?.vulkan_projection) ||
+      !Array.isArray(curMat?.view) ||
+      !Array.isArray(prevMat?.vulkan_projection) ||
+      !Array.isArray(prevMat?.view)
+    ) {
+      return null;
+    }
+    const curVP = mat4Mul(curMat.vulkan_projection, curMat.view);
+    const invCurVP = mat4Invert(curVP);
+    if (!invCurVP) return null;
+    const prevVP = mat4Mul(prevMat.vulkan_projection, prevMat.view);
+    const prevFromCurClip = mat4Mul(prevVP, invCurVP);
+    const curSub = getDevBufferSubrect(curRec, false);
+    const prevSub = getDevBufferSubrect(prevRec, false);
+    const jCur = curRec.dispatch?.jitter || [0, 0];
+    const jPrev = prevRec.dispatch?.jitter || [0, 0];
+    return { prevFromCurClip, curSub, prevSub, jCur, jPrev };
+  }
+
+  function reprojectSourceTexelCamera(ctx, sx, sy, depthVal) {
+    const { prevFromCurClip, curSub, prevSub, jCur, jPrev } = ctx;
+    if (!Number.isFinite(depthVal) || depthVal <= 1e-7) {
+      return {
+        px: sx + (jCur[0] - jPrev[0]),
+        py: sy + (jCur[1] - jPrev[1]),
+        valid: true,
+        isSky: true,
+      };
+    }
+    const uVp = (sx + 0.5 + jCur[0] - curSub.vx) / Math.max(1, curSub.vw);
+    const vVp = (sy + 0.5 + jCur[1] - curSub.vy) / Math.max(1, curSub.vh);
+    const ndcX = uVp * 2.0 - 1.0;
+    const ndcY = vVp * 2.0 - 1.0;
+    const ndcZ = depthVal;
+    const m = prevFromCurClip;
+    const cx = m[0] * ndcX + m[4] * ndcY + m[8] * ndcZ + m[12];
+    const cy = m[1] * ndcX + m[5] * ndcY + m[9] * ndcZ + m[13];
+    const cw = m[3] * ndcX + m[7] * ndcY + m[11] * ndcZ + m[15];
+    if (!Number.isFinite(cw) || Math.abs(cw) < 1e-9) {
+      return { px: sx, py: sy, valid: false, isSky: false };
+    }
+    const pNdcX = cx / cw;
+    const pNdcY = cy / cw;
+    const px = prevSub.vx + (pNdcX * 0.5 + 0.5) * prevSub.vw - 0.5 - jPrev[0];
+    const py = prevSub.vy + (pNdcY * 0.5 + 0.5) * prevSub.vh - 0.5 - jPrev[1];
+    return { px, py, valid: Number.isFinite(px) && Number.isFinite(py), isSky: false };
+  }
+
+  function bilinearSampleRgb(tensor, x, y, outRgb) {
+    const w = tensor.width;
+    const h = tensor.height;
+    const ch = tensor.channels;
+    if (x < -0.5 || y < -0.5 || x > w - 0.5 || y > h - 0.5) {
+      return false;
+    }
+    const cx = Math.min(w - 1.0001, Math.max(0, x));
+    const cy = Math.min(h - 1.0001, Math.max(0, y));
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const x1 = Math.min(w - 1, x0 + 1);
+    const y1 = Math.min(h - 1, y0 + 1);
+    const fx = cx - x0;
+    const fy = cy - y0;
+    const i00 = (y0 * w + x0) * ch;
+    const i10 = (y0 * w + x1) * ch;
+    const i01 = (y1 * w + x0) * ch;
+    const i11 = (y1 * w + x1) * ch;
+    const d = tensor.data;
+    const w00 = (1 - fx) * (1 - fy);
+    const w10 = fx * (1 - fy);
+    const w01 = (1 - fx) * fy;
+    const w11 = fx * fy;
+    outRgb[0] = d[i00] * w00 + d[i10] * w10 + d[i01] * w01 + d[i11] * w11;
+    outRgb[1] = d[i00 + 1] * w00 + d[i10 + 1] * w10 + d[i01 + 1] * w01 + d[i11 + 1] * w11;
+    outRgb[2] = d[i00 + 2] * w00 + d[i10 + 2] * w10 + d[i01 + 2] * w01 + d[i11 + 2] * w11;
+    return true;
+  }
+
+  function renderDevLayerFrame(sourceId, timelineIdx, layer) {
+    const entry = getTimelineEntry(timelineIdx);
+    const dm = state.devManifests.get(sourceId);
+    if (!dm) {
+      return {
+        canvas: null,
+        missingReason: "No dev bundle for this run (re-run taa_harness with --dev)",
+        statsText: "no dev data",
+      };
+    }
+    const curRec = getDevFrameRecord(sourceId, entry.devKey);
+    if (!curRec) {
+      return {
+        canvas: null,
+        missingReason: `Frame ${entry.devKey} was not captured in dev bundle`,
+        statsText: `${entry.label} not captured`,
+      };
+    }
+
+    const isOutputBuf = layer === "dev_output_hdr";
+    const sub = getDevBufferSubrect(curRec, isOutputBuf);
+    const cropX = state.devShowPadding ? 0 : sub.vx;
+    const cropY = state.devShowPadding ? 0 : sub.vy;
+    const cropW = state.devShowPadding ? sub.texW : sub.vw;
+    const cropH = state.devShowPadding ? sub.texH : sub.vh;
+
+    const cacheKey = [
+      "dev",
+      sourceId,
+      entry.devKey,
+      layer,
+      state.devShowPadding ? "pad" : "crop",
+      state.devEv.toFixed(2),
+      state.devCurve,
+      state.devShowNan ? "nan1" : "nan0",
+      state.devDepthMode,
+      state.devDepthCmap,
+      state.devMvScalePx,
+      state.devWarpSource,
+      state.devWarpGain,
+    ].join("|");
+
+    if (state.processedCanvasCache.has(cacheKey)) {
+      return state.processedCanvasCache.get(cacheKey);
+    }
+
+    const activeRect = state.devShowPadding
+      ? { vx: sub.vx, vy: sub.vy, vw: sub.vw, vh: sub.vh, texW: sub.texW, texH: sub.texH }
+      : null;
+
+    let resObj = null;
+
+    if (layer === "dev_color" || layer === "dev_output_hdr") {
+      const bufName = layer === "dev_output_hdr" ? "output_hdr" : "color";
+      const { tensor, pending } = getDevTensor(sourceId, entry.devKey, bufName);
+      if (pending) return { canvas: null, pending: true, statsText: `loading ${bufName}.npy...` };
+      if (!tensor) {
+        return {
+          canvas: null,
+          missingReason: `Buffer '${bufName}' not recorded for ${entry.devKey}`,
+          statsText: `no ${bufName}`,
+        };
+      }
+      const w = Math.min(cropW, tensor.width - cropX);
+      const h = Math.min(cropH, tensor.height - cropY);
+      const outCanvas = document.createElement("canvas");
+      outCanvas.width = w;
+      outCanvas.height = h;
+      const outCtx = outCanvas.getContext("2d");
+      const outImg = outCtx.createImageData(w, h);
+      const dst = outImg.data;
+      const d = tensor.data;
+      const ch = tensor.channels;
+      const tw = tensor.width;
+      const expMult = Math.pow(2.0, state.devEv);
+      const curve = state.devCurve;
+      const showNan = state.devShowNan;
+      let nonFiniteCount = 0;
+      let maxVal = 0;
+
+      for (let y = 0; y < h; y++) {
+        const sy = cropY + y;
+        for (let x = 0; x < w; x++) {
+          const sx = cropX + x;
+          const si = (sy * tw + sx) * ch;
+          const di = (y * w + x) * 4;
+          const r = d[si];
+          const g = ch > 1 ? d[si + 1] : r;
+          const b = ch > 2 ? d[si + 2] : r;
+          if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+            nonFiniteCount++;
+            if (showNan) {
+              dst[di] = 255;
+              dst[di + 1] = 0;
+              dst[di + 2] = 255;
+              dst[di + 3] = 255;
+              continue;
+            }
+          } else {
+            if (r > maxVal) maxVal = r;
+            if (g > maxVal) maxVal = g;
+            if (b > maxVal) maxVal = b;
+          }
+          dst[di] = toneMapHdrChannel(r, expMult, curve);
+          dst[di + 1] = toneMapHdrChannel(g, expMult, curve);
+          dst[di + 2] = toneMapHdrChannel(b, expMult, curve);
+          dst[di + 3] = 255;
+        }
+      }
+      outCtx.putImageData(outImg, 0, 0);
+      const evSign = state.devEv >= 0 ? "+" : "";
+      const warnText = nonFiniteCount > 0 ? ` | ${nonFiniteCount} NaN/Inf!` : "";
+      resObj = {
+        canvas: outCanvas,
+        statsText: `${w}x${h} EV ${evSign}${state.devEv.toFixed(1)} max ${maxVal.toFixed(2)}${warnText}`,
+        warn: nonFiniteCount > 0,
+        activeRect,
+      };
+    } else if (layer === "dev_depth") {
+      const { tensor, pending } = getDevTensor(sourceId, entry.devKey, "depth");
+      if (pending) return { canvas: null, pending: true, statsText: "loading depth.npy..." };
+      if (!tensor) {
+        return { canvas: null, missingReason: "No depth buffer recorded", statsText: "no depth" };
+      }
+      const w = Math.min(cropW, tensor.width - cropX);
+      const h = Math.min(cropH, tensor.height - cropY);
+      const outCanvas = document.createElement("canvas");
+      outCanvas.width = w;
+      outCanvas.height = h;
+      const outCtx = outCanvas.getContext("2d");
+      const outImg = outCtx.createImageData(w, h);
+      const dst = outImg.data;
+      const d = tensor.data;
+      const tw = tensor.width;
+      const proj = curRec.matrices?.projection;
+      const mode = state.devDepthMode;
+      const useInferno = state.devDepthCmap === "inferno";
+
+      const samples = [];
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      let nonFinite = 0;
+      const stride = Math.max(1, Math.floor(Math.sqrt((w * h) / 4096)));
+      for (let y = 0; y < h; y += stride) {
+        const sy = cropY + y;
+        for (let x = 0; x < w; x += stride) {
+          const z = d[sy * tw + (cropX + x)];
+          if (!Number.isFinite(z)) continue;
+          if (z > 1e-7) {
+            if (z < minZ) minZ = z;
+            if (z > maxZ) maxZ = z;
+            if (mode === "log_view_z") {
+              const vz = reconstructViewDistance(z, proj);
+              if (Number.isFinite(vz) && vz > 0) samples.push(Math.log2(vz));
+            } else {
+              samples.push(Math.log2(z));
+            }
+          }
+        }
+      }
+      samples.sort((a, b) => a - b);
+      const pLo = samples.length > 0 ? sortedPercentile(samples, 0.02) : -12;
+      const pHi = samples.length > 0 ? sortedPercentile(samples, 0.98) : 0;
+      const span = Math.max(1e-4, pHi - pLo);
+
+      for (let y = 0; y < h; y++) {
+        const sy = cropY + y;
+        for (let x = 0; x < w; x++) {
+          const z = d[sy * tw + (cropX + x)];
+          const di = (y * w + x) * 4;
+          if (!Number.isFinite(z)) {
+            nonFinite++;
+            dst[di] = 255;
+            dst[di + 1] = 0;
+            dst[di + 2] = 255;
+            dst[di + 3] = 255;
+            continue;
+          }
+          if (z <= 1e-7 && mode !== "raw") {
+            dst[di] = 8;
+            dst[di + 1] = 10;
+            dst[di + 2] = 16;
+            dst[di + 3] = 255;
+            continue;
+          }
+          let t = 0;
+          if (mode === "raw") {
+            t = Math.min(1, Math.max(0, z));
+          } else if (mode === "log_view_z") {
+            const vz = reconstructViewDistance(z, proj);
+            t = Number.isFinite(vz) && vz > 0 ? 1.0 - (Math.log2(vz) - pLo) / span : 0;
+          } else {
+            t = (Math.log2(z) - pLo) / span;
+          }
+          t = Math.min(1, Math.max(0, t));
+          const idx = Math.min(255, Math.max(0, Math.round(t * 255)));
+          if (useInferno) {
+            dst[di] = INFERNO_LUT[idx * 3];
+            dst[di + 1] = INFERNO_LUT[idx * 3 + 1];
+            dst[di + 2] = INFERNO_LUT[idx * 3 + 2];
+          } else {
+            dst[di] = idx;
+            dst[di + 1] = idx;
+            dst[di + 2] = idx;
+          }
+          dst[di + 3] = 255;
+        }
+      }
+      outCtx.putImageData(outImg, 0, 0);
+      const zRange = Number.isFinite(minZ) ? `z [${minZ.toFixed(4)}..${maxZ.toFixed(4)}]` : "all sky";
+      resObj = {
+        canvas: outCanvas,
+        statsText: `${w}x${h} ${zRange}${nonFinite > 0 ? ` | ${nonFinite} NaN!` : ""}`,
+        warn: nonFinite > 0,
+        activeRect,
+      };
+    } else if (layer === "dev_mv") {
+      const { tensor, pending } = getDevTensor(sourceId, entry.devKey, "mv");
+      if (pending) return { canvas: null, pending: true, statsText: "loading mv.npy..." };
+      if (!tensor) {
+        return {
+          canvas: null,
+          missingReason: `No motion vectors active on ${entry.devKey} (has_motion_vectors=${Boolean(
+            curRec.dispatch?.has_motion_vectors
+          )})`,
+          statsText: "no MVs on frame",
+        };
+      }
+      const w = Math.min(cropW, tensor.width - cropX);
+      const h = Math.min(cropH, tensor.height - cropY);
+      const outCanvas = document.createElement("canvas");
+      outCanvas.width = w;
+      outCanvas.height = h;
+      const outCtx = outCanvas.getContext("2d");
+      const outImg = outCtx.createImageData(w, h);
+      const dst = outImg.data;
+      const d = tensor.data;
+      const tw = tensor.width;
+      const ch = tensor.channels;
+      const mvScale = curRec.dispatch?.motion_vector_scale || [-tw, -tensor.height];
+      const maxPxScale = Math.max(0.5, state.devMvScalePx);
+      let maxMagPx = 0;
+      let invalidCount = 0;
+      let nonFinite = 0;
+
+      for (let y = 0; y < h; y++) {
+        const sy = cropY + y;
+        for (let x = 0; x < w; x++) {
+          const sx = cropX + x;
+          const si = (sy * tw + sx) * ch;
+          const di = (y * w + x) * 4;
+          const u = d[si];
+          const v = ch > 1 ? d[si + 1] : 0;
+          if (!Number.isFinite(u) || !Number.isFinite(v)) {
+            nonFinite++;
+            dst[di] = 255;
+            dst[di + 1] = 0;
+            dst[di + 2] = 255;
+            dst[di + 3] = 255;
+            continue;
+          }
+          if (Math.abs(u) >= 1.0 || Math.abs(v) >= 1.0) {
+            invalidCount++;
+            dst[di] = 160;
+            dst[di + 1] = 32;
+            dst[di + 2] = 110;
+            dst[di + 3] = 255;
+            continue;
+          }
+          const dx = u * mvScale[0];
+          const dy = v * mvScale[1];
+          const mag = Math.hypot(dx, dy);
+          if (mag > maxMagPx) maxMagPx = mag;
+          if (mag < 1e-4) {
+            dst[di] = 14;
+            dst[di + 1] = 17;
+            dst[di + 2] = 24;
+            dst[di + 3] = 255;
+          } else {
+            const hue = (Math.atan2(dy, dx) / (2 * Math.PI) + 1) % 1;
+            const norm = Math.min(1.0, mag / maxPxScale);
+            const [r, g, b] = hsvToRgbBytes(hue, 0.9, 0.25 + 0.75 * norm);
+            dst[di] = r;
+            dst[di + 1] = g;
+            dst[di + 2] = b;
+            dst[di + 3] = 255;
+          }
+        }
+      }
+      outCtx.putImageData(outImg, 0, 0);
+      const invNote = invalidCount > 0 ? ` | ${invalidCount} inv` : "";
+      resObj = {
+        canvas: outCanvas,
+        statsText: `MV max ${maxMagPx.toFixed(2)}px${invNote}${nonFinite > 0 ? ` | ${nonFinite} NaN!` : ""}`,
+        warn: nonFinite > 0,
+        activeRect,
+        mvOverlay: { tensor, cropX, cropY, cropW: w, cropH: h, mvScale },
+      };
+    } else if (layer === "dev_warp_mv" || layer === "dev_warp_cam" || layer === "dev_warp_err") {
+      const prevRec = getPreviousDevFrameRecord(sourceId, entry.devKey);
+      if (!prevRec) {
+        return {
+          canvas: null,
+          missingReason: `No previous frame (k-1) captured before ${entry.devKey}`,
+          statsText: "need k-1 frame",
+        };
+      }
+      const useMv = layer === "dev_warp_mv" || (layer === "dev_warp_err" && state.devWarpSource === "mv");
+      const curColorRes = getDevTensor(sourceId, entry.devKey, "color");
+      const prevColorRes = getDevTensor(sourceId, prevRec.key, "color");
+      const depthRes = getDevTensor(sourceId, entry.devKey, "depth");
+      const mvRes = useMv && curRec.files?.mv?.npy ? getDevTensor(sourceId, entry.devKey, "mv") : { tensor: null, pending: false };
+
+      if (curColorRes.pending || prevColorRes.pending || depthRes.pending || mvRes.pending) {
+        return { canvas: null, pending: true, statsText: "loading k-1/k tensors..." };
+      }
+      if (!curColorRes.tensor || !prevColorRes.tensor) {
+        return { canvas: null, missingReason: "Missing color.npy for k or k-1", statsText: "missing color" };
+      }
+
+      const curColor = curColorRes.tensor;
+      const prevColor = prevColorRes.tensor;
+      const depthT = depthRes.tensor;
+      const mvT = mvRes.tensor;
+      const reprojCtx = buildReprojectionContext(curRec, prevRec);
+      const jCur = curRec.dispatch?.jitter || [0, 0];
+      const jPrev = prevRec.dispatch?.jitter || [0, 0];
+      const djx = jCur[0] - jPrev[0];
+      const djy = jCur[1] - jPrev[1];
+      const mvScale = curRec.dispatch?.motion_vector_scale || [-curColor.width, -curColor.height];
+
+      const w = Math.min(cropW, curColor.width - cropX);
+      const h = Math.min(cropH, curColor.height - cropY);
+      const outCanvas = document.createElement("canvas");
+      outCanvas.width = w;
+      outCanvas.height = h;
+      const outCtx = outCanvas.getContext("2d");
+      const outImg = outCtx.createImageData(w, h);
+      const dst = outImg.data;
+      const expMult = Math.pow(2.0, state.devEv);
+      const curve = state.devCurve;
+      const gain = state.devWarpGain;
+      const sampleRgb = [0, 0, 0];
+      let sqErrSum = 0;
+      let validCount = 0;
+      let oobCount = 0;
+
+      for (let y = 0; y < h; y++) {
+        const sy = cropY + y;
+        for (let x = 0; x < w; x++) {
+          const sx = cropX + x;
+          const di = (y * w + x) * 4;
+          const z = depthT ? depthT.data[sy * depthT.width + sx] : 0;
+
+          let prevX = sx + djx;
+          let prevY = sy + djy;
+          let valid = true;
+
+          if (useMv && mvT) {
+            const mi = (sy * mvT.width + sx) * mvT.channels;
+            const u = mvT.data[mi];
+            const v = mvT.data[mi + 1];
+            if (!Number.isFinite(u) || !Number.isFinite(v) || Math.abs(u) >= 1.0 || Math.abs(v) >= 1.0) {
+              valid = false;
+            } else if (reprojCtx) {
+              const camR = reprojectSourceTexelCamera(reprojCtx, sx, sy, z);
+              prevX = camR.px + u * mvScale[0];
+              prevY = camR.py + v * mvScale[1];
+              valid = camR.valid;
+            } else {
+              prevX = sx + u * mvScale[0] + djx;
+              prevY = sy + v * mvScale[1] + djy;
+            }
+          } else if (reprojCtx) {
+            const camR = reprojectSourceTexelCamera(reprojCtx, sx, sy, z);
+            prevX = camR.px;
+            prevY = camR.py;
+            valid = camR.valid;
+          }
+
+          const sampled = valid && bilinearSampleRgb(prevColor, prevX, prevY, sampleRgb);
+          if (!sampled) {
+            oobCount++;
+            dst[di] = 48;
+            dst[di + 1] = 16;
+            dst[di + 2] = 64;
+            dst[di + 3] = 255;
+            continue;
+          }
+
+          if (layer === "dev_warp_err") {
+            const ci = (sy * curColor.width + sx) * curColor.channels;
+            const wr = Math.max(0, sampleRgb[0] * expMult);
+            const wg = Math.max(0, sampleRgb[1] * expMult);
+            const wb = Math.max(0, sampleRgb[2] * expMult);
+            const cr = Math.max(0, curColor.data[ci] * expMult);
+            const cg = Math.max(0, curColor.data[ci + 1] * expMult);
+            const cb = Math.max(0, curColor.data[ci + 2] * expMult);
+            const dr = wr / (1 + wr) - cr / (1 + cr);
+            const dg = wg / (1 + wg) - cg / (1 + cg);
+            const db = wb / (1 + wb) - cb / (1 + cb);
+            const rmse = Math.sqrt((dr * dr + dg * dg + db * db) / 3.0);
+            sqErrSum += rmse * rmse;
+            validCount++;
+            const norm = Math.min(1.0, rmse * gain);
+            const lutIdx = Math.min(255, Math.max(0, Math.round(norm * 255))) * 3;
+            dst[di] = INFERNO_LUT[lutIdx];
+            dst[di + 1] = INFERNO_LUT[lutIdx + 1];
+            dst[di + 2] = INFERNO_LUT[lutIdx + 2];
+            dst[di + 3] = 255;
+          } else {
+            dst[di] = toneMapHdrChannel(sampleRgb[0], expMult, curve);
+            dst[di + 1] = toneMapHdrChannel(sampleRgb[1], expMult, curve);
+            dst[di + 2] = toneMapHdrChannel(sampleRgb[2], expMult, curve);
+            dst[di + 3] = 255;
+            validCount++;
+          }
+        }
+      }
+      outCtx.putImageData(outImg, 0, 0);
+      const srcTag = useMv ? (mvT ? "MV" : "Cam(no MV)") : "Cam+Depth";
+      if (layer === "dev_warp_err") {
+        const rms = validCount > 0 ? Math.sqrt(sqErrSum / validCount) : 0;
+        resObj = {
+          canvas: outCanvas,
+          statsText: `Warp[${srcTag}] ${prevRec.key}->${entry.devKey} RMSE ${rms.toFixed(4)}`,
+          activeRect,
+        };
+      } else {
+        const oobPct = w * h > 0 ? ((oobCount / (w * h)) * 100).toFixed(1) : "0.0";
+        resObj = {
+          canvas: outCanvas,
+          statsText: `${prevRec.key}->${entry.devKey} (${srcTag}, ${oobPct}% OOB)`,
+          activeRect,
+        };
+      }
+    }
+
+    if (resObj && resObj.canvas) {
+      if (state.processedCanvasCache.size > 96) {
+        const oldest = state.processedCanvasCache.keys().next().value;
+        state.processedCanvasCache.delete(oldest);
+      }
+      state.processedCanvasCache.set(cacheKey, resObj);
+    }
+    return resObj;
+  }
+
+  // Synthesize displayable offscreen canvas for (sourceId, timelineIdx) under current/override layer
+  function getProcessedSourceFrame(sourceId, timelineIdx, layerOverride) {
+    const activeLayer = layerOverride || state.layer;
+
+    if (activeLayer === "reference") {
+      const capIdx = getCaptureIndexForTimeline(timelineIdx);
+      const refCap = getCaptureEntry(REF_SOURCE_ID, capIdx);
+      if (!refCap) {
+        return {
+          canvas: null,
+          missingReason:
+            capIdx < 0
+              ? "Warmup frame (no ground truth reference PNG — inspect Dev inputs)"
+              : "No reference frame PNG dumped",
+          statsText: capIdx < 0 ? "warmup frame" : "no ref PNG",
+        };
+      }
+      return { canvas: refCap.img, statsText: "reference" };
+    }
+
+    if (isDevLayer(activeLayer)) {
+      if (sourceId === REF_SOURCE_ID) {
+        const capIdx = getCaptureIndexForTimeline(timelineIdx);
+        const refCap = getCaptureEntry(REF_SOURCE_ID, capIdx);
+        return refCap
+          ? { canvas: refCap.img, statsText: "reference (no dev buffers)" }
+          : { canvas: null, missingReason: "Reference has no dev buffers", statsText: "reference" };
+      }
+      return renderDevLayerFrame(sourceId, timelineIdx, activeLayer);
+    }
+
+    const capIdx = getCaptureIndexForTimeline(timelineIdx);
+    if (capIdx < 0) {
+      return {
+        canvas: null,
+        missingReason: "Warmup frame (no tonemapped capture PNG — select a Dev layer or Pipeline layout)",
+        statsText: "warmup frame",
+      };
+    }
+
+    const cap = getCaptureEntry(sourceId, capIdx);
     if (!cap) return null;
 
-    if (state.layer === "capture" || sourceId === state.compareRefId) {
-      if (state.layer === "diff_png" && sourceId !== REF_SOURCE_ID) {
-        const diffEnt = getDiffEntry(sourceId, frameIdx);
+    if (activeLayer === "capture" || sourceId === state.compareRefId) {
+      if (activeLayer === "diff_png" && sourceId !== REF_SOURCE_ID) {
+        const diffEnt = getDiffEntry(sourceId, capIdx);
         if (diffEnt) return { canvas: diffEnt.img, statsText: "diff PNG" };
       }
-      if (state.layer === "capture") {
+      if (activeLayer === "capture") {
         return { canvas: cap.img, statsText: "" };
       }
-      if (sourceId === REF_SOURCE_ID && state.layer !== "capture") {
+      if (sourceId === REF_SOURCE_ID && activeLayer !== "capture") {
         return { canvas: cap.img, statsText: "reference" };
       }
     }
 
-    if (state.layer === "diff_png") {
-      const diffEnt = getDiffEntry(sourceId, frameIdx);
+    if (activeLayer === "diff_png") {
+      const diffEnt = getDiffEntry(sourceId, capIdx);
       return diffEnt ? { canvas: diffEnt.img, statsText: "diff PNG" } : { canvas: cap.img, statsText: "no diff PNG" };
     }
 
     const cacheKey = [
       sourceId,
-      frameIdx,
-      state.layer,
+      capIdx,
+      activeLayer,
       state.compareRefId,
       state.errorMode,
       state.flickerMode,
@@ -525,7 +1663,7 @@
 
     let statsText = "";
 
-    if (state.layer === "flicker") {
+    if (activeLayer === "flicker") {
       const fMap = getFlickerMap(sourceId, state.flickerMode);
       if (!fMap) {
         return { canvas: cap.img, statsText: "need >=2 frames" };
@@ -558,7 +1696,7 @@
       const pct = denom > 0 ? ((exceed / denom) * 100).toFixed(1) : "0.0";
       statsText = `top1% ${fMap.top1Rms.toFixed(4)} | ${pct}% > tau`;
     } else {
-      const ref = getCaptureEntry(state.compareRefId, frameIdx);
+      const ref = getCaptureEntry(state.compareRefId, capIdx);
       if (!ref || ref.width !== w || ref.height !== h) {
         return { canvas: cap.img, statsText: "no ref frame" };
       }
@@ -568,7 +1706,7 @@
       let exceed = 0;
       let denom = 0;
 
-      if (state.layer === "heatmap") {
+      if (activeLayer === "heatmap") {
         for (let p = 0; p < nPix; p++) {
           const off = p * 4;
           const allowed = !gateMask || mask[p] > 0;
@@ -606,7 +1744,7 @@
         }
         const pct = denom > 0 ? ((exceed / denom) * 100).toFixed(1) : "0.0";
         statsText = `${pct}% px > tau`;
-      } else if (state.layer === "signed") {
+      } else if (activeLayer === "signed") {
         for (let p = 0; p < nPix; p++) {
           const off = p * 4;
           const allowed = !gateMask || mask[p] > 0;
@@ -616,12 +1754,10 @@
             exceed++;
             const mag = Math.min(1.0, (Math.abs(dy) - tau) * gain);
             if (dy > 0) {
-              // Overshoot / bright ghosting -> warm red-orange-yellow
               dst[off] = Math.round(90 + 165 * mag);
               dst[off + 1] = Math.round(24 + 175 * Math.pow(mag, 1.6));
               dst[off + 2] = Math.round(28 * (1 - mag));
             } else {
-              // Darkening / energy loss -> cyan-blue
               dst[off] = Math.round(20 * (1 - mag));
               dst[off + 1] = Math.round(70 + 165 * Math.pow(mag, 1.3));
               dst[off + 2] = Math.round(120 + 135 * mag);
@@ -641,7 +1777,6 @@
     }
 
     outCtx.putImageData(outImg, 0, 0);
-    // Bound cache size
     if (state.processedCanvasCache.size > 96) {
       const oldest = state.processedCanvasCache.keys().next().value;
       state.processedCanvasCache.delete(oldest);
@@ -666,12 +1801,175 @@
     return { ox, oy, drawW, drawH, scale };
   }
 
-  function drawTileOverlays(ctx, rect, sourceId, cw, ch) {
+  function drawArrow(ctx, x0, y0, x1, y1, color, lineWidth) {
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const len = Math.hypot(dx, dy);
+    if (len < 1.0) return;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = lineWidth || 1.25;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+    const headLen = Math.min(6, Math.max(3, len * 0.35));
+    const ang = Math.atan2(dy, dx);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x1 - headLen * Math.cos(ang - 0.5), y1 - headLen * Math.sin(ang - 0.5));
+    ctx.lineTo(x1 - headLen * Math.cos(ang + 0.5), y1 - headLen * Math.sin(ang + 0.5));
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function mapOutputPixelToSourceTexel(outX, outY, sub, showPadding) {
+    if (!sub) return null;
+    if (showPadding) {
+      const sx = Math.min(sub.texW - 1, Math.max(0, Math.floor(((outX + 0.5) / state.imageWidth) * sub.texW)));
+      const sy = Math.min(sub.texH - 1, Math.max(0, Math.floor(((outY + 0.5) / state.imageHeight) * sub.texH)));
+      return { sx, sy };
+    }
+    const sx = Math.min(
+      sub.texW - 1,
+      Math.max(0, sub.vx + Math.floor(((outX + 0.5) / state.imageWidth) * sub.vw))
+    );
+    const sy = Math.min(
+      sub.texH - 1,
+      Math.max(0, sub.vy + Math.floor(((outY + 0.5) / state.imageHeight) * sub.vh))
+    );
+    return { sx, sy };
+  }
+
+  function getPixelDevVectors(sourceId, timelineIdx, outX, outY) {
+    const dm = state.devManifests.get(sourceId);
+    if (!dm) return null;
+    const entry = getTimelineEntry(timelineIdx);
+    const curRec = getDevFrameRecord(sourceId, entry.devKey);
+    if (!curRec) return null;
+    const sub = getDevBufferSubrect(curRec, false);
+    const mapped = mapOutputPixelToSourceTexel(outX, outY, sub, state.devShowPadding);
+    if (!mapped) return null;
+
+    const { sx, sy } = mapped;
+    const prevRec = getPreviousDevFrameRecord(sourceId, entry.devKey);
+    const depthRes = getDevTensor(sourceId, entry.devKey, "depth");
+    const mvRes = curRec.files?.mv?.npy ? getDevTensor(sourceId, entry.devKey, "mv") : { tensor: null };
+
+    const scaleOutX = state.imageWidth / Math.max(1, state.devShowPadding ? sub.texW : sub.vw);
+    const scaleOutY = state.imageHeight / Math.max(1, state.devShowPadding ? sub.texH : sub.vh);
+
+    let mvDxSrc = null;
+    let mvDySrc = null;
+    let mvInvalid = false;
+    if (mvRes.tensor && sx < mvRes.tensor.width && sy < mvRes.tensor.height) {
+      const mi = (sy * mvRes.tensor.width + sx) * mvRes.tensor.channels;
+      const u = mvRes.tensor.data[mi];
+      const v = mvRes.tensor.data[mi + 1];
+      if (!Number.isFinite(u) || !Number.isFinite(v) || Math.abs(u) >= 1.0 || Math.abs(v) >= 1.0) {
+        mvInvalid = true;
+      } else {
+        const mvScale = curRec.dispatch?.motion_vector_scale || [-mvRes.tensor.width, -mvRes.tensor.height];
+        mvDxSrc = u * mvScale[0];
+        mvDySrc = v * mvScale[1];
+      }
+    }
+
+    let camDxSrc = null;
+    let camDySrc = null;
+    if (prevRec && depthRes.tensor && sx < depthRes.tensor.width && sy < depthRes.tensor.height) {
+      const z = depthRes.tensor.data[sy * depthRes.tensor.width + sx];
+      const reprojCtx = buildReprojectionContext(curRec, prevRec);
+      if (reprojCtx) {
+        const r = reprojectSourceTexelCamera(reprojCtx, sx, sy, z);
+        if (r.valid) {
+          camDxSrc = r.px - sx;
+          camDySrc = r.py - sy;
+        }
+      }
+    }
+
+    return {
+      sx,
+      sy,
+      mvDxSrc,
+      mvDySrc,
+      mvInvalid,
+      mvDxOut: mvDxSrc !== null ? mvDxSrc * scaleOutX : null,
+      mvDyOut: mvDySrc !== null ? mvDySrc * scaleOutY : null,
+      camDxSrc,
+      camDySrc,
+      camDxOut: camDxSrc !== null ? camDxSrc * scaleOutX : null,
+      camDyOut: camDySrc !== null ? camDySrc * scaleOutY : null,
+    };
+  }
+
+  function drawTileOverlays(ctx, rect, sourceId, cw, ch, frameObj, effectiveLayer) {
     const imgW = state.imageWidth;
     const imgH = state.imageHeight;
 
+    // GuardBand / padded Active Viewport boundary overlay when Show Padding is ON
+    if (frameObj?.activeRect) {
+      const ar = frameObj.activeRect;
+      if (ar.vx !== 0 || ar.vy !== 0 || ar.vw !== ar.texW || ar.vh !== ar.texH) {
+        const rx = rect.ox + (ar.vx / ar.texW) * rect.drawW;
+        const ry = rect.oy + (ar.vy / ar.texH) * rect.drawH;
+        const rw = (ar.vw / ar.texW) * rect.drawW;
+        const rh = (ar.vh / ar.texH) * rect.drawH;
+        ctx.save();
+        ctx.strokeStyle = "#2ec4b6";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 3]);
+        ctx.strokeRect(rx, ry, rw, rh);
+        ctx.setLineDash([]);
+        ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+        const lbl = `Active ${ar.vw}x${ar.vh} @(${ar.vx},${ar.vy}) / ${ar.texW}x${ar.texH}`;
+        const tw = ctx.measureText(lbl).width + 8;
+        ctx.fillStyle = "rgba(11, 14, 20, 0.82)";
+        ctx.fillRect(rx + 2, Math.max(2, ry - 15), tw, 14);
+        ctx.fillStyle = "#2ec4b6";
+        ctx.fillText(lbl, rx + 6, Math.max(12, ry - 5));
+        ctx.restore();
+      }
+    }
+
+    // Motion Vector Quiver arrow field overlay
+    if (effectiveLayer === "dev_mv" && state.devShowQuiver && frameObj?.mvOverlay) {
+      const { tensor, cropX, cropY, cropW, cropH, mvScale } = frameObj.mvOverlay;
+      const stepCss = 22;
+      const stepSrcX = Math.max(2, Math.round((stepCss / Math.max(1, rect.drawW)) * cropW));
+      const stepSrcY = Math.max(2, Math.round((stepCss / Math.max(1, rect.drawH)) * cropH));
+      const pxToCssX = rect.drawW / Math.max(1, cropW);
+      const pxToCssY = rect.drawH / Math.max(1, cropH);
+      const d = tensor.data;
+      const tw = tensor.width;
+      const ch = tensor.channels;
+      for (let y = Math.floor(stepSrcY / 2); y < cropH; y += stepSrcY) {
+        const sy = cropY + y;
+        const cy = rect.oy + ((y + 0.5) / cropH) * rect.drawH;
+        if (cy < -12 || cy > ch + 12) continue;
+        for (let x = Math.floor(stepSrcX / 2); x < cropW; x += stepSrcX) {
+          const cx = rect.ox + ((x + 0.5) / cropW) * rect.drawW;
+          if (cx < -12 || cx > cw + 12) continue;
+          const sx = cropX + x;
+          const mi = (sy * tw + sx) * ch;
+          const u = d[mi];
+          const v = d[mi + 1];
+          if (!Number.isFinite(u) || !Number.isFinite(v) || Math.abs(u) >= 1.0 || Math.abs(v) >= 1.0) {
+            continue;
+          }
+          const dx = u * mvScale[0];
+          const dy = v * mvScale[1];
+          if (Math.hypot(dx, dy) < 0.15) continue;
+          const ex = cx + Math.max(-28, Math.min(28, dx * pxToCssX));
+          const ey = cy + Math.max(-28, Math.min(28, dy * pxToCssY));
+          drawArrow(ctx, cx, cy, ex, ey, "rgba(255, 255, 255, 0.85)", 1.1);
+        }
+      }
+    }
+
     // Silhouette mask outline overlay
-    if (state.maskMode === "outline" && state.maskBuffer) {
+    if (state.maskMode === "outline" && state.maskBuffer && !frameObj?.activeRect) {
       const mask = state.maskBuffer;
       ctx.fillStyle = "rgba(61, 220, 151, 0.65)";
       const step = rect.scale < 1 ? 2 : 1;
@@ -688,7 +1986,7 @@
       }
     }
 
-    // Active / pinned pixel crosshair across all synchronized tiles
+    // Active / pinned pixel crosshair + MV / Cam reprojection arrows
     const targetPx = state.pinnedPixel || state.hoverPixel;
     if (targetPx) {
       const px = rect.ox + (targetPx.x + 0.5) * rect.scale;
@@ -715,10 +2013,38 @@
         ctx.lineTo(px, py + 8);
         ctx.stroke();
       }
-      // Subtle edge ticks on viewport border
       ctx.fillStyle = color;
       ctx.fillRect(px - 1, 0, 2, 4);
       ctx.fillRect(0, py - 1, 4, 2);
+
+      const vecSrcId = sourceId !== REF_SOURCE_ID ? sourceId : getPrimaryDevSourceId();
+      if (vecSrcId && state.devManifests.has(vecSrcId)) {
+        const vec = getPixelDevVectors(vecSrcId, state.frameIndex, targetPx.x, targetPx.y);
+        if (vec) {
+          if (vec.camDxOut !== null && Math.hypot(vec.camDxOut, vec.camDyOut) > 0.05) {
+            drawArrow(
+              ctx,
+              px,
+              py,
+              px + vec.camDxOut * rect.scale,
+              py + vec.camDyOut * rect.scale,
+              "#ffd166",
+              1.6
+            );
+          }
+          if (vec.mvDxOut !== null && Math.hypot(vec.mvDxOut, vec.mvDyOut) > 0.05) {
+            drawArrow(
+              ctx,
+              px,
+              py,
+              px + vec.mvDxOut * rect.scale,
+              py + vec.mvDyOut * rect.scale,
+              "#2ec4b6",
+              1.8
+            );
+          }
+        }
+      }
     }
   }
 
@@ -744,19 +2070,22 @@
     const imgW = state.imageWidth;
     const imgH = state.imageHeight;
     const rect = computeViewRect(cssW, cssH, imgW, imgH);
+    const effectiveLayer = tile.forcedLayer || state.layer;
+
+    tile.badgeEl.classList.remove("tile-badge-warn");
 
     if (tile.mode === "split") {
-      const frameA = getProcessedSourceFrame(tile.sourceId, state.frameIndex);
-      const frameB = getProcessedSourceFrame(tile.sourceIdB, state.frameIndex);
-      if (!frameA && !frameB) {
-        drawMissingFrameMessage(ctx, cssW, cssH);
-        tile.badgeEl.textContent = "no frame dump";
+      const frameA = getProcessedSourceFrame(tile.sourceId, state.frameIndex, effectiveLayer);
+      const frameB = getProcessedSourceFrame(tile.sourceIdB, state.frameIndex, effectiveLayer);
+      if ((!frameA || !frameA.canvas) && (!frameB || !frameB.canvas)) {
+        drawMissingFrameMessage(ctx, cssW, cssH, frameA?.missingReason || frameB?.missingReason);
+        tile.badgeEl.textContent = frameA?.statsText || frameB?.statsText || "no frame dump";
         return;
       }
 
       const splitPos = state.splitVertical ? cssW * state.splitRatio : cssH * state.splitRatio;
 
-      if (frameA) {
+      if (frameA && frameA.canvas) {
         ctx.save();
         ctx.beginPath();
         if (state.splitVertical) {
@@ -766,11 +2095,11 @@
         }
         ctx.clip();
         ctx.drawImage(frameA.canvas, rect.ox, rect.oy, rect.drawW, rect.drawH);
-        drawTileOverlays(ctx, rect, tile.sourceId, cssW, cssH);
+        drawTileOverlays(ctx, rect, tile.sourceId, cssW, cssH, frameA, effectiveLayer);
         ctx.restore();
       }
 
-      if (frameB) {
+      if (frameB && frameB.canvas) {
         ctx.save();
         ctx.beginPath();
         if (state.splitVertical) {
@@ -780,11 +2109,10 @@
         }
         ctx.clip();
         ctx.drawImage(frameB.canvas, rect.ox, rect.oy, rect.drawW, rect.drawH);
-        drawTileOverlays(ctx, rect, tile.sourceIdB, cssW, cssH);
+        drawTileOverlays(ctx, rect, tile.sourceIdB, cssW, cssH, frameB, effectiveLayer);
         ctx.restore();
       }
 
-      // Draw split divider line + handle
       ctx.strokeStyle = "#4da3ff";
       ctx.lineWidth = 1.5;
       ctx.beginPath();
@@ -797,7 +2125,6 @@
       }
       ctx.stroke();
 
-      // Corner labels
       drawCornerPill(ctx, 8, 8, `A: ${getSourceLabel(tile.sourceId)}`, getRunColor(tile.sourceId));
       const bLabel = `B: ${getSourceLabel(tile.sourceIdB)}`;
       const bWidth = ctx.measureText(bLabel).width + 20;
@@ -813,25 +2140,31 @@
       if (frameA && frameA.statsText) statParts.push(`A: ${frameA.statsText}`);
       if (frameB && frameB.statsText) statParts.push(`B: ${frameB.statsText}`);
       tile.badgeEl.textContent = statParts.join("  |  ") || `${imgW}x${imgH}`;
+      if (frameA?.warn || frameB?.warn) tile.badgeEl.classList.add("tile-badge-warn");
       return;
     }
 
-    const frame = getProcessedSourceFrame(tile.sourceId, state.frameIndex);
-    if (!frame) {
-      drawMissingFrameMessage(ctx, cssW, cssH);
-      tile.badgeEl.textContent = "metrics only (run with -d to inspect frames)";
+    const frame = getProcessedSourceFrame(tile.sourceId, state.frameIndex, effectiveLayer);
+    if (!frame || !frame.canvas) {
+      const msg = frame?.pending
+        ? frame.statsText || "Loading .npy tensor..."
+        : frame?.missingReason || "No frame PNGs dumped for this scenario (pass -d <dir> to taa_harness)";
+      drawMissingFrameMessage(ctx, cssW, cssH, msg);
+      tile.badgeEl.textContent = frame?.statsText || "metrics only (run with -d to inspect frames)";
       return;
     }
 
     ctx.drawImage(frame.canvas, rect.ox, rect.oy, rect.drawW, rect.drawH);
-    drawTileOverlays(ctx, rect, tile.sourceId, cssW, cssH);
+    drawTileOverlays(ctx, rect, tile.sourceId, cssW, cssH, frame, effectiveLayer);
 
-    // Attach scenario frame metric readout to tile badge
-    const scMetric = getFrameScalarReadout(tile.sourceId, state.frameIndex);
+    const capIdx = getCaptureIndexForTimeline(state.frameIndex);
+    const scMetric =
+      !isDevLayer(effectiveLayer) && capIdx >= 0 ? getFrameScalarReadout(tile.sourceId, capIdx) : "";
     const parts = [];
     if (frame.statsText) parts.push(frame.statsText);
     if (scMetric) parts.push(scMetric);
     tile.badgeEl.textContent = parts.join("  |  ") || `${imgW}x${imgH}`;
+    if (frame.warn) tile.badgeEl.classList.add("tile-badge-warn");
   }
 
   function drawCornerPill(ctx, x, y, text, dotColor) {
@@ -850,11 +2183,15 @@
     ctx.fillText(text, x + 17, y + 14);
   }
 
-  function drawMissingFrameMessage(ctx, cw, ch) {
+  function drawMissingFrameMessage(ctx, cw, ch, customMessage) {
     ctx.fillStyle = "#6f7f99";
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.textAlign = "center";
-    ctx.fillText("No frame PNGs dumped for this scenario (pass -d <dir> to taa_harness)", cw * 0.5, ch * 0.5);
+    ctx.fillText(
+      customMessage || "No frame PNGs dumped for this scenario (pass -d <dir> to taa_harness)",
+      cw * 0.5,
+      ch * 0.5
+    );
     ctx.textAlign = "left";
   }
 
@@ -870,13 +2207,46 @@
     return "";
   }
 
+  const PIPELINE_SLOT6_LABELS = {
+    heatmap: "Error Heatmap",
+    dev_warp_err: "Warp Residual",
+    signed: "Signed Bias",
+    reference: "Ground Truth Ref",
+  };
+
   // Build / rebuild synchronized viewport tiles
   function rebuildTiles() {
     const container = document.getElementById("tiles-container");
     state.tileViews = [];
 
     const sources = [];
-    if (state.layout === "grid") {
+    if (state.layout === "pipeline") {
+      const sid =
+        (state.pipelineSourceId && state.devManifests.has(state.pipelineSourceId)
+          ? state.pipelineSourceId
+          : getPrimaryDevSourceId()) ||
+        state.runs[0]?.id ||
+        REF_SOURCE_ID;
+      const slot6Layer = state.pipelineSlot6 || "heatmap";
+      const slot6Title = PIPELINE_SLOT6_LABELS[slot6Layer] || slot6Layer;
+      const pipeSpecs = [
+        { title: "1. Input HDR Color", forcedLayer: "dev_color", dot: "#4da3ff" },
+        { title: "2. Depth (Reversed-Z)", forcedLayer: "dev_depth", dot: "#c77dff" },
+        { title: "3. Motion Vectors", forcedLayer: "dev_mv", dot: "#2ec4b6" },
+        { title: "4. Pre-Tonemap HDR Out", forcedLayer: "dev_output_hdr", dot: "#3ddc97" },
+        { title: "5. Rendered Capture", forcedLayer: "capture", dot: getRunColor(sid) },
+        { title: `6. ${slot6Title}`, forcedLayer: slot6Layer, dot: "#ff5c77" },
+      ];
+      for (const ps of pipeSpecs) {
+        sources.push({
+          mode: "single",
+          sourceId: ps.forcedLayer === "reference" ? REF_SOURCE_ID : sid,
+          forcedLayer: ps.forcedLayer,
+          titleOverride: ps.title,
+          dotOverride: ps.dot,
+        });
+      }
+    } else if (state.layout === "grid") {
       if (state.showReferenceInGrid && state.referenceBuffers.size > 0) {
         sources.push({ mode: "single", sourceId: REF_SOURCE_ID });
       }
@@ -914,13 +2284,15 @@
     for (const spec of sources) {
       const badgeEl = el("span", { className: "tile-badge", textContent: "" });
       const titleText =
-        spec.mode === "split"
+        spec.titleOverride ||
+        (spec.mode === "split"
           ? `${getSourceLabel(spec.sourceId)}  vs  ${getSourceLabel(spec.sourceIdB)}`
-          : getSourceLabel(spec.sourceId);
+          : getSourceLabel(spec.sourceId));
+      const dotColor = spec.dotOverride || getRunColor(spec.sourceId);
       const titleNode = el(
         "div",
         { className: "tile-title" },
-        makeSwatchCanvas(getRunColor(spec.sourceId), 9),
+        makeSwatchCanvas(dotColor, 9),
         el("span", { textContent: titleText })
       );
       const header = el("div", { className: "tile-header" }, titleNode, badgeEl);
@@ -932,6 +2304,7 @@
         mode: spec.mode,
         sourceId: spec.sourceId,
         sourceIdB: spec.sourceIdB || null,
+        forcedLayer: spec.forcedLayer || null,
         canvas,
         badgeEl,
       };
@@ -1112,8 +2485,9 @@
     const plotH = Math.max(10, ch - padT - padB);
 
     const metric = state.chartMetric;
+    const warmupOffset = getWarmupOffsetInTimeline();
     const seriesList = [];
-    let maxLen = state.frameCount;
+    let maxCapLen = state.captureFrameCount;
     let minVal = Infinity;
     let maxVal = -Infinity;
 
@@ -1122,7 +2496,7 @@
       const sc = getScenarioEntry(r, state.selectedScenarioKey);
       if (!sc || !sc.series || !Array.isArray(sc.series[metric])) continue;
       const arr = sc.series[metric];
-      maxLen = Math.max(maxLen, arr.length);
+      maxCapLen = Math.max(maxCapLen, arr.length);
       for (const v of arr) {
         if (typeof v === "number" && Number.isFinite(v)) {
           minVal = Math.min(minVal, v);
@@ -1132,10 +2506,22 @@
       seriesList.push({ run: r, values: arr, color: getRunColor(r.id) });
     }
 
+    const totalLen = Math.max(state.frameCount, warmupOffset + maxCapLen);
+    const xFor = (t) => padL + (totalLen <= 1 ? 0 : (t / (totalLen - 1)) * plotW);
+
     if (seriesList.length === 0 || !Number.isFinite(minVal)) {
       ctx.fillStyle = "#6f7f99";
       ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.fillText(`No per-frame '${metric}' series recorded for this scenario`, padL, ch * 0.5);
+      if (totalLen > 1 && state.frameIndex < totalLen) {
+        const px = xFor(state.frameIndex);
+        ctx.strokeStyle = "#e6edf7";
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(px, padT);
+        ctx.lineTo(px, padT + plotH);
+        ctx.stroke();
+      }
       return;
     }
 
@@ -1148,8 +2534,24 @@
       maxVal += pad;
     }
 
-    const xFor = (k) => padL + (maxLen <= 1 ? 0 : (k / (maxLen - 1)) * plotW);
     const yFor = (v) => padT + (1 - (v - minVal) / (maxVal - minVal)) * plotH;
+
+    // Warmup region shading (when Include Warmup is enabled)
+    if (warmupOffset > 0) {
+      const warmEndX = xFor(warmupOffset - 0.5);
+      ctx.fillStyle = "rgba(255, 209, 102, 0.09)";
+      ctx.fillRect(padL, padT, Math.max(0, warmEndX - padL), plotH);
+      ctx.strokeStyle = "rgba(255, 209, 102, 0.45)";
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(warmEndX, padT);
+      ctx.lineTo(warmEndX, padT + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#ffd166";
+      ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText("Warmup", padL + 4, padT + 10);
+    }
 
     // Motion vs Static Hold shaded halves (for non-static quality regimes)
     const scMeta = state.manifest.scenarios.find((s) => s.key === state.selectedScenarioKey);
@@ -1158,12 +2560,13 @@
       scMeta.category !== "Static" &&
       scMeta.regime !== "static" &&
       metric !== "frame_gpu_ms" &&
-      maxLen >= 4;
+      maxCapLen >= 4;
     if (isMovingScenario) {
-      const midK = Math.floor(maxLen / 2);
+      const capStartX = warmupOffset > 0 ? xFor(warmupOffset - 0.5) : padL;
+      const midK = warmupOffset + Math.floor(maxCapLen / 2);
       const midX = xFor(midK - 0.5);
       ctx.fillStyle = "rgba(77, 163, 255, 0.05)";
-      ctx.fillRect(padL, padT, Math.max(0, midX - padL), plotH);
+      ctx.fillRect(capStartX, padT, Math.max(0, midX - capStartX), plotH);
       ctx.strokeStyle = "rgba(168, 182, 204, 0.25)";
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
@@ -1173,7 +2576,7 @@
       ctx.setLineDash([]);
       ctx.fillStyle = "#6f7f99";
       ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillText("Active Motion", padL + 4, padT + 10);
+      ctx.fillText("Active Motion", capStartX + 4, padT + 10);
       ctx.fillText("Static Recovery", midX + 5, padT + 10);
     }
 
@@ -1193,7 +2596,7 @@
       ctx.fillText(val.toFixed(3), 4, y + 3);
     }
 
-    // Curves
+    // Curves (offset by warmupOffset when warmup frames are shown)
     for (const s of seriesList) {
       ctx.strokeStyle = s.color;
       ctx.lineWidth = 1.75;
@@ -1202,7 +2605,7 @@
       for (let k = 0; k < s.values.length; k++) {
         const v = s.values[k];
         if (typeof v !== "number") continue;
-        const x = xFor(k);
+        const x = xFor(warmupOffset + k);
         const y = yFor(v);
         if (!started) {
           ctx.moveTo(x, y);
@@ -1218,13 +2621,13 @@
         if (typeof v !== "number") continue;
         ctx.fillStyle = s.color;
         ctx.beginPath();
-        ctx.arc(xFor(k), yFor(v), k === state.frameIndex ? 3.5 : 2, 0, Math.PI * 2);
+        ctx.arc(xFor(warmupOffset + k), yFor(v), warmupOffset + k === state.frameIndex ? 3.5 : 2, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
     // Playhead vertical cursor
-    if (state.frameIndex < maxLen) {
+    if (state.frameIndex < totalLen) {
       const px = xFor(state.frameIndex);
       ctx.strokeStyle = "#e6edf7";
       ctx.lineWidth = 1.25;
@@ -1235,14 +2638,23 @@
     }
 
     // X-axis frame ticks
-    ctx.fillStyle = "#6f7f99";
-    const tickStep = maxLen > 32 ? Math.ceil(maxLen / 16) : 1;
-    for (let k = 0; k < maxLen; k += tickStep) {
-      ctx.fillText(String(k), xFor(k) - 4, ch - 4);
+    const tickStep = totalLen > 32 ? Math.ceil(totalLen / 16) : 1;
+    for (let t = 0; t < totalLen; t += tickStep) {
+      const ent = state.timelineEntries[t];
+      const lbl = ent && ent.kind === "warmup" ? ent.label : String(ent ? ent.index : t);
+      ctx.fillStyle = ent && ent.kind === "warmup" ? "#ffd166" : "#6f7f99";
+      ctx.fillText(lbl, xFor(t) - (lbl.length > 2 ? 8 : 4), ch - 4);
     }
   }
 
-  // Right Inspector: 16x16 Loupe, Per-Engine RGB/Luma Table, and Pinned Pixel Temporal Waveform
+  function formatFloatVal(v, digits) {
+    if (v === null || v === undefined) return "--";
+    if (Number.isNaN(v)) return "NaN";
+    if (!Number.isFinite(v)) return v > 0 ? "+Inf" : "-Inf";
+    return v.toFixed(digits === undefined ? 4 : digits);
+  }
+
+  // Right Inspector: 16x16 Loupe, Per-Engine RGB/Luma Table, Dev Float Readouts, and Pinned Waveform
   function renderInspector() {
     const loupeCanvas = document.getElementById("loupe-canvas");
     const lCtx = loupeCanvas.getContext("2d");
@@ -1276,17 +2688,21 @@
     coordsEl.textContent = `(${target.x}, ${target.y})`;
 
     const loupeSource = state.loupeSourceId || state.runs[0]?.id || REF_SOURCE_ID;
-    const loupeFrame = getProcessedSourceFrame(loupeSource, state.frameIndex);
-    if (loupeFrame) {
-      const patch = 16;
-      const half = Math.floor(patch / 2);
-      const sx = target.x - half;
-      const sy = target.y - half;
-      const cellPx = loupeCanvas.width / patch;
+    const loupeLayer = state.layout === "pipeline" ? "capture" : state.layer;
+    const loupeFrame = getProcessedSourceFrame(loupeSource, state.frameIndex, loupeLayer);
+    const patch = 16;
+    const half = Math.floor(patch / 2);
+    const cellPx = loupeCanvas.width / patch;
+
+    if (loupeFrame && loupeFrame.canvas) {
+      const cw = loupeFrame.canvas.width || state.imageWidth;
+      const ch = loupeFrame.canvas.height || state.imageHeight;
+      const lx = Math.floor(((target.x + 0.5) / Math.max(1, state.imageWidth)) * cw);
+      const ly = Math.floor(((target.y + 0.5) / Math.max(1, state.imageHeight)) * ch);
       lCtx.drawImage(
         loupeFrame.canvas,
-        sx,
-        sy,
+        lx - half,
+        ly - half,
         patch,
         patch,
         0,
@@ -1312,61 +2728,252 @@
       lCtx.strokeRect(half * cellPx, half * cellPx, cellPx, cellPx);
     }
 
+    // Draw MV (cyan) & Camera+Depth (amber) arrows inside the 16x16 Loupe
+    const devSrcId =
+      loupeSource !== REF_SOURCE_ID && state.devManifests.has(loupeSource)
+        ? loupeSource
+        : getPrimaryDevSourceId();
+    const devVec = devSrcId ? getPixelDevVectors(devSrcId, state.frameIndex, target.x, target.y) : null;
+    if (devVec) {
+      const cx = (half + 0.5) * cellPx;
+      const cy = (half + 0.5) * cellPx;
+      if (devVec.camDxOut !== null && Math.hypot(devVec.camDxOut, devVec.camDyOut) > 0.02) {
+        drawArrow(
+          lCtx,
+          cx,
+          cy,
+          cx + devVec.camDxOut * cellPx,
+          cy + devVec.camDyOut * cellPx,
+          "#ffd166",
+          1.75
+        );
+      }
+      if (devVec.mvDxOut !== null && Math.hypot(devVec.mvDxOut, devVec.mvDyOut) > 0.02) {
+        drawArrow(
+          lCtx,
+          cx,
+          cy,
+          cx + devVec.mvDxOut * cellPx,
+          cy + devVec.mvDyOut * cellPx,
+          "#2ec4b6",
+          2.0
+        );
+      }
+    }
+
+    const hostChildren = [];
+
     // Per-engine RGB / Linear Y / Error readout at (target.x, target.y)
-    const refCap = getCaptureEntry(REF_SOURCE_ID, state.frameIndex);
+    const capIdx = getCaptureIndexForTimeline(state.frameIndex);
+    const refCap = capIdx >= 0 ? getCaptureEntry(REF_SOURCE_ID, capIdx) : null;
     const pixIdx = (target.y * state.imageWidth + target.x) * 4;
     const rows = [];
     const sourcesToShow = [];
     if (refCap) sourcesToShow.push(REF_SOURCE_ID);
     for (const r of state.runs) sourcesToShow.push(r.id);
 
-    for (const sid of sourcesToShow) {
-      const cap = getCaptureEntry(sid, state.frameIndex);
-      if (!cap || pixIdx + 3 >= cap.rgba.length) continue;
-      const R = cap.rgba[pixIdx];
-      const G = cap.rgba[pixIdx + 1];
-      const B = cap.rgba[pixIdx + 2];
-      const Y = linearLumaAt(cap.rgba, pixIdx);
-      const deltaStr =
-        sid === REF_SOURCE_ID || !refCap
-          ? "--"
-          : pixelRmseLinear(cap.rgba, refCap.rgba, pixIdx).toFixed(4);
-      const nameCell = el(
-        "td",
-        null,
-        makeSwatchCanvas(`rgb(${R},${G},${B})`, 10),
-        el("span", { textContent: getSourceLabel(sid) })
-      );
-      rows.push(
-        el(
-          "tr",
+    if (capIdx >= 0) {
+      for (const sid of sourcesToShow) {
+        const cap = getCaptureEntry(sid, capIdx);
+        if (!cap || pixIdx + 3 >= cap.rgba.length) continue;
+        const R = cap.rgba[pixIdx];
+        const G = cap.rgba[pixIdx + 1];
+        const B = cap.rgba[pixIdx + 2];
+        const Y = linearLumaAt(cap.rgba, pixIdx);
+        const deltaStr =
+          sid === REF_SOURCE_ID || !refCap
+            ? "--"
+            : pixelRmseLinear(cap.rgba, refCap.rgba, pixIdx).toFixed(4);
+        const nameCell = el(
+          "td",
           null,
-          nameCell,
-          el("td", { textContent: `${R},${G},${B}` }),
-          el("td", { textContent: Y.toFixed(3) }),
-          el("td", { textContent: deltaStr })
+          makeSwatchCanvas(`rgb(${R},${G},${B})`, 10),
+          el("span", { textContent: getSourceLabel(sid) })
+        );
+        rows.push(
+          el(
+            "tr",
+            null,
+            nameCell,
+            el("td", { textContent: `${R},${G},${B}` }),
+            el("td", { textContent: Y.toFixed(3) }),
+            el("td", { textContent: deltaStr })
+          )
+        );
+      }
+    }
+
+    if (rows.length > 0) {
+      hostChildren.push(
+        el(
+          "table",
+          { className: "kv-table" },
+          el(
+            "thead",
+            null,
+            el(
+              "tr",
+              null,
+              el("th", { textContent: "Source" }),
+              el("th", { textContent: "sRGB" }),
+              el("th", { textContent: "Lin Y" }),
+              el("th", { textContent: "dRMSE" })
+            )
+          ),
+          el("tbody", null, ...rows)
         )
       );
     }
 
-    const tbl = el(
-      "table",
-      { className: "kv-table" },
-      el(
-        "thead",
-        null,
-        el(
-          "tr",
-          null,
-          el("th", { textContent: "Source" }),
-          el("th", { textContent: "sRGB" }),
-          el("th", { textContent: "Lin Y" }),
-          el("th", { textContent: "dRMSE" })
-        )
-      ),
-      el("tbody", null, ...rows)
-    );
-    tableHost.replaceChildren(tbl);
+    // Exact Dev Float Readouts at (sx, sy) & output (ox, oy)
+    if (devSrcId) {
+      const entry = getTimelineEntry(state.frameIndex);
+      const curRec = getDevFrameRecord(devSrcId, entry.devKey);
+      if (curRec) {
+        const srcSub = getDevBufferSubrect(curRec, false);
+        const dstSub = getDevBufferSubrect(curRec, true);
+        const srcMapped = mapOutputPixelToSourceTexel(target.x, target.y, srcSub, state.devShowPadding);
+        const dstMapped = mapOutputPixelToSourceTexel(target.x, target.y, dstSub, state.devShowPadding);
+        const devRows = [];
+
+        if (srcMapped) {
+          const { sx, sy } = srcMapped;
+          devRows.push(
+            el(
+              "tr",
+              null,
+              el("td", { textContent: "Src Texel" }),
+              el("td", { textContent: `(${sx}, ${sy}) / ${srcSub.texW}x${srcSub.texH}` })
+            )
+          );
+
+          const colorRes = getDevTensor(devSrcId, entry.devKey, "color");
+          if (colorRes.tensor && sx < colorRes.tensor.width && sy < colorRes.tensor.height) {
+            const ci = (sy * colorRes.tensor.width + sx) * colorRes.tensor.channels;
+            const r = colorRes.tensor.data[ci];
+            const g = colorRes.tensor.data[ci + 1];
+            const b = colorRes.tensor.data[ci + 2];
+            const bad = !Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b);
+            devRows.push(
+              el(
+                "tr",
+                null,
+                el("td", { textContent: "Input HDR" }),
+                el("td", {
+                  className: bad ? "dev-val-nan" : "",
+                  textContent: `${formatFloatVal(r, 3)}, ${formatFloatVal(g, 3)}, ${formatFloatVal(b, 3)}`,
+                })
+              )
+            );
+          } else if (colorRes.pending) {
+            devRows.push(el("tr", null, el("td", { textContent: "Input HDR" }), el("td", { textContent: "loading..." })));
+          }
+
+          if (dstMapped) {
+            const outRes = getDevTensor(devSrcId, entry.devKey, "output_hdr");
+            if (outRes.tensor && dstMapped.sx < outRes.tensor.width && dstMapped.sy < outRes.tensor.height) {
+              const oi = (dstMapped.sy * outRes.tensor.width + dstMapped.sx) * outRes.tensor.channels;
+              const r = outRes.tensor.data[oi];
+              const g = outRes.tensor.data[oi + 1];
+              const b = outRes.tensor.data[oi + 2];
+              const bad = !Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b);
+              devRows.push(
+                el(
+                  "tr",
+                  null,
+                  el("td", { textContent: "Output HDR" }),
+                  el("td", {
+                    className: bad ? "dev-val-nan" : "",
+                    textContent: `${formatFloatVal(r, 3)}, ${formatFloatVal(g, 3)}, ${formatFloatVal(b, 3)}`,
+                  })
+                )
+              );
+            }
+          }
+
+          const depthRes = getDevTensor(devSrcId, entry.devKey, "depth");
+          if (depthRes.tensor && sx < depthRes.tensor.width && sy < depthRes.tensor.height) {
+            const z = depthRes.tensor.data[sy * depthRes.tensor.width + sx];
+            const vz = reconstructViewDistance(z, curRec.matrices?.projection);
+            const vzStr = !Number.isFinite(vz) || z <= 1e-7 ? "sky/inf" : `${vz.toFixed(2)}`;
+            devRows.push(
+              el(
+                "tr",
+                null,
+                el("td", { textContent: "Depth" }),
+                el("td", {
+                  className: !Number.isFinite(z) ? "dev-val-nan" : "",
+                  textContent: `z=${formatFloatVal(z, 5)} | d=${vzStr}`,
+                })
+              )
+            );
+          }
+
+          if (curRec.files?.mv?.npy) {
+            const mvRes = getDevTensor(devSrcId, entry.devKey, "mv");
+            if (mvRes.tensor && sx < mvRes.tensor.width && sy < mvRes.tensor.height) {
+              const mi = (sy * mvRes.tensor.width + sx) * mvRes.tensor.channels;
+              const u = mvRes.tensor.data[mi];
+              const v = mvRes.tensor.data[mi + 1];
+              const bad = !Number.isFinite(u) || !Number.isFinite(v);
+              let txt;
+              if (bad) {
+                txt = `NaN/Inf (${u}, ${v})`;
+              } else if (devVec?.mvInvalid) {
+                txt = `INVALID (${u.toFixed(2)}, ${v.toFixed(2)})`;
+              } else if (devVec && devVec.mvDxSrc !== null) {
+                txt = `${devVec.mvDxSrc >= 0 ? "+" : ""}${devVec.mvDxSrc.toFixed(2)}, ${
+                  devVec.mvDySrc >= 0 ? "+" : ""
+                }${devVec.mvDySrc.toFixed(2)} px`;
+              } else {
+                txt = `${u.toFixed(4)}, ${v.toFixed(4)}`;
+              }
+              devRows.push(
+                el(
+                  "tr",
+                  null,
+                  el("td", { textContent: "MV -> prev" }),
+                  el("td", { className: bad ? "dev-val-nan" : "dev-val-mv", textContent: txt })
+                )
+              );
+            }
+          }
+
+          if (devVec && devVec.camDxSrc !== null) {
+            const txt = `${devVec.camDxSrc >= 0 ? "+" : ""}${devVec.camDxSrc.toFixed(2)}, ${
+              devVec.camDySrc >= 0 ? "+" : ""
+            }${devVec.camDySrc.toFixed(2)} px`;
+            devRows.push(
+              el(
+                "tr",
+                null,
+                el("td", { textContent: "Cam -> prev" }),
+                el("td", { className: "dev-val-cam", textContent: txt })
+              )
+            );
+          }
+        }
+
+        if (devRows.length > 0) {
+          hostChildren.push(
+            el(
+              "div",
+              { className: "dev-loupe-section" },
+              el("div", {
+                className: "dev-loupe-title",
+                textContent: `Dev Float Readout (${entry.devKey})`,
+              }),
+              el("table", { className: "kv-table" }, el("tbody", null, ...devRows))
+            )
+          );
+        }
+      }
+    }
+
+    if (hostChildren.length === 0) {
+      hostChildren.push(el("div", { className: "mono-subtle", textContent: "No pixel buffers loaded for this frame." }));
+    }
+    tableHost.replaceChildren(...hostChildren);
 
     renderPixelWaveform(target);
   }
@@ -1379,11 +2986,12 @@
     ctx.fillStyle = "#0b0e14";
     ctx.fillRect(0, 0, cw, ch);
 
-    if (!target || state.frameCount < 2) {
+    const nFrames = state.captureFrameCount;
+    if (!target || nFrames < 2) {
       ctx.fillStyle = "#6f7f99";
       ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.fillText(
-        state.frameCount < 2 ? "Single-frame scenario" : "Hover or click a pixel to plot Y(t)",
+        nFrames < 2 ? "Single-frame scenario" : "Hover or click a pixel to plot Y(t)",
         12,
         ch * 0.5
       );
@@ -1396,7 +3004,6 @@
     const padB = 14;
     const plotW = cw - padL - padR;
     const plotH = ch - padT - padB;
-    const nFrames = state.frameCount;
     const pixOff = (target.y * state.imageWidth + target.x) * 4;
 
     const traces = [];
@@ -1474,16 +3081,251 @@
     }
     ctx.setLineDash([]);
 
-    const px = xFor(state.frameIndex);
-    ctx.strokeStyle = "#ffd166";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(px, padT);
-    ctx.lineTo(px, padT + plotH);
-    ctx.stroke();
+    const capIdx = getCaptureIndexForTimeline(state.frameIndex);
+    if (capIdx >= 0 && capIdx < nFrames) {
+      const px = xFor(capIdx);
+      ctx.strokeStyle = "#ffd166";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(px, padT);
+      ctx.lineTo(px, padT + plotH);
+      ctx.stroke();
+    }
+  }
+
+  function formatMetaValue(val) {
+    if (val === null || val === undefined) return "--";
+    if (typeof val === "boolean") return val ? "true" : "false";
+    if (typeof val === "number") {
+      if (!Number.isFinite(val)) return String(val);
+      if (Number.isInteger(val)) return String(val);
+      return Math.abs(val) < 1e-3 && val !== 0 ? val.toExponential(3) : Number(val.toFixed(5)).toString();
+    }
+    if (Array.isArray(val)) {
+      return `[${val.map((v) => formatMetaValue(v)).join(", ")}]`;
+    }
+    return String(val);
+  }
+
+  function formatMat4Text(arr) {
+    if (!Array.isArray(arr) || arr.length < 16) return "--";
+    const lines = [];
+    // Column-major 4x4 -> print rows 0..3
+    for (let r = 0; r < 4; r++) {
+      const cells = [];
+      for (let c = 0; c < 4; c++) {
+        const v = arr[c * 4 + r];
+        const s = typeof v === "number" && Number.isFinite(v) ? v.toFixed(4) : String(v);
+        cells.push(s.padStart(10, " "));
+      }
+      lines.push(cells.join(" "));
+    }
+    return lines.join("\n");
+  }
+
+  function syncInspectorTabs() {
+    const hasDev = hasAnyActiveDevManifest();
+    const isMeta = state.inspectorTab === "metadata" && hasDev;
+    for (const btn of document.querySelectorAll("#inspector-tabs .seg-btn")) {
+      btn.classList.toggle("active", btn.dataset.tab === (isMeta ? "metadata" : "metrics"));
+    }
+    document.getElementById("scenario-metrics-table").classList.toggle("hidden", isMeta);
+    document.getElementById("dev-metadata-panel").classList.toggle("hidden", !isMeta);
+    const badge = document.getElementById("inspector-tab-badge");
+    if (isMeta) {
+      const ent = getTimelineEntry(state.frameIndex);
+      badge.textContent = ent.devKey;
+    } else {
+      badge.textContent = "";
+    }
+  }
+
+  function renderDevMetadataPanel() {
+    const host = document.getElementById("dev-metadata-panel");
+    const sid = getPrimaryDevSourceId();
+    if (!sid) {
+      host.replaceChildren(
+        el("div", { className: "mono-subtle", textContent: "No dev metadata loaded (run taa_harness with --dev)." })
+      );
+      return;
+    }
+    const dm = state.devManifests.get(sid);
+    const entry = getTimelineEntry(state.frameIndex);
+    const cur = getDevFrameRecord(sid, entry.devKey);
+    const prev = getPreviousDevFrameRecord(sid, entry.devKey);
+
+    const blocks = [];
+
+    // Repro Command card with one-click Copy
+    if (dm.repro_command) {
+      const copyBtn = el("button", {
+        type: "button",
+        className: "btn btn-xs",
+        textContent: "Copy Repro",
+        onClick: () => {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            navigator.clipboard
+              .writeText(dm.repro_command)
+              .then(() => {
+                copyBtn.textContent = "Copied!";
+                setTimeout(() => {
+                  copyBtn.textContent = "Copy Repro";
+                }, 1400);
+              })
+              .catch(() => {
+                copyBtn.textContent = "Select text";
+              });
+          } else {
+            copyBtn.textContent = "Select text";
+          }
+        },
+      });
+      blocks.push(
+        el(
+          "div",
+          { className: "dev-repro-box" },
+          el(
+            "div",
+            { className: "dev-repro-header" },
+            el("span", { className: "dev-meta-heading", textContent: "Single-Scenario Repro CLI" }),
+            copyBtn
+          ),
+          el("div", { className: "dev-repro-cmd", textContent: dm.repro_command })
+        )
+      );
+    }
+
+    if (!cur) {
+      blocks.push(
+        el("div", { className: "mono-subtle", textContent: `No dispatch metadata captured for ${entry.devKey}.` })
+      );
+      host.replaceChildren(...blocks);
+      return;
+    }
+
+    const makeKvGroup = (heading, pairs) => {
+      const rows = [];
+      for (const [label, curVal, prevVal, isWarn] of pairs) {
+        const curStr = formatMetaValue(curVal);
+        const prevStr = prev ? formatMetaValue(prevVal) : curStr;
+        const changed = prev !== null && curStr !== prevStr;
+        const cls = isWarn ? "dev-meta-row-warn" : changed ? "dev-meta-row-changed" : "";
+        rows.push(
+          el(
+            "tr",
+            { className: cls, title: changed ? `Previous (${prev.key}): ${prevStr}` : "" },
+            el("td", { textContent: label }),
+            el("td", { textContent: curStr })
+          )
+        );
+      }
+      return el(
+        "div",
+        { className: "dev-meta-group" },
+        el("div", { className: "dev-meta-heading", textContent: heading }),
+        el("table", { className: "kv-table" }, el("tbody", null, ...rows))
+      );
+    };
+
+    const d = cur.dispatch || {};
+    const pd = prev?.dispatch || {};
+    blocks.push(
+      makeKvGroup(`Dispatch (${cur.key}${prev ? ` vs ${prev.key}` : ""})`, [
+        ["backend", dm.backend, dm.backend],
+        ["sequence_index", d.sequence_index, pd.sequence_index],
+        ["source_tex", d.source_texture_size, pd.source_texture_size],
+        ["output_tex", d.output_texture_size, pd.output_texture_size],
+        ["source_vp", d.source_viewport, pd.source_viewport],
+        ["target_vp", d.target_viewport, pd.target_viewport],
+        ["vk_src_offset", d.vk_source_view_offset, pd.vk_source_view_offset],
+        ["vk_dst_offset", d.vk_target_view_offset, pd.vk_target_view_offset],
+        ["jitter", d.jitter, pd.jitter],
+        ["prev_jitter", d.previous_jitter, pd.previous_jitter],
+        ["mv_scale", d.motion_vector_scale, pd.motion_vector_scale],
+        ["mv_offset", d.motion_vector_offset, pd.motion_vector_offset],
+        ["upscaling", d.upscaling, pd.upscaling],
+        ["sharpness", d.sharpness, pd.sharpness],
+        ["feedback", d.feedback, pd.feedback],
+        ["variance_gamma", d.variance_gamma, pd.variance_gamma],
+        ["motion_hold", d.motion_hold_amount, pd.motion_hold_amount],
+        ["ev100", d.ev100, pd.ev100],
+        ["raw_exposure", d.raw_exposure, pd.raw_exposure],
+        ["min_depth", d.min_depth, pd.min_depth],
+        ["max_depth", d.max_depth, pd.max_depth],
+        ["color_fmt", d.color_format, pd.color_format],
+        ["depth_fmt", d.depth_format, pd.depth_format],
+        ["mv_fmt", d.motion_vectors_format, pd.motion_vectors_format],
+        ["output_fmt", d.output_format, pd.output_format],
+        ["has_mv", d.has_motion_vectors, pd.has_motion_vectors],
+        ["has_depth_hist", d.has_depth_history, pd.has_depth_history],
+      ])
+    );
+
+    const cam = cur.camera || {};
+    const pcam = prev?.camera || {};
+    blocks.push(
+      makeKvGroup("Camera & Motion", [
+        ["eye", cam.eye, pcam.eye],
+        ["target", cam.target, pcam.target],
+        ["motion_time", cur.motion_time, prev?.motion_time],
+        ["motion_idx", cur.motion_frame_index, prev?.motion_frame_index],
+      ])
+    );
+
+    // Per-buffer stats table (highlighting NaN / Inf counts)
+    if (cur.stats && typeof cur.stats === "object") {
+      const statRows = [];
+      for (const [bName, st] of Object.entries(cur.stats)) {
+        if (!st) continue;
+        const badCount = Number(st.nan_count || 0) + Number(st.inf_count || 0);
+        statRows.push(
+          el(
+            "tr",
+            { className: badCount > 0 ? "dev-meta-row-warn" : "" },
+            el("td", { textContent: bName }),
+            el("td", {
+              textContent: `[${formatMetaValue(st.min)}..${formatMetaValue(st.max)}] nan:${st.nan_count || 0} inf:${
+                st.inf_count || 0
+              }`,
+            })
+          )
+        );
+      }
+      if (statRows.length > 0) {
+        blocks.push(
+          el(
+            "div",
+            { className: "dev-meta-group" },
+            el("div", { className: "dev-meta-heading", textContent: "Buffer Stats" }),
+            el("table", { className: "kv-table" }, el("tbody", null, ...statRows))
+          )
+        );
+      }
+    }
+
+    // Collapsible 4x4 Matrices
+    if (cur.matrices) {
+      const matText = [
+        "vulkan_projection:\n" + formatMat4Text(cur.matrices.vulkan_projection),
+        "view:\n" + formatMat4Text(cur.matrices.view),
+        "projection:\n" + formatMat4Text(cur.matrices.projection),
+        "reprojection:\n" + formatMat4Text(cur.matrices.reprojection),
+      ].join("\n\n");
+      blocks.push(
+        el(
+          "details",
+          { className: "dev-matrix-details" },
+          el("summary", { textContent: "4x4 Matrices (vulkan_projection, view, projection, reprojection)" }),
+          el("pre", { className: "dev-matrix-pre", textContent: matText })
+        )
+      );
+    }
+
+    host.replaceChildren(...blocks);
   }
 
   function renderScenarioMetricsTable() {
+    syncInspectorTabs();
     const host = document.getElementById("scenario-metrics-table");
     const metricRows = [
       ["edge_rmse_mean", "Edge RMSE", false],
@@ -1536,17 +3378,20 @@
 
     if (bodyRows.length === 0) {
       host.replaceChildren(el("div", { className: "mono-subtle", textContent: "No scalar metrics in this scenario." }));
-      return;
+    } else {
+      host.replaceChildren(
+        el(
+          "table",
+          { className: "kv-table" },
+          el("thead", null, el("tr", null, ...headerCells)),
+          el("tbody", null, ...bodyRows)
+        )
+      );
     }
 
-    host.replaceChildren(
-      el(
-        "table",
-        { className: "kv-table" },
-        el("thead", null, el("tr", null, ...headerCells)),
-        el("tbody", null, ...bodyRows)
-      )
-    );
+    if (state.inspectorTab === "metadata") {
+      renderDevMetadataPanel();
+    }
   }
 
   // Top Run Pills, Warnings & 4-Axis Qualification Scorecard
@@ -1747,6 +3592,7 @@
         badgeText = `${bSc.scalars.upscaler_gpu_ms_p50.toFixed(2)} ms`;
       }
 
+      const scHasDev = state.runs.some((r) => Boolean(getScenarioEntry(r, sc.key)?.assets?.dev));
       return el(
         "button",
         {
@@ -1758,7 +3604,12 @@
           "div",
           { className: "sc-row-top" },
           el("span", { className: "sc-name", textContent: sc.regime, title: sc.key }),
-          el("span", { className: "sc-upscale", textContent: `${sc.upscaling}x` })
+          el(
+            "span",
+            { className: "sc-tags-row" },
+            scHasDev ? el("span", { className: "dev-tag", textContent: "DEV" }) : null,
+            el("span", { className: "sc-upscale", textContent: `${sc.upscaling}x` })
+          )
         ),
         el(
           "div",
@@ -1770,6 +3621,22 @@
     });
 
     listEl.replaceChildren(...cards);
+  }
+
+  function syncPipelineSourceSelect() {
+    const pipeSel = document.getElementById("select-pipeline-source");
+    const devRuns = state.runs.filter((r) => state.devManifests.has(r.id));
+    const pipeList = devRuns.length > 0 ? devRuns : state.runs;
+    pipeSel.replaceChildren(
+      ...pipeList.map((r) => el("option", { value: r.id, textContent: r.label }))
+    );
+    const validIds = new Set(pipeList.map((r) => r.id));
+    if (!validIds.has(state.pipelineSourceId)) {
+      state.pipelineSourceId = pipeList[0]?.id || null;
+    }
+    if (state.pipelineSourceId) {
+      pipeSel.value = state.pipelineSourceId;
+    }
   }
 
   function populateSourceSelects() {
@@ -1793,23 +3660,59 @@
     document.getElementById("select-flip-source").value = state.flipSource;
     document.getElementById("select-compare-ref").value = state.compareRefId;
     document.getElementById("select-loupe-source").value = state.loupeSourceId;
+    syncPipelineSourceSelect();
   }
 
   function syncToolbarVisibility() {
+    const hasDev = hasAnyActiveDevManifest();
+    const isPipeline = state.layout === "pipeline" && hasDev;
+
     document.getElementById("split-controls").classList.toggle("hidden", state.layout !== "split");
     document.getElementById("flip-controls").classList.toggle("hidden", state.layout !== "flip");
+    document.getElementById("pipeline-controls").classList.toggle("hidden", !isPipeline);
 
-    const needsHeatmapBar = state.layer === "heatmap" || state.layer === "signed" || state.layer === "flicker";
+    const needsHeatmapBar =
+      (!isPipeline && (state.layer === "heatmap" || state.layer === "signed" || state.layer === "flicker")) ||
+      (isPipeline && (state.pipelineSlot6 === "heatmap" || state.pipelineSlot6 === "signed"));
     document.getElementById("heatmap-controls").classList.toggle("hidden", !needsHeatmapBar);
-    document.getElementById("select-error-mode").classList.toggle("hidden", state.layer !== "heatmap");
-    document.getElementById("select-flicker-mode").classList.toggle("hidden", state.layer !== "flicker");
+    const effErrLayer = isPipeline ? state.pipelineSlot6 : state.layer;
+    document.getElementById("select-error-mode").classList.toggle("hidden", effErrLayer !== "heatmap");
+    document.getElementById("select-flicker-mode").classList.toggle("hidden", effErrLayer !== "flicker");
+
+    const showDevBar = hasDev && (isPipeline || isDevLayer(state.layer));
+    document.getElementById("dev-controls").classList.toggle("hidden", !showDevBar);
+    if (showDevBar) {
+      const showHdr =
+        isPipeline ||
+        state.layer === "dev_color" ||
+        state.layer === "dev_output_hdr" ||
+        state.layer === "dev_warp_mv" ||
+        state.layer === "dev_warp_cam";
+      const showDepth = isPipeline || state.layer === "dev_depth";
+      const showMv = isPipeline || state.layer === "dev_mv";
+      const showWarp =
+        state.layer === "dev_warp_err" || (isPipeline && state.pipelineSlot6 === "dev_warp_err");
+
+      document.getElementById("dev-hdr-controls").classList.toggle("hidden", !showHdr);
+      document.getElementById("dev-depth-controls").classList.toggle("hidden", !showDepth);
+      document.getElementById("dev-mv-controls").classList.toggle("hidden", !showMv);
+      document.getElementById("dev-warp-controls").classList.toggle("hidden", !showWarp);
+
+      const evSign = state.devEv >= 0 ? "+" : "";
+      document.getElementById("readout-dev-ev").textContent = `${evSign}${state.devEv.toFixed(2)}`;
+      document.getElementById("readout-dev-mv-scale").textContent = `${state.devMvScalePx}px`;
+      document.getElementById("readout-dev-warp-gain").textContent = `${state.devWarpGain}x`;
+      document.getElementById("btn-dev-nan").classList.toggle("active", state.devShowNan);
+      document.getElementById("btn-dev-quiver").classList.toggle("active", state.devShowQuiver);
+      document.getElementById("btn-dev-padding").classList.toggle("active", state.devShowPadding);
+    }
 
     for (const btn of document.querySelectorAll("#layout-buttons .seg-btn")) {
       btn.classList.toggle("active", btn.dataset.layout === state.layout);
     }
 
     const tauEl = document.getElementById("readout-threshold");
-    if (state.layer === "heatmap" && state.errorMode === "srgb_lsb") {
+    if (effErrLayer === "heatmap" && state.errorMode === "srgb_lsb") {
       tauEl.textContent = `${Math.round(state.threshold * 255)} LSB`;
     } else {
       tauEl.textContent = state.threshold.toFixed(3);
@@ -1828,16 +3731,21 @@
     slider.max = String(Math.max(0, state.frameCount - 1));
     slider.value = String(state.frameIndex);
 
-    const scMeta = state.manifest?.scenarios?.find((s) => s.key === state.selectedScenarioKey);
-    let phase = "";
-    if (scMeta && scMeta.category !== "Static" && scMeta.regime !== "static" && state.frameCount >= 4) {
-      const mid = Math.floor(state.frameCount / 2);
-      phase = state.frameIndex < mid ? " [Motion]" : " [Recovery]";
-    }
+    const ent = getTimelineEntry(state.frameIndex);
     const pad2 = (n) => String(n).padStart(2, "0");
-    document.getElementById("frame-status").textContent = `Frame ${pad2(state.frameIndex)} / ${pad2(
-      Math.max(0, state.frameCount - 1)
-    )}${phase}`;
+    let statusStr;
+    if (ent.kind === "warmup") {
+      statusStr = `Warmup ${pad2(ent.index)} (${ent.label}) [Warmup]`;
+    } else {
+      const scMeta = state.manifest?.scenarios?.find((s) => s.key === state.selectedScenarioKey);
+      let phase = "";
+      if (scMeta && scMeta.category !== "Static" && scMeta.regime !== "static" && state.captureFrameCount >= 4) {
+        const mid = Math.floor(state.captureFrameCount / 2);
+        phase = ent.index < mid ? " [Motion]" : " [Recovery]";
+      }
+      statusStr = `Frame ${pad2(ent.index)} / ${pad2(Math.max(0, state.captureFrameCount - 1))}${phase}`;
+    }
+    document.getElementById("frame-status").textContent = statusStr;
     document.getElementById("btn-play").textContent = state.playing ? "Pause" : "Play";
   }
 
@@ -1845,10 +3753,15 @@
     const clamped = Math.max(0, Math.min(state.frameCount - 1, index));
     if (clamped === state.frameIndex) return;
     state.frameIndex = clamped;
+    prefetchDevTensorsForCurrentFrame();
     syncFrameControls();
     renderAllViewports();
     renderTimelineChart();
     renderInspector();
+    if (state.inspectorTab === "metadata") {
+      syncInspectorTabs();
+      renderDevMetadataPanel();
+    }
   }
 
   function stepFrame(delta) {
@@ -1871,6 +3784,7 @@
   }
 
   function renderAll() {
+    syncDevControlsAvailability();
     syncToolbarVisibility();
     syncFrameControls();
     renderAllViewports();
@@ -1903,6 +3817,21 @@
     requestAnimationFrame(tickPlayback);
   }
 
+  function toggleWarmupTimeline() {
+    if (!hasAnyActiveDevManifest() || getWarmupCountForPrimaryDev() === 0) return;
+    state.includeWarmup = !state.includeWarmup;
+    rebuildTimelineEntries(true);
+    prefetchDevTensorsForCurrentFrame();
+    renderAll();
+  }
+
+  function togglePaddingView() {
+    if (!hasAnyActiveDevManifest()) return;
+    state.devShowPadding = !state.devShowPadding;
+    clearDerivedCaches();
+    renderAll();
+  }
+
   function bindUiControls() {
     document.getElementById("btn-scorecard").addEventListener("click", () => {
       const drawer = document.getElementById("scorecard-drawer");
@@ -1920,10 +3849,13 @@
 
     for (const btn of document.querySelectorAll("#layout-buttons .seg-btn")) {
       btn.addEventListener("click", () => {
+        if (btn.dataset.layout === "pipeline" && !hasAnyActiveDevManifest()) return;
         state.layout = btn.dataset.layout;
+        prefetchDevTensorsForCurrentFrame();
         syncToolbarVisibility();
         rebuildTiles();
         renderAllViewports();
+        renderInspector();
       });
     }
 
@@ -1951,8 +3883,27 @@
     });
     document.getElementById("btn-flip-ab").addEventListener("click", () => swapAbSources());
 
+    document.getElementById("select-pipeline-source").addEventListener("change", (ev) => {
+      state.pipelineSourceId = ev.target.value;
+      state.loupeSourceId = ev.target.value;
+      document.getElementById("select-loupe-source").value = ev.target.value;
+      prefetchDevTensorsForCurrentFrame();
+      rebuildTiles();
+      renderAll();
+    });
+    document.getElementById("select-pipeline-slot6").addEventListener("change", (ev) => {
+      state.pipelineSlot6 = ev.target.value;
+      clearDerivedCaches();
+      syncToolbarVisibility();
+      rebuildTiles();
+      renderAllViewports();
+    });
+
     document.getElementById("select-layer").addEventListener("change", (ev) => {
       state.layer = ev.target.value;
+      if (isDevLayer(state.layer)) {
+        prefetchDevTensorsForCurrentFrame();
+      }
       clearDerivedCaches();
       renderAll();
     });
@@ -1971,6 +3922,73 @@
       clearDerivedCaches();
       renderAll();
     });
+
+    // Dev Inspector toolbar bindings
+    document.getElementById("slider-dev-ev").addEventListener("input", (ev) => {
+      state.devEv = Number(ev.target.value);
+      clearDerivedCaches();
+      syncToolbarVisibility();
+      renderAllViewports();
+      renderInspector();
+    });
+    document.getElementById("select-dev-curve").addEventListener("change", (ev) => {
+      state.devCurve = ev.target.value;
+      clearDerivedCaches();
+      renderAllViewports();
+      renderInspector();
+    });
+    document.getElementById("btn-dev-nan").addEventListener("click", () => {
+      state.devShowNan = !state.devShowNan;
+      clearDerivedCaches();
+      syncToolbarVisibility();
+      renderAllViewports();
+    });
+    document.getElementById("select-dev-depth-mode").addEventListener("change", (ev) => {
+      state.devDepthMode = ev.target.value;
+      clearDerivedCaches();
+      renderAllViewports();
+      renderInspector();
+    });
+    document.getElementById("select-dev-depth-cmap").addEventListener("change", (ev) => {
+      state.devDepthCmap = ev.target.value;
+      clearDerivedCaches();
+      renderAllViewports();
+      renderInspector();
+    });
+    document.getElementById("slider-dev-mv-scale").addEventListener("input", (ev) => {
+      state.devMvScalePx = Number(ev.target.value);
+      clearDerivedCaches();
+      syncToolbarVisibility();
+      renderAllViewports();
+    });
+    document.getElementById("btn-dev-quiver").addEventListener("click", () => {
+      state.devShowQuiver = !state.devShowQuiver;
+      syncToolbarVisibility();
+      renderAllViewports();
+    });
+    document.getElementById("select-dev-warp-src").addEventListener("change", (ev) => {
+      state.devWarpSource = ev.target.value;
+      clearDerivedCaches();
+      renderAllViewports();
+    });
+    document.getElementById("slider-dev-warp-gain").addEventListener("input", (ev) => {
+      state.devWarpGain = Number(ev.target.value);
+      clearDerivedCaches();
+      syncToolbarVisibility();
+      renderAllViewports();
+    });
+    document.getElementById("btn-dev-padding").addEventListener("click", togglePaddingView);
+    document.getElementById("btn-include-warmup").addEventListener("click", toggleWarmupTimeline);
+
+    for (const btn of document.querySelectorAll("#inspector-tabs .seg-btn")) {
+      btn.addEventListener("click", () => {
+        state.inspectorTab = btn.dataset.tab;
+        syncInspectorTabs();
+        if (state.inspectorTab === "metadata") {
+          renderDevMetadataPanel();
+        }
+      });
+    }
 
     document.getElementById("slider-threshold").addEventListener("input", (ev) => {
       state.threshold = Number(ev.target.value);
@@ -2099,6 +4117,9 @@
     document.getElementById("select-loupe-source").addEventListener("change", (ev) => {
       state.loupeSourceId = ev.target.value;
       renderInspector();
+      if (state.inspectorTab === "metadata") {
+        renderDevMetadataPanel();
+      }
     });
     document.getElementById("btn-unpin").addEventListener("click", () => {
       state.pinnedPixel = null;
@@ -2201,6 +4222,19 @@
       syncToolbarVisibility();
       rebuildTiles();
       renderAllViewports();
+    } else if (lower === "p") {
+      if (hasAnyActiveDevManifest()) {
+        state.layout = "pipeline";
+        prefetchDevTensorsForCurrentFrame();
+        syncToolbarVisibility();
+        rebuildTiles();
+        renderAllViewports();
+        renderInspector();
+      }
+    } else if (lower === "w") {
+      toggleWarmupTimeline();
+    } else if (lower === "v") {
+      togglePaddingView();
     } else if (lower === "b") {
       swapAbSources();
     } else if (lower === "r") {

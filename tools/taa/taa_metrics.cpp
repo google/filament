@@ -19,8 +19,13 @@
 #include <math/scalar.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 #include <limits>
+#include <ostream>
+#include <string>
 
 namespace filament::tools::taa {
 
@@ -284,6 +289,27 @@ void computeDistributionStats(std::vector<double> values, double* outP50, double
         varSum += d * d;
     }
     *outStddev = std::sqrt(varSum / double(values.size()));
+}
+
+double computeTimingDiscrepancyMs(double const frameGpuMsMean, double const baselineGpuMsMean,
+        double const windowWallFrameMs, double const windowWallBaselineMs) noexcept {
+    // Compare per-frame GPU means against per-frame flushed window wall-clock means so bimodal
+    // mid-window clock steps (where p50 diverges from the window mean) do not fabricate error:
+    // 1. Under-reporting upscaler GPU cost causes wall-clock delta to exceed timer-query delta.
+    // 2. Over-reporting baseline or upscaler GPU time above total wall-clock frame time is
+    //    physically impossible across a flushed N-frame window.
+    double const upscalerGpuMsMean = frameGpuMsMean - baselineGpuMsMean;
+    double const windowWallUpscalerMs = windowWallFrameMs - windowWallBaselineMs;
+    double const underReportDiscrepancy =
+            std::max(0.0, windowWallUpscalerMs - upscalerGpuMsMean);
+    double const overReportBaselineDiscrepancy =
+            std::max(0.0, baselineGpuMsMean - windowWallBaselineMs);
+    double const overReportUpscalerDiscrepancy =
+            std::max(0.0, frameGpuMsMean - windowWallFrameMs);
+    return std::max({
+            underReportDiscrepancy,
+            overReportBaselineDiscrepancy,
+            overReportUpscalerDiscrepancy });
 }
 
 double rmse(LinearImage const& a, LinearImage const& b,
@@ -597,6 +623,391 @@ MotionCurveMetrics computeMotionCurveMetrics(std::vector<double> const& edgeErro
         .edgeEndRmse = edgeErrors.back(),
         .edgeRecoveryFrames = recovery,
     };
+}
+
+// ------------------------------------------------------------------------------------------------
+// Dev/debug mode tensor serialization (.npy) & quick-look preview renderers
+// ------------------------------------------------------------------------------------------------
+
+float halfToFloat(uint16_t const h) noexcept {
+    uint32_t const sign = uint32_t(h & 0x8000u) << 16;
+    uint32_t const exp = (h >> 10) & 0x1Fu;
+    uint32_t const frac = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (frac == 0) {
+            bits = sign;
+        } else {
+            uint32_t f = frac;
+            int32_t e = -14;
+            while ((f & 0x0400u) == 0) {
+                f <<= 1;
+                e--;
+            }
+            f &= 0x03FFu;
+            bits = sign | (uint32_t(e + 127) << 23) | (f << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (frac << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (frac << 13);
+    }
+    float result = 0.0f;
+    std::memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
+bool writeNpy(std::ostream& out, char const* const descr, std::vector<uint32_t> const& shape,
+        void const* const data, size_t const byteSize) {
+    if (!out.good() || !descr || shape.empty() || (!data && byteSize > 0)) {
+        return false;
+    }
+    std::string shapeStr = "(";
+    for (size_t i = 0; i < shape.size(); i++) {
+        if (i > 0) {
+            shapeStr += ", ";
+        }
+        shapeStr += std::to_string(shape[i]);
+    }
+    if (shape.size() == 1) {
+        shapeStr += ",";
+    }
+    shapeStr += ")";
+
+    std::string header = "{'descr': '";
+    header += descr;
+    header += "', 'fortran_order': False, 'shape': ";
+    header += shapeStr;
+    header += ", }";
+
+    // NumPy v1.0 preamble is 10 bytes (6 magic + 2 version + 2 header_len). Pad header + '\n'
+    // to a 64-byte alignment boundary for SIMD/mmap-friendly alignment.
+    size_t const unpaddedTotal = 10 + header.size() + 1;
+    size_t const pad = (64 - (unpaddedTotal % 64)) % 64;
+    header.append(pad, ' ');
+    header.push_back('\n');
+    if (header.size() > 65535u) {
+        return false;
+    }
+
+    uint8_t preamble[10] = {
+        0x93, 'N', 'U', 'M', 'P', 'Y',
+        0x01, 0x00,
+        uint8_t(header.size() & 0xFFu),
+        uint8_t((header.size() >> 8) & 0xFFu),
+    };
+    out.write(reinterpret_cast<char const*>(preamble), sizeof(preamble));
+    out.write(header.data(), std::streamsize(header.size()));
+    if (byteSize > 0) {
+        out.write(reinterpret_cast<char const*>(data), std::streamsize(byteSize));
+    }
+    return out.good();
+}
+
+bool writeNpyFile(char const* const path, char const* const descr,
+        std::vector<uint32_t> const& shape, void const* const data, size_t const byteSize) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    return writeNpy(out, descr, shape, data, byteSize);
+}
+
+bool writeTextFile(utils::Path const& path, std::string_view const content,
+        std::string* const outError) {
+    if (path.isEmpty()) {
+        if (outError) {
+            *outError = "empty output path";
+        }
+        return false;
+    }
+    utils::Path const parent = path.getParent();
+    if (!parent.isEmpty()) {
+        errno = 0;
+        if (!parent.mkdirRecursive()) {
+            if (outError) {
+                int const err = errno;
+                *outError = "failed to create parent directory '" + parent.getPath() + "'"
+                        + (err != 0 ? std::string(": ") + std::strerror(err) : std::string());
+            }
+            return false;
+        }
+    }
+    errno = 0;
+    std::ofstream out(path.c_str(), std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        if (outError) {
+            int const err = errno;
+            *outError = "failed to open '" + path.getPath() + "' for writing"
+                    + (err != 0 ? std::string(": ") + std::strerror(err) : std::string());
+        }
+        return false;
+    }
+    if (!content.empty()) {
+        out.write(content.data(), std::streamsize(content.size()));
+    }
+    out.flush();
+    bool const writeOk = out.good();
+    out.close();
+    if (!writeOk || !out.good()) {
+        if (outError) {
+            int const err = errno;
+            *outError = "failed while writing '" + path.getPath() + "'"
+                    + (err != 0 ? std::string(": ") + std::strerror(err) : std::string());
+        }
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+void infernoLinearColor(float const tRaw, float outRgb[3]) noexcept {
+    static constexpr float kStops[5][4] = {
+        { 0.00f, 0.007f, 0.003f, 0.036f },
+        { 0.25f, 0.095f, 0.005f, 0.156f },
+        { 0.50f, 0.503f, 0.038f, 0.089f },
+        { 0.75f, 0.947f, 0.270f, 0.003f },
+        { 1.00f, 0.973f, 1.000f, 0.371f },
+    };
+    float const t = std::clamp(tRaw, 0.0f, 1.0f);
+    for (int i = 0; i < 4; i++) {
+        if (t <= kStops[i + 1][0] || i == 3) {
+            float const u = std::clamp(
+                    (t - kStops[i][0]) / std::max(1e-6f, kStops[i + 1][0] - kStops[i][0]),
+                    0.0f, 1.0f);
+            for (int c = 0; c < 3; c++) {
+                outRgb[c] = kStops[i][c + 1] + u * (kStops[i + 1][c + 1] - kStops[i][c + 1]);
+            }
+            return;
+        }
+    }
+}
+
+void hsvToLinearRgb(float const hDeg, float const s, float const v, float outRgb[3]) noexcept {
+    float h = std::fmod(hDeg, 360.0f);
+    if (h < 0.0f) {
+        h += 360.0f;
+    }
+    float const c = v * s;
+    float const x = c * (1.0f - std::abs(std::fmod(h / 60.0f, 2.0f) - 1.0f));
+    float const m = v - c;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if (h < 60.0f) { r = c; g = x; }
+    else if (h < 120.0f) { r = x; g = c; }
+    else if (h < 180.0f) { g = c; b = x; }
+    else if (h < 240.0f) { g = x; b = c; }
+    else if (h < 300.0f) { r = x; b = c; }
+    else { r = c; b = x; }
+    // Convert perceptual sRGB wheel color to linear RGB so writePng(fromLinearToSRGB) preserves hues.
+    outRgb[0] = srgbToLinear(std::clamp(r + m, 0.0f, 1.0f));
+    outRgb[1] = srgbToLinear(std::clamp(g + m, 0.0f, 1.0f));
+    outRgb[2] = srgbToLinear(std::clamp(b + m, 0.0f, 1.0f));
+}
+
+} // anonymous namespace
+
+LinearImage renderHdrPreview(uint16_t const* const rgba16f, uint32_t const w, uint32_t const h,
+        BufferStats* const outStats) {
+    LinearImage img(w, h, 3);
+    if (!rgba16f || w == 0 || h == 0) {
+        return img;
+    }
+    float* dst = img.getPixelRef();
+    BufferStats stats{};
+    double minV = std::numeric_limits<double>::infinity();
+    double maxV = -std::numeric_limits<double>::infinity();
+    double sumV = 0.0;
+    size_t finiteCount = 0;
+
+    size_t const n = size_t(w) * h;
+    for (size_t i = 0; i < n; i++) {
+        float const r = halfToFloat(rgba16f[i * 4 + 0]);
+        float const g = halfToFloat(rgba16f[i * 4 + 1]);
+        float const b = halfToFloat(rgba16f[i * 4 + 2]);
+        bool anyNan = false;
+        bool anyInf = false;
+        float const ch[3] = { r, g, b };
+        for (float const v : ch) {
+            if (std::isnan(v)) {
+                anyNan = true;
+                stats.nanCount++;
+            } else if (std::isinf(v)) {
+                anyInf = true;
+                stats.infCount++;
+            } else {
+                minV = std::min(minV, double(v));
+                maxV = std::max(maxV, double(v));
+                sumV += double(v);
+                finiteCount++;
+            }
+        }
+        if (anyNan || anyInf) {
+            dst[i * 3 + 0] = 1.0f;
+            dst[i * 3 + 1] = 0.0f;
+            dst[i * 3 + 2] = 1.0f;
+        } else {
+            // Simple Reinhard curve so HDR highlights > 1.0 remain visible without clipping.
+            for (int c = 0; c < 3; c++) {
+                float const pos = std::max(0.0f, ch[c]);
+                dst[i * 3 + c] = pos / (1.0f + pos);
+            }
+        }
+    }
+    if (finiteCount > 0) {
+        stats.minVal = minV;
+        stats.maxVal = maxV;
+        stats.meanVal = sumV / double(finiteCount);
+    }
+    if (outStats) {
+        *outStats = stats;
+    }
+    return img;
+}
+
+LinearImage renderDepthPreview(float const* const depth32f, uint32_t const w, uint32_t const h,
+        BufferStats* const outStats) {
+    LinearImage img(w, h, 3);
+    if (!depth32f || w == 0 || h == 0) {
+        return img;
+    }
+    size_t const n = size_t(w) * h;
+    BufferStats stats{};
+    double minV = std::numeric_limits<double>::infinity();
+    double maxV = -std::numeric_limits<double>::infinity();
+    double sumV = 0.0;
+    size_t finiteCount = 0;
+
+    std::vector<double> fgLogSamples;
+    fgLogSamples.reserve(std::min<size_t>(n, 65536));
+    size_t const stride = std::max<size_t>(1, n / 65536);
+    for (size_t i = 0; i < n; i++) {
+        float const z = depth32f[i];
+        if (std::isnan(z)) {
+            stats.nanCount++;
+            continue;
+        }
+        if (std::isinf(z)) {
+            stats.infCount++;
+            continue;
+        }
+        minV = std::min(minV, double(z));
+        maxV = std::max(maxV, double(z));
+        sumV += double(z);
+        finiteCount++;
+        if (z > 1e-7f && (i % stride == 0)) {
+            fgLogSamples.push_back(std::log2(double(z)));
+        }
+    }
+    if (finiteCount > 0) {
+        stats.minVal = minV;
+        stats.maxVal = maxV;
+        stats.meanVal = sumV / double(finiteCount);
+    }
+    if (outStats) {
+        *outStats = stats;
+    }
+
+    double lo = -12.0;
+    double hi = 0.0;
+    if (!fgLogSamples.empty()) {
+        std::sort(fgLogSamples.begin(), fgLogSamples.end());
+        lo = sortedPercentile(fgLogSamples, 0.02);
+        hi = sortedPercentile(fgLogSamples, 0.98);
+        if (hi - lo < 1e-3) {
+            lo -= 0.5;
+            hi += 0.5;
+        }
+    }
+
+    float* dst = img.getPixelRef();
+    for (size_t i = 0; i < n; i++) {
+        float const z = depth32f[i];
+        if (std::isnan(z) || std::isinf(z)) {
+            dst[i * 3 + 0] = 1.0f;
+            dst[i * 3 + 1] = 0.0f;
+            dst[i * 3 + 2] = 1.0f;
+        } else if (z <= 1e-7f) {
+            // Reversed-Z far plane / sky: near-black background.
+            dst[i * 3 + 0] = 0.002f;
+            dst[i * 3 + 1] = 0.003f;
+            dst[i * 3 + 2] = 0.008f;
+        } else {
+            float const t = float((std::log2(double(z)) - lo) / (hi - lo));
+            infernoLinearColor(t, dst + i * 3);
+        }
+    }
+    return img;
+}
+
+LinearImage renderMotionVectorsPreview(uint16_t const* const rg16f, uint32_t const w,
+        uint32_t const h, float2 const mvScale, BufferStats* const outStats) {
+    LinearImage img(w, h, 3);
+    if (!rg16f || w == 0 || h == 0) {
+        return img;
+    }
+    float* dst = img.getPixelRef();
+    BufferStats stats{};
+    double minMag = std::numeric_limits<double>::infinity();
+    double maxMag = 0.0;
+    double sumMag = 0.0;
+    size_t validCount = 0;
+
+    float const scaleX = (mvScale.x != 0.0f) ? mvScale.x : -float(w);
+    float const scaleY = (mvScale.y != 0.0f) ? mvScale.y : -float(h);
+    constexpr float kMaxVisPx = 16.0f;
+
+    size_t const n = size_t(w) * h;
+    for (size_t i = 0; i < n; i++) {
+        float const u = halfToFloat(rg16f[i * 2 + 0]);
+        float const v = halfToFloat(rg16f[i * 2 + 1]);
+        if (std::isnan(u) || std::isnan(v)) {
+            stats.nanCount++;
+            dst[i * 3 + 0] = 1.0f;
+            dst[i * 3 + 1] = 0.0f;
+            dst[i * 3 + 2] = 1.0f;
+            continue;
+        }
+        if (std::isinf(u) || std::isinf(v)) {
+            stats.infCount++;
+            dst[i * 3 + 0] = 1.0f;
+            dst[i * 3 + 1] = 0.0f;
+            dst[i * 3 + 2] = 1.0f;
+            continue;
+        }
+        // Sentinel invalid MVs (|u| >= 1 or |v| >= 1, e.g. 2.0 from resolveFullMotionVectors).
+        if (std::abs(u) >= 1.0f || std::abs(v) >= 1.0f) {
+            dst[i * 3 + 0] = 0.0f;
+            dst[i * 3 + 1] = 0.12f;
+            dst[i * 3 + 2] = 0.14f;
+            continue;
+        }
+        float const dx = u * scaleX;
+        float const dy = v * scaleY;
+        float const mag = std::hypot(dx, dy);
+        minMag = std::min(minMag, double(mag));
+        maxMag = std::max(maxMag, double(mag));
+        sumMag += double(mag);
+        validCount++;
+        if (mag < 1e-4f) {
+            dst[i * 3 + 0] = 0.0f;
+            dst[i * 3 + 1] = 0.0f;
+            dst[i * 3 + 2] = 0.0f;
+        } else {
+            float const angleDeg = std::atan2(dy, dx) * (180.0f / float(F_PI));
+            float const val = std::clamp(mag / kMaxVisPx, 0.15f, 1.0f);
+            hsvToLinearRgb(angleDeg, 1.0f, val, dst + i * 3);
+        }
+    }
+    if (validCount > 0) {
+        stats.minVal = minMag;
+        stats.maxVal = maxMag;
+        stats.meanVal = sumMag / double(validCount);
+    }
+    if (outStats) {
+        *outStats = stats;
+    }
+    return img;
 }
 
 } // namespace filament::tools::taa

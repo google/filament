@@ -48,21 +48,36 @@ class MainActivity : Activity() {
         val fromInstrumentation = intent?.getBooleanExtra("from_instrumentation", false) ?: false
         val argsStr = intent?.getStringExtra("args")
         val fixedPerf = intent?.getBooleanExtra("fixed_perf", false) ?: false
+        val preferInternal = intent?.getStringExtra("storage")
+            ?.equals("internal", ignoreCase = true) == true
         if (!fromInstrumentation && !argsStr.isNullOrBlank()) {
             statusView.text = "Running taa_harness: $argsStr\n"
+            val appContext = applicationContext
             Thread {
-                val workDir = TaaHarnessNative.ensureAssetsExtracted(this)
-                val parsedArgs = TaaHarnessNative.parseArgs(argsStr)
-                val outOutput = arrayOfNulls<String>(1)
-                val rc = TaaHarnessNative.nRunHarness(
-                    workDir.absolutePath,
-                    parsedArgs,
-                    fixedPerf,
-                    outOutput
-                )
-                val text = (outOutput[0] ?: "") + "\n[exit_code=$rc]"
+                val internalFilesDir = appContext.filesDir.apply { mkdirs() }
+                var workDir = internalFilesDir
+                val text = try {
+                    workDir = TaaHarnessNative.ensureAssetsExtracted(appContext, preferInternal)
+                    val parsedArgs = TaaHarnessNative.parseArgs(argsStr)
+                    val outOutput = arrayOfNulls<String>(1)
+                    val rc = TaaHarnessNative.nRunHarness(
+                        workDir.absolutePath,
+                        parsedArgs,
+                        fixedPerf,
+                        outOutput
+                    )
+                    (outOutput[0] ?: "") +
+                        "\n[exit_code=$rc working_dir=${workDir.absolutePath} " +
+                        "files_dir=${internalFilesDir.absolutePath}]"
+                } catch (t: Throwable) {
+                    "TaaHarness error: ${t.javaClass.simpleName}: ${t.message}\n" +
+                        "[exit_code=1 working_dir=${workDir.absolutePath} " +
+                        "files_dir=${internalFilesDir.absolutePath}]"
+                }
                 runOnUiThread {
-                    statusView.text = text
+                    if (!isFinishing && !isDestroyed && ::statusView.isInitialized) {
+                        statusView.text = text
+                    }
                 }
             }.start()
         }
@@ -70,7 +85,7 @@ class MainActivity : Activity() {
 
     fun updateStatus(message: String) {
         runOnUiThread {
-            if (::statusView.isInitialized) {
+            if (!isFinishing && !isDestroyed && ::statusView.isInitialized) {
                 statusView.text = message
             }
         }
