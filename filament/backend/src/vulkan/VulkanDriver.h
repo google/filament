@@ -209,7 +209,6 @@ private:
     struct BindInDrawBundle {
         PipelineState pipelineState = {};
         fvkutils::DescriptorSetMask descriptorSetMask = {};
-        resource_ptr<VulkanProgram> program = {};
     };
 
     struct {
