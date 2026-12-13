@@ -656,6 +656,7 @@ if (FILAMENT_BUILD_TESTING)
         if (FILAMENT_SUPPORTS_WEBGPU)
             list(APPEND BACKEND_TEST_SRC
                     test/test_WebGPUAsyncTaskCounter.cpp
+                    test/test_WebGPUAttributelessRendering.cpp
                     test/test_WebGPUComposeSwizzle.cpp
                     test/test_WebGPUPipelineCache.cpp
                     test/test_WebGPUSpecializationConstantProcessor.cpp

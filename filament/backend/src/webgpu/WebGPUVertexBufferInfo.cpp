@@ -48,6 +48,16 @@ struct AttributeInfo final {
           attribute{ attribute } {}
 };
 
+// Describes an attribute that the shader may declare, but that the vertex buffer doesn't provide.
+// Filament's shaders expect vec4 or uvec4, which a 4-byte format satisfies.
+wgpu::VertexAttribute makePlaceholderAttribute(Attribute const& attribute,
+        uint32_t const shaderLocation) {
+    const bool isInteger = attribute.flags & Attribute::FLAG_INTEGER_TARGET;
+    return { .format = isInteger ? wgpu::VertexFormat::Uint8x4 : wgpu::VertexFormat::Unorm8x4,
+        .offset = 0,
+        .shaderLocation = shaderLocation };
+}
+
 /**
  * Creates the necessary vertex buffer layouts (+ a WebGPU slot per layout) given the input
  * attributes provided by Filament, as well as populates the outAttributeInfos, which associates
@@ -184,15 +194,10 @@ void createBufferLayoutsBindingSlotsAndAttributeInfos(AttributeArray const& attr
                 continue;
             }
             // HACK: Re-use the dummy buffer for disabled attributes to satisfy WebGPU validation.
-            // Filament's shaders expect vec4 or uvec4. We provide a dummy format. Offset 0 always
-            // fits a 4-byte format, since WebGPU strides are multiples of 4.
-            const bool isInteger = attribute.flags & Attribute::FLAG_INTEGER_TARGET;
+            // Offset 0 always fits a 4-byte format, since WebGPU strides are multiples of 4.
             outAttributeInfos[currentAttributeIndex++] =
                     AttributeInfo(attributeSlots[dummyAttributeIndex],
-                            { .format = isInteger ? wgpu::VertexFormat::Uint8x4
-                                                  : wgpu::VertexFormat::Unorm8x4,
-                                .offset = 0,
-                                .shaderLocation = attributeIndex });
+                            makePlaceholderAttribute(attribute, attributeIndex));
             continue;
         }
         outAttributeInfos[currentAttributeIndex++] = AttributeInfo(attributeSlots[attributeIndex],
@@ -220,9 +225,20 @@ WebGPUVertexBufferInfo::WebGPUVertexBufferInfo(const uint8_t bufferCount,
             << deviceLimits.maxVertexAttributes << ")";
     mVertexAttributes.reserve(MAX_VERTEX_ATTRIBUTE_COUNT); // Reserve max as we might add dummies
     if (attributeCount == 0) {
-        mVertexBufferLayouts.resize(0);
-        mWebGPUSlotBindingInfos.resize(0);
-        return; // should not be possible, but being defensive. nothing to do otherwise
+        // Attribute-less rendering: the shader may still declare attributes (e.g. mesh_position is
+        // only stripped from optimized materials), and WebGPU requires all of them to be in the
+        // VertexState. There is no buffer to alias them to, so use a single placeholder slot, which
+        // the driver binds to its placeholder buffer. With a stride of 0, every vertex reads the
+        // same element, so that buffer doesn't depend on the vertex count.
+        for (uint32_t i = 0; i < attributes.size(); ++i) {
+            mVertexAttributes.push_back(makePlaceholderAttribute(attributes[i], i));
+        }
+        mVertexBufferLayouts.push_back({
+            .stepMode = wgpu::VertexStepMode::Vertex,
+            .arrayStride = 0,
+            .attributeCount = mVertexAttributes.size(),
+            .attributes = mVertexAttributes.data() });
+        return;
     }
     std::array<AttributeInfo, MAX_VERTEX_ATTRIBUTE_COUNT> attributeInfos{};
     uint8_t actualAttributeCount = 0;
