@@ -27,6 +27,10 @@
 
 #include <type_traits>
 
+namespace test {
+struct SkipFrameTestPeer;
+} // namespace test
+
 namespace filament::backend::fvkmemory {
 
 class ResourceManager {
@@ -43,10 +47,12 @@ public:
     }
 
     void gc() noexcept;
+    void drain() noexcept;
     void print() const noexcept;
     void terminate() noexcept;
 
 private:
+    friend struct ::test::SkipFrameTestPeer;
     using AllocatorImpl = HandleAllocatorVK;
 
     template<typename D>

@@ -891,14 +891,16 @@ bool GLSLPostProcessor::fullOptimization(const TShader& tShader,
     options.generateDebugInfo = mGenerateDebugInfo;
     GlslangToSpv(*tShader.getIntermediate(), spirv, &options);
 
+    // smol-v encodes ID deltas per module, so Vulkan keeps the compact IDs.
+    bool const canonicalizeIds = config.targetApi != MaterialBuilder::TargetApi::VULKAN;
     if (internalConfig.spirvOutput) {
         // Run the SPIR-V optimizer
         OptimizerPtr const optimizer = createOptimizer(mOptimization, config);
-        optimizeSpirv(optimizer, spirv);
+        optimizeSpirv(optimizer, spirv, canonicalizeIds);
     } else {
         if (!optimizeForSize) {
             OptimizerPtr const optimizer = createOptimizer(mOptimization, config);
-            optimizeSpirv(optimizer, spirv);
+            optimizeSpirv(optimizer, spirv, canonicalizeIds);
         }
     }
 
@@ -1072,15 +1074,17 @@ std::shared_ptr<Optimizer> GLSLPostProcessor::createOptimizer(
     return optimizer;
 }
 
-void GLSLPostProcessor::optimizeSpirv(OptimizerPtr optimizer, SpirvBlob& spirv) {
+void GLSLPostProcessor::optimizeSpirv(OptimizerPtr optimizer, SpirvBlob& spirv,
+        bool canonicalizeIds) {
 
     // Renumber live IDs and reset ID bound before canonicalization to prevent
     // ID overflow in large or complex shaders.
     optimizer->RegisterPass(CreateCompactIdsPass());
 
-    // Always add the CanonicalizeIds Pass.
     // The CanonicalIds pass replaces the old SPIR-V remapper in Glslang.
-    optimizer->RegisterPass(CreateCanonicalizeIdsPass());
+    if (canonicalizeIds) {
+        optimizer->RegisterPass(CreateCanonicalizeIdsPass());
+    }
 
     // run optimizer
     if (!optimizer->Run(spirv.data(), spirv.size(), &spirv)) {

@@ -36,6 +36,10 @@
 #include <atomic>
 #include <type_traits>
 
+namespace test {
+struct SkipFrameTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 struct VulkanProgram;
@@ -151,6 +155,8 @@ public:
     void gc() noexcept;
 
 private:
+    friend struct ::test::SkipFrameTestPeer;
+
     // PIPELINE CACHE KEY
     // ------------------
 

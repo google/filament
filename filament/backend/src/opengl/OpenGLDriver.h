@@ -26,6 +26,7 @@
 #include "GLDescriptorSetLayout.h"
 #include "GLMemoryMappedBuffer.h"
 #include "GLTexture.h"
+#include "GLWorkerSync.h"
 #include "JobQueue.h"
 #include "ShaderCompilerService.h"
 #include <utils/Mutex.h>
@@ -88,6 +89,7 @@ class OpenGLDriver final : public OpenGLDriverBase {
             const Platform::DriverConfig& driverConfig) noexcept;
     ~OpenGLDriver() noexcept override;
     Dispatcher getDispatcher() const noexcept override;
+    void execute(std::function<void(void)> const& fn) final;
 
 public:
     static OpenGLDriver* create(OpenGLPlatform* platform, void* sharedGLContext,
@@ -249,7 +251,12 @@ private:
         return *mWorkerState;
     }
     // Call only from async jobs. Reading mWorkerState elsewhere races with the worker's init.
-    void flushIfSharedContext() const noexcept;
+    // Call after the job's GL commands so the backend context can see its writes.
+    void syncIfSharedContext() noexcept;
+
+    // Call only from the backend thread. Waits for worker writes and re-binds shared objects
+    // when the worker signaled since the last call. Does no GL work otherwise.
+    void waitIfWorkerSyncPending() noexcept;
 
     ShaderCompilerService& getShaderCompilerService() noexcept {
         return mShaderCompilerService;
@@ -478,6 +485,8 @@ private:
     void whenFrameComplete(const std::function<void()>& fn);
     std::vector<std::function<void()>> mFrameCompleteOps;
 #endif
+
+    GLWorkerSync mWorkerSync;
 
     // tasks regularly executed on the main thread at until they return true
     void runEveryNowAndThen(std::function<bool()> fn);

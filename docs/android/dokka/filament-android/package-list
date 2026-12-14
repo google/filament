@@ -1752,6 +1752,14 @@ $dokka.location:com.google.android.filament/Renderer.FrameRateOptions/setHeadRoo
 $dokka.location:com.google.android.filament/Renderer.FrameRateOptions/setHistory/#int/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/-frame-rate-options/set-history.md
 $dokka.location:com.google.android.filament/Renderer.FrameRateOptions/setInterval/#int/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/-frame-rate-options/set-interval.md
 $dokka.location:com.google.android.filament/Renderer.FrameRateOptions/setScaleRate/#float/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/-frame-rate-options/set-scale-rate.md
+$dokka.location:com.google.android.filament/Renderer.SkipFrameHint.DISPLAY_STUFFED///PointingToDeclaration/{"org.jetbrains.dokka.links.EnumEntryDRIExtra":{"key":"org.jetbrains.dokka.links.EnumEntryDRIExtra"}}filament-android/com.google.android.filament/-renderer/-skip-frame-hint/-d-i-s-p-l-a-y_-s-t-u-f-f-e-d/index.md
+$dokka.location:com.google.android.filament/Renderer.SkipFrameHint.IDLE///PointingToDeclaration/{"org.jetbrains.dokka.links.EnumEntryDRIExtra":{"key":"org.jetbrains.dokka.links.EnumEntryDRIExtra"}}filament-android/com.google.android.filament/-renderer/-skip-frame-hint/-i-d-l-e/index.md
+$dokka.location:com.google.android.filament/Renderer.SkipFrameHint.RECLAIM_MEMORY///PointingToDeclaration/{"org.jetbrains.dokka.links.EnumEntryDRIExtra":{"key":"org.jetbrains.dokka.links.EnumEntryDRIExtra"}}filament-android/com.google.android.filament/-renderer/-skip-frame-hint/-r-e-c-l-a-i-m_-m-e-m-o-r-y/index.md
+$dokka.location:com.google.android.filament/Renderer.SkipFrameHint.SPURIOUS///PointingToDeclaration/{"org.jetbrains.dokka.links.EnumEntryDRIExtra":{"key":"org.jetbrains.dokka.links.EnumEntryDRIExtra"}}filament-android/com.google.android.filament/-renderer/-skip-frame-hint/-s-p-u-r-i-o-u-s/index.md
+$dokka.location:com.google.android.filament/Renderer.SkipFrameHint///PointingToDeclaration/filament-android/com.google.android.filament/-renderer/-skip-frame-hint/index.md
+$dokka.location:com.google.android.filament/Renderer.SkipFrameHint/toFilamentNative/#/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/-skip-frame-hint/to-filament-native.md
+$dokka.location:com.google.android.filament/Renderer.SkipFrameHint/valueOf/#java.lang.String/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/-skip-frame-hint/value-of.md
+$dokka.location:com.google.android.filament/Renderer.SkipFrameHint/values/#/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/-skip-frame-hint/values.md
 $dokka.location:com.google.android.filament/Renderer///PointingToDeclaration/filament-android/com.google.android.filament/-renderer/index.md
 $dokka.location:com.google.android.filament/Renderer/CLEAR/#/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/-c-l-e-a-r.md
 $dokka.location:com.google.android.filament/Renderer/COMMIT/#/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/-c-o-m-m-i-t.md
@@ -1789,6 +1797,7 @@ $dokka.location:com.google.android.filament/Renderer/setRenderingDeadline/#long/
 $dokka.location:com.google.android.filament/Renderer/setVsyncTime/#long/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/set-vsync-time.md
 $dokka.location:com.google.android.filament/Renderer/shouldRenderFrame/#/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/should-render-frame.md
 $dokka.location:com.google.android.filament/Renderer/skipFrame/#/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/skip-frame.md
+$dokka.location:com.google.android.filament/Renderer/skipFrame/#long#com.google.android.filament.Renderer.SkipFrameHint/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/skip-frame.md
 $dokka.location:com.google.android.filament/Renderer/skipFrame/#long/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/skip-frame.md
 $dokka.location:com.google.android.filament/Renderer/skipNextFrames/#int/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/skip-next-frames.md
 $dokka.location:com.google.android.filament/Renderer/wrap/#long#com.google.android.filament.Engine/PointingToDeclaration/filament-android/com.google.android.filament/-renderer/wrap.md

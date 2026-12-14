@@ -19,9 +19,11 @@ package com.google.android.filament.validation
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
+import com.google.android.filament.Colors
 import com.google.android.filament.utils.AutomationEngine
 import com.google.android.filament.utils.ImageDiff
 import com.google.android.filament.utils.ModelViewer
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -232,6 +234,8 @@ class ValidationRunner(
                         content.renderer = mv.renderer
                         content.scene = mv.scene
                         content.lightManager = mv.engine.lightManager
+                        content.sunlight = mv.light
+                        content.indirectLight = mv.scene.indirectLight
                         // Tick
                         val deltaTime = 1.0f / 60.0f
                         engine.tick(mv.engine, content, deltaTime)
@@ -275,11 +279,34 @@ class ValidationRunner(
         }
     }
 
+    /**
+     * The AutomationEngine drives the ModelViewer sun and applies its own LightSettings defaults
+     * to it, which differ from the sun that ModelViewer creates. Put the ModelViewer sun values
+     * first in the spec so that a config that does not set them renders with the ModelViewer sun.
+     * The AutomationEngine applies "base" keys in order, so any sunlight value set by the config,
+     * flat or nested, comes later and wins.
+     */
+    private fun withModelViewerSunDefaults(rendering: JSONObject): JSONObject {
+        // Keep these in sync with the sun built in the ModelViewer constructor.
+        val color = Colors.cct(6_500.0f, null)
+        val spec = JSONObject()
+        spec.put("lighting.sunlight.direction", JSONArray(listOf(0.0, -1.0, 0.0)))
+        spec.put("lighting.sunlight.color",
+                JSONArray(listOf(color[0].toDouble(), color[1].toDouble(), color[2].toDouble())))
+        spec.put("lighting.sunlight.intensity", 100_000.0)
+        val keys = rendering.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            spec.put(k, rendering.get(k))
+        }
+        return spec
+    }
+
     private fun startAutomation() {
         val test = currentTestConfig!!
         val specJson = JSONObject()
         specJson.put("name", test.name)
-        specJson.put("base", test.rendering)
+        specJson.put("base", withModelViewerSunDefaults(test.rendering))
         val fullSpec = "[${specJson.toString()}]"
 
         currentEngine = AutomationEngine(fullSpec)

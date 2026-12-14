@@ -136,7 +136,8 @@ private:
 
     static void registerPerformancePasses(spvtools::Optimizer& optimizer, Config const& config);
 
-    static void optimizeSpirv(OptimizerPtr optimizer, SpirvBlob &spirv);
+    static void optimizeSpirv(OptimizerPtr optimizer, SpirvBlob &spirv,
+            bool canonicalizeIds = true);
 
     void fixupClipDistance(SpirvBlob& spirv, GLSLPostProcessor::Config const& config) const;
 

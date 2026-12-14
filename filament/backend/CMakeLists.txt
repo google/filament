@@ -95,6 +95,8 @@ if (FILAMENT_SUPPORTS_OPENGL AND NOT FILAMENT_USE_EXTERNAL_GLES3)
             src/opengl/GLTexture.h
             src/opengl/GLUtils.cpp
             src/opengl/GLUtils.h
+            src/opengl/GLWorkerSync.cpp
+            src/opengl/GLWorkerSync.h
             src/opengl/GLMemoryMappedBuffer.cpp
             src/opengl/GLMemoryMappedBuffer.h
             src/opengl/OpenGLBlobCache.cpp
@@ -640,6 +642,7 @@ if (FILAMENT_BUILD_TESTING)
             test/test_ThreadPriorityOverride.cpp
             test/test_AsyncUploads.cpp
             test/test_Platform.cpp
+            test/test_SkipFrame.cpp
             test/test_VulkanPipelineCache.cpp
         )
         if (FILAMENT_SUPPORTS_VULKAN)
@@ -662,6 +665,7 @@ if (FILAMENT_BUILD_TESTING)
             list(APPEND BACKEND_TEST_SRC
                 test/test_MetalAsyncJobs.mm
                 test/test_MetalBlitter.mm
+                test/test_MetalSkipFrame.mm
             )
         endif()
         set(BACKEND_TEST_LIBS

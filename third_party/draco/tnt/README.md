@@ -25,3 +25,4 @@ The following directories are excluded from the upstream `draco` repository:
 - `testdata`
 - `unity`
 - `maya`
+- `docs`

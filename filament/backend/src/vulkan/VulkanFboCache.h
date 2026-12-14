@@ -29,6 +29,10 @@
 
 #include <tsl/robin_map.h>
 
+namespace test {
+struct SkipFrameTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 struct VulkanFramebuffer;
@@ -120,10 +124,18 @@ public:
     // Evicts old unused Vulkan objects. Call this once per frame.
     void gc() noexcept;
 
+    // Evicts old unused VkFramebuffer entries without aging VkRenderPass entries.
+    void gcFramebuffers() noexcept;
+
+    // Evicts all cached VkFramebuffer entries immediately. VkRenderPass entries are kept and age
+    // out through gc().
+    void evictAll() noexcept;
+
     // Frees all Vulkan objects. Call this during shutdown before the device is destroyed.
     void terminate() noexcept;
 
 private:
+    friend struct ::test::SkipFrameTestPeer;
     VkDevice mDevice;
     using FboMap = tsl::robin_map<FboKey, FboVal, FboKeyHashFn, FboKeyEqualFn>;
     FboMap mFramebufferCache;
@@ -132,6 +144,7 @@ private:
     RenderPassMap mRenderPassCache;
     tsl::robin_map<VkRenderPass, uint32_t> mRenderPassRefCount;
     uint32_t mCurrentTime = 0;
+    uint32_t mRenderPassTime = 0;
     uint32_t mTimeBeforeEvictionFbo;
 };
 

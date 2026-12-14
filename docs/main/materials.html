@@ -1621,7 +1621,9 @@ non-shader data.</p>
 </li>
 <li class="minus"><code>fog</code>, used when global fog is applied to the scene
 </li>
-<li class="minus"><code>vsm</code>, used when VSM shadows are enabled and the object is a shadow receiver
+<li class="minus"><code>vsm</code>, used when the View's shadow type is <code>VSM</code>, <code>DPCF</code> or <code>PCSS</code>. This removes the shaders
+  that render the shadow maps for these shadow types, so the object must not cast shadows in such
+  views. The material can still be drawn there, but doesn't receive shadows
 </li>
 <li class="minus"><code>ssr</code>, used when screen-space reflections are enabled in the View
 </li>
@@ -3062,7 +3064,9 @@ variants:
 </li>
 <li class="minus"><code>fog</code>, used when global fog is applied to the scene
 </li>
-<li class="minus"><code>vsm</code>, used when VSM shadows are enabled and the object is a shadow receiver
+<li class="minus"><code>vsm</code>, used when the View's shadow type is <code>VSM</code>, <code>DPCF</code> or <code>PCSS</code>. This removes the shaders
+  that render the shadow maps for these shadow types, so the object must not cast shadows in such
+  views. The material can still be drawn there, but doesn't receive shadows
 </li>
 <li class="minus"><code>ssr</code>, used when screen-space reflections are enabled in the View
 </li>

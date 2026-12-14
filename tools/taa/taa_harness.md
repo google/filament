@@ -32,14 +32,14 @@ option presets), pass `--benchmark` (`-b`) for quality qualification, `--perf` f
 performance timing, or `-b --perf` to run both in a unified 4-axis scorecard.
 
 Instead of running a single model, `--benchmark` executes a curated 11-scenario suite across five
-scenes (`Fox.glb`, `DamagedHelmet.glb`, `SubpixelStar.glb`, `SSRReflection.glb`, and
-`BusterDrone.glb`, at `-u 2 -F box` by default) and distills the results into **3 headline
+scenes (`Fox.glb`, `BoomBox.glb`, `SubpixelStar.glb`, `SSRReflection.glb`, and
+`ArticulatedClockwork.glb`, at `-u 2 -F box` by default) and distills the results into **3 headline
 qualification metrics** in decibels (dB, where higher is always better: `+3 dB` = 2x less error
 energy, `+6 dB` = 2x lower RMS error) alongside their direct physical units:
 
 1. **`Spatial Quality` (dB & Correlated Detail %)** — Static converged accuracy combining
    silhouette MSE (`0.50`) and whole-frame MSE (`0.50`) on real geometry (`fox_static`,
-   `helmet_static`) with phase-correlated Laplacian detail transfer (`detail_transfer_mean`,
+   `boombox_static`) with phase-correlated Laplacian detail transfer (`detail_transfer_mean`,
    including `star_static`), so neither blur nor ghosting/ringing overshoot (`spurious_hf_mean`)
    can game the score.
 2. **`Temporal Stability` (dB & Top-1% / Sub-Pixel Flicker RMS)** — Worst-1% pixel residual
@@ -48,8 +48,8 @@ energy, `+6 dB` = 2x lower RMS error) alongside their direct physical units:
    drift (`fox_drift`).
 3. **`Motion Robustness` (dB & Dynamic Edge RMSE)** — Combines `edge_rmse_mean` (`0.50`),
    `edge_ghost_peak` (`0.35`), and unrecovered post-motion `edge_tail_error` (`0.15`) across:
-   - **Tracked Motion** (`helmet_cam_rotate`, `helmet_cam_dolly`, `fox_obj_translate`,
-     `helmet_obj_spin`, and `buster_drone_anim` articulated multi-node rigid animation, all with
+   - **Tracked Motion** (`boombox_cam_rotate`, `boombox_cam_dolly`, `fox_obj_translate`,
+     `boombox_obj_spin`, and `clockwork_anim` articulated multi-node rigid animation, all with
      `motionVectors = true`)
    - **Unmodeled Motion** (`fox_skinned_run` skeletal animation clip `-A 2`, and `ssr_reflection`
      sliding specular reflection with SSR enabled)
@@ -238,13 +238,13 @@ cleanly.
 | scene | what it is for |
 |---|---|
 | `third_party/models/Fox/Fox.glb` | the default, and what the checked-in baseline is generated from. Thin limbs, hard silhouettes, and the only scene here with a *skinned* animation. **`-A` matters**: 0 (`Survey`, the default) barely moves, 1 is `Walk`, 2 is `Run`. With `--object-motion translate` it is also the rigid moving-object scene with the hardest silhouettes. |
-| `third_party/models/DamagedHelmet/DamagedHelmet.glb` | specular and normal-mapped content Fox has none of; it is what made two upscaling bugs visible that Fox alone missed. No checked-in baseline — generate one before leaning on it. With `--object-motion spin` it is the moving-object scene whose *interior* has the most to lose to camera-only reprojection: highlights slide across the surface as it turns. |
-| `third_party/models/BusterDrone/BusterDrone.glb` | self-contained GLB repackaging of `third_party/models/BusterDrone/scene.gltf`: the only real-content asset with an articulated *rigid* multi-node animation (propellers, hull panels, turbines across 39 meshes / 33 animated child nodes; no skin), so the `--object-motion animation` scene where per-object motion vectors apply (`buster_drone_anim` and `perf_buster_drone_anim`). Note that `t = [0, 0.73s)` in clip `-A 0` is stationary; pass `--animation-start` (e.g. `10.0` or `6.0`) to measure active rigid-node motion. |
+| `third_party/models/BoomBox/BoomBox.glb` | CC0 1.0 specular, metallic/roughness, and normal-mapped content Fox has none of (speaker grilles, brushed metal trim, emissive/chrome controls, and distinct front/back faces). No checked-in baseline — generate one before leaning on it. With `--object-motion spin` it is the moving-object scene whose *interior* has the most to lose to camera-only reprojection: highlights and fine speaker-mesh detail slide across the surface as it turns. |
+| `tools/taa/models/ArticulatedClockwork/ArticulatedClockwork.glb` | Apache-2.0 procedural articulated *rigid* multi-node mechanism (8 textured PBR meshes across 9 nodes / 7 animated child nodes in a 3-level hierarchy, zero skins): counter-rotating toothed gears, oscillating pendulum arm with weighted bob, eccentric slider bar, and orbiting satellite block — all moving continuously from `t = 0.0s` so `--object-motion animation` produces strong, measurable per-object motion-vector signal (`clockwork_anim` and `perf_clockwork_anim`). |
 | `tools/taa/models/SubpixelStar/SubpixelStar.glb` | sub-pixel flicker on thin high-contrast geometry (below). |
 | `tools/taa/models/ParallaxPillar/ParallaxPillar.glb` | a chroma-distinct silhouette edge under camera parallax. |
 | `tools/taa/models/SSRReflection/SSRReflection.glb` | chroma motion from a view-dependent reflection on a geometrically static surface. |
 
-Only Fox and BusterDrone have animation. On every other scene `--object-motion animation` plays
+Only Fox and ArticulatedClockwork have animation. On every other scene `--object-motion animation` plays
 nothing and therefore measures exactly what `static` does — identical numbers, not a second data
 point. Don't read them as one. `translate` and `spin` move any scene.
 
@@ -258,8 +258,8 @@ cat > /tmp/mv_on.json <<'EOF'
 { "view": { "motionVectors": { "enabled": true } } }
 EOF
 H=./out/cmake-debug/tools/taa/taa_harness
-$H -e -r object --object-motion spin -F box -q -o /tmp/spin_off.json third_party/models/DamagedHelmet/DamagedHelmet.glb
-$H -e -r object --object-motion spin -F box -q -s /tmp/mv_on.json -o /tmp/spin_on.json third_party/models/DamagedHelmet/DamagedHelmet.glb
+$H -e -r object --object-motion spin -F box -q -o /tmp/spin_off.json third_party/models/BoomBox/BoomBox.glb
+$H -e -r object --object-motion spin -F box -q -s /tmp/mv_on.json -o /tmp/spin_on.json third_party/models/BoomBox/BoomBox.glb
 ```
 
 What to look at: `edge_ghost_peak` and `edge_rmse_mean` (the interior and trailing-edge smear
@@ -269,13 +269,12 @@ still resolves), and `sharpness_mean` (interior detail that misaligned history b
 swapped; `--camera-motion translate` vs `--object-motion translate` should then agree closely
 with motion vectors on, and disagree without them.
 
-Measured on lavapipe, `-F box -M 4`, motion vectors off → on: DamagedHelmet `translate`
-edge_rmse_mean 0.167 → 0.028 (1:1) and 0.192 → 0.054 (2:1), `spin` 0.148 → 0.050 and 0.179 →
-0.087; Fox `translate` 0.102 → 0.032 and 0.129 → 0.052; edge_ghost_peak drops by 3-14x in every
-case. BusterDrone `animation` barely changes (its propellers are thin and fast; the body moves a
-few texels), so it is a smoke test, not a measurement. With `motionAdaptiveHistory` on, a moving
-object re-arms the global `motionHoldFrames` hold; that is what the numbers above include, and
-removing the trigger costs 3-11% of edge_rmse_mean on these scenes (the derivation is in
+With motion vectors off → on, rigid motion cuts `edge_rmse_mean` and `edge_ghost_peak` dramatically
+on `BoomBox` (`spin` and `translate`), `Fox` (`translate`), and `ArticulatedClockwork`
+(`animation`, where multi-level rigid child transforms translate and counter-rotate across the
+frame from `t = 0.0s`). With `motionAdaptiveHistory` on, a moving
+object re-arms the global `motionHoldFrames` hold; removing that trigger costs 3-11% of
+`edge_rmse_mean` on rigid-motion scenes (the derivation is in
 `filament/src/materials/antiAliasing/taa/taa.md`).
 
 ### Ring-binned flicker, with `SubpixelStar`
@@ -444,7 +443,7 @@ Fox and quietly puts the third column back up near `defaults` has broken it.
 | `--camera-translation-align as-requested\|pixel\|subpixel` | `as-requested` | isolates history-buffer resampling specifically — `pixel` = every reprojection an exact texel fetch, `subpixel` = every reprojection a half-texel fetch. Also applies to `--object-motion translate` |
 | `--object-motion animation\|translate\|spin` | `animation` | what the `object` regime moves: the glTF clip, the asset's root entity dollying screen-right, or the root entity spinning about its vertical axis. Only the last two are rigid, i.e. visible to motion vectors |
 | `-A` | 0 | which glTF animation `--object-motion animation` plays — **check this**, the default is often not the one that moves; see Test scenes |
-| `--animation-start` | 0.0 | start offset in seconds within the glTF animation clip (used by `buster_drone_anim` to skip stationary intro frames) |
+| `--animation-start` | 0.0 | start offset in seconds within the glTF animation clip (e.g. to skip stationary intro frames on clips that do not start in motion) |
 | `--object-speed` | 0 (= mode default: 1.0 / 90) | `animation`: playback multiplier; `spin`: degrees/second |
 | `--object-texels-per-frame` | 3.5 | `translate` speed, in render-resolution texels/frame at the target's depth — same convention and default as `--camera-texels-per-frame` |
 | `-d <dir>` | off | dump captures/references/amplified diffs/mask as PNGs — use this to actually *look at* a discrepancy the numbers flag |

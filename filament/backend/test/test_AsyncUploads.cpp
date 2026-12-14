@@ -22,10 +22,18 @@
 #include "Skip.h"
 #include "TrianglePrimitive.h"
 
+#include <private/backend/CommandBufferQueue.h>
+#include <private/backend/CommandStream.h>
+#include <private/backend/Driver.h>
+#include <private/backend/PlatformFactory.h>
+
 #include <backend/BufferDescriptor.h>
 #include <backend/CallbackHandler.h>
+#include <backend/DriverEnums.h>
 #include <backend/PixelBufferDescriptor.h>
+#include <backend/Platform.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -108,7 +116,7 @@ TEST_F(BackendTest, BasicAsyncFlow) {
             // skipFrame(); a real app does this every frame via the Renderer, but this low-level
             // test bypasses that loop entirely. Backends with a dedicated worker thread (OpenGL,
             // Metal) don't need this, but calling it is harmless for them too.
-            api.skipFrame();
+            api.skipFrame(SkipFrameFlags::NONE);
             api.finish();
             executeCommands();
             getDriver().purge();
@@ -263,7 +271,7 @@ TEST_F(BackendTest, CanceledAsyncCallInvokesCallback) {
             // skipFrame(); a real app does this every frame via the Renderer, but this low-level
             // test bypasses that loop entirely. Backends with a dedicated worker thread (OpenGL,
             // Metal) don't need this, but calling it is harmless for them too.
-            api.skipFrame();
+            api.skipFrame(SkipFrameFlags::NONE);
             api.finish();
             executeCommands();
             getDriver().purge();
@@ -302,7 +310,7 @@ TEST_F(BackendTest, CanceledSetVertexBufferObjectAsyncInvokesCallback) {
         int attempts = 0;
         while (!flag && attempts < 1000) {
             // See BasicAsyncFlow for why skipFrame() is needed here.
-            api.skipFrame();
+            api.skipFrame(SkipFrameFlags::NONE);
             api.finish();
             executeCommands();
             getDriver().purge();
@@ -491,7 +499,7 @@ TEST_F(BackendTest, DestroyAfterAsyncUpdatePreservesFifo) {
         int attempts = 0;
         while (!flag && attempts < 1000) {
             // See BasicAsyncFlow for why skipFrame() is needed here.
-            api.skipFrame();
+            api.skipFrame(SkipFrameFlags::NONE);
             api.finish();
             executeCommands();
             getDriver().purge();
@@ -1076,6 +1084,220 @@ TEST_F(BackendTest, CanceledQueuedAsyncUploadReleasesBufferThroughHandler) {
     EXPECT_TRUE(uploads.indexRelease.throughHandler) << "updateIndexBufferAsync";
     EXPECT_TRUE(uploads.bufferRelease.throughHandler) << "updateBufferObjectAsync";
     EXPECT_TRUE(uploads.imageRelease.throughHandler) << "update3DImageAsync";
+}
+
+TEST_F(BackendTest, AsyncUploadThenGenerateMipmaps) {
+    SKIP_IF(Backend::VULKAN, "the test harness does not enable asynchronous mode for Vulkan");
+
+    constexpr uint32_t kSize = 16;
+    constexpr uint8_t kLevels = 4;
+    constexpr uint32_t kRed = 0xFF0000FFu;
+    constexpr uint32_t kGreen = 0xFF00FF00u;
+    constexpr uint32_t kBlue = 0xFFFF0000u;
+
+    auto& api = getDriverApi();
+    auto swapChain = addCleanup(createSwapChain());
+    api.makeCurrent(swapChain, swapChain);
+
+    std::atomic<std::thread::id> workerId{};
+    bool probeDone = false;
+    api.queueCommandAsync([&workerId] { workerId = std::this_thread::get_id(); }, nullptr,
+            signalCallback, &probeDone);
+    for (int attempts = 0; !probeDone && attempts < 1000; ++attempts) {
+        api.skipFrame(SkipFrameFlags::NONE);
+        executeCommands();
+        getDriver().purge();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!probeDone) {
+        flushAndWait();
+        FAIL() << "async probe timed out";
+    }
+    bool const hasWorkerThread = workerId.load() != std::this_thread::get_id();
+
+    auto waitFor = [&](const bool& flag) {
+        int attempts = 0;
+        while (!flag && attempts < 1000) {
+            if (!hasWorkerThread) {
+                api.skipFrame(SkipFrameFlags::NONE);
+                executeCommands();
+            }
+            getDriver().purge();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            attempts++;
+        }
+        EXPECT_TRUE(flag);
+    };
+
+    auto makeSolidImage = [](uint32_t const rgba) {
+        size_t const count = size_t(kSize) * kSize;
+        auto* data = static_cast<uint32_t*>(malloc(count * sizeof(uint32_t)));
+        std::fill_n(data, count, rgba);
+        return PixelBufferDescriptor(data, count * sizeof(uint32_t), PixelDataFormat::RGBA,
+                PixelDataType::UBYTE, [](void* buffer, size_t, void*) { free(buffer); });
+    };
+
+    bool created = false;
+    TextureUsage const usage = TextureUsage::DEFAULT | TextureUsage::GEN_MIPMAPPABLE |
+            TextureUsage::COLOR_ATTACHMENT | TextureUsage::BLIT_SRC;
+    TextureHandle const th = addCleanup(api.createTextureAsync(SamplerType::SAMPLER_2D, kLevels,
+            TextureFormat::RGBA8, 1, kSize, kSize, 1, usage, nullptr, signalCallback, &created));
+    executeCommands();
+    waitFor(created);
+    if (!created) {
+        flushAndWait();
+        return;
+    }
+
+    // Two uploads in one batch make the second worker fence replace the first before the backend runs.
+    bool upload1Done = false;
+    bool upload2Done = false;
+    api.update3DImageAsync(th, 0, 0, 0, 0, kSize, kSize, 1, makeSolidImage(kRed), nullptr,
+            signalCallback, &upload1Done);
+    api.update3DImageAsync(th, 0, 0, 0, 0, kSize, kSize, 1, makeSolidImage(kGreen), nullptr,
+            signalCallback, &upload2Done);
+    executeCommands();
+    waitFor(upload1Done);
+    waitFor(upload2Done);
+
+    api.generateMipmaps(th);
+
+    auto readMipAndCheck = [&](uint8_t const level, uint32_t const expected) {
+        uint32_t const mipSize = kSize >> level;
+        std::vector<uint32_t> pixels(size_t(mipSize) * mipSize, 0u);
+        bool readDone = false;
+        api.readTexture(th, level, 0, 0, 0, mipSize, mipSize,
+                PixelBufferDescriptor(pixels.data(), pixels.size() * sizeof(uint32_t),
+                        PixelDataFormat::RGBA, PixelDataType::UBYTE,
+                        [](void*, size_t, void* user) { *static_cast<bool*>(user) = true; },
+                        &readDone));
+        flushAndWait();
+        EXPECT_TRUE(readDone);
+        for (uint32_t const px : pixels) {
+            if (px != expected) {
+                EXPECT_EQ(expected, px) << "mip level " << +level;
+                break;
+            }
+        }
+    };
+
+    readMipAndCheck(1, kGreen);
+    readMipAndCheck(3, kGreen);
+
+    // Same-batch finish() must wait on drained worker GPU work before generateMipmaps() runs.
+    bool upload3Done = false;
+    api.update3DImageAsync(th, 0, 0, 0, 0, kSize, kSize, 1, makeSolidImage(kBlue), nullptr,
+            signalCallback, &upload3Done);
+    api.finish();
+    api.generateMipmaps(th);
+    readMipAndCheck(1, kBlue);
+    waitFor(upload3Done);
+}
+
+TEST(AsyncUploadsAmortizedTest, DeferAsyncWorkDefersAmortizationJobs) {
+    if (BackendTest::sBackend == Backend::NOOP) {
+        GTEST_SKIP() << "NOOP backend does not execute async jobs.";
+    }
+
+    auto backend = static_cast<filament::backend::Backend>(BackendTest::sBackend);
+    Platform* platform = PlatformFactory::create(&backend);
+    ASSERT_NE(platform, nullptr);
+
+    if (static_cast<uint8_t>(backend) != static_cast<uint8_t>(BackendTest::sBackend)) {
+        PlatformFactory::destroy(&platform);
+        GTEST_SKIP() << "Requested backend is unavailable on this host.";
+    }
+
+    struct ConfigAccessor : BackendTest {
+        static Platform::DriverConfig get() { return getDriverConfig(); }
+    };
+    Platform::DriverConfig driverConfig = ConfigAccessor::get();
+    driverConfig.asynchronousMode = Platform::AsynchronousMode::AMORTIZATION;
+    Driver* driver = platform->createDriver(nullptr, driverConfig);
+    ASSERT_NE(driver, nullptr);
+
+    if (!driver->isAsynchronousModeEnabled()) {
+        driver->terminate();
+        delete driver;
+        PlatformFactory::destroy(&platform);
+        GTEST_SKIP() << "Backend does not enable asynchronous mode with AMORTIZATION.";
+    }
+
+    constexpr size_t kMinCommandBuffersSize = 1 * 1024 * 1024;
+    constexpr size_t kCommandBuffersSize = 3 * kMinCommandBuffersSize;
+    CommandBufferQueue queue(kMinCommandBuffersSize, kCommandBuffersSize, /*paused=*/false);
+    CommandStream api(*driver, queue.getCircularBuffer());
+
+    auto flushAndExecute = [&]() {
+        queue.flush();
+        auto buffers = queue.waitForCommands();
+        for (auto& item : buffers) {
+            if (item.begin) {
+                api.execute(item.begin);
+                queue.releaseBuffer(item);
+            }
+        }
+    };
+
+    constexpr uint32_t kBufferSize = 256;
+    Handle<HwBufferObject> bo = api.createBufferObject(
+            kBufferSize, BufferObjectBinding::UNIFORM, BufferUsage::STATIC);
+
+    std::atomic_bool done{ false };
+    AsyncCallStatus asyncStatus = AsyncCallStatus::CANCELED;
+    struct State {
+        std::atomic_bool* done;
+        AsyncCallStatus* status;
+    } state{ &done, &asyncStatus };
+
+    void* const staging = std::malloc(kBufferSize);
+    ASSERT_NE(staging, nullptr);
+    std::memset(staging, 0xAB, kBufferSize);
+    BufferDescriptor desc(
+            staging, kBufferSize,
+            [](void* buffer, size_t, void*) { std::free(buffer); }, nullptr);
+
+    api.updateBufferObjectAsync(
+            bo, std::move(desc), 0, nullptr,
+            [](void* user, AsyncCallStatus status) {
+                auto* s = static_cast<State*>(user);
+                *s->status = status;
+                s->done->store(true, std::memory_order_release);
+            },
+            &state);
+    flushAndExecute();
+    driver->purge();
+
+    // Skipping frames with DEFER_ASYNC_WORK (DISPLAY_STUFFED) must not advance the AmortizationWorker.
+    // Do not call api.finish() here, because finish() explicitly drains getJobWorker().
+    for (int i = 0; i < 5; ++i) {
+        api.skipFrame(SkipFrameFlags::KEEP_CACHES | SkipFrameFlags::DEFER_ASYNC_WORK);
+        flushAndExecute();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        driver->purge();
+    }
+    EXPECT_FALSE(done.load(std::memory_order_acquire));
+
+    // Once DEFER_ASYNC_WORK is cleared, skipFrame drives the AmortizationWorker to completion.
+    int attempts = 0;
+    while (!done.load(std::memory_order_acquire) && attempts < 1000) {
+        api.skipFrame(SkipFrameFlags::NONE);
+        flushAndExecute();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        driver->purge();
+        ++attempts;
+    }
+    EXPECT_TRUE(done.load(std::memory_order_acquire));
+    EXPECT_EQ(asyncStatus, AsyncCallStatus::COMPLETED);
+
+    api.destroyBufferObject(bo);
+    api.finish();
+    flushAndExecute();
+    driver->purge();
+
+    driver->terminate();
+    delete driver;
+    PlatformFactory::destroy(&platform);
 }
 
 } // namespace test
