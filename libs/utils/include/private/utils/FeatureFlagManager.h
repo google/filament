@@ -65,6 +65,8 @@ public:
             } debug;
             struct {
                 bool disable_gpu_complete_metric = false;
+                // Workaround for ANGLE/driver timer query hangs (b/596128477), not a Filament bug.
+                bool disable_timer_queries = false;
             } frame_info;
             // Automatically requests a frame skip when the CPU gets too much ahead of the display. This can prevent
             // stalls on Android, e.g. when running out buffers, but this also keeps the expected latency in check.
