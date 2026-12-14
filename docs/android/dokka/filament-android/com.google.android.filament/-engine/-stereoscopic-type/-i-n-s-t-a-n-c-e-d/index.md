@@ -5,4 +5,6 @@
 [main]\
 [INSTANCED](index.md)
 
-Stereoscopic rendering is performed using instanced rendering technique.
+#### Deprecated
+
+Instanced stereo is no longer supported. Use MULTIVIEW instead.

@@ -16,7 +16,7 @@ main
 | priority | Which priority queue to use, LOW or HIGH. |
 | material | The Material to compile. |
 | view | The View in which the material will be rendered. |
-| shadowReceiver | Indicates whether to compile the shadow-receiving variants. Pass `FeatureState::INDETERMINATE` to compile both permutations. |
+| shadowReceiver | Indicates whether to compile the shadow receiver specializations. Pass `FeatureState::INDETERMINATE` to compile both permutations. |
 | skinning | Indicates whether to compile the skinning variants. Pass `FeatureState::INDETERMINATE` to compile both permutations. |
 | handler | Handler to dispatch the callback or nullptr for the default handler. |
 | callback | Callback called on the main thread when the compilation is done by the backend. |
