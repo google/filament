@@ -158,6 +158,8 @@ private:
         return !bool(mCurrentRenderPass.renderTarget);
     }
 
+    resource_ptr<VulkanTexture> getOrCreateFallbackExternalTexture();
+
     JobQueue* getJobQueue() const noexcept { return mJobQueue.get(); }
     JobWorker* getJobWorker() const noexcept { return mJobWorker.get(); }
 
@@ -166,6 +168,7 @@ private:
 
     resource_ptr<VulkanSwapChain> mCurrentSwapChain;
     resource_ptr<VulkanRenderTarget> mDefaultRenderTarget;
+    resource_ptr<VulkanTexture> mFallbackExternalTexture;
     VulkanRenderPassContext mCurrentRenderPass = {};
     VmaAllocator mAllocator = VK_NULL_HANDLE;
     VkDebugReportCallbackEXT mDebugCallback = VK_NULL_HANDLE;
