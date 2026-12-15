@@ -22,6 +22,8 @@
 #include "VulkanMemory.h"
 #include "VulkanTexture.h"
 
+#include "vulkan/utils/Conversion.h"
+
 #include <backend/PixelBufferDescriptor.h>
 
 #include <utils/Panic.h>
@@ -111,6 +113,18 @@ VkImage VulkanAttachment::getImage() const {
 
 VkFormat VulkanAttachment::getFormat() const {
     return texture ? texture->getVkFormat() : VK_FORMAT_UNDEFINED;
+}
+
+fvkutils::ClearColorKind VulkanAttachment::getClearColorKind() const {
+    // External / swap chain textures report TextureFormat::UNUSED, which is treated as float.
+    TextureFormat const format = texture ? texture->format : TextureFormat::UNUSED;
+    if (isUnsignedIntFormat(format)) {
+        return fvkutils::ClearColorKind::UnsignedInt;
+    }
+    if (isSignedIntFormat(format)) {
+        return fvkutils::ClearColorKind::SignedInt;
+    }
+    return fvkutils::ClearColorKind::Float;
 }
 
 VulkanLayout VulkanAttachment::getLayout() const {

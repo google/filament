@@ -174,6 +174,39 @@ VulkanAttachment createSwapchainAttachment(const fvkmemory::resource_ptr<VulkanT
     };
 }
 
+// Load / store ops for a single image. `flag` is the single TargetBufferFlags bit for this image
+// (COLOR0 << slot, DEPTH, or STENCIL). `usesLazilyAllocatedMemory` is for images that are not
+// flushed to memory (e.g. an MSAA image that is resolved within the pass; the store op for the
+// resolve target is handled separately). It should only be set for color images, and should be
+// left as the default (false) for depth / stencil buffers.
+VulkanFboCache::RenderingAttachmentOps getAttachmentOps(
+        VulkanFboCache::RenderPassKey const& rpKey, TargetBufferFlags flag,
+        bool usesLazilyAllocatedMemory = false) noexcept {
+    return {
+        .load = any(rpKey.clear & flag)
+            ? VK_ATTACHMENT_LOAD_OP_CLEAR
+            : any(rpKey.discardStart & flag)
+                ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                : VK_ATTACHMENT_LOAD_OP_LOAD,
+        .store = (usesLazilyAllocatedMemory || any(rpKey.discardEnd & flag))
+            ? VK_ATTACHMENT_STORE_OP_DONT_CARE
+            : VK_ATTACHMENT_STORE_OP_STORE,
+    };
+}
+
+// Converts a color slot number to the TargetBufferFlags value for that color
+// slot. Simple bit shift.
+inline TargetBufferFlags getColorFlag(uint8_t slot) noexcept {
+    return TargetBufferFlags(int(TargetBufferFlags::COLOR0) << slot);
+}
+
+// Checks if the bit for usesLazilyAllocatedMemory is set for the specified
+// color slot. Typically used for MSAA images.
+inline bool isLazilyAllocated(VulkanFboCache::RenderPassKey const& rpKey,
+        uint8_t slot) noexcept {
+    return rpKey.usesLazilyAllocatedMemory & (1u << slot);
+}
+
 } // anonymous namespace
 
 VulkanDescriptorSetLayout::VulkanDescriptorSetLayout(DescriptorSetLayout&& layout,
@@ -362,15 +395,8 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
 
         mProtected |= texture->getIsProtected();
 
-        size_t const compactIdx = attachments.size();
         attachments.push_back(attachment);
         mInfo->colors.set(index);
-
-        TextureFormat const fmt = texture->format;
-        mInfo->colorClearKinds[compactIdx] = isUnsignedIntFormat(fmt) ?
-                VulkanRenderTarget::ColorClearKind::UnsignedInt : isSignedIntFormat(fmt) ?
-                        VulkanRenderTarget::ColorClearKind::SignedInt :
-                        VulkanRenderTarget::ColorClearKind::Float;
 
         baseRpKey.colorFormat[index] = attachment.getFormat();
         fboAttachments.color[index] = attachment.getImageView();
@@ -518,6 +544,77 @@ void VulkanRenderTarget::emitBarriersEndRenderPass(VulkanCommandBuffer& commands
             }
         }
     }
+}
+
+VulkanFboCache::RenderPassAttachmentOps VulkanRenderTarget::getRenderPassAttachmentOps(
+        VulkanFboCache::RenderPassKey const& rpKey) noexcept {
+    VulkanFboCache::RenderPassAttachmentOps ops{};
+    for (uint8_t slot = 0; slot < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; slot++) {
+        ops.color[slot] = getAttachmentOps(rpKey, getColorFlag(slot),
+                isLazilyAllocated(rpKey, slot));
+    }
+    ops.depth = getAttachmentOps(rpKey, TargetBufferFlags::DEPTH);
+    ops.stencil = getAttachmentOps(rpKey, TargetBufferFlags::STENCIL);
+    return ops;
+}
+
+uint8_t VulkanRenderTarget::getColorAttachmentInfos(VulkanFboCache::RenderPassKey const& rpKey,
+        RenderPassParams const& params,
+        std::array<VkRenderingAttachmentInfo, MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT>& outInfos)
+        const noexcept {
+    VulkanFboCache::FboAttachments const& fboAttachments = mInfo->fboAttachments;
+    uint8_t count = 0;
+    for (uint8_t slot = 0; slot < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; slot++) {
+        if (!mInfo->colors[slot]) {
+            continue;
+        }
+
+        VulkanFboCache::RenderingAttachmentOps const ops = getAttachmentOps(rpKey,
+                getColorFlag(slot), isLazilyAllocated(rpKey, slot));
+        // Note - getColor(...) uses a packed index, rather than the index within
+        // mInfo->colors.
+        fvkutils::ClearColorKind const clearKind = getColor(count).getClearColorKind();
+        // Use the VkFormat rather than the clear kind: external textures report
+        // TextureFormat::UNUSED, which would be classified as float.
+        bool const isIntFormat = fvkutils::isVkIntegerFormat(rpKey.base.colorFormat[slot]);
+        outInfos[count++] = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .pNext = nullptr,
+            .imageView = fboAttachments.color[slot],
+            .imageLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
+            .resolveMode = fboAttachments.resolve[slot] == VK_NULL_HANDLE
+                ? VK_RESOLVE_MODE_NONE
+                : isIntFormat  // Integer formats can't use VK_RESOLVE_MODE_AVERAGE_BIT
+                    ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+                    : VK_RESOLVE_MODE_AVERAGE_BIT,
+            .resolveImageView = fboAttachments.resolve[slot],
+            .resolveImageLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT_RESOLVE),
+            .loadOp = ops.load,
+            .storeOp = ops.store,
+            .clearValue = fvkutils::convertToVkClearValue(clearKind, params.clearColor),
+        };
+    }
+    return count;
+}
+
+VkRenderingAttachmentInfo VulkanRenderTarget::getDepthStencilAttachmentInfo(
+        TargetBufferFlags aspect, VulkanFboCache::RenderPassKey const& rpKey,
+        RenderPassParams const& params) const noexcept {
+    assert_invariant(aspect == TargetBufferFlags::DEPTH || aspect == TargetBufferFlags::STENCIL);
+    VulkanFboCache::RenderingAttachmentOps const ops = getAttachmentOps(rpKey, aspect);
+    return {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .pNext = nullptr,
+        .imageView = mInfo->fboAttachments.depthStencil,
+        .imageLayout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT),
+        // We don't currently support resolves for depth / stencil attachments.
+        .resolveMode = VK_RESOLVE_MODE_NONE,
+        .resolveImageView = VK_NULL_HANDLE,
+        .resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .loadOp = ops.load,
+        .storeOp = ops.store,
+        .clearValue = {.depthStencil = {float(params.clearDepth), params.clearStencil}},
+    };
 }
 
 VulkanVertexBufferInfo::VulkanVertexBufferInfo(
