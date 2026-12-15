@@ -26,8 +26,12 @@
 
 #include <utils/Panic.h>
 #include <utils/algorithm.h>
+#include <utils/compiler.h>
 #include <utils/debug.h>
 
+#include <algorithm>
+#include <cstring>
+#include <limits>
 #include <tuple>
 
 using namespace bluevk;
@@ -251,6 +255,160 @@ filament::backend::Platform::ExternalImageHandle createExternalImageFromRaw(
 #endif
     return {};
 
+}
+
+Yuv420StagingLayout computeYuv420StagingLayout(uint32_t const width, uint32_t const height,
+        uint32_t const maxExtent) noexcept {
+    if (width == 0 || height == 0 || maxExtent < 2u || width > maxExtent || height > maxExtent) {
+        return {};
+    }
+    uint32_t const maxAllowed = std::min(maxExtent, std::numeric_limits<uint32_t>::max() - 1u);
+    if (width > maxAllowed || height > maxAllowed) {
+        return {};
+    }
+    uint32_t const alignedWidth = (width + 1u) & ~1u;
+    uint32_t const alignedHeight = (height + 1u) & ~1u;
+    if (alignedWidth < 2u || alignedHeight < 2u ||
+            alignedWidth > maxExtent || alignedHeight > maxExtent) {
+        return {};
+    }
+
+    uint32_t const chromaWidth = alignedWidth / 2u;
+    uint32_t const chromaHeight = alignedHeight / 2u;
+    uint32_t const yRowStride = alignedWidth;
+    uint32_t const uvRowStride = chromaWidth * 2u;
+
+    VkDeviceSize const yPlaneSize = VkDeviceSize(yRowStride) * VkDeviceSize(alignedHeight);
+    if (yPlaneSize / alignedHeight != yRowStride) {
+        return {};
+    }
+    VkDeviceSize const uvPlaneSize = VkDeviceSize(uvRowStride) * VkDeviceSize(chromaHeight);
+    if (uvPlaneSize / chromaHeight != uvRowStride) {
+        return {};
+    }
+    VkDeviceSize const totalBufferSize = yPlaneSize + uvPlaneSize;
+    if (totalBufferSize < yPlaneSize || totalBufferSize > std::numeric_limits<size_t>::max()) {
+        return {};
+    }
+
+    return Yuv420StagingLayout{
+        .imageWidth = alignedWidth,
+        .imageHeight = alignedHeight,
+        .chromaWidth = chromaWidth,
+        .chromaHeight = chromaHeight,
+        .yRowStride = yRowStride,
+        .uvRowStride = uvRowStride,
+        .yPlaneSize = yPlaneSize,
+        .uvPlaneOffset = yPlaneSize,
+        .uvPlaneSize = uvPlaneSize,
+        .totalBufferSize = totalBufferSize,
+    };
+}
+
+bool packYuv420ToNv12(Yuv420SourcePlanes const& src, uint32_t const srcWidth,
+        uint32_t const srcHeight, void* const dstData, size_t const dstSize,
+        Yuv420StagingLayout const& layout) noexcept {
+    if (!layout.valid() || !dstData || dstSize < layout.totalBufferSize) {
+        return false;
+    }
+    if (layout.imageWidth < 2u || layout.imageHeight < 2u ||
+            (layout.imageWidth & 1u) != 0u || (layout.imageHeight & 1u) != 0u ||
+            layout.chromaWidth != layout.imageWidth / 2u ||
+            layout.chromaHeight != layout.imageHeight / 2u ||
+            layout.yRowStride < layout.imageWidth ||
+            layout.uvRowStride < layout.chromaWidth * 2u) {
+        return false;
+    }
+    VkDeviceSize const requiredYSize =
+            VkDeviceSize(layout.imageHeight - 1u) * VkDeviceSize(layout.yRowStride) +
+            VkDeviceSize(layout.imageWidth);
+    VkDeviceSize const requiredUvSpan =
+            VkDeviceSize(layout.chromaHeight - 1u) * VkDeviceSize(layout.uvRowStride) +
+            VkDeviceSize(layout.chromaWidth) * 2u;
+    if (layout.uvPlaneOffset < requiredYSize ||
+            layout.uvPlaneOffset > VkDeviceSize(dstSize) ||
+            requiredUvSpan > VkDeviceSize(dstSize) - layout.uvPlaneOffset ||
+            layout.uvPlaneOffset + requiredUvSpan > layout.totalBufferSize) {
+        return false;
+    }
+    if (srcWidth == 0 || srcHeight == 0 ||
+            srcWidth > layout.imageWidth || srcHeight > layout.imageHeight) {
+        return false;
+    }
+    if (!src.yData || !src.uData || !src.vData) {
+        return false;
+    }
+    if (src.yPixelStride == 0 || src.uPixelStride == 0 || src.vPixelStride == 0) {
+        return false;
+    }
+    if (src.chromaWidth == 0 || src.chromaHeight == 0) {
+        return false;
+    }
+
+    // Missing chroma samples are edge-clamped below.
+    uint32_t const srcChromaWidth = std::min(srcWidth / 2u + (srcWidth & 1u), src.chromaWidth);
+    uint32_t const srcChromaHeight = std::min(srcHeight / 2u + (srcHeight & 1u), src.chromaHeight);
+
+    // Verify row strides and plane byte spans cover the last byte read without 32-bit size_t
+    // overflow.
+    uint64_t const yMaxColOffset = uint64_t(srcWidth - 1u) * uint64_t(src.yPixelStride);
+    uint64_t const uMaxColOffset = uint64_t(srcChromaWidth - 1u) * uint64_t(src.uPixelStride);
+    uint64_t const vMaxColOffset = uint64_t(srcChromaWidth - 1u) * uint64_t(src.vPixelStride);
+    if (uint64_t(src.yRowStride) <= yMaxColOffset ||
+            uint64_t(src.uRowStride) <= uMaxColOffset ||
+            uint64_t(src.vRowStride) <= vMaxColOffset) {
+        return false;
+    }
+    uint64_t const maxSizeT = std::numeric_limits<size_t>::max();
+    if (uint64_t(srcHeight) * uint64_t(src.yRowStride) > maxSizeT ||
+            uint64_t(srcChromaHeight) * uint64_t(src.uRowStride) > maxSizeT ||
+            uint64_t(srcChromaHeight) * uint64_t(src.vRowStride) > maxSizeT) {
+        return false;
+    }
+
+    auto* const dstBytes = static_cast<uint8_t*>(dstData);
+    uint8_t* const yDst = dstBytes;
+    uint8_t* const uvDst = dstBytes + static_cast<size_t>(layout.uvPlaneOffset);
+
+    // Pack luminance plane (plane 0) with edge clamping for odd dimensions.
+    for (uint32_t row = 0; row < layout.imageHeight; ++row) {
+        uint32_t const srcRow = std::min(row, srcHeight - 1u);
+        uint8_t* const yRowDst = yDst + size_t(row) * size_t(layout.yRowStride);
+        uint8_t const* const yRowSrc = src.yData + size_t(srcRow) * size_t(src.yRowStride);
+        if (src.yPixelStride == 1u) {
+            std::memcpy(yRowDst, yRowSrc, srcWidth);
+        } else {
+            for (uint32_t col = 0; col < srcWidth; ++col) {
+                yRowDst[col] = yRowSrc[size_t(col) * size_t(src.yPixelStride)];
+            }
+        }
+        uint8_t const edgeLuma = yRowDst[srcWidth - 1u];
+        for (uint32_t col = srcWidth; col < layout.imageWidth; ++col) {
+            yRowDst[col] = edgeLuma;
+        }
+    }
+
+    // Pack interleaved Cb/Cr chroma plane (plane 1, NV12 layout) with row stride = chromaWidth * 2.
+    for (uint32_t row = 0; row < layout.chromaHeight; ++row) {
+        uint32_t const srcRow = std::min(row, srcChromaHeight - 1u);
+        uint8_t* const uvRowDst = uvDst + size_t(row) * size_t(layout.uvRowStride);
+        uint8_t const* const uRowSrc = src.uData + size_t(srcRow) * size_t(src.uRowStride);
+        uint8_t const* const vRowSrc = src.vData + size_t(srcRow) * size_t(src.vRowStride);
+        for (uint32_t col = 0; col < srcChromaWidth; ++col) {
+            uvRowDst[size_t(col) * 2u + 0u] = uRowSrc[size_t(col) * size_t(src.uPixelStride)];
+            uvRowDst[size_t(col) * 2u + 1u] = vRowSrc[size_t(col) * size_t(src.vPixelStride)];
+        }
+        if (UTILS_UNLIKELY(srcChromaWidth < layout.chromaWidth)) {
+            uint8_t const edgeU = uvRowDst[size_t(srcChromaWidth - 1u) * 2u + 0u];
+            uint8_t const edgeV = uvRowDst[size_t(srcChromaWidth - 1u) * 2u + 1u];
+            for (uint32_t col = srcChromaWidth; col < layout.chromaWidth; ++col) {
+                uvRowDst[size_t(col) * 2u + 0u] = edgeU;
+                uvRowDst[size_t(col) * 2u + 1u] = edgeV;
+            }
+        }
+    }
+
+    return true;
 }
 
 } // namespace filament::backend::fvkutils
