@@ -283,6 +283,15 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return *this;
     }
 
+    // Gets the load and store operations for all attachments of a render pass (all color
+    // attachments, depth & stencil attachments). `rpKey` may differ from the one computed in the
+    // VulkanRenderTarget, based on the RenderPassParams for the render pass.
+    // This is static because it only depends on `rpKey`. It lives here so that it shares the
+    // per-attachment load / store helper with getColorAttachmentInfos() and
+    // getDepthStencilAttachmentInfo(), keeping static render passes and dynamic rendering in sync.
+    static VulkanFboCache::RenderPassAttachmentOps getRenderPassAttachmentOps(
+            VulkanFboCache::RenderPassKey const& rpKey) noexcept;
+
     void transformClientRectToPlatform(VkRect2D* bounds) const;
 
     void transformViewportToPlatform(VkViewport* bounds) const;
@@ -291,20 +300,10 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return {width, height};
     }
 
-    // Cached classification of each color attachment's clear semantics. Computed once when the
-    // attachment is bound to the render target and used on the clear path.
-    enum class ColorClearKind : uint8_t { Float, SignedInt, UnsignedInt };
-
     // Returns the i-th color attachment, packed at the start of `attachments` in MRT-slot order.
     inline VulkanAttachment& getColor(uint32_t idx) const {
         assert_invariant(idx < mInfo->colors.count());
         return mInfo->attachments[idx];
-    }
-
-    // Returns the cached clear-kind for the i-th color attachment.
-    inline ColorClearKind getColorClearKind(uint32_t idx) const {
-        assert_invariant(idx < mInfo->colors.count());
-        return mInfo->colorClearKinds[idx];
     }
 
     inline VulkanAttachment& getDepthStencil() const {
@@ -334,6 +333,8 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return mInfo->baseRpKey.samples;
     }
 
+    // Gets the count of color targets for a specified subpass. If the subpass index
+    // is 1, returns the full count of all color attachments.
     uint8_t getColorTargetCount(VulkanRenderPassContext const& pass) const;
 
     inline bool hasDepthStencil() const { return mInfo->depthStencilIndex != Auxiliary::UNDEFINED_INDEX; }
@@ -353,6 +354,23 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
 
     void emitBarriersEndRenderPass(VulkanCommandBuffer& commands);
 
+    // Builds dynamic rendering attachment info for every color attachment in `outInfos`, and
+    // returns the count of such attachments.
+    // - rpKey: the render pass key, modified with the parameters of this pass (clear, discard...)
+    // - params: additional context for the render pass (e.g. clear color)
+    uint8_t getColorAttachmentInfos(VulkanFboCache::RenderPassKey const& rpKey,
+            RenderPassParams const& params,
+            std::array<VkRenderingAttachmentInfo, MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT>& outInfos)
+            const noexcept;
+
+    // Gets dynamic rendering attachment info for the depth or stencil attachment.
+    // - aspect: must be TargetBufferFlags::DEPTH or TargetBufferFlags::STENCIL
+    // - rpKey: the render pass key, modified with the parameters of this pass (clear, discard...)
+    // - params: additional context for the render pass (e.g. clear depth / stencil)
+    VkRenderingAttachmentInfo getDepthStencilAttachmentInfo(TargetBufferFlags aspect,
+            VulkanFboCache::RenderPassKey const& rpKey,
+            RenderPassParams const& params) const noexcept;
+
 private:
     void swap(VulkanRenderTarget&& target) {
         std::swap(width, target.width);
@@ -370,8 +388,6 @@ private:
         VulkanFboCache::CompatibleRenderPassKey baseRpKey = {};
         VulkanFboCache::FboAttachments fboAttachments = {};
         std::vector<VulkanAttachment> attachments;
-        // Parallel to attachments[0..colors.count()-1]: cached clear-kind per color attachment.
-        std::array<ColorClearKind, MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT> colorClearKinds = {};
         utils::bitset32 colors;
         uint8_t usesLazilyAllocatedMemory = 0;
         int8_t depthStencilIndex = UNDEFINED_INDEX;

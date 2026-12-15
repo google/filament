@@ -100,6 +100,10 @@ bool isVkDepthFormat(VkFormat format);
 
 bool isVkStencilFormat(VkFormat format);
 
+// Returns true for formats that use integer values (*_UINT, *_SINT). Required
+// for determining default resolve modes for images.
+bool isVkIntegerFormat(VkFormat format);
+
 bool isVKYcbcrConversionFormat(VkFormat format);
 
 VkImageAspectFlags getImageAspect(VkFormat format);
