@@ -110,8 +110,11 @@ class GoldenManager:
     self.update()
     assets_dir = self._assets_dir()
 
-    # Update commit message
-    self._git_exec(f'checkout {branch}')
+    # Update commit message. Without the branch there is nothing to merge, and carrying on would
+    # amend the last commit of main instead.
+    code, _ = self._git_exec(f'checkout {shlex.quote(branch)}')
+    if code != 0:
+      raise RuntimeError(f"Branch '{branch}' of filament-assets does not exist; nothing to merge")
     code, old_commit = execute(f'git log --format=%B -n 1', cwd=assets_dir)
     if tag and len(tag) > 0:
       old_commit += f'\nFILAMENT={tag}'

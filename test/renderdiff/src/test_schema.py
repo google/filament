@@ -21,11 +21,13 @@ import tempfile
 import types
 import unittest
 
+import commit_msg
 import compare
 import renderers
 import results as results_mod
 import test_config
 import update_golden
+import utils
 import web_renderer
 
 
@@ -810,6 +812,533 @@ class TestCompareScoping(unittest.TestCase):
             self.assertIn(expected, written)
 
 
+class TestTestPatterns(unittest.TestCase):
+    """The filter syntax shared by --test_filter and RDIFF_ACCEPT_NEW_GOLDENS=<filter>."""
+
+    def test_parse_commas_only(self):
+        self.assertEqual(utils.parse_test_patterns(' MSAA, Bloom.desktop-* ,\tSSAO,,'),
+                         ['MSAA', 'Bloom.desktop-*', 'SSAO'])
+        self.assertEqual(utils.parse_test_patterns(''), [])
+        self.assertEqual(utils.parse_test_patterns(None), [])
+
+    def test_whitespace_inside_a_pattern_is_rejected(self):
+        # Prose must not turn into extra patterns: 'MSAA not Bloom' would also select Bloom.
+        for value in ('MSAA not Bloom', 'MSAA SSAO', 'MSAA\tSSAO', 'MSAA,Bloom SSAO'):
+            with self.assertRaises(utils.TestFilterError, msg=value):
+                utils.parse_test_patterns(value)
+
+    def test_filter_arg_that_names_nothing_is_an_error(self):
+        # Falling back to every test would turn a filtered golden update into a full one.
+        self.assertIsNone(utils.parse_test_filter_arg(None))
+        self.assertEqual(utils.parse_test_filter_arg('MSAA,SSAO'), ['MSAA', 'SSAO'])
+        for value in ('', ' ', ',', ' , ,'):
+            with self.assertRaises(utils.TestFilterError, msg=repr(value)):
+                utils.parse_test_filter_arg(value)
+
+    def test_bare_test_name_selects_all_its_cases(self):
+        self.assertTrue(utils.match_test_pattern('MSAA.desktop-vulkan.Helmet', 'MSAA'))
+        self.assertTrue(utils.match_test_pattern('MSAA.web-webgl.Helmet', 'MSAA'))
+        self.assertTrue(utils.match_test_pattern('MSAA.desktop-vulkan.Helmet', 'MSAA.desktop-vulkan'))
+
+    def test_bare_test_name_is_not_a_prefix_match(self):
+        # 'Skinning' must not also accept 'SkinningBuffer'.
+        self.assertFalse(utils.match_test_pattern('SkinningBuffer.desktop-opengl.X', 'Skinning'))
+
+    def test_full_glob_still_works(self):
+        # The --test_filter syntax this generalizes.
+        self.assertTrue(utils.match_test_pattern('MSAA.desktop-vulkan.Helmet', 'MSAA.*vulkan*.*'))
+        self.assertFalse(utils.match_test_pattern('MSAA.desktop-opengl.Helmet', 'MSAA.*vulkan*.*'))
+        self.assertTrue(utils.match_test_pattern('MSAA.desktop-vulkan.Helmet', '*.*.Helmet'))
+
+    def test_case_sensitive(self):
+        self.assertFalse(utils.match_test_pattern('MSAA.desktop-vulkan.Helmet', 'msaa'))
+
+    def test_case_name_of(self):
+        self.assertEqual(utils.case_name_of('./presubmit/Bloom.desktop-opengl.X.tif'),
+                         'Bloom.desktop-opengl.X')
+
+
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _python_accept(message):
+    """Runs commit_msg.py's parser on a commit message that starts with its title."""
+    _, _, description = commit_msg._parse_commit('commit 0\nAuthor: a\nDate: d\n\n' + message)
+    try:
+        accept, test_filter = commit_msg.parse_accept_new_goldens(description)
+    except commit_msg.CommitMessageError:
+        return {'accept': False, 'filter': None, 'error': True}
+    return {'accept': accept, 'filter': test_filter, 'error': False}
+
+
+class TestCommitMessage(unittest.TestCase):
+    """RDIFF_ACCEPT_NEW_GOLDENS decides which goldens CI may overwrite, so its parsing is pinned."""
+
+    def _accept(self, *lines):
+        return commit_msg.parse_accept_new_goldens(list(lines))
+
+    def test_no_tag(self):
+        self.assertEqual(self._accept('Some body', 'RDIFF_BRANCH=foo'), (False, None))
+
+    def test_bare_tag_accepts_everything(self):
+        self.assertEqual(self._accept('RDIFF_ACCEPT_NEW_GOLDENS'), (True, None))
+
+    def test_filter(self):
+        self.assertEqual(self._accept('RDIFF_ACCEPT_NEW_GOLDENS=MSAA'), (True, 'MSAA'))
+        self.assertEqual(self._accept('RDIFF_ACCEPT_NEW_GOLDENS = MSAA, Bloom.desktop-*'),
+                         (True, 'MSAA,Bloom.desktop-*'))
+
+    def test_indented_example_is_not_a_tag(self):
+        # The regression this guards: the commit that introduced the filter quoted an example of
+        # it, indented, in its own message, and both parsers read the example as a request.
+        message = ('Title\n\nThe tag now takes a filter:\n\n'
+                   '  RDIFF_ACCEPT_NEW_GOLDENS=MSAA, Bloom.desktop-vulkan\n\nMore prose.\n')
+        self.assertEqual(_python_accept(message), {'accept': False, 'filter': None, 'error': False})
+
+    def test_python_parser_matches_vectors(self):
+        with open(os.path.join(_SRC_DIR, 'commit_msg_vectors.json')) as f:
+            vectors = json.load(f)['vectors']
+        for v in vectors:
+            self.assertEqual(_python_accept(v['message']), v['expect'], msg=v['name'])
+
+    def test_presubmit_parser_matches_vectors(self):
+        # check-verification in presubmit.yml reimplements the parser in JavaScript, so that
+        # rendering can start without a checkout. check_tag_parser.js runs that code, taken from
+        # the workflow, against the same vectors as the test above.
+        import shutil
+        import subprocess
+        node = shutil.which('node')
+        if not node:
+            if os.environ.get('GITHUB_ACTIONS') == 'true':
+                self.fail('node is needed to test the presubmit tag parser')
+            self.skipTest('node is not installed')
+        res = subprocess.run([node, os.path.join(_SRC_DIR, 'check_tag_parser.js')],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+
+    def test_cli(self):
+        import subprocess
+        msg = ('commit abc\nAuthor: a\nDate: d\n\nTitle\n\nBody\n'
+               'RDIFF_ACCEPT_NEW_GOLDENS=MSAA\n')
+        script = os.path.join(_SRC_DIR, 'commit_msg.py')
+
+        def run(m):
+            res = subprocess.run([sys.executable, script, '--mode=accept_new_goldens'],
+                                 input=m, capture_output=True, text=True)
+            return res.returncode, res.stdout.strip()
+
+        self.assertEqual(run(msg), (0, 'MSAA'))
+        self.assertEqual(run(msg.replace('=MSAA', '')), (0, ''))
+        self.assertEqual(run(msg.replace('=MSAA', '=$(x)'))[0], 2)
+        self.assertEqual(run(msg.replace('=MSAA', '=MSAA not Bloom'))[0], 2)
+        self.assertEqual(run(msg.replace('RDIFF_ACCEPT_NEW_GOLDENS=MSAA', ''))[0], 1)
+        self.assertEqual(run(msg.replace('RDIFF_ACCEPT', '    RDIFF_ACCEPT'))[0], 1)
+
+
+def _write_tree(root, names, content=b'tif'):
+    for name in names:
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as f:
+            f.write(content)
+
+
+class TestCompareAccept(unittest.TestCase):
+    """RDIFF_ACCEPT_NEW_GOLDENS=<filter> excuses exactly the selected cases in presubmit."""
+
+    def setUp(self):
+        # By default every image "differs" from its golden, so each case shows up as a failure
+        # unless accepted. A test can replace self.diff to return something else.
+        self.diff = lambda ref, cand: (False, {})
+        self._real_diffimg = compare._run_diffimg
+        compare._run_diffimg = lambda diffimg, ref, cand, *args, **kwargs: self.diff(ref, cand)
+        self.addCleanup(lambda: setattr(compare, '_run_diffimg', self._real_diffimg))
+
+    def _compare(self, golden_names, render_names, accept_filter, platform=None, test_filter=None):
+        golden = tempfile.TemporaryDirectory()
+        render = tempfile.TemporaryDirectory()
+        self.addCleanup(golden.cleanup)
+        self.addCleanup(render.cleanup)
+        _write_tree(golden.name, golden_names)
+        _write_tree(render.name, render_names)
+        results = compare._compare_goldens(golden.name, render.name, 'diffimg',
+                                           platform=platform, accept_filter=accept_filter,
+                                           test_filter=test_filter)
+        return {r['name']: (r['result'], bool(r.get('accepted'))) for r in results}
+
+    def test_only_selected_cases_are_accepted(self):
+        names = ['presubmit/MSAA.desktop-vulkan.H.tif', 'presubmit/MSAA.desktop-opengl.H.tif',
+                 'presubmit/Bloom.desktop-vulkan.H.tif']
+        results = self._compare(names, names, 'MSAA.desktop-vulkan')
+        self.assertEqual(results, {
+            'MSAA.desktop-vulkan.H.tif': (results_mod.RESULT_FAILED, True),
+            'MSAA.desktop-opengl.H.tif': (results_mod.RESULT_FAILED, False),
+            'Bloom.desktop-vulkan.H.tif': (results_mod.RESULT_FAILED, False),
+        })
+
+    def test_new_and_removed_tests_can_be_accepted(self):
+        results = self._compare(
+            golden_names=['presubmit/Removed.desktop-opengl.H.tif'],
+            render_names=['presubmit/Added.desktop-opengl.H.tif'],
+            accept_filter='Removed,Added')
+        self.assertEqual(results, {
+            'Removed.desktop-opengl.H.tif': (results_mod.RESULT_MISSING, True),
+            'Added.desktop-opengl.H.tif': (results_mod.GOLDEN_MISSING, True),
+        })
+
+    def test_no_filter_accepts_nothing(self):
+        names = ['presubmit/MSAA.desktop-vulkan.H.tif']
+        self.assertEqual(self._compare(names, names, None),
+                         {'MSAA.desktop-vulkan.H.tif': (results_mod.RESULT_FAILED, False)})
+
+    def test_matching_case_that_passes_is_not_flagged(self):
+        self.diff = lambda ref, cand: (True, {})
+        names = ['presubmit/MSAA.desktop-vulkan.H.tif']
+        self.assertEqual(self._compare(names, names, 'MSAA'),
+                         {'MSAA.desktop-vulkan.H.tif': (results_mod.RESULT_OK, False)})
+
+    def test_diffimg_error_is_never_accepted(self):
+        # diffimg could not compare the images at all, so there is no difference to accept.
+        self.diff = lambda ref, cand: (False, {'error': 'Invalid JSON output from diffimg'})
+        names = ['presubmit/MSAA.desktop-vulkan.H.tif']
+        self.assertEqual(self._compare(names, names, 'MSAA'),
+                         {'MSAA.desktop-vulkan.H.tif': (results_mod.RESULT_FAILED, False)})
+
+    def test_multi_pattern_test_filter(self):
+        names = ['presubmit/MSAA.desktop-vulkan.H.tif', 'presubmit/Bloom.desktop-opengl.H.tif',
+                 'presubmit/SSAO.desktop-opengl.H.tif']
+        results = self._compare(names, names, None, test_filter='MSAA, Bloom.desktop-opengl')
+        self.assertEqual(set(results), {'MSAA.desktop-vulkan.H.tif', 'Bloom.desktop-opengl.H.tif'})
+
+    def test_filter_that_names_nothing_is_an_error(self):
+        names = ['presubmit/MSAA.desktop-vulkan.H.tif']
+        with self.assertRaises(utils.TestFilterError):
+            self._compare(names, names, ' , ')
+        with self.assertRaises(utils.TestFilterError):
+            self._compare(names, names, None, test_filter='')
+
+    def test_unused_patterns(self):
+        results = [{'name': 'MSAA.desktop-vulkan.H.tif'}]
+        self.assertEqual(compare._unused_accept_patterns(results, ['MSAA', 'Typo']), ['Typo'])
+
+    def test_pattern_for_the_other_platform_is_not_unused(self):
+        # A web leg compares no desktop case, but a desktop pattern is not a typo.
+        results = [{'name': 'MSAA.web-webgl.H.tif'}]
+        config_names = ['MSAA.web-webgl.H', 'Bloom.desktop-vulkan.H']
+        self.assertEqual(compare._unused_accept_patterns(
+            results, ['Bloom.desktop-vulkan', 'Typo'], config_names), ['Typo'])
+
+
+# A stand-in for the native diffimg tool, printing the JSON of tools/diffimg/README.md: an image
+# whose contents are 'same' matches its golden, 'garbage' cannot be read, and anything else differs.
+_FAKE_DIFFIMG = """#!/usr/bin/env python3
+import json, sys
+with open(sys.argv[2], 'rb') as f:
+    data = f.read()
+if data == b'garbage':
+    sys.exit(3)
+same = data == b'same'
+print(json.dumps({'passed': same, 'failingPixelCount': 0 if same else 7,
+                  'maxDiffFound': [0.0] * 4 if same else [0.5, 0.0, 0.0, 0.0]}))
+"""
+
+# Sample tests resolve no model, so a suite of them parses without the glTF assets.
+_SAMPLE_SUITE = {
+    'name': 'presubmit',
+    'renderers': ['desktop-opengl', 'web-webgl'],
+    'tests': [
+        {'name': 'MSAA', 'sample_test': {'executable': 'msaa'}},
+        {'name': 'Bloom', 'renderers': ['desktop-opengl'], 'sample_test': {'executable': 'bloom'}},
+    ],
+}
+
+
+class TestCompareCli(unittest.TestCase):
+    """compare.py's exit code is the presubmit result, and its report is what the reviewer reads."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = self.tmp.name
+        self.diffimg = os.path.join(root, 'diffimg')
+        with open(self.diffimg, 'w') as f:
+            f.write(_FAKE_DIFFIMG)
+        os.chmod(self.diffimg, 0o755)
+        self.config = os.path.join(root, 'suite.json')
+        with open(self.config, 'w') as f:
+            json.dump(_SAMPLE_SUITE, f)
+        self.summary = os.path.join(root, 'summary.md')
+
+    def _run(self, renders, *args):
+        """renders maps a case name to the contents of its render; every case has a golden."""
+        import subprocess
+        golden = os.path.join(self.tmp.name, 'golden')
+        render = os.path.join(self.tmp.name, 'render')
+        for name, content in renders.items():
+            _write_tree(golden, [f'presubmit/{name}.tif'], b'golden')
+            _write_tree(render, [f'presubmit/{name}.tif'], content)
+        env = dict(os.environ, GITHUB_ACTIONS='true', GITHUB_STEP_SUMMARY=self.summary)
+        res = subprocess.run(
+            [sys.executable, os.path.join(_SRC_DIR, 'compare.py'), f'--src={golden}',
+             f'--dest={render}', f'--out={os.path.join(self.tmp.name, "out")}',
+             f'--diffimg={self.diffimg}', '--platform=desktop', f'--test={self.config}'] +
+            list(args), capture_output=True, text=True, env=env)
+        summary = ''
+        if os.path.exists(self.summary):
+            with open(self.summary) as f:
+                summary = f.read()
+        return res.returncode, res.stdout, summary
+
+    def test_accepted_differences_pass(self):
+        code, out, summary = self._run(
+            {'MSAA.desktop-opengl.msaa': b'new', 'Bloom.desktop-opengl.bloom': b'same'},
+            '--accept_filter=MSAA')
+        self.assertEqual(code, 0, msg=out)
+        self.assertIn('::warning title=renderdiff (accepted): MSAA.desktop-opengl.msaa.tif::', out)
+        self.assertNotIn('::error', out)
+        self.assertIn('### Accepted (1)', summary)
+        self.assertIn('| `MSAA.desktop-opengl.msaa.tif` | failed | [0.5, 0.0, 0.0, 0.0] | 7 |',
+                      summary)
+
+    def test_other_differences_still_fail(self):
+        code, out, summary = self._run(
+            {'MSAA.desktop-opengl.msaa': b'new', 'Bloom.desktop-opengl.bloom': b'new'},
+            '--accept_filter=MSAA')
+        self.assertEqual(code, 1, msg=out)
+        self.assertIn('::error title=renderdiff: Bloom.desktop-opengl.bloom.tif::failed', out)
+        self.assertIn('### Accepted (1)', summary)
+
+    def test_unreadable_image_fails_even_when_selected(self):
+        code, out, _ = self._run({'MSAA.desktop-opengl.msaa': b'garbage'}, '--accept_filter=MSAA')
+        self.assertEqual(code, 1, msg=out)
+        self.assertIn('::error title=renderdiff: MSAA.desktop-opengl.msaa.tif::', out)
+
+    def test_no_filter_fails_on_any_difference(self):
+        code, out, _ = self._run({'MSAA.desktop-opengl.msaa': b'new'})
+        self.assertEqual(code, 1, msg=out)
+
+    def test_unused_pattern_warning(self):
+        # MSAA.web-webgl matches no compared case on this desktop run, but it is a case of the
+        # suite; only the typo is reported.
+        code, out, summary = self._run({'MSAA.desktop-opengl.msaa': b'same'},
+                                       '--accept_filter=MSAA.web-webgl, Typo')
+        self.assertEqual(code, 0, msg=out)
+        self.assertIn("pattern 'Typo' matched no", out)
+        self.assertNotIn("pattern 'MSAA.web-webgl'", out)
+        self.assertIn('`Typo`', summary)
+
+    def test_filter_that_names_nothing_is_an_error(self):
+        code, _, _ = self._run({'MSAA.desktop-opengl.msaa': b'new'}, '--accept_filter= , ')
+        self.assertEqual(code, 2)
+        code, _, _ = self._run({'MSAA.desktop-opengl.msaa': b'new'}, '--test_filter=')
+        self.assertEqual(code, 2)
+
+
+class TestSuiteCaseNames(unittest.TestCase):
+    """case_names() must name cases exactly as the renderers do, or filters would disagree."""
+
+    DATA = {
+        'name': 'PolySuite',
+        'renderers': ['desktop-opengl', 'desktop-vulkan', 'web-webgl'],
+        'tests': [
+            {'name': 'GltfTest', 'gltf_test': {'models': ['Box'], 'rendering': {}}},
+            {'name': 'SampleTest', 'renderers': ['desktop-opengl'],
+             'sample_test': {'executable': 'hellotriangle', 'target': 'tri'}},
+        ],
+    }
+
+    def _collect(self, platform, backend, test_filter=None):
+        cfg = test_config.RenderTestConfig(self.DATA)
+        cfg.tests[0].gltf_test.models_map = {'Box': '/models/Box.glb'}
+        renderer = renderers.DesktopRenderer(platform, backend, '/bin/gltf_viewer',
+                                             test_filter=test_filter)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            return [c.get_out_name(renderer) for c in renderer._collect_test_cases(cfg, tmpdir)]
+
+    def test_case_names_match_the_renderers(self):
+        cfg = test_config.RenderTestConfig(self.DATA)
+        collected = []
+        for platform, backend in (('desktop', 'opengl'), ('desktop', 'vulkan'), ('web', 'webgl')):
+            collected += self._collect(platform, backend)
+        self.assertEqual(sorted(cfg.case_names()), sorted(collected))
+        self.assertEqual(cfg.case_names('web'), ['GltfTest.web-webgl.Box'])
+
+    def test_collect_with_multi_pattern_filter(self):
+        self.assertEqual(
+            sorted(self._collect('desktop', 'opengl', 'SampleTest, GltfTest.desktop-vulkan')),
+            ['SampleTest.desktop-opengl.tri'])
+        self.assertEqual(sorted(self._collect('desktop', 'vulkan', 'SampleTest,GltfTest')),
+                         ['GltfTest.desktop-vulkan.Box'])
+
+    def test_collect_with_filter_that_names_nothing_is_an_error(self):
+        with self.assertRaises(utils.TestFilterError):
+            self._collect('desktop', 'opengl', ' , ')
+
+
+class TestPlanRenders(unittest.TestCase):
+    """A postsubmit leg with nothing selected skips its build but must still record coverage."""
+
+    def _run(self, platform, test_filter, backends):
+        import subprocess
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config = os.path.join(tmp.name, 'suite.json')
+        with open(config, 'w') as f:
+            json.dump(_SAMPLE_SUITE, f)
+        out = os.path.join(tmp.name, 'renders')
+        res = subprocess.run(
+            [sys.executable, os.path.join(_SRC_DIR, 'plan_renders.py'), f'--test={config}',
+             f'--platform={platform}', f'--test_filter={test_filter}', f'--backends={backends}',
+             f'--output_dir={out}'], capture_output=True, text=True)
+        written = {}
+        suite_dir = os.path.join(out, 'presubmit')
+        if os.path.isdir(suite_dir):
+            for name in os.listdir(suite_dir):
+                with open(os.path.join(suite_dir, name)) as f:
+                    written[name] = json.load(f)
+        return res.returncode, res.stdout.strip(), written
+
+    def test_selected_platform_renders(self):
+        self.assertEqual(self._run('web', 'MSAA', 'webgl webgpu'), (0, 'render=true', {}))
+
+    def test_unselected_platform_records_empty_results(self):
+        # Bloom runs on desktop only.
+        self.assertEqual(self._run('web', 'Bloom', 'webgl webgpu'),
+                         (0, 'render=false', {'render_results_web-webgl.json': [],
+                                              'render_results_web-webgpu.json': []}))
+
+    def test_filter_that_names_nothing_is_an_error(self):
+        self.assertEqual(self._run('web', ' , ', 'webgl')[0], 2)
+
+
+class TestFilteredGoldenUpdate(unittest.TestCase):
+    """A filtered update must touch the selected goldens and nothing else."""
+
+    def setUp(self):
+        # Every image counts as changed, so every selected golden present in both trees updates.
+        self._real_same = update_golden._same_image_diffimg
+        update_golden._same_image_diffimg = lambda diffimg, a, b: False
+        self.addCleanup(lambda: setattr(update_golden, '_same_image_diffimg', self._real_same))
+
+    def _update(self, golden_names, new_names, test_filter, results=None, raw_results=None):
+        """results maps a renderer spec to its render results, written as render.py writes them;
+        raw_results maps a file name to contents written verbatim."""
+        golden = tempfile.TemporaryDirectory()
+        update = tempfile.TemporaryDirectory()
+        self.addCleanup(golden.cleanup)
+        self.addCleanup(update.cleanup)
+        # Contents differ between the trees, so the json files count as changed too.
+        for root, names in ((golden.name, golden_names), (update.name, new_names)):
+            for name in names:
+                _write_tree(root, [name], f'{root}:{name}'.encode())
+        for spec, entries in (results or {}).items():
+            _write_tree(update.name, [f'presubmit/render_results_{spec}.json'],
+                        json.dumps(entries).encode())
+        for name, content in (raw_results or {}).items():
+            _write_tree(update.name, [f'presubmit/{name}'], content.encode())
+        deletes, updates = update_golden._get_deletes_updates(
+            update.name, golden.name, 'diffimg', test_filter=test_filter)
+        return set(deletes), set(updates)
+
+    @staticmethod
+    def _ok(*names):
+        return [{'name': n, 'result': results_mod.RESULT_OK, 'result_code': 0} for n in names]
+
+    @staticmethod
+    def _failed(*names):
+        return [{'name': n, 'result': results_mod.RESULT_FAILED, 'result_code': -6} for n in names]
+
+    GOLDENS = [
+        'presubmit/test.json',
+        'presubmit/render_results_desktop-opengl.json',
+        'presubmit/MSAA.desktop-opengl.H.tif',
+        'presubmit/MSAA.desktop-opengl.H.json',
+        'presubmit/Bloom.desktop-opengl.H.tif',
+        'presubmit/Bloom.web-webgl.H.tif',
+    ]
+
+    def test_filtered_render_set_leaves_everything_else(self):
+        # The postsubmit render for RDIFF_ACCEPT_NEW_GOLDENS=MSAA covers only MSAA. Without the
+        # filter, every other desktop-opengl golden would look stale and be deleted.
+        new = [
+            'presubmit/test.json',
+            'presubmit/MSAA.desktop-opengl.H.tif',
+            'presubmit/MSAA.desktop-opengl.H.json',
+        ]
+        results = {'desktop-opengl': self._ok('MSAA.desktop-opengl.H')}
+        deletes, updates = self._update(self.GOLDENS, new, 'MSAA', results=results)
+        self.assertEqual(deletes, set())
+        self.assertEqual(updates, {'./presubmit/MSAA.desktop-opengl.H.tif',
+                                   './presubmit/MSAA.desktop-opengl.H.json'})
+
+    def test_removed_test_is_pruned_even_with_nothing_rendered(self):
+        # The change removed Bloom and accepted its goldens. The filtered render produced no image
+        # at all, but the renderers ran, which render_results_*.json records.
+        deletes, updates = self._update(self.GOLDENS, [], 'Bloom',
+                                        results={'desktop-opengl': [], 'web-webgl': []})
+        self.assertEqual(deletes, {'./presubmit/Bloom.desktop-opengl.H.tif',
+                                   './presubmit/Bloom.web-webgl.H.tif'})
+        self.assertEqual(updates, set())
+
+    def test_removed_test_is_kept_on_a_renderer_that_did_not_run(self):
+        deletes, _ = self._update(self.GOLDENS, [], 'Bloom', results={'desktop-opengl': []})
+        self.assertEqual(deletes, {'./presubmit/Bloom.desktop-opengl.H.tif'})
+
+    def test_unreadable_render_results_do_not_count_as_coverage(self):
+        deletes, _ = self._update(self.GOLDENS, [], 'Bloom', results={'desktop-opengl': []},
+                                  raw_results={'render_results_web-webgl.json': 'not json',
+                                               'render_results_web-webgpu.json': '{"a": 1}'})
+        self.assertEqual(deletes, {'./presubmit/Bloom.desktop-opengl.H.tif'})
+
+    def test_crashed_selected_case_keeps_its_golden(self):
+        deletes, updates = self._update(
+            self.GOLDENS, [], 'Bloom',
+            results={'desktop-opengl': self._failed('Bloom.desktop-opengl.H')})
+        self.assertEqual((deletes, updates), (set(), set()))
+
+    def test_crashed_case_keeps_its_golden_without_a_filter(self):
+        # MSAA rendered on desktop-opengl, which makes that renderer count as covered; Bloom
+        # crashed there and must not be read as removed.
+        new = ['presubmit/MSAA.desktop-opengl.H.tif', 'presubmit/MSAA.desktop-opengl.H.json']
+        results = {'desktop-opengl': self._ok('MSAA.desktop-opengl.H') +
+                                     self._failed('Bloom.desktop-opengl.H')}
+        deletes, _ = self._update(self.GOLDENS, new, None, results=results)
+        self.assertNotIn('./presubmit/Bloom.desktop-opengl.H.tif', deletes)
+
+    def test_new_test_is_added(self):
+        new = ['presubmit/Added.desktop-opengl.H.tif']
+        results = {'desktop-opengl': self._ok('Added.desktop-opengl.H')}
+        deletes, updates = self._update(self.GOLDENS, new, 'Added', results=results)
+        self.assertEqual((deletes, updates), (set(), {'./presubmit/Added.desktop-opengl.H.tif'}))
+
+    def test_filter_that_names_nothing_is_an_error(self):
+        # Rather than a full update, which on a partial render set deletes what it left out.
+        with self.assertRaises(utils.TestFilterError):
+            self._update(self.GOLDENS, [], ' , ', results={'desktop-opengl': []})
+
+
+class TestMergeToMain(unittest.TestCase):
+
+    def test_missing_branch_stops_before_touching_main(self):
+        import golden_manager
+        manager = golden_manager.GoldenManager.__new__(golden_manager.GoldenManager)
+        manager.working_dir_ = tempfile.gettempdir()
+        manager.access_token_ = 'token'
+        manager.access_type_ = golden_manager.ACCESS_TYPE_TOKEN
+        manager.branch_ = None
+        calls = []
+        manager.update = lambda: None
+
+        def git(cmd, capture_output=False, raise_errors=False):
+            calls.append(cmd)
+            return (1, '') if cmd.startswith('checkout') else (0, '')
+
+        manager._git_exec = git
+        with self.assertRaises(RuntimeError):
+            manager.merge_to_main('accept-goldens-12345678', 'abc', push_to_remote=True)
+        self.assertEqual(calls, ['checkout accept-goldens-12345678'])
+
+
 def validate_config_file(file_path: str) -> bool:
     """Parses and validates a given JSON test configuration file."""
 
@@ -844,7 +1373,9 @@ def main():
     suite = unittest.TestSuite(
         loader.loadTestsFromTestCase(cls)
         for cls in (TestSchemaInvariants, TestModelVariant, TestWebRenderer,
-                    TestGoldenDeletion, TestCompareScoping))
+                    TestGoldenDeletion, TestCompareScoping, TestTestPatterns,
+                    TestCommitMessage, TestCompareAccept, TestCompareCli, TestSuiteCaseNames,
+                    TestPlanRenders, TestFilteredGoldenUpdate, TestMergeToMain))
 
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)

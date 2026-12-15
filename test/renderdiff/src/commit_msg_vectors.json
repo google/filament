@@ -1,0 +1,398 @@
+{
+  "comment": [
+    "Commit messages and how the RDIFF_ACCEPT_NEW_GOLDENS parsers must read them.",
+    "test_schema.py runs every vector through both parsers: the Python one in",
+    "commit_msg.py and the JavaScript one in .github/workflows/presubmit.yml (through",
+    "check_tag_parser.js). \"message\" starts with the commit title. \"filter\" is null when",
+    "every test is accepted."
+  ],
+  "vectors": [
+    {
+      "name": "no tag",
+      "message": "Title\n\nBody\nRDIFF_BRANCH=foo",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "bare tag accepts every test",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS",
+      "expect": {
+        "accept": true,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "trailing space, tab and CR are ignored",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS \t\r\n",
+      "expect": {
+        "accept": true,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA",
+      "expect": {
+        "accept": true,
+        "filter": "MSAA",
+        "error": false
+      }
+    },
+    {
+      "name": "spaces around the = and the patterns",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS = MSAA , Bloom.desktop-* ",
+      "expect": {
+        "accept": true,
+        "filter": "MSAA,Bloom.desktop-*",
+        "error": false
+      }
+    },
+    {
+      "name": "tabs around the = and the patterns",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS\t=\tMSAA,\tSSAO",
+      "expect": {
+        "accept": true,
+        "filter": "MSAA,SSAO",
+        "error": false
+      }
+    },
+    {
+      "name": "empty patterns between commas are skipped",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA,,SSAO,",
+      "expect": {
+        "accept": true,
+        "filter": "MSAA,SSAO",
+        "error": false
+      }
+    },
+    {
+      "name": "globs",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA.*vulkan*.*,[AB]loom?,[!C]*",
+      "expect": {
+        "accept": true,
+        "filter": "MSAA.*vulkan*.*,[AB]loom?,[!C]*",
+        "error": false
+      }
+    },
+    {
+      "name": "filters add up across lines, without duplicates",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\nBody\nRDIFF_ACCEPT_NEW_GOLDENS=SSAO, MSAA",
+      "expect": {
+        "accept": true,
+        "filter": "MSAA,SSAO",
+        "error": false
+      }
+    },
+    {
+      "name": "a bare tag wins over filters",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\nRDIFF_ACCEPT_NEW_GOLDENS",
+      "expect": {
+        "accept": true,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "tags in a later commit of a pull request",
+      "message": "Title\n\nBody\n\nSecond title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA",
+      "expect": {
+        "accept": true,
+        "filter": "MSAA",
+        "error": false
+      }
+    },
+    {
+      "name": "CRLF line endings",
+      "message": "Title\r\n\r\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\r\n",
+      "expect": {
+        "accept": true,
+        "filter": "MSAA",
+        "error": false
+      }
+    },
+    {
+      "name": "an indented example is not a tag",
+      "message": "Title\n\nFor example:\n  RDIFF_ACCEPT_NEW_GOLDENS=MSAA, Bloom",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "a tab-indented example is not a tag",
+      "message": "Title\n\n\tRDIFF_ACCEPT_NEW_GOLDENS",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "a tag inside prose is not a tag",
+      "message": "Title\n\nsee RDIFF_ACCEPT_NEW_GOLDENS=MSAA",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "a longer word is not the tag",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS_EXTRA",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "text after the bare tag is not the tag",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS please",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "the title is not read",
+      "message": "RDIFF_ACCEPT_NEW_GOLDENS\n\nBody",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "the line after the title is not read",
+      "message": "Title\nRDIFF_ACCEPT_NEW_GOLDENS",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "a byte order mark before the tag",
+      "message": "Title\n\n\ufeffRDIFF_ACCEPT_NEW_GOLDENS",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "a line separator after the bare tag",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS\u2028",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": false
+      }
+    },
+    {
+      "name": "empty filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "filter of only separators",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS= , ,",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "filter of only spaces",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=   ",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "prose in a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA not Bloom",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "patterns separated by spaces",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA SSAO",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "command substitution",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=$(rm -rf /)",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "semicolon",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA;ls",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "backtick",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=a`b`",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "double quote",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\"",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "single quote",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA'",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "slash",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=a/b",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "an error after a valid tag",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\nRDIFF_ACCEPT_NEW_GOLDENS=$(x)",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "CR inside a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\rBloom",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "form feed in a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\fBloom",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "vertical tab in a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\u000bBloom",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "U+001C in a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\u001c",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "U+0085 in a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\u0085",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "U+00A0 in a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\u00a0",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "U+2028 in a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\u2028",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "U+2029 in a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\u2029",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "U+FEFF in a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MSAA\ufeff",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    },
+    {
+      "name": "non-ASCII letter in a filter",
+      "message": "Title\n\nRDIFF_ACCEPT_NEW_GOLDENS=MS\u00c5A",
+      "expect": {
+        "accept": false,
+        "filter": null,
+        "error": true
+      }
+    }
+  ]
+}

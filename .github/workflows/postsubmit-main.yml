@@ -17,6 +17,9 @@ jobs:
   # the wrong golden. That is a paid ARM runner, and it is only needed for RDIFF_ACCEPT_NEW_GOLDENS
   # commits, which are rare.
   #
+  # RDIFF_ACCEPT_NEW_GOLDENS=<filter> narrows all of this to the test cases the filter selects:
+  # only those are rendered, and only their goldens are replaced or pruned.
+  #
   # The merging half runs on every push to main and does nothing but a git merge in another
   # repository. Fusing the two would mean paying for a 16-core ARM runner on every commit to run a
   # git merge, so the gate below decides, on a free runner, which of the two actually has work.
@@ -25,6 +28,8 @@ jobs:
     runs-on: 'ubuntu-24.04'
     outputs:
       accept: ${{ steps.check.outputs.accept }}
+      # Empty when every golden is accepted.
+      accept-filter: ${{ steps.check.outputs.accept-filter }}
       golden-branch: ${{ steps.check.outputs.branch }}
       hash: ${{ steps.get_commit_msg.outputs.hash }}
     steps:
@@ -40,13 +45,26 @@ jobs:
           COMMIT_MESSAGE: ${{ steps.get_commit_msg.outputs.msg }}
           COMMIT_HASH: ${{ steps.get_commit_msg.outputs.hash }}
         run: |
-          if echo "${COMMIT_MESSAGE}" | python3 test/renderdiff/src/commit_msg.py --mode=accept_new_goldens; then
+          # Exits with 0 and prints the test filter (empty for every test) when the tag is present,
+          # with 1 when it is not, and with 2 when it is malformed.
+          ACCEPT_STATUS=0
+          ACCEPT_FILTER=$(echo "${COMMIT_MESSAGE}" \
+              | python3 test/renderdiff/src/commit_msg.py --mode=accept_new_goldens) \
+              || ACCEPT_STATUS=$?
+          if [[ ${ACCEPT_STATUS} -gt 1 ]]; then
+            # Presubmit fails on this too, but only when the change was one that ran renderdiff.
+            echo "::error::Malformed RDIFF_ACCEPT_NEW_GOLDENS; no goldens were updated."
+            exit 1
+          fi
+          if [[ ${ACCEPT_STATUS} -eq 0 ]]; then
             echo "accept=true" >> "$GITHUB_OUTPUT"
+            echo "accept-filter=${ACCEPT_FILTER}" >> "$GITHUB_OUTPUT"
             # Named here rather than in the job that pushes it, so that the job which merges it
             # reads the same value from the same place.
             echo "branch=accept-goldens-${COMMIT_HASH:0:8}" >> "$GITHUB_OUTPUT"
           else
             echo "accept=false" >> "$GITHUB_OUTPUT"
+            echo "accept-filter=" >> "$GITHUB_OUTPUT"
             # RDIFF_BRANCH, or "main" when the commit message names no branch, in which case there
             # is nothing to merge. Whitespace is stripped because the tag is parsed out of
             # free-form prose and a git ref cannot contain any.
@@ -57,7 +75,9 @@ jobs:
 
   # Renders the candidate goldens, one leg per platform, for commits that ask for it with
   # RDIFF_ACCEPT_NEW_GOLDENS. Desktop renders natively against mesa; web builds wasm and drives a
-  # headless browser.
+  # headless browser. With RDIFF_ACCEPT_NEW_GOLDENS=<filter>, only the selected test cases are
+  # rendered, and a leg whose platform has no selected case skips the build and the render
+  # altogether.
   #
   # Same runner label as the presubmit test-renderdiff job, deliberately. These are the images that
   # job will compare against, and pinning both to one label removes the runner as a variable.
@@ -85,11 +105,36 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # Resolving the suite's case names needs the models on disk. This restores the cache key the
+      # renderdiff action restores too, so it normally costs a cache restore, not a download.
+      - uses: ./.github/actions/get-gltf-assets
+        if: needs.renderdiff-goldens-config.outputs.accept-filter != ''
+      # When the filter selects nothing on this platform, plan_renders.py writes the empty
+      # render_results files a render with nothing to do would have written. They tell
+      # update_golden.py that the platform was covered, so that it can still prune the goldens of
+      # a removed test there.
+      - name: Plan the filtered render
+        id: plan
+        if: needs.renderdiff-goldens-config.outputs.accept-filter != ''
+        env:
+          ACCEPT_FILTER: ${{ needs.renderdiff-goldens-config.outputs.accept-filter }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          BACKENDS=$(bash test/renderdiff/generate.sh --platform="${PLATFORM}" --list-backends)
+          python3 test/renderdiff/src/plan_renders.py \
+              --test=test/renderdiff/tests/presubmit.json \
+              --platform="${PLATFORM}" \
+              --test_filter="${ACCEPT_FILTER}" \
+              --backends="${BACKENDS}" \
+              --output_dir="$(pwd)/out/renderdiff/renders" >> "$GITHUB_OUTPUT"
+        shell: bash
       - uses: ./.github/actions/renderdiff
+        if: steps.plan.outputs.render != 'false'
         with:
           compare: 'false'
           ccache-config: ${{ matrix.ccache-config }}
           platform: ${{ matrix.platform }}
+          test-filter: ${{ needs.renderdiff-goldens-config.outputs.accept-filter }}
       # Before the push, so that a failure there still leaves the images somewhere they can be
       # recovered from and pushed by hand.
       - name: Upload renderdiff output
@@ -117,6 +162,10 @@ jobs:
     runs-on: 'ubuntu-24.04'
     needs: [renderdiff-goldens-config, render-renderdiff-goldens]
     if: needs.renderdiff-goldens-config.outputs.accept == 'true'
+    outputs:
+      # 'false' when there was nothing to update, so no branch was pushed and there is nothing
+      # for the merge job to merge.
+      pushed: ${{ steps.push.outputs.pushed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -138,23 +187,43 @@ jobs:
         run: ./build.sh release diffimg
         shell: bash
       - name: Push the new goldens to a branch
+        id: push
         env:
           GH_TOKEN: ${{ secrets.FILAMENTBOT_TOKEN }}
           COMMIT_HASH: ${{ needs.renderdiff-goldens-config.outputs.hash }}
           GOLDEN_BRANCH: ${{ needs.renderdiff-goldens-config.outputs.golden-branch }}
+          ACCEPT_FILTER: ${{ needs.renderdiff-goldens-config.outputs.accept-filter }}
         run: |
           git config --global user.email "filament.bot@gmail.com"
           git config --global user.name "Filament Bot"
           git config --global credential.helper cache
+
+          # The renders cover only the filtered test cases, so the update has to be limited to
+          # them as well; otherwise every golden the filter left out would look stale.
+          COMMIT_MSG="Auto-update goldens from ${COMMIT_HASH}"
+          if [[ -n "${ACCEPT_FILTER}" ]]; then
+            COMMIT_MSG="${COMMIT_MSG} (${ACCEPT_FILTER})"
+          fi
 
           echo "Generating new goldens for branch ${GOLDEN_BRANCH}"
           python3 test/renderdiff/src/update_golden.py \
               --branch=${GOLDEN_BRANCH} \
               --source=$(pwd)/out/renderdiff/renders \
               --diffimg=$(pwd)/out/cmake-release/tools/diffimg/diffimg \
-              --commit-msg="Auto-update goldens from ${COMMIT_HASH}" \
+              --commit-msg="${COMMIT_MSG}" \
+              ${ACCEPT_FILTER:+--test_filter="${ACCEPT_FILTER}"} \
               --push-to-remote \
               --golden-repo-token=${GH_TOKEN}
+
+          # update_golden.py pushes nothing when no golden changed, which happens when every
+          # selected case already matches its golden.
+          if git ls-remote --exit-code --heads https://github.com/google/filament-assets.git \
+              "${GOLDEN_BRANCH}" > /dev/null; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No golden changed, so no branch was pushed."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
         shell: bash
 
   # Merges a golden branch into the main branch of filament-assets. The branch is either one a
@@ -172,6 +241,7 @@ jobs:
       && needs.renderdiff-goldens-config.result == 'success'
       && needs.render-renderdiff-goldens.result != 'failure'
       && needs.accept-renderdiff-goldens.result != 'failure'
+      && needs.accept-renderdiff-goldens.outputs.pushed != 'false'
       && needs.renderdiff-goldens-config.outputs.golden-branch != 'main'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
