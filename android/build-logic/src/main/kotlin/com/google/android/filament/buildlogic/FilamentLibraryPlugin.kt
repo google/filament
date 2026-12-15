@@ -102,6 +102,12 @@ class FilamentLibraryPlugin : Plugin<Project> {
             android.defaultConfig {
                 minSdk = libs.findVersion("minSdk").get().requiredVersion.toInt()
 
+                // Without this, AGP 9 publishes minCompileSdk = compileSdk (37), and every app
+                // that depends on Filament fails checkDebugAarMetadata below compileSdk 37.
+                aarMetadata {
+                    minCompileSdk = libs.findVersion("consumerMinCompileSdk").get().requiredVersion.toInt()
+                }
+
                 externalNativeBuild {
                     cmake {
                         arguments.addAll(cmakeArgs)
