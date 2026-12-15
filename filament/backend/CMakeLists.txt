@@ -651,6 +651,7 @@ if (FILAMENT_BUILD_TESTING)
                     test/test_VulkanFboCache.cpp
                     test/test_VulkanSpirvUtils.cpp
                     test/test_VulkanStagingBufferBypass.cpp
+                    test/test_VulkanYuvStaging.cpp
             )
         endif()
         if (FILAMENT_SUPPORTS_WEBGPU)
