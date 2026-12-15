@@ -2337,7 +2337,7 @@ void WebGPUDriver::bindPipeline(PipelineState const& pipelineState) {
         .label = program->name,
         .vertexShaderModule = program->vertexShaderModule,
         .fragmentShaderModule = program->fragmentShaderModule,
-        .vertexBufferSlots = vertexBufferInfo->getWebGPUSlotBindingInfos(),
+        .vertexBufferLayoutCount = vertexBufferInfo->getVertexBufferLayoutCount(),
         .vertexBufferLayouts = vertexBufferInfo->getVertexBufferLayouts(),
         .pipelineLayout = layout,
         .primitiveType = pipelineState.primitiveType,

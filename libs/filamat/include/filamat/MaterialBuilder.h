@@ -572,7 +572,7 @@ public:
     //! Specifies how transparent objects should be rendered (default is DEFAULT).
     MaterialBuilder& transparencyMode(TransparencyMode mode) noexcept;
 
-    //! Specify the stereoscopic type (default is INSTANCED)
+    //! Specify the stereoscopic type (default is MULTIVIEW)
     MaterialBuilder& stereoscopicType(StereoscopicType stereoscopicType) noexcept;
 
     //! Specify the number of eyes for stereoscopic rendering
@@ -959,7 +959,7 @@ private:
     Interpolation mInterpolation = Interpolation::SMOOTH;
     VertexDomain mVertexDomain = VertexDomain::OBJECT;
     TransparencyMode mTransparencyMode = TransparencyMode::DEFAULT;
-    StereoscopicType mStereoscopicType = StereoscopicType::INSTANCED;
+    StereoscopicType mStereoscopicType = StereoscopicType::MULTIVIEW;
     uint8_t mStereoscopicEyeCount = 2;
 
     filament::AttributeBitset mRequiredAttributes;

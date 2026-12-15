@@ -323,9 +323,8 @@ public:
     using RenderFlags = uint8_t;
     static constexpr RenderFlags HAS_SHADOWING             = 0x01;
     static constexpr RenderFlags HAS_INVERSE_FRONT_FACES   = 0x02;
-    static constexpr RenderFlags IS_INSTANCED_STEREOSCOPIC = 0x04;
-    static constexpr RenderFlags HAS_DEPTH_CLAMP           = 0x08;
-    static constexpr RenderFlags HAS_FOG_AS_POSTPROCESS    = 0x10;
+    static constexpr RenderFlags HAS_DEPTH_CLAMP           = 0x04;
+    static constexpr RenderFlags HAS_FOG_AS_POSTPROCESS    = 0x08;
 
     // Arena used for commands
     using Arena = utils::Arena<
@@ -478,7 +477,7 @@ private:
             Command* begin, Command* end) noexcept;
 
     // instanceify commands then trims sentinels
-    Command* instanceify(Command* begin, Command* end, int32_t eyeCount) const noexcept;
+    Command* instanceify(Command* begin, Command* end) const noexcept;
 
     // We choose the command count per job to minimize JobSystem overhead.
     static constexpr size_t JOBS_PARALLEL_FOR_COMMANDS_COUNT = 128;
@@ -492,14 +491,14 @@ private:
             FScene::RenderableSoa const& soa, utils::Range<uint32_t> range, Variant variant,
             DynamicSpecConstKey specKey, RenderFlags renderFlags,
             FScene::VisibleMaskType visibilityMask, math::float3 cameraPosition,
-            math::float3 cameraForward, uint8_t instancedStereoEyeCount) noexcept;
+            math::float3 cameraForward) noexcept;
 
     template<CommandTypeFlags commandTypeFlags>
     static Command* generateCommandsImpl(CommandTypeFlags extraFlags, Command* curr,
             FScene::RenderableSoa const& soa, utils::Range<uint32_t> range, Variant variant,
             DynamicSpecConstKey specKey, RenderFlags renderFlags,
             FScene::VisibleMaskType visibilityMask, math::float3 cameraPosition,
-            math::float3 cameraForward, uint8_t instancedStereoEyeCount) noexcept;
+            math::float3 cameraForward) noexcept;
 
     static void setupColorCommand(Command& cmdDraw, Variant variant, DynamicSpecConstKey specKey,
             FMaterialInstance const* mi, bool inverseFrontFaces, bool hasDepthClamp,

@@ -196,7 +196,7 @@ public class Material {
         public static final int VSM = 0x20;
         /** Screen-space reflections */
         public static final int SSR = 0x40;
-        /** Instanced stereo rendering */
+        /** Stereo rendering */
         public static final int STE = 0x80;
         /** Motion vectors */
         public static final int MOTION_VECTORS = 0x100;

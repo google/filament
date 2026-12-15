@@ -334,20 +334,18 @@ if (NOT FILAMENT_DISABLE_GTAO)
     )
 endif()
 
-set(MATERIAL_MULTIVIEW_SRCS
+if (FILAMENT_ENABLE_MULTIVIEW)
+    list(APPEND MATERIAL_SRCS
+        src/materials/blitMultiview.mat
+    )
+endif()
+
+# The only built-in materials with stereo variants. The rest skip the stereo filter.
+set(MATERIAL_STEREO_SRCS
         src/materials/clearDepth.mat
         src/materials/defaultMaterial.mat
         src/materials/skybox.mat
 )
-
-set(MATERIAL_MULTIVIEW_ONLY_SRCS
-        src/materials/blitMultiview.mat
-)
-
-if (FILAMENT_ENABLE_MULTIVIEW)
-    list(APPEND MATERIAL_SRCS ${MATERIAL_MULTIVIEW_ONLY_SRCS})
-    list(APPEND MATERIAL_MULTIVIEW_SRCS ${MATERIAL_MULTIVIEW_ONLY_SRCS})
-endif()
 
 # This set of materials should only be compiled for vulkan or metal because they contain operations
 # not allowed on other platforms. (e.g. sampling from a multi-sampled texture).
@@ -373,11 +371,6 @@ if (NOT DFG_LUT_SIZE)
     endif()
 endif()
 message(STATUS "DFG LUT size set to ${DFG_LUT_SIZE}x${DFG_LUT_SIZE}")
-
-# Whether to include MULTIVIEW materials.
-if (FILAMENT_ENABLE_MULTIVIEW)
-    add_definitions(-DFILAMENT_ENABLE_MULTIVIEW)
-endif()
 
 # Whether to force the profiling mode.
 if (FILAMENT_FORCE_PROFILING_MODE)
@@ -467,7 +460,12 @@ foreach(mat_dir ${MATERIAL_DIRS})
 
         # --- Base material ---
         set(output_path "${MATERIAL_DIR}/${localname}.filamat")
-        set(MATC_CUSTOM_FLAGS "${MATC_BASE_FLAGS}")
+        check_in_list(MATERIAL_STEREO_SRCS ${mat_src} has_stereo)
+        if (has_stereo)
+            set(MATC_CUSTOM_FLAGS "${MATC_BASE_FLAGS}")
+        else()
+            set(MATC_CUSTOM_FLAGS "${MATC_BASE_FLAGS_NO_STEREO}")
+        endif()
         set(COMMENT_STR "Compiling material ${fullname}")
 
         check_in_list(MATERIAL_VULKAN_METAL_SRCS ${mat_src} is_vk_metal)
@@ -485,19 +483,7 @@ foreach(mat_dir ${MATERIAL_DIRS})
             set(COMMENT_STR "Compiling material ${fullname} (Vulkan/Metal)")
         endif()
 
-        check_in_list(MATERIAL_MULTIVIEW_ONLY_SRCS ${mat_src} is_multiview_only)
-        if (NOT is_multiview_only)
-            compile_material(${output_path} ${fullname} MATC_CUSTOM_FLAGS "${COMMENT_STR}")
-        endif()
-
-        # --- Multiview variant ---
-        check_in_list(MATERIAL_MULTIVIEW_SRCS ${mat_src} is_multiview)
-        if (is_multiview AND FILAMENT_ENABLE_MULTIVIEW)
-            string(REGEX REPLACE "[.]filamat$" "_multiview.filamat" output_path_multiview ${output_path})
-            set(MATC_MULTIVIEW_FLAGS "${MATC_BASE_FLAGS}" "-PstereoscopicType=multiview")
-            set(COMMENT_STR "Compiling material ${fullname} (Multiview)")
-            compile_material(${output_path_multiview} ${fullname} MATC_MULTIVIEW_FLAGS "${COMMENT_STR}")
-        endif()
+        compile_material(${output_path} ${fullname} MATC_CUSTOM_FLAGS "${COMMENT_STR}")
     endforeach()
 
     # Generate a single resource file for the whole group
