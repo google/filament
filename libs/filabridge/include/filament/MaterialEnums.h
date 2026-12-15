@@ -338,7 +338,7 @@ enum class UTILS_APIGEN_FLAGS UserVariantFilterBit : UserVariantFilterMask {
     FOG = 0x10,
     VSM = 0x20,                  //!< Variance shadow maps
     SSR = 0x40,                  //!< Screen-space reflections
-    STE = 0x80,                  //!< Instanced stereo rendering
+    STE = 0x80,                  //!< Stereo rendering
     MOTION_VECTORS = 0x100,      //!< Motion vectors
     ALL = 0x1FF,
 };

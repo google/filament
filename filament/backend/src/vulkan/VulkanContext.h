@@ -195,10 +195,6 @@ public:
         return mPhysicalDeviceVk11Features.multiview == VK_TRUE;
     }
 
-    inline bool isClipDistanceSupported() const noexcept {
-        return mPhysicalDeviceFeatures.features.shaderClipDistance == VK_TRUE;
-    }
-
     inline bool isLazilyAllocatedMemorySupported() const noexcept {
         return mLazilyAllocatedMemorySupported;
     }

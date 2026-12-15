@@ -7,4 +7,4 @@ val [FOG](-f-o-g.md): [Int](https://kotlinlang.org/api/latest/jvm/stdlib/kotlin-
 
 Fog 
 
-Since fog was migrated to specialization constants, filtering this bit no longer removes shader variants. It removes the fog code (and its sampler) from offline compiled materials (.filamat), and prevents fog specializations from being compiled at runtime.
+Filtering this bit removes the fog code (and its sampler) from offline compiled materials (.filamat). It also prevents fog specializations from being compiled at runtime.

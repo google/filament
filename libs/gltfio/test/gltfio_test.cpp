@@ -3788,6 +3788,73 @@ TEST_F(glTFIOTest, DestroyAssetPreservesDetachedInstanceTransform) {
     AssetLoader::destroy(&loader);
 }
 
+TEST_F(glTFIOTest, UnsupportedPrimitiveTypeIsRejected) {
+    auto makeGltfWithMode = [](int mode) -> std::string {
+        return std::string(
+                R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],)"
+                R"("nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},)"
+                R"("mode":)") + std::to_string(mode) + R"(}]}],)"
+                R"("accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",)"
+                R"("min":[0,0,0],"max":[1,1,0]}],)"
+                R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],)"
+                R"("buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,)"
+                R"(AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}]})";
+    };
+
+    // glTF primitive modes unsupported by Filament: LINE_LOOP (2), TRIANGLE_FAN (6), invalid (99).
+    constexpr int kUnsupportedModes[] = { 2, 6, 99 };
+
+    // Standard loader: verify unsupported modes fail and mError is reset for subsequent loads.
+    {
+        AssetLoader* loader = AssetLoader::create({ mEngine, mMaterialProvider, mNameManager });
+        ASSERT_NE(loader, nullptr);
+
+        for (int const mode : kUnsupportedModes) {
+            std::string const gltf = makeGltfWithMode(mode);
+            FilamentAsset* asset = loader->createAsset(
+                    reinterpret_cast<uint8_t const*>(gltf.data()), uint32_t(gltf.size()));
+            EXPECT_EQ(asset, nullptr) << "Expected mode " << mode << " to be rejected";
+            if (asset) {
+                loader->destroyAsset(asset);
+            }
+        }
+
+        std::string const validGltf = makeGltfWithMode(4);
+        FilamentAsset* validAsset = loader->createAsset(
+                reinterpret_cast<uint8_t const*>(validGltf.data()), uint32_t(validGltf.size()));
+        EXPECT_NE(validAsset, nullptr);
+        if (validAsset) {
+            loader->destroyAsset(validAsset);
+        }
+
+        AssetLoader::destroy(&loader);
+    }
+
+    // Extended loader: use a fresh loader per asset since AssetLoaderExtended caches buffer state.
+    if (AssetConfigurationExtended::isSupported()) {
+        for (int const mode : kUnsupportedModes) {
+            AssetConfigurationExtended ext{ .gltfPath = "." };
+            AssetLoader* loader = AssetLoader::create({
+                    .engine = mEngine,
+                    .materials = mMaterialProvider,
+                    .names = mNameManager,
+                    .ext = &ext,
+            });
+            ASSERT_NE(loader, nullptr);
+
+            std::string const gltf = makeGltfWithMode(mode);
+            FilamentAsset* asset = loader->createAsset(
+                    reinterpret_cast<uint8_t const*>(gltf.data()), uint32_t(gltf.size()));
+            EXPECT_EQ(asset, nullptr) << "Expected mode " << mode << " to be rejected (extended)";
+            if (asset) {
+                loader->destroyAsset(asset);
+            }
+
+            AssetLoader::destroy(&loader);
+        }
+    }
+}
+
 #undef EXPECT_FLOAT3_EQ
 
 int main(int argc, char** argv) {

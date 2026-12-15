@@ -965,7 +965,6 @@ static Status processGroupSizes(MaterialBuilder& builder, const JsonishValue& v)
 
 static Status processStereoscopicType(MaterialBuilder& builder, const JsonishValue& value) {
     static const std::unordered_map<std::string_view, MaterialBuilder::StereoscopicType> strToEnum{
-            { "instanced", MaterialBuilder::StereoscopicType::INSTANCED },
             { "multiview",  MaterialBuilder::StereoscopicType::MULTIVIEW },
     };
     auto jsonString = value.toJsonString();

@@ -2001,6 +2001,9 @@ TEST(Material, BuiltInMaterialsAreAlignedAndParseZeroCopy) {
         { "BLITARRAY", MATERIALS_BLITARRAY_DATA, MATERIALS_BLITARRAY_SIZE },
         { "BLITDEPTH", MATERIALS_BLITDEPTH_DATA, MATERIALS_BLITDEPTH_SIZE },
         { "BLITLOW", MATERIALS_BLITLOW_DATA, MATERIALS_BLITLOW_SIZE },
+#ifdef FILAMENT_ENABLE_MULTIVIEW
+        { "BLITMULTIVIEW", MATERIALS_BLITMULTIVIEW_DATA, MATERIALS_BLITMULTIVIEW_SIZE },
+#endif
         { "CLEARDEPTH", MATERIALS_CLEARDEPTH_DATA, MATERIALS_CLEARDEPTH_SIZE },
         { "DEBUGSHADOWCASCADES", MATERIALS_DEBUGSHADOWCASCADES_DATA,
                 MATERIALS_DEBUGSHADOWCASCADES_SIZE },
@@ -2125,6 +2128,34 @@ TEST(Material, MisalignedStaticMaterialBufferAndDuplicatePendingSpecConstants) {
     engine->destroy(dupMi);
     engine->destroy(srcMi);
     engine->destroy(mat);
+}
+
+TEST(Material, InstancedStereoscopicConfigDisablesStereo) {
+    Engine::Config config{};
+    config.stereoscopicType = Engine::StereoscopicType::INSTANCED;
+    Engine* engine = Engine::Builder()
+                             .backend(Engine::Backend::NOOP)
+                             .config(&config)
+                             .build();
+    ASSERT_NE(engine, nullptr);
+    EXPECT_EQ(engine->getConfig().stereoscopicType, Engine::StereoscopicType::NONE);
+    Engine::destroy(&engine);
+}
+
+TEST(Material, MultiviewConfigFollowsBuildOption) {
+    Engine::Config config{};
+    config.stereoscopicType = Engine::StereoscopicType::MULTIVIEW;
+    Engine* engine = Engine::Builder()
+                             .backend(Engine::Backend::NOOP)
+                             .config(&config)
+                             .build();
+    ASSERT_NE(engine, nullptr);
+#ifdef FILAMENT_ENABLE_MULTIVIEW
+    EXPECT_EQ(engine->getConfig().stereoscopicType, Engine::StereoscopicType::MULTIVIEW);
+#else
+    EXPECT_EQ(engine->getConfig().stereoscopicType, Engine::StereoscopicType::NONE);
+#endif
+    Engine::destroy(&engine);
 }
 
 INSTANTIATE_TEST_SUITE_P(MaterialInstanceTest, SpecializedInstanceLifetimeTest,
