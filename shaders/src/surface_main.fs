@@ -39,9 +39,6 @@ void applyAlphaMask(inout vec4 baseColor) {}
 
 void main() {
     filament_lodBias = frameUniforms.lodBias;
-#if defined(FILAMENT_HAS_FEATURE_INSTANCING)
-    logical_instance_index = instance_index;
-#endif
 
     initObjectUniforms();
 

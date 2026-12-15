@@ -207,7 +207,7 @@ jobs:
           - config: desktop-asan-debug
             mesa: false
             build: >-
-              ./build.sh -b -d -t -p desktop debug matdbg fgviewer
+              ./build.sh -b -d -t -S multiview -p desktop debug matdbg fgviewer
               $(bash test/filament-unit-test/test.sh --list-targets)
           # --build-only stops before running the tests: this job wants the objects, and the tests
           # already run in presubmit. Calling the same script the consumer calls is what keeps the

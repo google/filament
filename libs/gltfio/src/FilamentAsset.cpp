@@ -27,6 +27,9 @@
 #include <utils/Log.h>
 #include <utils/NameComponentManager.h>
 
+#include <cstdlib>
+#include <variant>
+
 using namespace filament;
 using namespace utils;
 
@@ -190,6 +193,14 @@ void FFilamentAsset::releaseSourceData() noexcept {
     // the storage for the items but not the actual container.
     for (auto& info : mTextures) {
         info.bindings = {};
+    }
+    if (auto* ext = std::get_if<ResourceInfoExtended>(&mResourceInfo)) {
+        for (auto& slot : ext->slots) {
+            free(slot.data);
+            free(slot.targetData.positions);
+            free(slot.targetData.tbn);
+        }
+        ext->slots = {};
     }
     mMeshCache = {};
     mResourceUris = {};

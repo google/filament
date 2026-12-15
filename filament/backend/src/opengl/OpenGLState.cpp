@@ -204,12 +204,6 @@ void OpenGLState::setDefaultState() noexcept {
 #endif
     }
 #endif
-
-    if (ext.EXT_clip_cull_distance
-            && mContext.getDriverConfig().stereoscopicType == StereoscopicType::INSTANCED) {
-        glEnable(GL_CLIP_DISTANCE0);
-        glEnable(GL_CLIP_DISTANCE1);
-    }
 }
 
 GLuint OpenGLState::bindFramebuffer(GLenum target, GLuint buffer) noexcept {

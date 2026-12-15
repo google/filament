@@ -3128,16 +3128,14 @@ bool OpenGLDriver::isProtectedContentSupported() {
 
 
 bool OpenGLDriver::isStereoSupported() {
-    // Instanced-stereo requires instancing and EXT_clip_cull_distance.
     // Multiview-stereo requires ES 3.0 and OVR_multiview2.
     if (UTILS_UNLIKELY(mContext.isES2())) {
         return false;
     }
     switch (getDriverConfig().stereoscopicType) {
-        case StereoscopicType::INSTANCED:
-            return mContext.ext.EXT_clip_cull_distance;
         case StereoscopicType::MULTIVIEW:
             return mContext.ext.OVR_multiview2;
+        case StereoscopicType::INSTANCED:
         case StereoscopicType::NONE:
             return false;
     }
