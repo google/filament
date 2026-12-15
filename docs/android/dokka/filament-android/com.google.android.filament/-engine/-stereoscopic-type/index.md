@@ -10,7 +10,7 @@ enum [StereoscopicType](index.md)
 | | |
 |---|---|
 | [NONE](-n-o-n-e/index.md) | [main]<br>[NONE](-n-o-n-e/index.md)<br>No stereoscopic rendering |
-| [INSTANCED](-i-n-s-t-a-n-c-e-d/index.md) | [main]<br>[INSTANCED](-i-n-s-t-a-n-c-e-d/index.md)<br>Stereoscopic rendering is performed using instanced rendering technique. |
+| [INSTANCED](-i-n-s-t-a-n-c-e-d/index.md) | [main]<br>[INSTANCED](-i-n-s-t-a-n-c-e-d/index.md) |
 | [MULTIVIEW](-m-u-l-t-i-v-i-e-w/index.md) | [main]<br>[MULTIVIEW](-m-u-l-t-i-v-i-e-w/index.md)<br>Stereoscopic rendering is performed using the multiview feature from the graphics backend. |
 
 ## Functions
