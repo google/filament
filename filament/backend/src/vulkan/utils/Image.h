@@ -147,6 +147,24 @@ struct Yuv420SourcePlanes {
 
 bool packYuv420ToNv12(Yuv420SourcePlanes const& src, uint32_t srcWidth, uint32_t srcHeight,
         void* dstData, size_t dstSize, Yuv420StagingLayout const& layout) noexcept;
+
+// Platform-independent subset of AHardwareBuffer_Desc validated before Vulkan import.
+struct AndroidExternalImageDesc {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t layers = 0;
+    bool isBlobFormat = false;
+    bool hasGpuDataBufferUsage = false;
+    bool hasGpuCubeMapUsage = false;
+    bool isProtected = false;
+};
+
+bool validateAndroidExternalImageDesc(AndroidExternalImageDesc const& desc,
+        uint32_t maxImageDimension2D, bool protectedMemorySupported) noexcept;
+
+bool validateExternalImageProperties(VulkanPlatform::ExternalImageMetadata const& metadata,
+        bool hasGpuSampledUsage, uint64_t driverExternalFormat) noexcept;
+
 } // namespace fvkutils
 
 } // namespace filament::backend
