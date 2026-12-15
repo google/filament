@@ -168,10 +168,8 @@ void printPipelineFeedbackInfo(VkPipelineCreationFeedbackCreateInfo const& feedb
 }
 #endif
 
-static void releaseCapturedPipelineData(VkDevice device, VkPipeline pipeline) noexcept {
-    if (device == VK_NULL_HANDLE ||
-            pipeline == VK_NULL_HANDLE ||
-            !vkReleaseCapturedPipelineDataKHR) {
+void releaseCapturedPipelineData(VkDevice device, VkPipeline pipeline) noexcept {
+    if (!vkReleaseCapturedPipelineDataKHR) {
         return;
     }
 
@@ -183,12 +181,10 @@ static void releaseCapturedPipelineData(VkDevice device, VkPipeline pipeline) no
     vkReleaseCapturedPipelineDataKHR(device, &releaseInfo, VKALLOC);
 }
 
-static size_t queryPipelineBinarySize(VkDevice device, VkPipeline pipeline) noexcept {
-    if (device == VK_NULL_HANDLE ||
-            pipeline == VK_NULL_HANDLE ||
-            !vkCreatePipelineBinariesKHR ||
-            !vkGetPipelineBinaryDataKHR ||
-            !vkDestroyPipelineBinaryKHR) {
+size_t queryPipelineBinarySize(VkDevice device, VkPipeline pipeline) noexcept {
+    if (vkCreatePipelineBinariesKHR ||
+        !vkGetPipelineBinaryDataKHR ||
+        !vkDestroyPipelineBinaryKHR) {
         return 0;
     }
 
@@ -221,7 +217,10 @@ static size_t queryPipelineBinarySize(VkDevice device, VkPipeline pipeline) noex
 
     result = vkCreatePipelineBinariesKHR(
             device, &binaryCreateInfo, VKALLOC, &handlesInfo);
-    const bool querySucceeded = (result == VK_SUCCESS || result == VK_INCOMPLETE);
+    //Classic VK nullptr array size query
+    assert_invariant(result != VK_INCOMPLETE && 
+        "We called, vkCreatePipelineBinariesKHR with pPipelineBinaries=nullptr");
+    const bool querySucceeded = (result == VK_SUCCESS);
 
     // Query each binary's byte size and destroy all non-null handles.
     size_t totalSize = 0;
@@ -358,7 +357,8 @@ VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipelin
         .handle = VK_NULL_HANDLE,
         .lastUsed = mCurrentTime,
     };
-    cacheEntry.handle = createPipeline(mStaticPipelineKey, mBoundRenderPass, &cacheEntry.binarySize);
+    std::tie(cacheEntry.handle, cacheEntry.binarySize) = 
+        createPipeline(mStaticPipelineKey, mBoundRenderPass, true);
 
     assert_invariant(cacheEntry.handle != VK_NULL_HANDLE && "Pipeline handle is VK_NULL_HANDLE");
     return &mPipelines.emplace(mStaticPipelineKey, cacheEntry).first.value();
@@ -489,7 +489,7 @@ void VulkanPipelineCache::asyncPrewarmCache(
                 return;
             }
 
-            VkPipeline pipeline = createPipeline(key, VK_NULL_HANDLE, dynamicOptions, nullptr);
+            auto [pipeline, _] = createPipeline(key, VK_NULL_HANDLE, dynamicOptions, false);
             mCallbackManager.put(cmh);
             // We don't actually need this pipeline, we just wanted to force the
             // driver to cache the pipeline's information.
@@ -502,8 +502,9 @@ void VulkanPipelineCache::asyncPrewarmCache(
         });
 }
 
-VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderPass renderPass,
-        const PipelineDynamicOptions& dynamicOptions, size_t* outBinarySize) noexcept {
+std::pair<VkPipeline, size_t>  VulkanPipelineCache::createPipeline(const PipelineKey& key, 
+        VkRenderPass renderPass, const PipelineDynamicOptions& dynamicOptions,
+        bool getBinarySize) noexcept {
     assert_invariant(key.shaders[0] && "Vertex shader is not bound.");
     assert_invariant(key.layout && "No pipeline layout specified");
     assert_invariant((dynamicOptions.useDynamicRenderPasses || renderPass != VK_NULL_HANDLE) &&
@@ -769,20 +770,21 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
     assert_invariant(error == VK_SUCCESS);
     if (error != VK_SUCCESS) {
         FVK_LOGE << "vkCreateGraphicsPipelines error " << error;
-        return VK_NULL_HANDLE;
+        return {VK_NULL_HANDLE,0};
     }
 
     // If outBinarySize is passed down, store the binary size. Note outBinarySize
     // is allowed to be null for the prewarm use case where we don't cache
     // the info about the pipeline.
-    if ((outBinarySize != nullptr) &&
+    size_t outBinarySize = 0;
+    if ((getBinarySize) &&
         mContext.getPipelineCacheEvictionPolicy() == PipelineCacheEvictionPolicy::SIZE) {
-        *outBinarySize = queryPipelineBinarySize(mDevice, pipeline);
-        mTotalPipelineBinarySize += *outBinarySize;
+        outBinarySize = queryPipelineBinarySize(mDevice, pipeline);
+        mTotalPipelineBinarySize += outBinarySize;
     }
 
     mPipelinesCreated.fetch_add(1, std::memory_order_relaxed);
-    return pipeline;
+    return {pipeline, outBinarySize};
 }
 
 void VulkanPipelineCache::bindProgram(fvkmemory::resource_ptr<VulkanProgram> program) noexcept {

@@ -660,6 +660,18 @@ private:
     friend struct VulkanPlatformPrivate;
 };
 
+/** 
+ * For pipeline cache eviction policy.
+ */
+enum class PipelineCacheEvictionPolicy : uint8_t {
+    // Default: time to live
+    TTL_ONLY,
+    // Evict oldest expired pipelines when count > FVK_MAX_PIPELINE_COUNT
+    COUNT,
+    // Evict oldest expired pipelines when total binary size > FVK_MAX_PIPELINE_CACHE_SIZE
+    SIZE,
+};
+
 }// namespace filament::backend
 
 #endif// TNT_FILAMENT_BACKEND_PLATFORMS_VULKANPLATFORM_H
