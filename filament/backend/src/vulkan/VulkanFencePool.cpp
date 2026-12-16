@@ -137,6 +137,10 @@ void VulkanFencePool::releaseFence(VkFence fence) noexcept {
 
 bool VulkanFencePool::isIdleTooLong(IdleFence const& idle,
         std::chrono::steady_clock::time_point now) const noexcept {
+    // By default, idle time is counted in frames, since gc() runs once per frame. Each
+    // renderStandaloneView() also ends a frame, so a client that renders several of them back
+    // to back would recreate its fences every few views. Such clients can set
+    // timeBeforeEvictionFenceMs to evict by elapsed time instead.
     if (mTimeBeforeEviction.count() > 0) {
         return now - idle.releaseTime > mTimeBeforeEviction;
     }
