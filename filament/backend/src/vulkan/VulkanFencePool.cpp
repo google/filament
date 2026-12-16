@@ -33,22 +33,22 @@ namespace filament::backend {
 
 namespace {
 
-// Idle fences are already reset, so they can be destroyed at any time. Evict them by idle time
-// rather than by gc() count, since each renderStandaloneView() is a driver frame that runs gc().
-static constexpr std::chrono::seconds IDLE_TIME_BEFORE_EVICTION{ 1 };
+static constexpr uint32_t TIME_BEFORE_EVICTION = 3;
 
 }  // namespace
 
 VulkanFencePool::VulkanFencePool(VulkanContext const& context,
                                  VkDevice device,
-                                 uint32_t minPoolSize)
-    : mContext(context), mDevice(device), mMinPoolSize(minPoolSize)
+                                 uint32_t minPoolSize,
+                                 uint32_t timeBeforeEvictionMs)
+    : mContext(context), mDevice(device), mMinPoolSize(minPoolSize),
+      mTimeBeforeEviction(timeBeforeEvictionMs)
 {
     for (size_t i = 0; i < minPoolSize; ++i) {
         VkFence fence = allocateFence();
         assert_invariant(fence != VK_NULL_HANDLE);
         if (fence != VK_NULL_HANDLE) {
-            mFences.push_back(std::make_pair(std::chrono::steady_clock::now(), fence));
+            mFences.push_back({ mCurrFrame, std::chrono::steady_clock::now(), fence });
         }
     }
     mNumFences = mFences.size();  // Only count the fences we successfully acquired.
@@ -79,10 +79,10 @@ void VulkanFencePool::gc() noexcept {
         });
     mFenceStatuses.erase(expiredStatuses, mFenceStatuses.end());
 
+    ++mCurrFrame;
     auto const now = std::chrono::steady_clock::now();
-    while (mNumFences > mMinPoolSize && !mFences.empty() &&
-           now - mFences.front().first > IDLE_TIME_BEFORE_EVICTION) {
-        destroyFence(mFences.front().second);
+    while (mNumFences > mMinPoolSize && !mFences.empty() && isIdleTooLong(mFences.front(), now)) {
+        destroyFence(mFences.front().fence);
         mFences.pop_front();
         --mNumFences;
     }
@@ -104,7 +104,7 @@ void VulkanFencePool::terminate() noexcept {
     mFenceStatuses.clear();
 
     for (const auto& fence : mFences) {
-        destroyFence(fence.second);
+        destroyFence(fence.fence);
     }
     mFences.clear();
     mNumFences = 0;
@@ -112,7 +112,7 @@ void VulkanFencePool::terminate() noexcept {
 
 VkFence VulkanFencePool::acquireFence() noexcept {
     if (!mFences.empty()) {
-        VkFence fence = mFences.back().second;
+        VkFence fence = mFences.back().fence;
         mFences.pop_back();
         return fence;
     } else {
@@ -132,7 +132,15 @@ void VulkanFencePool::releaseFence(VkFence fence) noexcept {
     // Reset the fence before returning it to the pool of available
     // fences.
     vkResetFences(mDevice, 1, &fence);
-    mFences.push_back(std::make_pair(std::chrono::steady_clock::now(), fence));
+    mFences.push_back({ mCurrFrame, std::chrono::steady_clock::now(), fence });
+}
+
+bool VulkanFencePool::isIdleTooLong(IdleFence const& idle,
+        std::chrono::steady_clock::time_point now) const noexcept {
+    if (mTimeBeforeEviction.count() > 0) {
+        return now - idle.releaseTime > mTimeBeforeEviction;
+    }
+    return idle.releaseFrame + TIME_BEFORE_EVICTION < mCurrFrame;
 }
 
 VkFence VulkanFencePool::allocateFence() const noexcept {

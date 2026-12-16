@@ -250,10 +250,11 @@ fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
 
 CommandBufferPool::CommandBufferPool(VulkanContext const& context, VkDevice device, VkQueue queue,
         uint8_t queueFamilyIndex, VulkanSemaphoreManager* semaphoreManager, bool isProtected,
-        fvkutils::CommandBufferAgeCounter& ageCounter, std::function<void()> drainAllPools)
+        uint32_t timeBeforeEvictionFenceMs, fvkutils::CommandBufferAgeCounter& ageCounter,
+        std::function<void()> drainAllPools)
     : mDevice(device),
       mRecording(INVALID),
-      mFencePool(context, device, CAPACITY),
+      mFencePool(context, device, CAPACITY, timeBeforeEvictionFenceMs),
       mCounter(ageCounter),
       mDrainAllPools(std::move(drainAllPools)) {
     VkCommandPoolCreateInfo createInfo = {
@@ -426,14 +427,16 @@ void CommandBufferPool::insertEvent(char const* marker) { getRecording().insertE
 
 VulkanCommands::VulkanCommands(VkDevice device, VkQueue queue, uint32_t queueFamilyIndex,
         VkQueue protectedQueue, uint32_t protectedQueueFamilyIndex, VulkanContext const& context,
-        VulkanSemaphoreManager* semaphoreManager)
+        VulkanSemaphoreManager* semaphoreManager, uint32_t timeBeforeEvictionFenceMs)
     : mDevice(device),
       mProtectedQueue(protectedQueue),
       mProtectedQueueFamilyIndex(protectedQueueFamilyIndex),
+      mTimeBeforeEvictionFenceMs(timeBeforeEvictionFenceMs),
       mContext(context),
       mSemaphoreManager(semaphoreManager),
       mPool(std::make_unique<CommandBufferPool>(context, device, queue, queueFamilyIndex,
-              semaphoreManager, false, mAgeCounter, [this] { drainAllPools(); })) {}
+              semaphoreManager, false, timeBeforeEvictionFenceMs, mAgeCounter,
+              [this] { drainAllPools(); })) {}
 
 void VulkanCommands::drainAllPools() {
     // Waiting on every submitted fence and reclaiming the buffers releases every submitted age,
@@ -459,8 +462,8 @@ VulkanCommandBuffer& VulkanCommands::getProtected() {
 
     if (!mProtectedPool) {
         mProtectedPool = std::make_unique<CommandBufferPool>(mContext, mDevice, mProtectedQueue,
-                mProtectedQueueFamilyIndex, mSemaphoreManager, true, mAgeCounter,
-                [this] { drainAllPools(); });
+                mProtectedQueueFamilyIndex, mSemaphoreManager, true, mTimeBeforeEvictionFenceMs,
+                mAgeCounter, [this] { drainAllPools(); });
     }
     auto& ret = mProtectedPool->getRecording();
     return ret;

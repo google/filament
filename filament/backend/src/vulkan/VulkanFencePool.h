@@ -37,7 +37,9 @@ namespace filament::backend {
  */
 class VulkanFencePool {
 public:
-    VulkanFencePool(VulkanContext const& context, VkDevice device, uint32_t minPoolSize);
+    // Idle fences are evicted after timeBeforeEvictionMs, or after a few gc() calls if it is 0.
+    VulkanFencePool(VulkanContext const& context, VkDevice device, uint32_t minPoolSize,
+            uint32_t timeBeforeEvictionMs);
 
     // Acquires a shareable fence status object that contains
     // a fence acquired from the pool. The fence status will
@@ -70,14 +72,24 @@ private:
     // as well as when the pool is terminated.
     void destroyFence(VkFence fence) const noexcept;
 
+    struct IdleFence {
+        uint64_t releaseFrame;
+        std::chrono::steady_clock::time_point releaseTime;
+        VkFence fence;
+    };
+
+    bool isIdleTooLong(IdleFence const& idle,
+            std::chrono::steady_clock::time_point now) const noexcept UTILS_REQUIRES(mMutex);
+
     VulkanContext const& mContext;
     const VkDevice mDevice;
     const uint32_t mMinPoolSize;
+    const std::chrono::milliseconds mTimeBeforeEviction;
     utils::Mutex mMutex;
-    std::deque<std::pair<std::chrono::steady_clock::time_point, VkFence>> mFences
-            UTILS_GUARDED_BY(mMutex);
+    std::deque<IdleFence> mFences UTILS_GUARDED_BY(mMutex);
     std::vector<std::weak_ptr<VulkanCmdFence>> mFenceStatuses UTILS_GUARDED_BY(mMutex);
     uint32_t mNumFences UTILS_GUARDED_BY(mMutex) = 0;
+    uint64_t mCurrFrame UTILS_GUARDED_BY(mMutex) = 0;
 };
 
 } // namespace filament::backend

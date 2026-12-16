@@ -29,6 +29,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -40,6 +41,7 @@ using namespace filament::backend;
 namespace {
 
 constexpr size_t FENCE_COUNT = 4;
+constexpr uint32_t TIME_BEFORE_EVICTION_MS = 500;
 
 // Counts the fences created and destroyed on the test's thread, which is where the pool under test
 // runs; the driver's own thread is left out.
@@ -99,13 +101,28 @@ protected:
     VulkanContext mContext;
 };
 
-TEST_F(VulkanFencePoolTest, KeepsIdleFencesAcrossFrames) {
+TEST_F(VulkanFencePoolTest, EvictsIdleFencesAfterAFewFramesByDefault) {
     SKIP_IF_NOT(Backend::VULKAN, "The fence pool is part of the Vulkan backend");
 
     FenceCounter const counter;
-    VulkanFencePool pool(mContext, getDevice(), 0);
+    VulkanFencePool pool(mContext, getDevice(), 0, 0);
     cycleFences(pool);
-    // gc() runs about twice per frame, and every renderStandaloneView() is a frame.
+    for (int i = 0; i < 3; i++) {
+        pool.gc();
+    }
+    EXPECT_EQ(FenceCounter::sDestroyed, 0);
+    pool.gc();
+    EXPECT_EQ(FenceCounter::sDestroyed, FENCE_COUNT);
+    pool.terminate();
+}
+
+TEST_F(VulkanFencePoolTest, KeepsIdleFencesAcrossFramesWithTimeBasedEviction) {
+    SKIP_IF_NOT(Backend::VULKAN, "The fence pool is part of the Vulkan backend");
+
+    FenceCounter const counter;
+    VulkanFencePool pool(mContext, getDevice(), 0, TIME_BEFORE_EVICTION_MS);
+    cycleFences(pool);
+    // Every renderStandaloneView() is a frame, so many gc() calls can happen in a short time.
     for (int i = 0; i < 20; i++) {
         pool.gc();
     }
@@ -115,15 +132,15 @@ TEST_F(VulkanFencePoolTest, KeepsIdleFencesAcrossFrames) {
     pool.terminate();
 }
 
-TEST_F(VulkanFencePoolTest, DestroysFencesIdleForASecond) {
+TEST_F(VulkanFencePoolTest, EvictsFencesIdleLongerThanTheEvictionTime) {
     SKIP_IF_NOT(Backend::VULKAN, "The fence pool is part of the Vulkan backend");
 
     FenceCounter const counter;
-    VulkanFencePool pool(mContext, getDevice(), 0);
+    VulkanFencePool pool(mContext, getDevice(), 0, TIME_BEFORE_EVICTION_MS);
     cycleFences(pool);
     pool.gc();
     EXPECT_EQ(FenceCounter::sDestroyed, 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(TIME_BEFORE_EVICTION_MS + 100));
     pool.gc();
     EXPECT_EQ(FenceCounter::sDestroyed, FENCE_COUNT);
     pool.terminate();
