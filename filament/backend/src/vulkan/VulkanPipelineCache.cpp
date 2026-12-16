@@ -261,6 +261,8 @@ size_t queryPipelineBinarySize(VkDevice device, VkPipeline pipeline) noexcept {
 
 } // namespace
 
+using PipelineCacheEvictionPolicy = VulkanPlatform::Customization::PipelineCacheEvictionPolicy;
+
 VulkanPipelineCache::VulkanPipelineCache(DriverBase& driver, VulkanPlatform& platform,
         VulkanContext const& context)
         : mDevice(platform.getDevice()),

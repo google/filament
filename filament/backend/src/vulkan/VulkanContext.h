@@ -70,6 +70,9 @@ struct VulkanRenderPassContext {
 // This is a collection of immutable data about the vulkan context. This actual handles to the
 // context are stored in VulkanPlatform.
 struct VulkanContext {
+
+using PipelineCacheEvictionPolicy = VulkanPlatform::Customization::PipelineCacheEvictionPolicy;
+
 public:
     class DebugUtils {
     public:
