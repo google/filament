@@ -71,15 +71,6 @@ io::sstream& CodeGenerator::generateCommonProlog(io::sstream& out, ShaderStage c
             }
             if (v.hasStereo() && stage == ShaderStage::VERTEX) {
                 switch (material.stereoscopicType) {
-                case StereoscopicType::INSTANCED:
-                    // If we're not processing the shader through glslang (in the case of unoptimized
-                    // OpenGL shaders), then we need to add the #extension string ourselves.
-                    // If we ARE running the shader through glslang, then we must not include it,
-                    // otherwise glslang will complain.
-                    out << "#ifndef FILAMENT_GLSLANG\n";
-                    out << "#extension GL_EXT_clip_cull_distance : require\n";
-                    out << "#endif\n\n";
-                    break;
                 case StereoscopicType::MULTIVIEW:
                     if (mTargetApi == TargetApi::VULKAN) {
                         out << "#extension GL_EXT_multiview : enable\n";
@@ -87,6 +78,7 @@ io::sstream& CodeGenerator::generateCommonProlog(io::sstream& out, ShaderStage c
                         out << "#extension GL_OVR_multiview2 : require\n";
                     }
                     break;
+                case StereoscopicType::INSTANCED:
                 case StereoscopicType::NONE:
                     break;
                 }
@@ -104,9 +96,6 @@ io::sstream& CodeGenerator::generateCommonProlog(io::sstream& out, ShaderStage c
             }
             if (v.hasStereo() && stage == ShaderStage::VERTEX) {
                 switch (material.stereoscopicType) {
-                case StereoscopicType::INSTANCED:
-                    // Nothing to generate
-                    break;
                 case StereoscopicType::MULTIVIEW:
                     if (mTargetApi == TargetApi::VULKAN) {
                         out << "#extension GL_EXT_multiview : enable\n";
@@ -114,6 +103,7 @@ io::sstream& CodeGenerator::generateCommonProlog(io::sstream& out, ShaderStage c
                         out << "#extension GL_OVR_multiview2 : require\n";
                     }
                     break;
+                case StereoscopicType::INSTANCED:
                 case StereoscopicType::NONE:
                     break;
                 }
@@ -131,14 +121,12 @@ io::sstream& CodeGenerator::generateCommonProlog(io::sstream& out, ShaderStage c
 
     if (v.hasStereo() && stage == ShaderStage::VERTEX) {
         switch (material.stereoscopicType) {
-        case StereoscopicType::INSTANCED:
-            // Nothing to generate
-            break;
         case StereoscopicType::MULTIVIEW:
             if (mTargetApi != TargetApi::VULKAN) {
                 out << "layout(num_views = " << material.stereoscopicEyeCount << ") in;\n";
             }
             break;
+        case StereoscopicType::INSTANCED:
         case StereoscopicType::NONE:
             break;
         }
@@ -206,12 +194,10 @@ io::sstream& CodeGenerator::generateCommonProlog(io::sstream& out, ShaderStage c
     }
 
     switch (material.stereoscopicType) {
-    case StereoscopicType::INSTANCED:
-        generateDefine(out, "FILAMENT_STEREO_INSTANCED");
-        break;
     case StereoscopicType::MULTIVIEW:
         generateDefine(out, "FILAMENT_STEREO_MULTIVIEW");
         break;
+    case StereoscopicType::INSTANCED:
     case StereoscopicType::NONE:
         break;
     }
@@ -352,6 +338,7 @@ io::sstream& CodeGenerator::generateCommonProlog(io::sstream& out, ShaderStage c
         out << "const bool RUNTIME_CONFIG_HAS_EXTRA_DIRECTIONAL_LIGHTS = false;\n";
         out << "const bool RUNTIME_CONFIG_HAS_DIRECTIONAL_LIGHTING = false;\n";
         out << "const bool RUNTIME_CONFIG_HAS_FOG = false;\n";
+        out << "const bool RUNTIME_CONFIG_HAS_SHADOWING = false;\n";
     } else {
         bool const litVariants = material.isLit || material.hasShadowMultiplier;
         generateSpecializationConstant(out, "RUNTIME_CONFIG_HAS_DYNAMIC_LIGHTING",
@@ -369,6 +356,10 @@ io::sstream& CodeGenerator::generateCommonProlog(io::sstream& out, ShaderStage c
         generateSpecializationConstant(out, "RUNTIME_CONFIG_HAS_FOG",
                 CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
                         +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_FOG,
+                false);
+        generateSpecializationConstant(out, "RUNTIME_CONFIG_HAS_SHADOWING",
+                CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
+                        +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_SHADOWING,
                 false);
     }
 
@@ -1119,10 +1110,10 @@ io::sstream& CodeGenerator::generateSurfaceParameters(io::sstream& out, ShaderSt
 }
 
 io::sstream& CodeGenerator::generateSurfaceLit(io::sstream& out, ShaderStage const stage,
-        filament::Variant const variant, Shading const shading, bool const customSurfaceShading) {
+        bool const hasShadowing, Shading const shading, bool const customSurfaceShading) {
     if (stage == ShaderStage::FRAGMENT) {
         out << SHADERS_SURFACE_LIGHTING_FS_DATA;
-        if (filament::Variant::isShadowReceiverVariant(variant)) {
+        if (hasShadowing) {
             out << SHADERS_SURFACE_SHADOWING_FS_DATA;
         }
 
@@ -1161,10 +1152,10 @@ io::sstream& CodeGenerator::generateSurfaceLit(io::sstream& out, ShaderStage con
 }
 
 io::sstream& CodeGenerator::generateSurfaceUnlit(io::sstream& out, ShaderStage const stage,
-        filament::Variant const variant, bool const hasShadowMultiplier) {
+        bool const hasShadowing, bool const hasShadowMultiplier) {
     if (stage == ShaderStage::FRAGMENT) {
         if (hasShadowMultiplier) {
-            if (filament::Variant::isShadowReceiverVariant(variant)) {
+            if (hasShadowing) {
                 out << SHADERS_SURFACE_SHADOWING_FS_DATA;
             }
         }

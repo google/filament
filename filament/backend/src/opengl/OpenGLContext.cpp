@@ -368,9 +368,16 @@ void OpenGLContext::initBugs(Bugs* bugs, Extensions const& exts,
     (void)shader;
 
     const bool isAngle = strstr(renderer, "ANGLE");
+    // virgl forwards GL to the host driver and embeds its name in GL_RENDERER,
+    // e.g. "virgl (Adreno (TM) 640)", so native vendor workarounds don't apply.
+    const bool isVirgl = strstr(renderer, "virgl") || strstr(renderer, "virtio");
 
     if (!isAngle) {
-        if (strstr(renderer, "Adreno")) {
+        if (isVirgl) {
+            // Timer queries can frequently return 0 on some host hardware (like Adreno),
+            // causing Filament to crash.
+            bugs->dont_use_timer_query = true;
+        } else if (strstr(renderer, "Adreno")) {
             // Qualcomm GPU
             bugs->invalidate_end_only_if_invalidate_start = true;
 
@@ -514,11 +521,6 @@ void OpenGLContext::initBugs(Bugs* bugs, Extensions const& exts,
             // AMD/ATI GPU
         } else if (strstr(renderer, "Mozilla")) {
             bugs->disable_invalidate_framebuffer = true;
-        } else if (strstr(renderer, "virgl") || strstr(renderer, "virtio")) {
-            // When running in a VM over virgl, timer queries can frequently
-            // return 0 on some underlying hardware (like Adreno), causing
-            // Filament to crash.
-            bugs->dont_use_timer_query = true;
         }
 
         if (strstr(vendor, "Mesa")) {
@@ -708,7 +710,6 @@ void OpenGLContext::initExtensionsGLES(Extensions* ext, GLint major, GLint minor
 #ifndef __EMSCRIPTEN__
     ext->EXT_clip_control = exts.has("GL_EXT_clip_control"sv);
 #endif
-    ext->EXT_clip_cull_distance = exts.has("GL_EXT_clip_cull_distance"sv);
     ext->EXT_color_buffer_float = exts.has("GL_EXT_color_buffer_float"sv);
     ext->EXT_color_buffer_half_float = exts.has("GL_EXT_color_buffer_half_float"sv);
 #ifndef __EMSCRIPTEN__
@@ -793,7 +794,6 @@ void OpenGLContext::initExtensionsGL(Extensions* ext, GLint major, GLint minor) 
     ext->ARB_shading_language_packing = exts.has("GL_ARB_shading_language_packing"sv);
     ext->EXT_color_buffer_float = true;  // Assumes core profile.
     ext->EXT_color_buffer_half_float = true;  // Assumes core profile.
-    ext->EXT_clip_cull_distance = true;
     ext->EXT_debug_marker = exts.has("GL_EXT_debug_marker"sv);
     ext->EXT_depth_clamp = true;
     ext->EXT_discard_framebuffer = false;

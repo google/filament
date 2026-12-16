@@ -34,13 +34,13 @@ object TaaHarnessNative {
 
     private val BUNDLED_ASSETS = listOf(
         "third_party/models/Fox/Fox.glb" to "third_party/models/Fox/Fox.glb",
-        "third_party/models/DamagedHelmet/DamagedHelmet.glb" to "third_party/models/DamagedHelmet/DamagedHelmet.glb",
-        "third_party/models/BusterDrone/BusterDrone.glb" to "third_party/models/BusterDrone/BusterDrone.glb",
+        "third_party/models/BoomBox/BoomBox.glb" to "third_party/models/BoomBox/BoomBox.glb",
+        "tools/taa/models/ArticulatedClockwork/ArticulatedClockwork.glb" to "tools/taa/models/ArticulatedClockwork/ArticulatedClockwork.glb",
         "tools/taa/models/SubpixelStar/SubpixelStar.glb" to "tools/taa/models/SubpixelStar/SubpixelStar.glb",
         "tools/taa/models/SSRReflection/SSRReflection.glb" to "tools/taa/models/SSRReflection/SSRReflection.glb",
-        "ibl/lightroom_14b/lightroom_14b_ibl.ktx" to "assets/ibl/lightroom_14b/lightroom_14b_ibl.ktx",
-        "ibl/lightroom_14b/lightroom_14b_skybox.ktx" to "assets/ibl/lightroom_14b/lightroom_14b_skybox.ktx",
-        "ibl/lightroom_14b/sh.txt" to "assets/ibl/lightroom_14b/sh.txt"
+        "ibl/parking_garage_2k/parking_garage_2k_ibl.ktx" to "assets/ibl/parking_garage_2k/parking_garage_2k_ibl.ktx",
+        "ibl/parking_garage_2k/parking_garage_2k_skybox.ktx" to "assets/ibl/parking_garage_2k/parking_garage_2k_skybox.ktx",
+        "ibl/parking_garage_2k/sh.txt" to "assets/ibl/parking_garage_2k/sh.txt"
     )
 
     fun ensureAssetsExtracted(context: Context): File {

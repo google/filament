@@ -430,7 +430,7 @@ constexpr std::pair<GLenum, GLenum> textureFormatToFormatAndType(
         case TextureFormat::DEPTH16:    return { GL_DEPTH_COMPONENT,      GL_UNSIGNED_SHORT };
         case TextureFormat::DEPTH24:    return { GL_DEPTH_COMPONENT,      GL_UNSIGNED_INT };
         case TextureFormat::DEPTH24_STENCIL8:
-                                        return { GL_DEPTH24_STENCIL8,     GL_UNSIGNED_INT_24_8 };
+                                        return { GL_DEPTH_STENCIL,        GL_UNSIGNED_INT_24_8 };
         default:                        return { GL_NONE,                 GL_NONE };
     }
 }

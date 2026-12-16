@@ -3645,6 +3645,72 @@ class TestJavaGen(unittest.TestCase):
         out_std = markdown_to_javadoc(raw_std)
         self.assertEqual(out_std, "<p>This is regular text.</p>")
 
+    def test_markdown_to_javadoc_doxygen_conditionals(self):
+        """Verify that Doxygen @if/@ifnot/@elseif/@else/@endif sections resolve with JAVA enabled."""
+        from tools.apigen.javagen.doc import markdown_to_javadoc
+
+        # @if JAVA selects Java code block and omits @else C++ code block
+        raw = (
+            "Drain the GPU before and after:\n\n"
+            "@if JAVA\n"
+            "~~~~~~~~~~~{.java}\n"
+            "engine.flushAndWait();\n"
+            "renderer.skipFrame(0, Renderer.SkipFrameHint.RECLAIM_MEMORY);\n"
+            "~~~~~~~~~~~\n"
+            "@else\n"
+            "~~~~~~~~~~~{.cpp}\n"
+            "engine->flushAndWait();\n"
+            "renderer->skipFrame(0, Renderer::SkipFrameHint::RECLAIM_MEMORY);\n"
+            "~~~~~~~~~~~\n"
+            "@endif"
+        )
+        out = markdown_to_javadoc(raw)
+        self.assertIn("engine.flushAndWait();", out)
+        self.assertIn("Renderer.SkipFrameHint.RECLAIM_MEMORY", out)
+        self.assertNotIn("engine->", out)
+        self.assertNotIn("::", out)
+        self.assertNotIn("@if", out)
+        self.assertNotIn("@else", out)
+        self.assertNotIn("@endif", out)
+
+        # \ifnot JAVA omits content, while \else branch is kept
+        raw_ifnot = (
+            "\\ifnot JAVA\n"
+            "C++ only note.\n"
+            "\\else\n"
+            "Java note.\n"
+            "\\endif"
+        )
+        self.assertEqual(markdown_to_javadoc(raw_ifnot), "<p>Java note.</p>")
+
+        # @elseif and boolean expressions
+        raw_elseif = (
+            "@if CPP\n"
+            "C++ branch\n"
+            "@elseif JAVA && !SWIFT\n"
+            "Java branch\n"
+            "@else\n"
+            "Fallback branch\n"
+            "@endif"
+        )
+        self.assertEqual(markdown_to_javadoc(raw_elseif), "<p>Java branch</p>")
+
+        # Nested conditionals inside an inactive outer branch remain suppressed
+        raw_nested = (
+            "@if CPP\n"
+            "@if JAVA\n"
+            "Should not appear\n"
+            "@else\n"
+            "Also should not appear\n"
+            "@endif\n"
+            "@else\n"
+            "@if JAVA\n"
+            "Visible nested line\n"
+            "@endif\n"
+            "@endif"
+        )
+        self.assertEqual(markdown_to_javadoc(raw_nested), "<p>Visible nested line</p>")
+
     def test_reserved_and_padding_fields_omitted(self):
         """Verify that fields prefixed with reserved, rfu, or padding are omitted from Java and JNI leaves."""
         from tools.apigen.javagen.utils import is_reserved_or_padding_field

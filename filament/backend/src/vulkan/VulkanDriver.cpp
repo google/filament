@@ -66,35 +66,124 @@ namespace filament::backend {
 
 namespace {
 
-static constexpr uint8_t MAX_TICKS_BETWEEN_GC = 3;
-void updateYUVStagingTexture(VulkanPlatform* platform, VulkanCommandBuffer& commands,
+// The image behind a CPU staged YUV texture is padded to even dimensions, so its extent comes from
+// the staging layout and not from the external image metadata.
+fvkutils::Yuv420StagingLayout getYUVStagingLayout(VulkanPlatform::ImageData::Bundle const& bundle,
+        uint32_t maxImageDimension2D) {
+    auto const layout = fvkutils::computeYuv420StagingLayout(bundle.stagingWidth,
+            bundle.stagingHeight, maxImageDimension2D);
+    FILAMENT_CHECK_POSTCONDITION(layout.valid())
+            << "Invalid YUV staging layout for external image (stagingWidth="
+            << bundle.stagingWidth << ", stagingHeight=" << bundle.stagingHeight << ")";
+    return layout;
+}
+
+void destroyExternalImageData(VkDevice device, VulkanPlatform::ImageData const& data) noexcept {
+    auto destroyBundle = [device](VulkanPlatform::ImageData::Bundle const& bundle) noexcept {
+        if (bundle.image != VK_NULL_HANDLE) {
+            vkDestroyImage(device, bundle.image, VKALLOC);
+        }
+        if (bundle.memory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, bundle.memory, VKALLOC);
+        }
+        if (bundle.stagingBuffer != VK_NULL_HANDLE) {
+            vkDestroyBuffer(device, bundle.stagingBuffer, VKALLOC);
+        }
+        if (bundle.stagingMemory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, bundle.stagingMemory, VKALLOC);
+        }
+    };
+    destroyBundle(data.internal);
+    destroyBundle(data.external);
+}
+
+struct ResolvedExternalImage {
+    VkFormat vkformat = VK_FORMAT_UNDEFINED;
+    VkImage vkimage = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkSamplerYcbcrConversion conversion = VK_NULL_HANDLE;
+};
+
+bool resolveExternalImageBinding(VkDevice device,
+        VulkanExternalImageManager& externalImageManager,
+        VulkanPlatform::ExternalImageMetadata const& metadata,
+        VulkanPlatform::ImageData const& imgData,
+        ResolvedExternalImage& out) noexcept {
+    if (!imgData.internal.valid() && !imgData.external.valid()) {
+        destroyExternalImageData(device, imgData);
+        return false;
+    }
+
+    VulkanPlatform::ExternalImageMetadata conversionMetadata = metadata;
+    out.vkformat = metadata.format;
+    if (imgData.internal.valid()) {
+        conversionMetadata.externalFormat = 0;
+        out.vkimage = imgData.internal.image;
+        out.memory = imgData.internal.memory;
+    } else { // imgData.external.valid()
+        out.vkformat = VK_FORMAT_UNDEFINED;
+        out.vkimage = imgData.external.image;
+        out.memory = imgData.external.memory;
+    }
+
+    bool const requiresYcbcrConversion = conversionMetadata.externalFormat != 0 ||
+            fvkutils::isVKYcbcrConversionFormat(out.vkformat);
+    out.conversion = externalImageManager.getVkSamplerYcbcrConversion(conversionMetadata);
+    if (requiresYcbcrConversion && out.conversion == VK_NULL_HANDLE) {
+        destroyExternalImageData(device, imgData);
+        return false;
+    }
+    return true;
+}
+
+bool updateYUVStagingTexture(VulkanPlatform* platform, VulkanCommandBuffer& commands,
         resource_ptr<VulkanTexture> texture) {
+    if (!texture || !texture->isYUVStaging()) {
+        return false;
+    }
     Platform::ExternalImageHandle externalHandle = texture->getYUVStagingHandle();
+    VkBuffer const stagingBuffer = texture->getYUVStagingBuffer();
+    VkDeviceMemory const stagingMemory = texture->getYUVStagingMemory();
+    VkDeviceSize const stagingSize = texture->getYUVStagingBufferSize();
+    if (!externalHandle || stagingBuffer == VK_NULL_HANDLE || stagingMemory == VK_NULL_HANDLE) {
+        return false;
+    }
 
-    uint32_t const w = texture->width;
-    uint32_t const h = texture->height;
-    uint32_t const yPlaneSize = w * h;
-    uint32_t const chromaWidth = w / 2;
-    uint32_t const chromaHeight = h / 2;
-    uint32_t const totalBufferSize = yPlaneSize + (chromaWidth * chromaHeight * 2);
+    uint32_t const logicalW = texture->getYUVStagingLogicalWidth()
+            ? texture->getYUVStagingLogicalWidth()
+            : texture->width;
+    uint32_t const logicalH = texture->getYUVStagingLogicalHeight()
+            ? texture->getYUVStagingLogicalHeight()
+            : texture->height;
+    uint32_t const maxExtent = std::max(texture->width, texture->height);
+    auto const layout = fvkutils::computeYuv420StagingLayout(logicalW, logicalH, maxExtent);
+    if (!layout.valid() || layout.imageWidth != texture->width ||
+            layout.imageHeight != texture->height || stagingSize < layout.totalBufferSize) {
+        FVK_LOGE << "Invalid YUV staging texture layout (logical=" << logicalW << "x" << logicalH
+                 << ", image=" << texture->width << "x" << texture->height
+                 << ", stagingSize=" << stagingSize
+                 << ", required=" << layout.totalBufferSize << ")";
+        return false;
+    }
 
-    VkBuffer stagingBuffer = texture->getYUVStagingBuffer();
-    VkDeviceMemory stagingMemory = texture->getYUVStagingMemory();
-    VkDevice device = platform->getDevice();
+    VkDevice const device = platform->getDevice();
 
     // CPU mapped data
-    void* mappedData;
-    VkResult result = vkMapMemory(device, stagingMemory, 0, totalBufferSize, 0, &mappedData);
-    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-        << "vkMapMemory failed YUV staging with error=" << static_cast<int32_t>(result);
-
+    void* mappedData = nullptr;
+    VkResult const result =
+            vkMapMemory(device, stagingMemory, 0, layout.totalBufferSize, 0, &mappedData);
+    if (result != VK_SUCCESS || !mappedData) {
+        FVK_LOGE << "vkMapMemory failed YUV staging with error=" << static_cast<int32_t>(result);
+        return false;
+    }
 
     // Rely on platform code for the copy from the internal handle.
-    // we assumed NV12 encoding, and Android we rely on per place access API which means we are free
-    // to pick the encoding into the VkBuffer and we choose the NV12 format.
-    if (platform->copyExternalImageToMemoryYUV(externalHandle, mappedData, w, h)) {
-        // Just making sure it has not memory coherency issues
-        VkMappedMemoryRange flushRange = {
+    // We use NV12 encoding into the VkBuffer using the validated even-aligned staging layout.
+    bool const copied = platform->copyExternalImageToMemoryYUV(externalHandle, mappedData,
+            static_cast<size_t>(layout.totalBufferSize), logicalW, logicalH);
+    if (copied) {
+        // Just making sure it has no memory coherency issues
+        VkMappedMemoryRange const flushRange = {
             .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
             .pNext = nullptr,
             .memory = stagingMemory,
@@ -105,32 +194,37 @@ void updateYUVStagingTexture(VulkanPlatform* platform, VulkanCommandBuffer& comm
     }
     vkUnmapMemory(device, stagingMemory);
 
+    if (!copied) {
+        return false;
+    }
+
     // Set the barrier to transfer destination
     texture->transitionLayout(&commands, texture->getPrimaryViewRange(), VulkanLayout::TRANSFER_DST);
-    VkCommandBuffer cmdbuf = commands.buffer();
+    VkCommandBuffer const cmdbuf = commands.buffer();
 
     VkBufferImageCopy regions[2] = {};
 
     // Offset zero is luma
     regions[0].bufferOffset = 0;
     regions[0].imageSubresource = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1};
-    regions[0].imageExtent = {w, h, 1};
+    regions[0].imageExtent = {layout.imageWidth, layout.imageHeight, 1};
 
     // We know the chroma packing (see comments near copyExternalImageToMemoryYUV)
-    regions[1].bufferOffset = yPlaneSize;
+    regions[1].bufferOffset = layout.uvPlaneOffset;
     regions[1].imageSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1};
-    regions[1].imageExtent = {chromaWidth, chromaHeight, 1};
+    regions[1].imageExtent = {layout.chromaWidth, layout.chromaHeight, 1};
 
     commands.acquire(texture);
 
-    // Split copies because of some issue copying both places at once.
-    // @TODO: When this CL gets stubmitted to github, we need to revisit this
+    // Split copies because of some issue copying both planes at once.
+    // @TODO: When this CL gets submitted to github, we need to revisit this
     vkCmdCopyBufferToImage(cmdbuf, stagingBuffer, texture->getVkImage(),
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &regions[0]);
     vkCmdCopyBufferToImage(cmdbuf, stagingBuffer, texture->getVkImage(),
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &regions[1]);
 
     texture->transitionLayout(&commands, texture->getPrimaryViewRange(), VulkanLayout::FRAG_READ);
+    return true;
 }
 
 VmaAllocator createAllocator(VkInstance instance, VkPhysicalDevice physicalDevice,
@@ -287,7 +381,8 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
                   mPlatform->getGraphicsQueueFamilyIndex(),
                   [this](PixelBufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); }),
           mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
-          mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager),
+          mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager,
+                  mCommands.getAgeCounter()),
           mQueryManager(mContext, mPlatform->getDevice()),
           mExternalImageManager(&mSamplerCache, &mYcbcrConversionCache, &mDescriptorSetCache,
                   &mDescriptorSetLayoutCache),
@@ -407,6 +502,7 @@ void VulkanDriver::terminate() {
 
     mCurrentSwapChain = {};
     mDefaultRenderTarget = {};
+    mFallbackExternalTexture = {};
     mPipelineState = {};
 
     mQueryManager.terminate();
@@ -478,20 +574,6 @@ void VulkanDriver::tick(int) {
 
     // Destroy the resources of the readbacks that completed on the readPixels thread.
     mReadPixels.gc();
-
-    // If the Renderer is skipping a lot of frames, it's possible for
-    // commands to accumulate, since we only flush command buffers if
-    // driver.flush() is called, or in endFrame(). This ensures that
-    // flush and fence-gated handle reclamation run regularly during
-    // skipped frames without advancing the frame-count eviction timers
-    // in mPipelineCache, mFramebufferCache, mBufferCache, and mStagePool
-    // while in-flight frames are still executing on the GPU.
-    if (++mTicksSinceLastGc == MAX_TICKS_BETWEEN_GC) {
-        flush();
-        mCommands.gc();
-        mResourceManager.gc();
-        mTicksSinceLastGc = 0;
-    }
 }
 
 // Garbage collection should not occur too frequently, only about once per frame. Internally, the
@@ -500,7 +582,6 @@ void VulkanDriver::tick(int) {
 // been destroyed for safe destruction, due to outstanding command buffers and triple buffering.
 void VulkanDriver::collectGarbage() {
     FVK_SYSTRACE_SCOPE();
-    mTicksSinceLastGc = 0;
 
     // Command buffers need to be submitted and completed before other resources can be gc'd.
     mCommands.gc();
@@ -563,10 +644,61 @@ void VulkanDriver::endFrame(uint32_t frameId) {
     }
 }
 
-void VulkanDriver::skipFrame(int) {
-    if (getJobWorker()) {
+void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
+    assert_invariant(!(any(flags & SkipFrameFlags::KEEP_CACHES) &&
+                       any(flags & SkipFrameFlags::EVICT_CACHES)));
+
+    // Run amortized async jobs before flushing and reclaiming so any commands or staging
+    // allocations they record are submitted below and any async dec() jobs are reclaimed.
+    if (none(flags & SkipFrameFlags::DEFER_ASYNC_WORK) && getJobWorker()) {
         getJobWorker()->processFrame();
     }
+
+    // Submit any pending transfer or transition commands recorded outside a frame.
+    endCommandRecording();
+
+    // Fence polling, readback cleanup, command buffer recycling, and resetting the transient
+    // descriptor-set stash do not evict reusable caches or advance frame-aging counters. Run them
+    // unconditionally so completed GPU work and explicitly destroyed handles can be reclaimed
+    // regardless of flags, and before mResourceManager.gc()/drain() below.
+    mCommands.updateFences();
+    mReadPixels.gc();
+    mCommands.gc();
+    mDescriptorSetCache.gc();
+
+    if (any(flags & SkipFrameFlags::KEEP_CACHES)) {
+        mResourceManager.gc();
+        mStagePool.reclaimCompleted();
+    } else if (any(flags & SkipFrameFlags::EVICT_CACHES)) {
+        // Evict framebuffers first, then drain ResourceManager so retired staging segments,
+        // stage images, pooled buffers, and framebuffer -> render target -> texture chains are
+        // all freed before pool eviction runs.
+        mFramebufferCache.evictAll();
+        mResourceManager.drain();
+        mStagePool.evictAll();
+        mBufferCache.evictAll();
+    } else {
+        // Free what the retired command buffers released so the stage pool sees completed
+        // segments as empty, then age out ref-counted transient caches.
+        mResourceManager.gc();
+        mStagePool.gc();
+        mBufferCache.gc();
+        mFramebufferCache.gcFramebuffers();
+        mResourceManager.gc();
+    }
+
+    // Do not advance mPipelineCache (or render passes in mFramebufferCache, which mPipelineCache
+    // keys on by raw VkRenderPass handle) during skipFrame(): unlike ref-counted resources
+    // retained by VulkanCommandBuffer, VkPipeline objects rely on FVK_MAX_PIPELINE_AGE command
+    // buffer submissions to know they are no longer in flight, so unthrottled skips without GPU
+    // progress would destroy pipelines still referenced by in-flight command buffers.
+    // TODO: Make VkPipeline ref-counted (like VulkanFramebuffer and VulkanRenderPass) and
+    // acquired by VulkanCommandBuffer so pipeline eviction can be gated on command buffer
+    // completion.
+
+#if FVK_ENABLED(FVK_DEBUG_RESOURCE_LEAK)
+    mResourceManager.print();
+#endif
 }
 
 void VulkanDriver::updateDescriptorSetBuffer(
@@ -610,8 +742,9 @@ void VulkanDriver::updateDescriptorSetTexture(
 
         // For YUV staging we need to perform a copy each time the descriptor set is updated
         // not that this is brittle and should the video patch change,  this will break.
-        if(texture->isYUVStaging()) {
-            updateYUVStagingTexture(mPlatform, mCommands.get(), texture);
+        if (texture->isYUVStaging() &&
+                !updateYUVStagingTexture(mPlatform, mCommands.get(), texture)) {
+            FVK_LOGE << "Failed to update YUV staging texture; it keeps its previous contents.";
         }
 
     } else if (bool(texture->getStream())) {
@@ -664,6 +797,10 @@ void VulkanDriver::finish(int dummy) {
 
     // This wait() is still necessary to update the fence status.
     mCommands.wait();
+
+    // Every command buffer has completed, so reclaim them now. This releases their ages, which
+    // lets the buffer updates that follow finish() take the staging buffer bypass.
+    mCommands.gc();
 
     mReadPixels.runUntilComplete();
 }
@@ -935,45 +1072,71 @@ void VulkanDriver::createTextureViewSwizzleAsyncR(Handle<HwTexture> th, Handle<H
     scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
+resource_ptr<VulkanTexture> VulkanDriver::getOrCreateFallbackExternalTexture() {
+    if (!mFallbackExternalTexture) {
+        mFallbackExternalTexture = resource_ptr<VulkanTexture>::construct(&mResourceManager,
+                mPlatform->getDevice(), mPlatform->getPhysicalDevice(), mContext, mAllocator,
+                &mResourceManager, &mCommands, SamplerType::SAMPLER_2D, /*levels=*/1,
+                TextureFormat::RGBA8, /*samples=*/1, /*w=*/1, /*h=*/1, /*depth=*/1,
+                TextureUsage::SAMPLEABLE | TextureUsage::UPLOADABLE, mStagePool, mSmallImagePool);
+        auto& commands = mCommands.get();
+        VkImageSubresourceRange const range = mFallbackExternalTexture->getPrimaryViewRange();
+        mFallbackExternalTexture->transitionLayout(&commands, range, VulkanLayout::TRANSFER_DST);
+        VkClearColorValue const clearColor = {{ 0.0f, 0.0f, 0.0f, 1.0f }};
+        vkCmdClearColorImage(commands.buffer(), mFallbackExternalTexture->getVkImage(),
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearColor, 1, &range);
+        mFallbackExternalTexture->transitionLayout(&commands, range, VulkanLayout::FRAG_READ);
+        commands.acquire(mFallbackExternalTexture);
+    }
+    return mFallbackExternalTexture;
+}
+
 void VulkanDriver::createTextureExternalImage2R(Handle<HwTexture> th, backend::SamplerType target,
         backend::TextureFormat format, uint32_t width, uint32_t height, backend::TextureUsage usage,
         Platform::ExternalImageHandleRef externalImage, utils::ImmutableCString&& tag) {
     FVK_SYSTRACE_SCOPE();
+    auto bindFallback = [&]() {
+        auto fallback = getOrCreateFallbackExternalTexture();
+        auto texture = resource_ptr<VulkanTexture>::make(&mResourceManager, th,
+                mPlatform->getDevice(), mPlatform->getPhysicalDevice(), mContext, mAllocator,
+                &mCommands, fallback, /*baseLevel=*/0, /*levelCount=*/1);
+        texture.inc();
+        mResourceManager.associateHandle(th.getId(), std::move(tag));
+    };
+
     auto metadata = mPlatform->extractExternalImageMetadata(externalImage);
-
-    assert_invariant(width == metadata.width);
-    assert_invariant(height == metadata.height);
-
-    // We do not check the format since AHB could return both a known format and an external format.
-    // In which case, we choose one or the other, but this choice is not known to the client.
-    // Therefore the following lines are commented out.
-    // assert_invariant(format == metadata.filamentFormat);
-    // assert_invariant(fvkutils::getVkFormat(format) == metadata.format);
-
-    auto imgData = mPlatform->createVkImageFromExternal(externalImage, width, height);
-
-    assert_invariant(imgData.internal.valid() || imgData.external.valid());
-
-    VkFormat vkformat = metadata.format;
-    VkImage vkimage = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    if (imgData.internal.valid()) {
-        metadata.externalFormat = 0;
-        vkimage = imgData.internal.image;
-        memory = imgData.internal.memory;
-    } else { // imgData.external.valid()
-        vkformat = VK_FORMAT_UNDEFINED;
-        vkimage = imgData.external.image;
-        memory = imgData.external.memory;
+    if (!metadata.valid()) {
+        FVK_LOGE << "Invalid external image metadata; binding fallback texture.";
+        bindFallback();
+        return;
     }
 
-    VkSamplerYcbcrConversion const conversion =
-            mExternalImageManager.getVkSamplerYcbcrConversion(metadata);
+    auto imgData = mPlatform->createVkImageFromExternal(externalImage, width, height);
+    ResolvedExternalImage resolved;
+    if (!resolveExternalImageBinding(mPlatform->getDevice(), mExternalImageManager, metadata,
+                imgData, resolved)) {
+        FVK_LOGE << "Failed to bind external image; binding fallback texture.";
+        bindFallback();
+        return;
+    }
+
+    uint32_t textureWidth = metadata.width;
+    uint32_t textureHeight = metadata.height;
+    if (imgData.internal.stagingBuffer != VK_NULL_HANDLE) {
+        auto const layout = getYUVStagingLayout(imgData.internal,
+                mContext.getPhysicalDeviceLimits().maxImageDimension2D);
+        textureWidth = layout.imageWidth;
+        textureHeight = layout.imageHeight;
+    }
+
     auto texture = resource_ptr<VulkanTexture>::make(&mResourceManager, th, mContext,
-            mPlatform->getDevice(), mAllocator, &mResourceManager, &mCommands, vkimage, memory,
-            vkformat, conversion, imgData.internal.stagingMemory, imgData.internal.stagingBuffer,
+            mPlatform->getDevice(), mAllocator, &mResourceManager, &mCommands, resolved.vkimage,
+            resolved.memory, resolved.vkformat, resolved.conversion,
+            imgData.internal.stagingMemory, imgData.internal.stagingBuffer,
             externalImage, static_cast<uint8_t>(metadata.mipLevels), metadata.samples,
-            metadata.width, metadata.height, metadata.layers, usage, mStagePool);
+            textureWidth, textureHeight, metadata.layers, usage, mStagePool,
+            imgData.internal.stagingBufferSize, imgData.internal.stagingWidth,
+            imgData.internal.stagingHeight);
     auto& commands = mCommands.get();
     // Unlike uploaded textures or swapchains, we need to explicit transition this
     // texture into the read layout.
@@ -1096,6 +1259,9 @@ void VulkanDriver::createProgramR(Handle<HwProgram> ph, Program&& program, utils
         // more devices, this may change.
         VkSamplerYcbcrConversion vkConversion = mYcbcrConversionCache.getConversion(
             getYcbcrConversionParams(format));
+        if (vkConversion == VK_NULL_HANDLE) {
+            continue;
+        }
         VkSampler externalSampler = mSamplerCache.getSampler({.sampler = {}, .conversion = vkConversion});
 
         // Update all layouts to use the external samplers.
@@ -1646,48 +1812,71 @@ void VulkanDriver::updateStreams(CommandStream* driver) {
                 if (!texture) {
                     auto externalImage =
                             fvkutils::createExternalImageFromRaw(mPlatform, image, false);
+                    if (!externalImage) {
+                        FVK_LOGE << "Failed to wrap streamed external image; skipping frame.";
+                        return;
+                    }
                     auto metadata = mPlatform->extractExternalImageMetadata(externalImage);
+                    if (!metadata.valid()) {
+                        FVK_LOGE << "Invalid streamed external image metadata; skipping frame.";
+                        return;
+                    }
                     auto imgData = mPlatform->createVkImageFromExternal(externalImage,
                             metadata.width, metadata.height);
-
-                    assert_invariant(imgData.internal.valid() || imgData.external.valid());
-
-                    VkFormat vkformat = metadata.format;
-                    VkImage vkimage = VK_NULL_HANDLE;
-                    VkDeviceMemory memory = VK_NULL_HANDLE;
-                    if (imgData.internal.valid()) {
-                        metadata.externalFormat = 0;
-                        vkimage = imgData.internal.image;
-                        memory = imgData.internal.memory;
-                    } else {
-                        vkformat = VK_FORMAT_UNDEFINED;
-                        vkimage = imgData.external.image;
-                        memory = imgData.external.memory;
+                    ResolvedExternalImage resolved;
+                    if (!resolveExternalImageBinding(mPlatform->getDevice(), mExternalImageManager,
+                                metadata, imgData, resolved)) {
+                        FVK_LOGE << "Failed to bind streamed external image; skipping frame.";
+                        return;
                     }
 
-                    VkSamplerYcbcrConversion const conversion =
-                            mExternalImageManager.getVkSamplerYcbcrConversion(metadata);
+                    uint32_t textureWidth = metadata.width;
+                    uint32_t textureHeight = metadata.height;
+                    if (imgData.internal.stagingBuffer != VK_NULL_HANDLE) {
+                        auto const layout = getYUVStagingLayout(imgData.internal,
+                                mContext.getPhysicalDeviceLimits().maxImageDimension2D);
+                        textureWidth = layout.imageWidth;
+                        textureHeight = layout.imageHeight;
+                    }
 
+                    Platform::ExternalImageHandle stagingHandle =
+                            imgData.internal.stagingBuffer != VK_NULL_HANDLE
+                                    ? externalImage
+                                    : Platform::ExternalImageHandle();
                     auto newTexture = resource_ptr<VulkanTexture>::construct(&mResourceManager,
                             mContext, mPlatform->getDevice(), mAllocator, &mResourceManager,
-                            &mCommands, vkimage, memory, vkformat, conversion, VK_NULL_HANDLE,
-                            VK_NULL_HANDLE, Platform::ExternalImageHandle(),
+                            &mCommands, resolved.vkimage, resolved.memory, resolved.vkformat,
+                            resolved.conversion, imgData.internal.stagingMemory,
+                            imgData.internal.stagingBuffer, std::move(stagingHandle),
                             static_cast<uint8_t>(metadata.mipLevels), metadata.samples,
-                            metadata.width, metadata.height, metadata.layers,
-                            metadata.filamentUsage, mStagePool);
+                            textureWidth, textureHeight, metadata.layers,
+                            metadata.filamentUsage, mStagePool,
+                            imgData.internal.stagingBufferSize, imgData.internal.stagingWidth,
+                            imgData.internal.stagingHeight);
 
-                    auto& commands = mCommands.get();
-                    // Unlike uploaded textures or swapchains, we need to explicit transition this
-                    // texture into the read layout.
-                    newTexture->transitionLayout(&commands, newTexture->getPrimaryViewRange(),
-                            VulkanLayout::FRAG_READ);
+                    // A staging texture reaches the read layout once its first update succeeds.
+                    if (!newTexture->isYUVStaging()) {
+                        auto& commands = mCommands.get();
+                        // Unlike uploaded textures or swapchains, we need to explicit transition
+                        // this texture into the read layout.
+                        newTexture->transitionLayout(&commands, newTexture->getPrimaryViewRange(),
+                                VulkanLayout::FRAG_READ);
+                    }
 
-                    if (imgData.external.valid()) {
+                    // Staging textures are cached too, so that a recycled AHB only costs the CPU
+                    // copy below instead of a new image and staging buffer.
+                    if (imgData.external.valid() || newTexture->isYUVStaging()) {
                         // Cache the AHB backed image. Acquires the image here.
                         mStreamedImageManager.pushImage(stream, image, newTexture);
                     }
 
                     texture = newTexture;
+                }
+
+                if (texture->isYUVStaging() &&
+                        !updateYUVStagingTexture(mPlatform, mCommands.get(), texture)) {
+                    FVK_LOGE << "Failed to update streamed YUV staging texture; skipping frame.";
+                    return;
                 }
 
                 mStreamedImageManager.onStreamAcquireImage(texture, stream);
@@ -1874,10 +2063,9 @@ bool VulkanDriver::isProtectedContentSupported() {
 
 bool VulkanDriver::isStereoSupported() {
     switch (mStereoscopicType) {
-        case backend::StereoscopicType::INSTANCED:
-            return mContext.isClipDistanceSupported();
         case backend::StereoscopicType::MULTIVIEW:
             return mContext.isMultiviewEnabled();
+        case backend::StereoscopicType::INSTANCED:
         case backend::StereoscopicType::NONE:
             return false;
     }
@@ -2057,9 +2245,10 @@ void VulkanDriver::setVertexBufferObjectAsyncR(AsyncCallId jobId, Handle<HwVerte
 
 void VulkanDriver::updateIndexBufferCommon(resource_ptr<VulkanIndexBuffer> ib,
         BufferDescriptor&& p, uint32_t byteOffset) {
-    VulkanCommandBuffer& commands = mCommands.get();
-    commands.acquire(ib);
-    ib->loadFromCpu(commands, p.buffer, byteOffset, p.size);
+    // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
+    if (VulkanCommandBuffer* commands = ib->loadFromCpu(mCommands, p.buffer, byteOffset, p.size)) {
+        commands->acquire(ib);
+    }
     scheduleDestroy(std::move(p));
 }
 
@@ -2091,9 +2280,11 @@ void VulkanDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuff
 
 void VulkanDriver::updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo,
         BufferDescriptor&& bd, uint32_t byteOffset) {
-    VulkanCommandBuffer& commands = mCommands.get();
-    commands.acquire(bo);
-    bo->loadFromCpu(commands, bd.buffer, byteOffset, bd.size);
+    // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
+    if (VulkanCommandBuffer* commands =
+                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
+        commands->acquire(bo);
+    }
     scheduleDestroy(std::move(bd));
 }
 
@@ -2125,11 +2316,13 @@ void VulkanDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferOb
 
 void VulkanDriver::updateBufferObjectUnsynchronized(Handle<HwBufferObject> boh,
         BufferDescriptor&& bd, uint32_t byteOffset) {
-    VulkanCommandBuffer& commands = mCommands.get();
     auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
-    commands.acquire(bo);
     // TODO: implement unsynchronized version
-    bo->loadFromCpu(commands, bd.buffer, byteOffset, bd.size);
+    // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
+    if (VulkanCommandBuffer* commands =
+                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
+        commands->acquire(bo);
+    }
     scheduleDestroy(std::move(bd));
 }
 
@@ -2365,24 +2558,24 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     // Create the VkRenderPass or fetch it from cache.
 
-    VulkanFboCache::RenderPassKey rpkey = rt->getRenderPassKey();
-    rpkey.clear = clearVal;
-    rpkey.discardStart = discardStart;
-    rpkey.discardEnd = discardEndVal;
-    rpkey.initialDepthStencilLayout = currentDepthStencilLayout;
-    rpkey.subpassMask = uint8_t(params.subpassMask);
+    VulkanFboCache::RenderPassKey const rpkey {
+        .base = rt->getBaseRenderPassKey(params.subpassMask),
+        .clear = clearVal,
+        .discardStart = discardStart,
+        .discardEnd = discardEndVal,
+        .initialDepthStencilLayout = currentDepthStencilLayout,
+        .usesLazilyAllocatedMemory = rt->getUsesLazilyAllocatedMemory(),
+    };
 
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass =
             mFramebufferCache.getRenderPass(rpkey, &mResourceManager);
-    mPipelineCache.bindRenderPass(renderPass, 0);
 
-    // Create the VkFramebuffer or fetch it from cache.
-    VulkanFboCache::FboKey fbkey = rt->getFboKey();
-    fbkey.renderPass = renderPass->getVkRenderPass();
-    fbkey.layers = 1;
+    mPipelineCache.bindRenderPass(renderPass, 0);
 
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
+    // Create the VkFramebuffer or fetch it from cache.
+    VulkanFboCache::FboAttachments const& fboAttachments = rt->getFboAttachments();
     fvkmemory::resource_ptr<VulkanFramebuffer> vkfb;
     if (swapchain) {
         // Swapchain framebuffers are owned by the swapchain so that they are never evicted. One is
@@ -2392,11 +2585,12 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
             // Cached framebuffers retain the render target to keep their VkImageView cache keys
             // valid. Swapchain framebuffers are uncached and cleared when attachments change, so
             // they do not need a render target reference.
-            vkfb = mFramebufferCache.createFramebuffer(fbkey, &mResourceManager, {});
+            vkfb = mFramebufferCache.createFramebuffer(fboAttachments, renderPass,
+                    &mResourceManager, {});
             swapchain->setCurrentFramebuffer(vkfb);
         }
     } else {
-        vkfb = mFramebufferCache.getFramebuffer(fbkey, &mResourceManager, rt);
+        vkfb = mFramebufferCache.getFramebuffer(rt, renderPass, &mResourceManager);
     }
 
     // Assign a label to the framebuffer for debugging purposes.
@@ -2439,7 +2633,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         // actually clearing that particular target.
         uint32_t colorIdx = 0;
         for (int i = 0; i < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; i++) {
-            if (fbkey.color[i]) {
+            if (fboAttachments.color[i]) {
                 VkClearValue &clearValue = clearValues[renderPassInfo.clearValueCount++];
                 // VkClearColorValue is a union the driver reads according to the attachment's
                 // format. Dispatch on the kind cached on the render target at construction time.
@@ -2471,11 +2665,11 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         }
         // Resolve attachments are not cleared but still have entries in the list, so skip over them.
         for (int i = 0; i < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; i++) {
-            if (rpkey.needsResolveMask & (1u << i)) {
+            if (rpkey.base.needsResolveMask & (1u << i)) {
                 renderPassInfo.clearValueCount++;
             }
         }
-        if (fbkey.depthStencil) {
+        if (fboAttachments.depthStencil) {
             VkClearValue &clearValue = clearValues[renderPassInfo.clearValueCount++];
             clearValue.depthStencil = {(float) params.clearDepth, params.clearStencil};
         }
@@ -2526,6 +2720,7 @@ void VulkanDriver::endRenderPass(int) {
     mCurrentRenderPass.commandBuffer = nullptr;
 
     mPipelineCache.resetBoundDynamicState();
+    mPipelineCache.unbindRenderPass();
 }
 
 void VulkanDriver::nextSubpass(int) {
@@ -2829,7 +3024,8 @@ void VulkanDriver::bindPipeline(PipelineState const& pipelineState) {
                 return resource_ptr<VulkanDescriptorSetLayout>::cast(&mResourceManager, handle);
             });
 
-    constexpr uint8_t descriptorSetMaskTable[4] = {0x1, 0x3, 0x7, 0xF};
+    constexpr uint8_t descriptorSetMaskTable[5] = {0x0, 0x1, 0x3, 0x7, 0xF};
+    static_assert(MAX_DESCRIPTOR_SET_COUNT + 1 == sizeof(descriptorSetMaskTable));
     fvkutils::DescriptorSetMask const descriptorSetMask =
             fvkutils::DescriptorSetMask(descriptorSetMaskTable[layoutCount]);
 
@@ -2952,6 +3148,15 @@ void VulkanDriver::bindRenderPrimitive(Handle<HwRenderPrimitive> rph) {
     VkCommandBuffer cmdbuffer = commands->buffer();
     commands->acquire(prim);
 
+    // Record that this command buffer reads the vertex and index buffers. This keeps their memory
+    // alive while the command buffer is in flight, and tells loadFromCpu() not to memcpy into them
+    // (and to issue a barrier) until the command buffer is done.
+    auto const& ageCounter = mCommands.getAgeCounter();
+    prim->vertexBuffer->referencedBy(*commands, ageCounter);
+    if (prim->indexBuffer) {
+        prim->indexBuffer->referencedBy(*commands, ageCounter);
+    }
+
     // This *must* match the VulkanVertexBufferInfo that was bound in bindPipeline(). But we want
     // to allow to call this before bindPipeline(), so the validation can only happen in draw()
     auto vbi = prim->vertexBuffer->vbi;
@@ -3018,15 +3223,16 @@ void VulkanDriver::prepareDraw() {
         // the external samplers.
         //
         // The final layouts of the descriptor sets are regenerated as needed at `bindDescriptorSet`.
-        VulkanDescriptorSetCache::DescriptorSetArray const& boundSets = mDescriptorSetCache.getBoundSets();
+        VulkanDescriptorSetCache::DescriptorSetArray const& stashedSets =
+                mDescriptorSetCache.getStashedSets();
         VulkanDescriptorSetLayout::DescriptorSetLayoutArray vklayouts;
-        for (size_t i = 0; i < boundSets.size(); i++) {
-            if (!boundSets[i]) {
+        for (size_t i = 0; i < stashedSets.size(); i++) {
+            if (!stashedSets[i]) {
                 vklayouts[i] = VK_NULL_HANDLE;
                 continue;
             }
 
-            vklayouts[i] = boundSets[i]->boundLayout;
+            vklayouts[i] = stashedSets[i]->boundLayout;
         }
         auto program =
                 resource_ptr<VulkanProgram>::cast(&mResourceManager, bundle.pipelineState.program);
@@ -3041,7 +3247,8 @@ void VulkanDriver::prepareDraw() {
         }
         mPipelineState.bindInDraw.first = false;
     }
-    mDescriptorSetCache.commit(mCurrentRenderPass.commandBuffer, mPipelineState.pipelineLayout,
+    VulkanCommandBuffer* commands = mCurrentRenderPass.commandBuffer;
+    mDescriptorSetCache.commit(commands, mPipelineState.pipelineLayout,
             mPipelineState.descriptorSetMask);
 }
 

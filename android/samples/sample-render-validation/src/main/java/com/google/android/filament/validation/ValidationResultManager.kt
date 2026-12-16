@@ -230,13 +230,14 @@ class ValidationResultManager(
                 testJson.put("name", test.name)
                 if (test.description != null) testJson.put("description", test.description)
 
-                // Models for this test (set of strings)
+                // Models and rendering settings go in a gltf_test block: ConfigParser
+                // rejects them at the test root.
+                val gltfTestJson = JSONObject()
                 val testModelsArray = JSONArray()
                 test.models.forEach { testModelsArray.put(it) }
-                testJson.put("models", testModelsArray)
-
-                // Rendering settings
-                testJson.put("rendering", test.rendering)
+                gltfTestJson.put("models", testModelsArray)
+                gltfTestJson.put("rendering", test.rendering)
+                testJson.put("gltf_test", gltfTestJson)
 
                 // Tolerance
                 if (test.tolerance != null) {

@@ -93,26 +93,29 @@ inline uint32_t murmur3(const uint32_t* key, size_t wordCount, uint32_t seed) no
 }
 
 // The hash yields the same result for a given byte sequence regardless of alignment.
+// If byteCount is 0, key is not dereferenced and the finalized hash of seed is returned.
 inline uint32_t murmurSlow(const uint8_t* key, size_t byteCount, uint32_t seed) noexcept {
     const size_t wordCount = (byteCount + 3) / 4;
-    const uint8_t* const last = key + byteCount;
 
     // The remainder is identical to murmur3() except an inner loop safely "reads" an entire word.
     uint32_t h = seed;
-    size_t wc = wordCount;
-    do {
-        uint32_t k = 0;
-        for (int i = 0; i < 4 && key < last; ++i, ++key) {
-            k >>= 8;
-            k |= uint32_t(*key) << 24;
-        }
-        k *= 0xcc9e2d51u;
-        k = (k << 15u) | (k >> 17u);
-        k *= 0x1b873593u;
-        h ^= k;
-        h = (h << 13u) | (h >> 19u);
-        h = (h * 5u) + 0xe6546b64u;
-    } while (--wc);
+    if (byteCount > 0) {
+        const uint8_t* const last = key + byteCount;
+        size_t wc = wordCount;
+        do {
+            uint32_t k = 0;
+            for (int i = 0; i < 4 && key < last; ++i, ++key) {
+                k >>= 8;
+                k |= uint32_t(*key) << 24;
+            }
+            k *= 0xcc9e2d51u;
+            k = (k << 15u) | (k >> 17u);
+            k *= 0x1b873593u;
+            h ^= k;
+            h = (h << 13u) | (h >> 19u);
+            h = (h * 5u) + 0xe6546b64u;
+        } while (--wc);
+    }
     h ^= wordCount;
     h ^= h >> 16u;
     h *= 0x85ebca6bu;

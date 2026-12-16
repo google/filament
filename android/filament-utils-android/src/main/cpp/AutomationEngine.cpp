@@ -68,7 +68,7 @@ Java_com_google_android_filament_utils_AutomationEngine_nStartBatchMode(JNIEnv* 
     automation->startBatchMode();
 }
 
-extern "C" JNIEXPORT void JNICALL
+extern "C" JNIEXPORT jboolean JNICALL
 Java_com_google_android_filament_utils_AutomationEngine_nTick(JNIEnv* env, jclass klass,
         jlong nativeAutomation, jlong nativeEngine,
         jlong view, jlongArray materials, jlong renderer, jlong nativeIbl, jint sunlightEntity,
@@ -118,9 +118,10 @@ Java_com_google_android_filament_utils_AutomationEngine_nTick(JNIEnv* env, jclas
     if (intLights) {
         env->ReleaseIntArrayElements(assetLights, intLights, 0);
     }
+    return automation->hasCustomLights() ? JNI_TRUE : JNI_FALSE;
 }
 
-extern "C" JNIEXPORT void JNICALL
+extern "C" JNIEXPORT jboolean JNICALL
 Java_com_google_android_filament_utils_AutomationEngine_nApplySettings(JNIEnv* env, jclass klass,
         jlong nativeAutomation, jlong nativeEngine,
         jstring json, jlong view, jlongArray materials, jlong nativeIbl,
@@ -174,6 +175,7 @@ Java_com_google_android_filament_utils_AutomationEngine_nApplySettings(JNIEnv* e
     if (intLights) {
         env->ReleaseIntArrayElements(assetLights, intLights, 0);
     }
+    return automation->hasCustomLights() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -264,7 +266,13 @@ Java_com_google_android_filament_utils_AutomationEngine_nGetCurrentTest(JNIEnv*,
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_google_android_filament_utils_AutomationEngine_nDestroy(JNIEnv*, jclass, jlong native) {
+Java_com_google_android_filament_utils_AutomationEngine_nDestroy(JNIEnv*, jclass,
+        jlong native, jlong nativeEngine, jlong nativeScene) {
     AutomationEngine* automation = (AutomationEngine*) native;
+    Engine* engine = (Engine*) nativeEngine;
+    Scene* scene = (Scene*) nativeScene;
+    if (engine && scene) {
+        automation->updateCustomLights(engine, {}, scene);
+    }
     delete automation;
 }

@@ -229,9 +229,19 @@ void WebGPUDriver::endFrame(const uint32_t /* frameId */) {
     }
 }
 
-void WebGPUDriver::skipFrame(int) {
-    if (getJobWorker()) {
+void WebGPUDriver::skipFrame(SkipFrameFlags const flags) {
+    // Run amortized async jobs before flushing so any buffer/blit uploads are submitted to mQueue.
+    if (none(flags & SkipFrameFlags::DEFER_ASYNC_WORK) && getJobWorker()) {
         getJobWorker()->processFrame();
+    }
+
+    mQueueManager.flush();
+    tick(0);
+
+    if (any(flags & SkipFrameFlags::EVICT_CACHES)) {
+        mStagePool.evictAll();
+    } else {
+        mStagePool.gc();
     }
 }
 
@@ -2327,7 +2337,7 @@ void WebGPUDriver::bindPipeline(PipelineState const& pipelineState) {
         .label = program->name,
         .vertexShaderModule = program->vertexShaderModule,
         .fragmentShaderModule = program->fragmentShaderModule,
-        .vertexBufferSlots = vertexBufferInfo->getWebGPUSlotBindingInfos(),
+        .vertexBufferLayoutCount = vertexBufferInfo->getVertexBufferLayoutCount(),
         .vertexBufferLayouts = vertexBufferInfo->getVertexBufferLayouts(),
         .pipelineLayout = layout,
         .primitiveType = pipelineState.primitiveType,

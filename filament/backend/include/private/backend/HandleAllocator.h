@@ -23,6 +23,7 @@
 #include <utils/compiler.h>
 #include <utils/CString.h>
 #include <utils/debug.h>
+#include <utils/Hash.h>
 #include <utils/ImmutableCString.h>
 #include <utils/Log.h>
 #include <utils/ostream.h>
@@ -65,8 +66,12 @@ private:
     // This is used to associate a tag to a handle. mDebugTags is only written the in the main
     // driver thread, but it can be accessed from any thread, because it's called from handle_cast<>
     // which is used by synchronous calls.
+    // Use a mixing hash rather than std::hash<HandleId> (identity on libstdc++/libc++): pool handle
+    // keys pack the age tag in bits [27..28], which get masked off by tsl::robin_map's power-of-2
+    // bucket count <= 2^27, causing probe-distance blowup when Pool 0 stride/alignment < 4 ages.
     mutable utils::Mutex mDebugTagLock;
-    tsl::robin_map<HandleBase::HandleId, utils::ImmutableCString> mDebugTags UTILS_GUARDED_BY(mDebugTagLock);
+    tsl::robin_map<HandleBase::HandleId, utils::ImmutableCString,
+            utils::hash::MurmurHashFn<HandleBase::HandleId>> mDebugTags UTILS_GUARDED_BY(mDebugTagLock);
 };
 
 /*
@@ -439,7 +444,8 @@ private:
 
     // Below is only used when running out of space in the HandleArena
     mutable utils::Mutex mLock;
-    tsl::robin_map<HandleBase::HandleId, void*> mOverflowMap UTILS_GUARDED_BY(mLock);
+    tsl::robin_map<HandleBase::HandleId, void*,
+            utils::hash::MurmurHashFn<HandleBase::HandleId>> mOverflowMap UTILS_GUARDED_BY(mLock);
     std::atomic<HandleBase::HandleId> mId = 0;
 
     // constants

@@ -34,12 +34,18 @@
 #include <tsl/robin_map.h>
 
 #include <atomic>
+#include <cstdint>
 #include <type_traits>
+
+namespace test {
+struct SkipFrameTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
 struct VulkanProgram;
 struct VulkanBufferObject;
+struct VulkanRenderPass;
 struct VulkanTexture;
 class VulkanPlatform;
 
@@ -133,8 +139,9 @@ public:
     void bindProgram(fvkmemory::resource_ptr<VulkanProgram> program) noexcept;
     void bindRasterState(RasterState const& rasterState) noexcept;
     void bindStencilState(StencilState const& stencilState) noexcept;
-    void bindRenderPass(fvkmemory::resource_ptr<VulkanRenderPass> renderPass,
+    void bindRenderPass(fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,
             int subpassIndex) noexcept;
+    void unbindRenderPass() noexcept;
     void bindPrimitiveTopology(VkPrimitiveTopology topology) noexcept;
     void bindVertexArray(VkVertexInputAttributeDescription const* attribDesc,
             VkVertexInputBindingDescription const* bufferDesc, uint8_t count);
@@ -151,6 +158,8 @@ public:
     void gc() noexcept;
 
 private:
+    friend struct ::test::SkipFrameTestPeer;
+
     // PIPELINE CACHE KEY
     // ------------------
 
@@ -196,7 +205,7 @@ private:
     // VkPipeline object. The size:offset comments below are expressed in bytes.
     struct PipelineKey {                                                          // size : offset
         VkShaderModule shaders[SHADER_MODULE_COUNT];                              //  16  : 0
-        VkRenderPass renderPass;                                                  //  8   : 16
+        uint64_t compatibleRenderPassHash;                                        //  8   : 16
         uint16_t topology;                                                        //  2   : 24
         uint8_t subpassIndex;                                                     //  1   : 26
         // Non-zero if the pipeline is used in a protected command buffer. Only meaningful if
@@ -244,6 +253,7 @@ private:
     struct PipelineCacheEntry {
         VkPipeline handle;
         Timestamp lastUsed;
+        size_t binarySize = 0;
     };
 
     using PipelineMap = tsl::robin_map<PipelineKey, PipelineCacheEntry,
@@ -253,15 +263,17 @@ private:
 
     PipelineMap mPipelines;
 
-    // Creates a pipeline, with all optional dynamic pipeline states diabled.
+    // Creates a pipeline, with all optional dynamic pipeline states disabled.
     // Note - because PipelineDynamicOptions is defined within VulkanPipelineCache,
     // we cannot define the function with a default arg for it explicitly.
-    inline VkPipeline createPipeline(const PipelineKey& key) noexcept {
-        return createPipeline(key, {});
+    inline VkPipeline createPipeline(const PipelineKey& key, VkRenderPass renderPass,
+            size_t* outBinarySize) noexcept {
+        return createPipeline(key, renderPass, {}, outBinarySize);
     }
 
     // These helpers all return unstable pointers that should not be stored.
-    VkPipeline createPipeline(const PipelineKey& key, const PipelineDynamicOptions& dynamicOptions) noexcept;
+    VkPipeline createPipeline(const PipelineKey& key, VkRenderPass renderPass,
+            const PipelineDynamicOptions& dynamicOptions, size_t* outBinarySize) noexcept;
 
     uint16_t computeDirtyDynamicState() noexcept;
 
@@ -298,6 +310,11 @@ private:
     // Dynamically handled fields are set to 0 during binding.
     PipelineKey mStaticPipelineKey = {};
 
+    // Currently active VkRenderPass handle, kept out-of-band from PipelineKey so compatible render
+    // passes share cached VkPipelines. Only accessed on the driver thread and passed explicitly to
+    // createPipeline() on cache misses.
+    VkRenderPass mBoundRenderPass = VK_NULL_HANDLE;
+
     // Dynamic state populated by bind* methods.
     PipelineKey mDynamicPipelineKey = {};
 
@@ -314,6 +331,12 @@ private:
     // Set to true on command buffer resets to force all dynamic states to emit on the first draw.
     bool mForceDirtyDynamicState = true;
 
+    // Age of the command buffer that mBoundPipeline, mBoundDynamicState and mBoundVertexHash were
+    // recorded into. Bound state does not carry over to another command buffer, so bindPipeline()
+    // discards it when the age changes. Age 0 is never handed out, so the initial value never
+    // matches.
+    uint64_t mBoundAge = 0;
+
     // Thread pool that allows us to "prewarm" the pipeline cache, reducing draw-time
     // pipeline compilation time.
     CompilerThreadPool mCompilerThreadPool;
@@ -329,8 +352,8 @@ private:
     bool const mHasColorWriteEnable;
     bool const mHasPipelineProtectedAccess;
 
-    // Cached context capabilities for pipeline cache eviction
-    bool const mPipelineCacheThresholdEvictionEnabled;
+    // Total accumulated binary size (in bytes) of all entries currently in mPipelines.
+    size_t mTotalPipelineBinarySize = 0;
 
     [[maybe_unused]] VulkanContext const& mContext;
 

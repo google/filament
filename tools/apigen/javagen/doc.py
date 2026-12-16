@@ -29,6 +29,8 @@ Compilation Capabilities:
        Translates Markdown bold, italic, code spans, and hyperlinks into standard
        HTML `<b>`, `<i>`, `{@code ...}`, and `<a href="...">` elements.
     2. Block-Level Structure (`markdown_to_javadoc`):
+       - Conditional Sections: Doxygen `@if`/`@ifnot`/`@elseif`/`@else`/`@endif` (and `\\` variants)
+         evaluated with `JAVA` enabled so headers can supply Java-specific snippets/prose.
        - Paragraphs: Wrapped in `<p>...</p>` blocks with inter-paragraph spacing.
        - Code Blocks: Fenced code (` ``` ` or `~~~`) compiled to `<pre>{@code ... }</pre>`.
        - Markdown Tables: GFM pipe tables parsed and formatted into styled HTML `<table>` blocks.
@@ -55,6 +57,10 @@ _RE_CPP_QUALIFIERS = re.compile(r"\b(const|volatile|struct|class|enum|_Nonnull|_
 _RE_TRAILING_PUNCT = re.compile(r"[\.;,]+$")
 _RE_PAREN_ARGS = re.compile(r"^(.*?)\((.*)\)$")
 _RE_SCOPE_COLONS = re.compile(r":+")
+_RE_DOXYGEN_COND = re.compile(r"^\s*[@\\](if|ifnot|elseif|else|endif)(?:\s+(.*?))?\s*$")
+_RE_COND_TOKENS = re.compile(r"\(|\)|&&|\|\||!|[A-Za-z_][A-Za-z0-9_]*")
+
+_JAVA_ENABLED_SECTIONS = frozenset({"JAVA"})
 
 _BLOCK_HTML_TAGS = (
     "<ul", "<ol", "<li", "</ul", "</ol", "</li",
@@ -189,6 +195,102 @@ def _process_table(lines: List[str]) -> List[str]:
     return out
 
 
+def _eval_section_condition(expr: str, enabled_sections: frozenset) -> bool:
+    """Evaluate a Doxygen @if/@ifnot/@elseif section expression.
+
+    Supports section labels (case-insensitive) and boolean operators
+    (`not`/`!`, `and`/`&&`, `or`/`||`, parentheses).
+    """
+    tokens = _RE_COND_TOKENS.findall(expr or "")
+    if not tokens:
+        return False
+
+    pos = 0
+
+    def parse_or() -> bool:
+        nonlocal pos
+        val = parse_and()
+        while pos < len(tokens) and tokens[pos].lower() in ("or", "||"):
+            pos += 1
+            rhs = parse_and()
+            val = val or rhs
+        return val
+
+    def parse_and() -> bool:
+        nonlocal pos
+        val = parse_not()
+        while pos < len(tokens) and tokens[pos].lower() in ("and", "&&"):
+            pos += 1
+            rhs = parse_not()
+            val = val and rhs
+        return val
+
+    def parse_not() -> bool:
+        nonlocal pos
+        if pos < len(tokens) and tokens[pos].lower() in ("not", "!"):
+            pos += 1
+            return not parse_not()
+        return parse_primary()
+
+    def parse_primary() -> bool:
+        nonlocal pos
+        if pos >= len(tokens):
+            return False
+        tok = tokens[pos]
+        if tok == "(":
+            pos += 1
+            val = parse_or()
+            if pos < len(tokens) and tokens[pos] == ")":
+                pos += 1
+            return val
+        pos += 1
+        return tok.upper() in enabled_sections
+
+    return parse_or()
+
+
+def _resolve_conditionals(text: str, enabled_sections: frozenset = _JAVA_ENABLED_SECTIONS) -> str:
+    """Filter Doxygen conditional blocks (@if/@ifnot/@elseif/@else/@endif) for the target language."""
+    if not text or ("@" not in text and "\\" not in text):
+        return text
+
+    out_lines: List[str] = []
+    # Each frame is [parent_active, any_branch_matched, currently_active]
+    stack: List[List[bool]] = []
+
+    for line in text.split("\n"):
+        m = _RE_DOXYGEN_COND.match(line)
+        if m:
+            directive = m.group(1)
+            expr = m.group(2) or ""
+            if directive in ("if", "ifnot"):
+                parent_active = stack[-1][2] if stack else True
+                cond = _eval_section_condition(expr, enabled_sections)
+                if directive == "ifnot":
+                    cond = not cond
+                stack.append([parent_active, cond, parent_active and cond])
+                continue
+            if directive == "elseif" and stack:
+                parent_active, matched, _ = stack[-1]
+                cond = (not matched) and _eval_section_condition(expr, enabled_sections)
+                stack[-1][1] = matched or cond
+                stack[-1][2] = parent_active and cond
+                continue
+            if directive == "else" and not expr and stack:
+                parent_active, matched, _ = stack[-1]
+                stack[-1][1] = True
+                stack[-1][2] = parent_active and (not matched)
+                continue
+            if directive == "endif" and not expr and stack:
+                stack.pop()
+                continue
+
+        if not stack or stack[-1][2]:
+            out_lines.append(line)
+
+    return "\n".join(out_lines)
+
+
 def markdown_to_javadoc(text: str, strip_outer_paragraph: bool = False) -> str:
     """Translate multi-line Markdown documentation into HTML-compliant Javadoc body text.
 
@@ -210,6 +312,10 @@ def markdown_to_javadoc(text: str, strip_outer_paragraph: bool = False) -> str:
         HTML Javadoc string with normalized indentation and tags.
     """
     if not text:
+        return ""
+
+    text = _resolve_conditionals(text)
+    if not text.strip():
         return ""
 
     lines = text.split("\n")

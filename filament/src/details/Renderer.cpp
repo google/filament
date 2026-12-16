@@ -355,7 +355,37 @@ std::pair<float, float2> FRenderer::prepareUpscaler(float2 const scale,
     return { bias, derivativesScale };
 }
 
-void FRenderer::skipFrame(uint64_t const vsyncSteadyClockTimeNano) {
+FRenderer::SkipFramePolicy FRenderer::getSkipFramePolicy(SkipFrameHint const hint) noexcept {
+    switch (hint) {
+        case SkipFrameHint::IDLE:
+            return {
+                .cachePolicy = TextureCache::CachePolicy::AGE,
+                .skipFlags = backend::SkipFrameFlags::NONE,
+            };
+        case SkipFrameHint::SPURIOUS:
+            return {
+                .cachePolicy = TextureCache::CachePolicy::KEEP,
+                .skipFlags = backend::SkipFrameFlags::KEEP_CACHES,
+            };
+        case SkipFrameHint::DISPLAY_STUFFED:
+            return {
+                .cachePolicy = TextureCache::CachePolicy::KEEP,
+                .skipFlags = backend::SkipFrameFlags::KEEP_CACHES |
+                             backend::SkipFrameFlags::DEFER_ASYNC_WORK,
+            };
+        case SkipFrameHint::RECLAIM_MEMORY:
+            return {
+                .cachePolicy = TextureCache::CachePolicy::EVICT_ALL,
+                .skipFlags = backend::SkipFrameFlags::EVICT_CACHES,
+            };
+    }
+    return {
+        .cachePolicy = TextureCache::CachePolicy::AGE,
+        .skipFlags = backend::SkipFrameFlags::NONE,
+    };
+}
+
+void FRenderer::skipFrame(uint64_t const vsyncSteadyClockTimeNano, SkipFrameHint const hint) {
     FILAMENT_TRACING_CALL(FILAMENT_TRACING_CATEGORY_FILAMENT);
 
     FILAMENT_CHECK_PRECONDITION(!mSwapChain) <<
@@ -373,14 +403,13 @@ void FRenderer::skipFrame(uint64_t const vsyncSteadyClockTimeNano) {
 
     mFrameInfoManager.updateUserHistory(nullptr, driver);
 
-    // Gives the backend a chance to execute periodic tasks. This must be called before
-    // the frame skipper.
-    driver.tick();
+    SkipFramePolicy const policy = getSkipFramePolicy(hint);
 
-    driver.skipFrame();
+    // Run TextureCache GC before driver.skipFrame() and engine.flush() so any destroyTexture()
+    // commands enter the command stream before the backend executes its handle/cache GC.
+    mResourceAllocator->gc(policy.cachePolicy);
 
-    // do this before engine.flush()
-    mResourceAllocator->gc(true);
+    driver.skipFrame(policy.skipFlags);
 
     engine.flush();     // flush command stream
 
@@ -1123,7 +1152,7 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
     passBuilder.dynamicSpecConstKey(specKey);
 
     Variant variant;
-    variant.setShadowSampler2D(view.hasShadowing() && view.getShadowType() != ShadowType::PCF);
+    variant.setShadowSampler2D(view.getShadowType() != ShadowType::PCF);
     variant.setStereo(view.hasStereo());
 
     /*
@@ -1435,13 +1464,6 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
     }
 
     passBuilder.commandTypeFlags(RenderPass::CommandTypeFlags::COLOR);
-
-
-    // RenderPass::IS_INSTANCED_STEREOSCOPIC only applies to the color pass
-    if (view.hasStereo() &&
-        engine.getConfig().stereoscopicType == StereoscopicType::INSTANCED) {
-        passBuilder.renderFlags(renderFlags | RenderPass::IS_INSTANCED_STEREOSCOPIC);
-    }
 
     // create the pass, which generates all its commands (this is a heavy operation)
     RenderPass const pass{ passBuilder.build(engine, driver) };

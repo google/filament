@@ -228,14 +228,6 @@ using namespace glext;
 #   define GL_TEXTURE_CUBE_MAP_ARRAY                0x9009
 #endif
 
-#if defined(GL_EXT_clip_cull_distance)
-#   define GL_CLIP_DISTANCE0                        GL_CLIP_DISTANCE0_EXT
-#   define GL_CLIP_DISTANCE1                        GL_CLIP_DISTANCE1_EXT
-#else
-#   define GL_CLIP_DISTANCE0                        0x3000
-#   define GL_CLIP_DISTANCE1                        0x3001
-#endif
-
 #if defined(GL_EXT_depth_clamp)
 #   define GL_DEPTH_CLAMP                           GL_DEPTH_CLAMP_EXT
 #else

@@ -19,6 +19,7 @@
 
 #include <utils/Allocator.h>
 #include <utils/compiler.h>
+#include <utils/debug.h>
 #include <utils/FixedCapacityVector.h>
 
 #include <memory>
@@ -39,8 +40,13 @@ template<size_t POOL_SIZE,
         typename AllocatorPolicy = utils::HeapAllocator,
         typename LockingPolicy = utils::LockingPolicy::NoLock>
 class BufferPoolAllocator {
+    static_assert(ALIGNMENT && !(ALIGNMENT & (ALIGNMENT - 1)),
+            "ALIGNMENT must be a power of two");
+
 public:
     using size_type = uint32_t;
+
+    static constexpr size_t getAlignment() noexcept { return ALIGNMENT; }
 
     BufferPoolAllocator() = default;
 

@@ -28,6 +28,7 @@
 
 #include <utils/compiler.h> // UTILS_FALLTHROUGH
 #include <utils/CString.h>
+#include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>    // ASSERT_POSTCONDITION
 
 using namespace bluevk;
@@ -187,8 +188,10 @@ VulkanDescriptorSetLayout::Bitmask VulkanDescriptorSetLayout::Bitmask::fromLayou
 }
 
 VulkanDescriptorSet::~VulkanDescriptorSet() {
-    for (auto setBundle: mSets) {
-        if (setBundle.onRecycleFn) {
+    for (auto const& setBundle: mSets) {
+        // recycleRetiredSets() may have already returned this VkDescriptorSet to the pool (and
+        // nulled out vkSet).
+        if (setBundle.vkSet != VK_NULL_HANDLE && setBundle.onRecycleFn) {
             setBundle.onRecycleFn(this);
         }
     }
@@ -201,22 +204,26 @@ VulkanDescriptorSet::VulkanDescriptorSet(fvkmemory::resource_ptr<VulkanDescripto
       uniqueDynamicUboCount(layout->count.dynamicUbo),
       mLayout(layout),
       mCurrentSetIndex(0) {
-    addNewSet(vkSet, std::move(onRecycleFn));
+    // There are no older sets to recycle yet, so this does not go through addNewSet().
+    mSets.push_back({ vkSet, std::move(onRecycleFn) });
 }
 
-void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands) {
+void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands,
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
     // This will store an age associated with this command buffer into the VulkanBuffer, which
     // will allow us to determine whether a barrier is necessary or not.
-    mUboMask.forEachSetBit([this, &commands](size_t index) {
-        auto& res = mResources[index];
-        fvkmemory::resource_ptr<VulkanBufferObject> bo =
-                fvkmemory::resource_ptr<VulkanBufferObject>::cast((VulkanBufferObject*) res.get());
-        bo->referencedBy(commands);
+    mUboMask.forEachSetBit([this, &commands, &ageCounter](size_t index) {
+        // delibrately not ref-counted to save some cycles.
+        auto* bo = static_cast<VulkanBufferObject*>(mResources[index].get());
+        bo->referencedBy(commands, ageCounter);
     });
-    mSets[mCurrentSetIndex].fenceStatus = commands.getFenceStatus();
+    // The VkDescriptorSet cannot be recycled until this command buffer has completed.
+    ageCounter.markInFlight(mSets[mCurrentSetIndex].ages, commands.age());
 }
 
-void VulkanDescriptorSet::gc() {
+
+void VulkanDescriptorSet::recycleRetiredSets(
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
     size_t empty = 0;
     for (auto& setBundle: mSets) {
         assert_invariant(setBundle.onRecycleFn);
@@ -224,10 +231,14 @@ void VulkanDescriptorSet::gc() {
             empty++;
             continue;
         }
-        if (setBundle.fenceStatus && setBundle.fenceStatus->getStatus() == VK_SUCCESS) {
+        // The GPU may still be using the set if any command buffer that bound it is recording or
+        // executing. A set that was never bound has no ages, so it is recycled right away. This is
+        // only safe because the caller (addNewSet()) is about to replace the current set, see the
+        // declaration.
+        if (!ageCounter.isInFlight(setBundle.ages)) {
             setBundle.onRecycleFn(this);
             setBundle.vkSet = VK_NULL_HANDLE;
-            setBundle.fenceStatus = {};
+            setBundle.ages = {};
             empty++;
         }
     }
@@ -239,7 +250,7 @@ void VulkanDescriptorSet::gc() {
                 retainedSets.push_back({
                     setBundle.vkSet,
                     std::move(setBundle.onRecycleFn),
-                    std::move(setBundle.fenceStatus)
+                    setBundle.ages,
                 });
             }
         }
@@ -247,8 +258,9 @@ void VulkanDescriptorSet::gc() {
     }
 }
 
-void VulkanDescriptorSet::addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn) {
-    gc();
+void VulkanDescriptorSet::addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn,
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
+    recycleRetiredSets(ageCounter);
     mCurrentSetIndex = mSets.size();
     mSets.push_back({ vkSet, std::move(onRecycleFn) });
 }
@@ -259,7 +271,8 @@ VulkanRenderTarget::VulkanRenderTarget()
       mOffscreen(false),
       mProtected(false),
       mInfo(std::make_unique<Auxiliary>()) {
-    mInfo->rpkey.samples = mInfo->fbkey.samples = 1;
+    mInfo->baseRpKey.samples = 1;
+    mInfo->fboAttachments.layers = 1;
 }
 
 VulkanRenderTarget::~VulkanRenderTarget() = default;
@@ -277,26 +290,26 @@ void VulkanRenderTarget::bindSwapChain(fvkmemory::resource_ptr<VulkanSwapChain> 
     assert_invariant(mInfo->attachments.size() == 0);
     mInfo->attachments.push_back(color);
 
-    auto& fbkey = mInfo->fbkey;
-    auto& rpkey = mInfo->rpkey;
+    auto& fboAttachments = mInfo->fboAttachments;
+    auto& baseRpKey = mInfo->baseRpKey;
 
-    rpkey.colorFormat[0] = color.getFormat();
-    rpkey.viewCount = color.layerCount;
-    fbkey.width = width;
-    fbkey.height = height;
-    fbkey.color[0] = color.getImageView();
-    fbkey.resolve[0] = VK_NULL_HANDLE;
+    baseRpKey.colorFormat[0] = color.getFormat();
+    baseRpKey.viewCount = color.layerCount;
+    fboAttachments.width = width;
+    fboAttachments.height = height;
+    fboAttachments.color[0] = color.getImageView();
+    fboAttachments.resolve[0] = VK_NULL_HANDLE;
 
     if (swapchain->getDepth()) {
         VulkanAttachment depth = createSwapchainAttachment(swapchain->getDepth());
         mInfo->attachments.push_back(depth);
         mInfo->depthStencilIndex = 1;
 
-        rpkey.depthStencilFormat = depth.getFormat();
-        fbkey.depthStencil = depth.getImageView();
+        baseRpKey.depthStencilFormat = depth.getFormat();
+        fboAttachments.depthStencil = depth.getImageView();
     } else {
-        rpkey.depthStencilFormat = VK_FORMAT_UNDEFINED;
-        fbkey.depthStencil = VK_NULL_HANDLE;
+        baseRpKey.depthStencilFormat = VK_FORMAT_UNDEFINED;
+        fboAttachments.depthStencil = VK_NULL_HANDLE;
     }
     mInfo->colors.set(0);
 }
@@ -323,18 +336,18 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
     samples = fvkutils::reduceSampleCount(samples,
             limits.framebufferDepthSampleCounts & limits.framebufferColorSampleCounts);
 
-    auto& rpkey = mInfo->rpkey;
-    rpkey.samples = samples;
-    rpkey.depthStencilFormat = depthStencil.getFormat();
+    auto& baseRpKey = mInfo->baseRpKey;
+    baseRpKey.samples = samples;
+    baseRpKey.depthStencilFormat = depthStencil.getFormat();
     // TODO: This specifies the multiview view count, but we could have a case where the viewcount
     // and the layercount are not necessarily the same (imagine rendering to a layer of a 2D array
     // but not in the multiview context.)
-    rpkey.viewCount = layerCount;
+    baseRpKey.viewCount = layerCount;
 
-    auto& fbkey = mInfo->fbkey;
-    fbkey.width = width;
-    fbkey.height = height;
-    fbkey.samples = samples;
+    auto& fboAttachments = mInfo->fboAttachments;
+    fboAttachments.width = width;
+    fboAttachments.height = height;
+    fboAttachments.layers = 1;
 
     std::vector<VulkanAttachment>& attachments = mInfo->attachments;
     std::vector<VulkanAttachment> msaaAttachments;
@@ -343,7 +356,7 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
         VulkanAttachment& attachment = color[index];
         auto texture = attachment.texture;
         if (!texture) {
-            rpkey.colorFormat[index] = VK_FORMAT_UNDEFINED;
+            baseRpKey.colorFormat[index] = VK_FORMAT_UNDEFINED;
             continue;
         }
 
@@ -359,9 +372,9 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                         VulkanRenderTarget::ColorClearKind::SignedInt :
                         VulkanRenderTarget::ColorClearKind::Float;
 
-        rpkey.colorFormat[index] = attachment.getFormat();
-        fbkey.color[index] = attachment.getImageView();
-        fbkey.resolve[index] = VK_NULL_HANDLE;
+        baseRpKey.colorFormat[index] = attachment.getFormat();
+        fboAttachments.color[index] = attachment.getImageView();
+        fboAttachments.resolve[index] = VK_NULL_HANDLE;
 
         if (samples > 1) {
             VulkanAttachment msaaAttachment = {};
@@ -370,24 +383,24 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                         allocator, commands, resourceManager, texture->levels, samples, stagePool,
                         smallImagePool);
                 if (msaaTexture && msaaTexture->isTransientAttachment()) {
-                    rpkey.usesLazilyAllocatedMemory |= (1 << index);
+                    mInfo->usesLazilyAllocatedMemory |= (1 << index);
                 }
                 if (attachment.texture->samples == 1) {
-                    rpkey.needsResolveMask |= (1 << index);
+                    baseRpKey.needsResolveMask |= (1 << index);
                 }
                 msaaAttachment = {
                     .texture = msaaTexture,
                     .layerCount = layerCount,
                 };
 
-                fbkey.resolve[index] = attachment.getImageView();
+                fboAttachments.resolve[index] = attachment.getImageView();
             } else {
                 msaaAttachment = {
                     .texture = texture,
                     .layerCount = layerCount,
                 };
             }
-            fbkey.color[index] = msaaAttachment.getImageView();
+            fboAttachments.color[index] = msaaAttachment.getImageView();
             msaaAttachments.push_back(msaaAttachment);
         }
     }
@@ -401,7 +414,7 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
         auto depthStencilTexture = depthStencil.texture;
         mInfo->depthStencilIndex = (uint8_t) attachments.size();
         attachments.push_back(depthStencil);
-        fbkey.depthStencil = depthStencil.getImageView();
+        fboAttachments.depthStencil = depthStencil.getImageView();
         if (samples > 1) {
             mInfo->msaaDepthStencilIndex = mInfo->depthStencilIndex;
             if (depthStencilTexture->samples == 1) {
@@ -418,7 +431,7 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                     .layerCount = layerCount,
                 };
                 attachments.push_back(msaaAttachment);
-                fbkey.depthStencil = msaaAttachment.getImageView();
+                fboAttachments.depthStencil = msaaAttachment.getImageView();
             }
         }
     }
@@ -451,7 +464,7 @@ uint8_t VulkanRenderTarget::getColorTargetCount(const VulkanRenderPassContext& p
 
 void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& commands) {
     auto& attachments = mInfo->attachments;
-    auto samples = mInfo->fbkey.samples;
+    auto samples = mInfo->baseRpKey.samples;
     auto barrier = [&commands](VulkanAttachment& attachment, VulkanLayout const layout) {
         auto tex = attachment.texture;
         auto const& range = attachment.getSubresourceRange();
@@ -566,6 +579,7 @@ VulkanVertexBuffer::VulkanVertexBuffer(VulkanContext& context, VulkanStagePool& 
 
 void VulkanVertexBuffer::setBuffer(fvkmemory::resource_ptr<VulkanBufferObject> bufferObject,
         uint32_t index) {
+    assert_invariant(index < mResources.size());
     size_t const count = vbi->getAttributeCount();
     VkBuffer* const vkbuffers = getVkBuffers();
     int8_t const* const attribToBuffer = vbi->getAttributeToBuffer();
@@ -575,7 +589,16 @@ void VulkanVertexBuffer::setBuffer(fvkmemory::resource_ptr<VulkanBufferObject> b
             mAttributes.set(attribIndex);
         }
     }
-    mResources.push_back(bufferObject);
+    mResources[index] = bufferObject;
+}
+
+void VulkanVertexBuffer::referencedBy(VulkanCommandBuffer& commands,
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
+    for (auto& bo: mResources) {
+        if (bo) {
+            bo->referencedBy(commands, ageCounter);
+        }
+    }
 }
 
 VulkanBufferObject::VulkanBufferObject(VulkanContext const& context, VmaAllocator allocator,
@@ -603,11 +626,12 @@ VulkanFramebuffer::~VulkanFramebuffer() {
     vkDestroyFramebuffer(mDevice, mFramebuffer, VKALLOC);
 }
 
-VulkanRenderPass::VulkanRenderPass(VkDevice device, VkRenderPass renderPass)
-    : mDevice(device), mRenderPass(renderPass) {}
+VulkanRenderPass::VulkanRenderPass(VkDevice device, VkRenderPass renderPass,
+        uint64_t compatibleHash)
+        : mDevice(device),
+          mRenderPass(renderPass),
+          mCompatibleHash(compatibleHash) {}
 
-VulkanRenderPass::~VulkanRenderPass() {
-    vkDestroyRenderPass(mDevice, mRenderPass, VKALLOC);
-}
+VulkanRenderPass::~VulkanRenderPass() { vkDestroyRenderPass(mDevice, mRenderPass, VKALLOC); }
 
 } // namespace filament::backend

@@ -17,8 +17,6 @@
 #ifndef TNT_FILAMENT_BACKEND_WEBGPUPIPELINECACHE_H
 #define TNT_FILAMENT_BACKEND_WEBGPUPIPELINECACHE_H
 
-#include "WebGPUVertexBufferInfo.h"
-
 #include <backend/DriverEnums.h>
 #include <backend/TargetBufferInfo.h>
 
@@ -28,9 +26,13 @@
 #include <tsl/robin_map.h>
 #include <webgpu/webgpu_cpp.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
-#include <vector>
+
+namespace test {
+struct WebGPUPipelineCacheTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
@@ -45,7 +47,7 @@ public:
         utils::CString const& label;
         wgpu::ShaderModule const& vertexShaderModule;
         wgpu::ShaderModule const& fragmentShaderModule;
-        std::vector<WebGPUVertexBufferInfo::WebGPUSlotBindingInfo> const& vertexBufferSlots;
+        size_t vertexBufferLayoutCount;
         wgpu::VertexBufferLayout const* vertexBufferLayouts;
         wgpu::PipelineLayout const& pipelineLayout;
         const PrimitiveType primitiveType;
@@ -74,104 +76,65 @@ public:
     void onFrameEnd();
 
 private:
+    friend struct ::test::WebGPUPipelineCacheTestPeer;
+
     /**
-     * Part of the pipeline key specifically about one of the vertex attributes
+     * Part of the pipeline key specifically about one of the vertex attributes, indexed by
+     * shaderLocation. format == 0 denotes an unused location (valid wgpu::VertexFormat values
+     * start at 1).
      */
-    struct VertexAttribute final {       // size : offset (need multiples of 4 bytes for hashing)
-        uint8_t bufferIndex{ 0 };        // 1    : 0
-        uint8_t shaderLocation{ 0 };     // 1    : 1
-        // this is the webgpu offset,    //
-        // bytes from the start of       //
-        // the vertex data               //
-        // (interleaved offset)          //
-        uint16_t offset{ 0 };            // 2    : 2
-        wgpu::VertexFormat format{ 0 };  // 4    : 4
+    struct VertexAttribute final {  // size : offset
+        uint8_t bufferIndex{ 0 };   // 1    : 0
+        // Interleaved byte offset from the start of a vertex in its WebGPU buffer slot
+        // (<= 254 because Filament's Attribute::stride is uint8_t and repacked offsets <= 240).
+        uint8_t offset{ 0 };        // 1    : 1
+        // Compact wgpu::VertexFormat (values are 0..42).
+        uint8_t format{ 0 };        // 1    : 2
     };
-    static_assert(sizeof(VertexAttribute) == 8, "VertexAttribute must not have implicit padding.");
+    static_assert(sizeof(VertexAttribute) == 3, "VertexAttribute must not have implicit padding.");
     static_assert(std::is_trivially_copyable<VertexAttribute>::value,
             "VertexAttribute must be a trivially copyable POD for fast hashing.");
-    /**
-     * Part of the pipeline key specifically about one of the vertex buffers
-     */
-    struct VertexBuffer final {  // size : offset (need multiples of 4 bytes for hashing)
-        // the webgpu stride     //
-        // (arrayStride)         //
-        uint32_t stride{ 0 };    // 4    : 0
-        // offset in bytes from  //
-        // the start of the      //
-        // (physical) GPU buffer //
-        // (not logical buffer   //
-        //  partition)           //
-        uint32_t offset{ 0 };    // 4    : 4
-    };
-    static_assert(sizeof(VertexBuffer) == 8, "VertexBuffer must not have implicit padding.");
-    static_assert(std::is_trivially_copyable<VertexBuffer>::value,
-            "VertexAttribute must be a trivially copyable POD for fast hashing.");
+
     /**
      * Key designed for efficient hashing and uniquely identifying all the parameters for
      * creating a render pipeline.
      * The efficient hashing requires a small memory footprint
      * (using the smallest representations of enums, just handle instances instead of wrapper class
-     *  instances, single bytes for booleans etc.), trivial copying and comparison (byte by byte),
-     *  and a word-aligned structure with a size in bytes as a multiple of 4 (for murmer hash).
+     *  instances, packed state bitfields, etc.), trivial copying and comparison (byte by byte),
+     *  and a word-aligned structure with a size in bytes as a multiple of 4 (for murmur hash).
      */
-    struct RenderPipelineKey final {                                                        // size : offset (need multiples of 4 bytes for hashing)
-        // shaders...                                                                       //
-        WGPUShaderModule vertexShaderModuleHandle{ nullptr };                               // 8    : 0
-        WGPUShaderModule fragmentShaderModuleHandle{ nullptr };                             // 8    : 8
-        // vertex attributes...                                                             //
-        VertexAttribute vertexAttributes[MAX_VERTEX_ATTRIBUTE_COUNT]{};                     // 128  : 16
-        VertexBuffer vertexBuffers[MAX_VERTEX_BUFFER_COUNT]{};                              // 128  : 144
-        // pipeline layout...                                                               //
-        WGPUPipelineLayout pipelineLayoutHandle{ nullptr };                                 // 8    : 272
-        // general settings...                                                              //
-        int32_t depthBias{ 0 };                                                             // 4    : 280
-        float depthBiasSlopeScale { 0.0f };                                                 // 4    : 284
-        PrimitiveType primitiveType{ PrimitiveType::POINTS };                               // 1    : 288
-        // stencil state...                                                                 //
-        SamplerCompareFunc stencilFrontCompare{ SamplerCompareFunc::LE };                   // 1    : 289
-        StencilOperation stencilFrontFailOperation{ StencilOperation::KEEP };               // 1    : 290
-        StencilOperation stencilFrontDepthFailOperation{ StencilOperation::KEEP };          // 1    : 291
-        StencilOperation stencilFrontPassOperation{ StencilOperation::KEEP };               // 1    : 292
-        /* bool, 0 -> false, 1 -> true */ uint8_t stencilWrite{ 0 };                        // 1    : 293
-        uint8_t stencilFrontReadMask{ 0 };                                                  // 1    : 294
-        uint8_t stencilFrontWriteMask{ 0 };                                                 // 1    : 295
-        SamplerCompareFunc stencilBackCompare{ SamplerCompareFunc::LE };                    // 1    : 296
-        StencilOperation stencilBackFailOperation{ StencilOperation::KEEP };                // 1    : 297
-        StencilOperation stencilBackDepthFailOperation{ StencilOperation::KEEP };           // 1    : 298
-        StencilOperation stencilBackPassOperation{ StencilOperation::KEEP };                // 1    : 299
-        // general rasterization settings...                                                //
-        CullingMode cullingMode{ CullingMode::NONE };                                       // 1    : 300
-        /* bool, 0 -> counter-clockwise, 1 -> clockwise  */ uint8_t inverseFrontFaces{ 0 }; // 1    : 301
-        // rasterization depth state...                                                     //
-        /* bool, 0 -> false, 1 -> true */ uint8_t depthWriteEnabled{ 0 };                   // 1    : 302
-        SamplerCompareFunc depthCompare{ SamplerCompareFunc::LE };                          // 1    : 303
-        /* bool, 0 -> false, 1 -> true */ uint8_t depthClamp{ 0 };                          // 1    : 304
-        // more rasterization flags...                                                      //
-        /* bool, 0 -> false, 1 -> true */ uint8_t colorWrite{ 0 };                          // 1    : 305
-        /* bool, 0 -> false, 1 -> true */ uint8_t alphaToCoverageEnabled{ 0 };              // 1    : 306
-        // color blending...                                                                //
-        BlendEquation colorBlendOperation{ BlendEquation::ADD };                            // 1    : 307
-        BlendFunction colorBlendSourceFactor{ BlendFunction::ZERO };                        // 1    : 308
-        BlendFunction colorBlendDestinationFactor{ BlendFunction::ZERO };                   // 1    : 309
-        // alpha blending...                                                                //
-        BlendEquation alphaBlendOperation{ BlendEquation::ADD };                            // 1    : 310
-        BlendFunction alphaBlendSourceFactor{ BlendFunction::ZERO };                        // 1    : 311
-        BlendFunction alphaBlendDestinationFactor{ BlendFunction::ZERO };                   // 1    : 312
-        // render targets...                                                                //
-        uint8_t multisampleCount{ 0 };                                                      // 1    : 313
-        uint8_t colorFormatCount{ 0 };                                                      // 1    : 314
-        uint8_t padding[5]{ 0 };                                                            // 5    : 315
-        TargetBufferFlags targetRenderFlags{ TargetBufferFlags::NONE };                     // 4    : 320
-        wgpu::TextureFormat depthStencilFormat { wgpu::TextureFormat::Undefined };          // 4    : 324
-        wgpu::TextureFormat colorFormats[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT]{           //
-            wgpu::TextureFormat::Undefined                                              //
-        };                                                                                  // 32   : 328
+    struct RenderPipelineKey final {                                         // size : offset (64b)
+        // shaders & pipeline layout...                                      //
+        WGPUShaderModule vertexShaderModuleHandle{ nullptr };                // 8    : 0
+        WGPUShaderModule fragmentShaderModuleHandle{ nullptr };              // 8    : 8
+        WGPUPipelineLayout pipelineLayoutHandle{ nullptr };                  // 8    : 16
+        // depth bias (zero when depth is not requested)...                  //
+        int32_t depthBias{ 0 };                                              // 4    : 24
+        float depthBiasSlopeScale{ 0.0f };                                   // 4    : 28
+        // packed raster & stencil ops...                                    //
+        uint32_t rasterState{ 0 };                                           // 4    : 32
+        uint32_t stencilOps{ 0 };                                            // 4    : 36
+        // vertex attributes indexed by shaderLocation (3 * 16 = 48 B)...    //
+        VertexAttribute vertexAttributes[MAX_VERTEX_ATTRIBUTE_COUNT]{};      // 48   : 40
+        // vertex buffer arrayStride / 4 (WebGPU strides are multiples of 4) //
+        uint8_t vertexBufferStridesDiv4[MAX_VERTEX_BUFFER_COUNT]{};          // 16   : 88
+        // stencil masks & pipeline state flags...                           //
+        uint8_t stencilReadMask{ 0 };                                        // 1    : 104
+        uint8_t stencilWriteMask{ 0 };                                       // 1    : 105
+        PrimitiveType primitiveType{ PrimitiveType::POINTS };                // 1    : 106
+        // bit 0: DEPTH requested, bit 1: STENCIL requested                  //
+        uint8_t targetDepthStencilFlags{ 0 };                                // 1    : 107
+        uint8_t multisampleCount{ 0 };                                       // 1    : 108
+        uint8_t colorFormatCount{ 0 };                                       // 1    : 109
+        uint8_t vertexBufferCount{ 0 };                                      // 1    : 110
+        // Compact wgpu::TextureFormat values (standard formats are 0..101). //
+        uint8_t depthStencilFormat{ 0 };                                     // 1    : 111
+        uint8_t colorFormats[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT]{};      // 8    : 112
     };
-#if !defined(__EMSCRIPTEN__)
-    static_assert(sizeof(RenderPipelineKey) == 360,
+    static_assert(sizeof(RenderPipelineKey) == 3 * sizeof(void*) + 96,
             "RenderPipelineKey must not have implicit padding.");
-#endif
+    static_assert(sizeof(RenderPipelineKey) % 4 == 0,
+            "RenderPipelineKey size must be a multiple of 4 for murmur hashing.");
     static_assert(std::is_trivially_copyable<RenderPipelineKey>::value,
             "RenderPipelineKey must be a trivially copyable POD for fast hashing.");
 

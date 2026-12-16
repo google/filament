@@ -43,12 +43,16 @@ TEST(HashTest, murmur) {
     const uint32_t result6 = hash::murmurSlow(&bytes_a2[2], 4, seed);
     const uint32_t result7 = hash::murmurSlow(&bytes_a3[3], 4, seed);
     const uint32_t result8 = hash::murmurSlow(&bytes_a0[0], 5, seed);
+    const uint32_t resultEmpty = hash::murmurSlow(nullptr, 0, seed);
+    const uint32_t resultEmptyNonNull = hash::murmurSlow(&bytes_a0[0], 0, seed);
 
     EXPECT_EQ(result1, result4); // <== passes only on little endian machines.
     EXPECT_EQ(result4, result5);
     EXPECT_EQ(result4, result6);
     EXPECT_EQ(result4, result7);
     EXPECT_NE(result4, result8);
+    EXPECT_EQ(resultEmpty, resultEmptyNonNull);
+    EXPECT_NE(resultEmpty, result4);
 }
 
 TEST(HashTest, crc32) {

@@ -51,6 +51,10 @@
 #include <utils/Allocator.h>
 #include <utils/compiler.h>
 
+namespace test {
+struct SkipFrameTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 class VulkanPlatform;
@@ -65,6 +69,7 @@ public:
             Platform::DriverConfig const& driverConfig);
 
 private:
+    friend struct ::test::SkipFrameTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;
 
@@ -153,6 +158,8 @@ private:
         return !bool(mCurrentRenderPass.renderTarget);
     }
 
+    resource_ptr<VulkanTexture> getOrCreateFallbackExternalTexture();
+
     JobQueue* getJobQueue() const noexcept { return mJobQueue.get(); }
     JobWorker* getJobWorker() const noexcept { return mJobWorker.get(); }
 
@@ -161,6 +168,7 @@ private:
 
     resource_ptr<VulkanSwapChain> mCurrentSwapChain;
     resource_ptr<VulkanRenderTarget> mDefaultRenderTarget;
+    resource_ptr<VulkanTexture> mFallbackExternalTexture;
     VulkanRenderPassContext mCurrentRenderPass = {};
     VmaAllocator mAllocator = VK_NULL_HANDLE;
     VkDebugReportCallbackEXT mDebugCallback = VK_NULL_HANDLE;
@@ -239,8 +247,6 @@ private:
 
     JobQueue::Ptr mJobQueue;
     JobWorker::Ptr mJobWorker;
-
-    uint8_t mTicksSinceLastGc = 0;
 
     // setAcquiredImage is a DECL_DRIVER_API_SYNCHRONOUS_N which means we don't necessarily have the
     // data to process it at call time. So we store it and process it during updateStreams.

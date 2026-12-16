@@ -64,6 +64,7 @@ if (FILAMENT_BUILD_TESTING)
                 test_BufferAllocator.cpp
                 test_BufferAllocatorStress.cpp
                 test_BufferBounds.cpp
+                test_BufferPoolAllocator.cpp
                 test_BufferStuffingDetector.cpp
                 test_CircularQueue.cpp
                 test_compact.cpp
@@ -72,6 +73,7 @@ if (FILAMENT_BUILD_TESTING)
                 test_EngineShutdown.cpp
                 test_FenceManager.cpp
                 test_FramePacer.cpp
+                test_HwDescriptorSetLayoutFactory.cpp
                 test_LocalProgramCache.cpp
                 test_RenderPassAutoInstancing.cpp
                 test_TextureCache.cpp

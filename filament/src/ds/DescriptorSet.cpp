@@ -158,6 +158,9 @@ void DescriptorSet::setBuffer(DescriptorSetLayout const& layout,
         backend::descriptor_binding_t const binding,
         backend::Handle<backend::HwBufferObject> boh, uint32_t const offset, uint32_t const size) {
 
+    FILAMENT_CHECK_PRECONDITION(binding < mDescriptors.size())
+            << "descriptor " << +binding << " out of bounds (size=" << mDescriptors.size() << ")";
+
     // Validate it's the right kind of descriptor
     using DSLD = backend::DescriptorSetLayoutDescriptor;
     FILAMENT_CHECK_PRECONDITION(DSLD::isBuffer(layout.getDescriptorType(binding)))
@@ -180,6 +183,9 @@ void DescriptorSet::setSampler(
 
     using namespace backend;
     using DSLD = DescriptorSetLayoutDescriptor;
+
+    FILAMENT_CHECK_PRECONDITION(binding < mDescriptors.size())
+            << "descriptor " << +binding << " out of bounds (size=" << mDescriptors.size() << ")";
 
     // Validate it's the right kind of descriptor
     auto type = layout.getDescriptorType(binding);

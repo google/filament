@@ -320,7 +320,7 @@ static const PostProcessManager::StaticMaterialInfo sMaterialList[] = {
         { "blitArray",                  MATERIAL(MATERIALS, BLITARRAY) },
         { "blitDepth",                  MATERIAL(MATERIALS, BLITDEPTH) },
 #ifdef FILAMENT_ENABLE_MULTIVIEW
-        { "blitMultiview",              MATERIAL(MATERIALS, BLITMULTIVIEW_MULTIVIEW) },
+        { "blitMultiview",              MATERIAL(MATERIALS, BLITMULTIVIEW) },
 #endif
         { "clearDepth",                 MATERIAL(MATERIALS, CLEARDEPTH) },
         { "separableGaussianBlur1",     MATERIAL(MATERIALS, SEPARABLEGAUSSIANBLUR),
@@ -4322,8 +4322,6 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::debugCombineArrayTexture(Fra
                         float(vp.width) / inputDesc.width,
                         float(vp.height) / inputDesc.height
                     });
-                mi->commit(driver, getUboManager());
-                mi->use(driver);
 
                 auto pipeline = getPipelineState(mi);
                 if (translucent) {
@@ -4340,6 +4338,7 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::debugCombineArrayTexture(Fra
                 for (uint32_t i = 0; i < inputTextureDesc.depth; ++i) {
                     mi->setParameter("layerIndex", i);
                     mi->commit(driver, getUboManager());
+                    mi->use(driver);
                     renderFullScreenQuad(out, pipeline, driver);
                     DescriptorSet::unbind(driver, DescriptorSetBindingPoints::PER_MATERIAL);
                     // From the second draw, don't clear the targetbuffer.

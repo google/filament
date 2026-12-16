@@ -372,6 +372,9 @@ public:
          *
          * Each view can enable stereoscopic rendering via the StereoscopicOptions::enable flag.
          *
+         * MULTIVIEW requires building Filament with FILAMENT_ENABLE_MULTIVIEW. Without it, the
+         * Engine logs a warning and uses NONE.
+         *
          * @see View::setStereoscopicOptions
          */
         StereoscopicType stereoscopicType = StereoscopicType::NONE;
@@ -1519,7 +1522,7 @@ public:
      * @param priority       Which priority queue to use, LOW or HIGH.
      * @param material       The Material to compile.
      * @param view           The View in which the material will be rendered.
-     * @param shadowReceiver Indicates whether to compile the shadow-receiving variants.
+     * @param shadowReceiver Indicates whether to compile the shadow receiver specializations.
      *                       Pass \p utils::tribool::indeterminate to compile both permutations.
      * @param skinning       Indicates whether to compile the skinning variants.
      *                       Pass \p utils::tribool::indeterminate to compile both permutations.
@@ -1546,7 +1549,7 @@ public:
      * @param priority       Which priority queue to use, LOW or HIGH.
      * @param material       The Material to compile.
      * @param view           The View in which the material will be rendered.
-     * @param shadowReceiver Indicates whether to compile the shadow-receiving variants.
+     * @param shadowReceiver Indicates whether to compile the shadow receiver specializations.
      *                       Pass \p FeatureState::INDETERMINATE to compile both permutations.
      * @param skinning       Indicates whether to compile the skinning variants.
      *                       Pass \p FeatureState::INDETERMINATE to compile both permutations.

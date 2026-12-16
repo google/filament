@@ -28,6 +28,7 @@
 
 #include "vulkan/memory/Resource.h"
 #include "vulkan/memory/ResourcePointer.h"
+#include "vulkan/utils/CommandBufferAgeCounter.h"
 #include "vulkan/utils/Definitions.h"
 #include "vulkan/VulkanCommands.h"
 
@@ -182,11 +183,10 @@ public:
         mResources.push_back(res);
     }
 
-    void referencedBy(VulkanCommandBuffer& commands);
-
-    bool isBound() const {
-        return bool(mSets[mCurrentSetIndex].fenceStatus);
-    }
+    // Records that `commands` binds the current VkDescriptorSet, and reads from its uniform
+    // buffers.
+    void referencedBy(VulkanCommandBuffer& commands,
+            fvkutils::CommandBufferAgeCounter const& ageCounter);
 
     // The current layout used by the descriptor set. This one will match the bindings, including
     // external samplers data.
@@ -206,21 +206,35 @@ public:
 private:
     friend class VulkanDescriptorSetCache;
 
-    void addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn);
+    // Makes `vkSet` the current VkDescriptorSet. Every previous set, including the one that was
+    // current until now, is retired and recycled once no command buffer can use it anymore.
+    void addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn,
+            fvkutils::CommandBufferAgeCounter const& ageCounter);
 
-    void gc();
+    // Recycles the retired sets that are no longer in use, i.e. those that no recording or
+    // executing command buffer has bound (including those that were never bound). It also
+    // compacts mSets, which invalidates mCurrentSetIndex.
+    //
+    // This treats *every* entry in mSets as retired, including the current one, so it must only
+    // be called from addNewSet(), immediately before the current set is replaced. Calling it at
+    // any other time would recycle the VkDescriptorSet that getVkSet() still hands out.
+    void recycleRetiredSets(fvkutils::CommandBufferAgeCounter const& ageCounter);
 
     struct InternalVkSet {
         VkDescriptorSet vkSet = {};
         OnRecycle onRecycleFn;
-        std::shared_ptr<VulkanCmdFence> fenceStatus;
+        // The ages of the command buffers that bound this VkDescriptorSet. Every one of them must
+        // have completed before the VkDescriptorSet can be recycled. A single fence would not do,
+        // because the regular and the protected queues may complete out of order.
+        fvkutils::AgeSet ages;
     };
 
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> mLayout;
     backend::DescriptorSetOffsetArray mOffsets;
     std::vector<fvkmemory::resource_ptr<fvkmemory::Resource>> mResources;
-    uint8_t mCurrentSetIndex;
+    size_t mCurrentSetIndex;
     std::vector<InternalVkSet> mSets;
+    // Bit `i` is set if mResources[i] is a uniform buffer.
     fvkutils::UniformBufferBitmask mUboMask;
 };
 
@@ -295,22 +309,29 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
 
     inline VulkanAttachment& getDepthStencil() const {
         assert_invariant(hasDepthStencil());
-        if (mInfo->fbkey.samples == 1) {
+        if (mInfo->baseRpKey.samples == 1) {
             return mInfo->attachments[mInfo->depthStencilIndex];
         }
         return mInfo->attachments[mInfo->msaaDepthStencilIndex];
     }
 
-    inline VulkanFboCache::RenderPassKey const& getRenderPassKey() const {
-        return mInfo->rpkey;
+    inline VulkanFboCache::CompatibleRenderPassKey getBaseRenderPassKey(
+            uint16_t subpassMask) const noexcept {
+        VulkanFboCache::CompatibleRenderPassKey key = mInfo->baseRpKey;
+        key.subpassMask = uint8_t(subpassMask);
+        return key;
     }
 
-    inline VulkanFboCache::FboKey const& getFboKey() const {
-        return mInfo->fbkey;
+    inline uint8_t getUsesLazilyAllocatedMemory() const noexcept {
+        return mInfo->usesLazilyAllocatedMemory;
+    }
+
+    inline VulkanFboCache::FboAttachments const& getFboAttachments() const noexcept {
+        return mInfo->fboAttachments;
     }
 
     inline uint8_t getSamples() const {
-        return mInfo->fbkey.samples;
+        return mInfo->baseRpKey.samples;
     }
 
     uint8_t getColorTargetCount(VulkanRenderPassContext const& pass) const;
@@ -346,12 +367,13 @@ private:
 
         explicit Auxiliary() noexcept = default;
 
-        VulkanFboCache::RenderPassKey rpkey = {};
-        VulkanFboCache::FboKey fbkey = {};
+        VulkanFboCache::CompatibleRenderPassKey baseRpKey = {};
+        VulkanFboCache::FboAttachments fboAttachments = {};
         std::vector<VulkanAttachment> attachments;
         // Parallel to attachments[0..colors.count()-1]: cached clear-kind per color attachment.
         std::array<ColorClearKind, MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT> colorClearKinds = {};
         utils::bitset32 colors;
+        uint8_t usesLazilyAllocatedMemory = 0;
         int8_t depthStencilIndex = UNDEFINED_INDEX;
         int8_t msaaDepthStencilIndex = UNDEFINED_INDEX;
         int8_t msaaIndex = UNDEFINED_INDEX;
@@ -440,9 +462,15 @@ struct VulkanVertexBuffer : public HwVertexBuffer, fvkmemory::Resource {
         return mAttributes == vbi->getDeclaredAttributes();
     }
 
+    // Records that `commands` reads from the attached buffer objects.
+    void referencedBy(VulkanCommandBuffer& commands,
+            fvkutils::CommandBufferAgeCounter const& ageCounter);
+
 private:
     utils::FixedCapacityVector<VkBuffer> mBuffers;
-    std::vector<fvkmemory::resource_ptr<VulkanBufferObject>> mResources;
+    // The buffer object attached at each buffer index. Command buffers that read from a buffer
+    // object hold its backing memory via referencedBy(), so replacing an entry here is safe.
+    std::array<fvkmemory::resource_ptr<VulkanBufferObject>, MAX_VERTEX_BUFFER_COUNT> mResources;
     VulkanVertexBufferInfo::AttributeBitSet mAttributes;
 };
 
@@ -455,12 +483,18 @@ struct VulkanIndexBuffer : public HwIndexBuffer, fvkmemory::Resource {
           mBuffer(context, allocator, stagePool, bufferCache, VulkanBufferBinding::INDEX,
                   BufferUsage::STATIC, elementSize * indexCount) {}
 
-    inline void loadFromCpu(VulkanCommandBuffer& commands, const void* cpuData, uint32_t byteOffset,
-            uint32_t numBytes) {
-        mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
+    // See VulkanBufferProxy::loadFromCpu().
+    inline VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
+            uint32_t byteOffset, uint32_t numBytes) {
+        return mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
     }
 
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
+
+    inline void referencedBy(VulkanCommandBuffer& commands,
+            fvkutils::CommandBufferAgeCounter const& ageCounter) {
+        mBuffer.referencedBy(commands, ageCounter);
+    }
 
     VkIndexType const indexType;
 
@@ -473,15 +507,17 @@ struct VulkanBufferObject : public HwBufferObject, fvkmemory::Resource {
             VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, uint32_t byteCount,
             BufferObjectBinding bindingType, BufferUsage usage);
 
-    inline void loadFromCpu(VulkanCommandBuffer& commands, const void* cpuData, uint32_t byteOffset,
-            uint32_t numBytes) {
-        mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
+    // See VulkanBufferProxy::loadFromCpu().
+    inline VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
+            uint32_t byteOffset, uint32_t numBytes) {
+        return mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
     }
 
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
 
-    inline void referencedBy(VulkanCommandBuffer& commands) {
-        mBuffer.referencedBy(commands);
+    inline void referencedBy(VulkanCommandBuffer& commands,
+            fvkutils::CommandBufferAgeCounter const& ageCounter) {
+        mBuffer.referencedBy(commands, ageCounter);
     }
 
     BufferObjectBinding const bindingType;
@@ -520,16 +556,17 @@ private:
 };
 
 struct VulkanRenderPass : public fvkmemory::Resource {
-    VulkanRenderPass(VkDevice device, VkRenderPass renderPass);
+    VulkanRenderPass(VkDevice device, VkRenderPass renderPass, uint64_t compatibleHash);
     ~VulkanRenderPass();
 
-    inline VkRenderPass getVkRenderPass() const noexcept {
-        return mRenderPass;
-    }
+    inline VkRenderPass getVkRenderPass() const noexcept { return mRenderPass; }
+
+    inline uint64_t getCompatibleHash() const noexcept { return mCompatibleHash; }
 
 private:
     VkDevice mDevice;
     VkRenderPass mRenderPass;
+    uint64_t mCompatibleHash;
 };
 
 } // namespace filament::backend

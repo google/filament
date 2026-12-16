@@ -76,8 +76,8 @@ function print_help {
     echo "        Indicates a path to a completed OSMesa build. OSMesa is used to create an offscreen GL"
     echo "        context for software rasterization"
     echo "    -S type"
-    echo "        Enable stereoscopic rendering where type is one of [instanced|multiview]. This is only"
-    echo "        meant for building the samples."
+    echo "        Enable stereoscopic rendering where type must be multiview. This builds the stereo"
+    echo "        shader variants and sets FILAMENT_ENABLE_MULTIVIEW."
     echo "    -P"
     echo "        Enable perfetto traces on Android. Disabled by default on the Release build, enabled otherwise."
     echo "    -y build_type"
@@ -224,7 +224,7 @@ ENABLE_PERFETTO=""
 
 BACKEND_DEBUG_FLAG_OPTION=""
 
-STEREOSCOPIC_OPTION=""
+STEREOSCOPIC_OPTION="-DFILAMENT_ENABLE_MULTIVIEW=OFF"
 
 OSMESA_OPTION=""
 
@@ -1181,15 +1181,12 @@ while getopts ":hacCfgDimp:q:vWslwedtk:bVx:S:X:Py:ETu" opt; do
         x)  BACKEND_DEBUG_FLAG_OPTION="-DFILAMENT_BACKEND_DEBUG_FLAG=${OPTARG}"
             ;;
         S)  case $(echo "${OPTARG}" | tr '[:upper:]' '[:lower:]') in
-                instanced)
-                    STEREOSCOPIC_OPTION="-DFILAMENT_SAMPLES_STEREO_TYPE=instanced"
-                    ;;
                 multiview)
-                    STEREOSCOPIC_OPTION="-DFILAMENT_SAMPLES_STEREO_TYPE=multiview"
+                    STEREOSCOPIC_OPTION="-DFILAMENT_ENABLE_MULTIVIEW=ON"
                     ;;
                 *)
                     echo "Unknown stereoscopic type ${OPTARG}"
-                    echo "Type must be one of [instanced|multiview]"
+                    echo "Type must be multiview"
                     echo ""
                     exit 1
             esac

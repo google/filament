@@ -16,6 +16,8 @@
 
 package com.google.android.filament.utils;
 
+import android.util.Log;
+
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
@@ -51,11 +53,19 @@ import com.google.android.filament.Renderer;
  * (shouldClose) that is triggered after the last test has been invoked.
  */
 public class AutomationEngine {
-    private final long mNativeObject;
+    private static final String TAG = "AutomationEngine";
+
+    private volatile long mNativeObject;
     private ColorGrading mColorGrading;
+    private volatile boolean mHasColorGrading;
+    private volatile boolean mHasCustomLights;
 
     long getNativeObject() {
-        return mNativeObject;
+        long nativeObject = mNativeObject;
+        if (nativeObject == 0) {
+            throw new IllegalStateException("Calling method on destroyed AutomationEngine");
+        }
+        return nativeObject;
     }
 
     /**
@@ -145,20 +155,21 @@ public class AutomationEngine {
      * between tests, etc.
      */
     public void setOptions(@NonNull Options options) {
-        nSetOptions(mNativeObject, options.sleepDuration, options.minFrameCount, options.verbose);
+        nSetOptions(getNativeObject(), options.sleepDuration, options.minFrameCount,
+                options.verbose);
     }
 
     /**
      * Activates the automation test. During the subsequent call to tick(), the first test is
      * applied and automation enters the running state.
      */
-    public void startRunning() { nStartRunning(mNativeObject); }
+    public void startRunning() { nStartRunning(getNativeObject()); }
 
     /**
      * Activates the automation test, but enters a paused state until the user calls
      * signalBatchMode().
      */
-    public void startBatchMode() { nStartBatchMode(mNativeObject); }
+    public void startBatchMode() { nStartBatchMode(getNativeObject()); }
 
     /**
      * Notifies the automation engine that time has passed and a new frame has been rendered.
@@ -171,6 +182,7 @@ public class AutomationEngine {
      * @param deltaTime     The amount of time that has passed since the previous tick in seconds.
      */
     public void tick(@NonNull Engine engine, @NonNull ViewerContent content, float deltaTime) {
+        long nativeObject = getNativeObject();
         if (content.view == null || content.renderer == null) {
             throw new IllegalStateException("Must provide a View and Renderer");
         }
@@ -186,9 +198,9 @@ public class AutomationEngine {
         long nativeIbl = content.indirectLight == null ? 0 : content.indirectLight.getNativeObject();
         long nativeLm = content.lightManager == null ? 0 : content.lightManager.getNativeObject();
         long nativeScene = content.scene == null ? 0 : content.scene.getNativeObject();
-        nTick(mNativeObject, engine.getNativeObject(), nativeView, nativeMaterialInstances,
-                nativeRenderer, nativeIbl, content.sunlight, content.assetLights, nativeLm,
-                nativeScene, deltaTime);
+        mHasCustomLights = nTick(nativeObject, engine.getNativeObject(), nativeView,
+                nativeMaterialInstances, nativeRenderer, nativeIbl, content.sunlight,
+                content.assetLights, nativeLm, nativeScene, deltaTime);
     }
 
     /**
@@ -206,6 +218,7 @@ public class AutomationEngine {
      */
     public void applySettings(@NonNull Engine engine, @NonNull String settingsJson,
         @NonNull ViewerContent content) {
+        long nativeObject = getNativeObject();
         if (content.view == null || content.renderer == null) {
             throw new IllegalStateException("Must provide a View and Renderer");
         }
@@ -224,7 +237,7 @@ public class AutomationEngine {
         long nativeLm = content.lightManager.getNativeObject();
         long nativeScene = content.scene.getNativeObject();
         long nativeRenderer = content.renderer.getNativeObject();
-        nApplySettings(mNativeObject, engine.getNativeObject(),
+        mHasCustomLights = nApplySettings(nativeObject, engine.getNativeObject(),
                 settingsJson, nativeView, nativeMaterialInstances,
                 nativeIbl, content.sunlight, content.assetLights, nativeLm, nativeScene,
                 nativeRenderer);
@@ -238,28 +251,31 @@ public class AutomationEngine {
     @NonNull
     public ViewerOptions getViewerOptions() {
         ViewerOptions result = new ViewerOptions();
-        nGetViewerOptions(mNativeObject, result);
+        nGetViewerOptions(getNativeObject(), result);
         return result;
     }
 
     @NonNull
     public CameraSettings getCameraSettings() {
         CameraSettings result = new CameraSettings();
-        nGetCameraSettings(mNativeObject, result);
+        nGetCameraSettings(getNativeObject(), result);
         return result;
     }
 
     /**
-     * Gets a color grading object that corresponds to the latest settings.
+     * Gets a color grading object that corresponds to the latest settings, or null if color
+     * grading settings have never differed from the defaults.
      *
      * This method either returns a cached instance, or it destroys the cached instance and creates
      * a new one.
      */
-    @NonNull
+    @Nullable
     public ColorGrading getColorGrading(@NonNull Engine engine) {
+        long nativeObject = getNativeObject();
         // The native layer automatically destroys the old color grading instance,
         // so there is no need to call Engine#destroyColorGrading here.
-        long nativeCg = nGetColorGrading(mNativeObject, engine.getNativeObject());
+        long nativeCg = nGetColorGrading(nativeObject, engine.getNativeObject());
+        mHasColorGrading = nativeCg != 0;
         if (mColorGrading == null || mColorGrading.getNativeObject() != nativeCg) {
             mColorGrading = nativeCg == 0 ? null : ColorGrading.wrap(nativeCg);
         }
@@ -269,25 +285,69 @@ public class AutomationEngine {
     /**
      * Signals that batch mode can begin. Call this after all meshes and textures finish loading.
      */
-    public void signalBatchMode() { nSignalBatchMode(mNativeObject); }
+    public void signalBatchMode() { nSignalBatchMode(getNativeObject()); }
 
     /**
      * Cancels an in-progress automation session.
      */
-    public void stopRunning() { nStopRunning(mNativeObject); }
+    public void stopRunning() { nStopRunning(getNativeObject()); }
 
     /**
      * Returns true if automation is in batch mode and all tests have finished.
      */
-    public boolean shouldClose() { return nShouldClose(mNativeObject); }
+    public boolean shouldClose() { return nShouldClose(getNativeObject()); }
 
-    public int getTestCount() { return nGetTestCount(mNativeObject); }
-    public int getCurrentTest() { return nGetCurrentTest(mNativeObject); }
+    public int getTestCount() { return nGetTestCount(getNativeObject()); }
+    public int getCurrentTest() { return nGetCurrentTest(getNativeObject()); }
+
+    /**
+     * Destroys this AutomationEngine and frees its native resources.
+     * <p>
+     * Removes any custom lights added by this AutomationEngine from {@code scene} and destroys any
+     * cached {@link ColorGrading} on {@code engine}. Must be called only on the thread that drives
+     * {@code engine} and before {@code engine} (and {@code scene}) is destroyed. Clear any
+     * {@link View#setColorGrading} reference to the instance returned by {@link #getColorGrading}
+     * before calling this method. Calling this method more than once has no effect.
+     *
+     * @param engine The {@link Engine} driving this automation session.
+     * @param scene  The {@link Scene} containing any custom lights, or null if none were added.
+     */
+    public void destroy(@NonNull Engine engine, @Nullable Scene scene) {
+        long nativeObject = mNativeObject;
+        if (nativeObject == 0) {
+            return;
+        }
+        if (mHasCustomLights && scene == null) {
+            throw new IllegalStateException("Must provide a Scene to destroy custom lights");
+        }
+        long nativeEngine = engine.getNativeObject();
+        long nativeScene = scene == null ? 0 : scene.getNativeObject();
+        nDestroy(nativeObject, nativeEngine, nativeScene);
+        mNativeObject = 0;
+        mColorGrading = null;
+        mHasColorGrading = false;
+        mHasCustomLights = false;
+    }
 
     @Override
     protected void finalize() throws Throwable {
-        nDestroy(mNativeObject);
-        super.finalize();
+        try {
+            long nativeObject = mNativeObject;
+            if (nativeObject != 0) {
+                if (!mHasColorGrading) {
+                    nDestroy(nativeObject, 0, 0);
+                } else {
+                    Log.w(TAG, "AutomationEngine finalized without calling destroy(); "
+                            + "leaking native object to avoid calling Engine from finalizer.");
+                }
+                mNativeObject = 0;
+                mColorGrading = null;
+                mHasColorGrading = false;
+                mHasCustomLights = false;
+            }
+        } finally {
+            super.finalize();
+        }
     }
 
     private static native long nCreateAutomationEngine(String jsonSpec);
@@ -296,10 +356,10 @@ public class AutomationEngine {
             int minFrameCount, boolean verbose);
     private static native void nStartRunning(long nativeObject);
     private static native void nStartBatchMode(long nativeObject);
-    private static native void nTick(long nativeObject, long nativeEngine,
+    private static native boolean nTick(long nativeObject, long nativeEngine,
             long view, long[] materials, long renderer, long ibl, int sunlight, int[] assetLights,
             long lightManager, long scene, float deltaTime);
-    private static native void nApplySettings(long nativeObject, long nativeEngine,
+    private static native boolean nApplySettings(long nativeObject, long nativeEngine,
             String jsonSettings, long view,
             long[] materials, long ibl, int sunlight, int[] assetLights, long lightManager,
             long scene, long renderer);
@@ -311,5 +371,5 @@ public class AutomationEngine {
     private static native boolean nShouldClose(long nativeObject);
     private static native int nGetTestCount(long nativeObject);
     private static native int nGetCurrentTest(long nativeObject);
-    private static native void nDestroy(long nativeObject);
+    private static native void nDestroy(long nativeObject, long nativeEngine, long nativeScene);
 }
