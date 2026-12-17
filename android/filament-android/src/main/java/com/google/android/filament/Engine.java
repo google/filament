@@ -438,12 +438,49 @@ public class Engine {
     }
 
     /**
+     * Statistics of the process's pipeline cache files (see
+     * {@link Builder#pipelineCacheFile(String)}), five counts, in this order:
+     * <ol start="0">
+     * <li>bytes given to the driver by the last load (0 if there was no file, or it was
+     * refused),</li>
+     * <li>files written,</li>
+     * <li>files refused when read (damaged, or not for this device and driver),</li>
+     * <li>caches not written because they were past 8 MB (the file is removed instead),</li>
+     * <li>writes that failed (the directory could not be made, the disk was full, ...).</li>
+     * </ol>
+     *
+     * @return a new array of the five counts
+     */
+    @NonNull
+    public static long[] getPipelineCacheFileStats() {
+        return nGetPipelineCacheFileStats();
+    }
+
+    /**
+     * Whether a Vulkan engine of the process with a {@link Builder#pipelineCacheFile(String)} has
+     * pipelines its file does not hold yet, as of the engine's last garbage collection. A
+     * collection runs at the end of each rendered frame (skipped frames do not count), and the
+     * file is written after 120 of them without a new pipeline.
+     *
+     * <p>For instance, an application going to the background can keep its engine alive (or
+     * render a few more frames) while this returns true, or destroy the engine, which writes the
+     * file.</p>
+     *
+     * @return true if a pipeline cache file is behind its engine's pipeline cache
+     */
+    public static boolean isPipelineCacheUnsaved() {
+        return nIsPipelineCacheUnsaved();
+    }
+
+    /**
      * Use <code>Builder</code> to construct an <code>Engine</code> object instance.
      */
     public static class Builder {
         @SuppressWarnings({"FieldCanBeLocal", "UnusedDeclaration"})
         private final BuilderFinalizer mFinalizer;
         private final long mNativeBuilder;
+        private Backend mBackend = Backend.DEFAULT;
+        private String mPipelineCacheFile;
         private Config mConfig;
 
         public Builder() {
@@ -458,6 +495,7 @@ public class Engine {
          * @return A reference to this Builder for chaining calls.
          */
         public Builder backend(Backend backend) {
+            mBackend = backend;
             nSetBuilderBackend(mNativeBuilder, backend.ordinal());
             return this;
         }
@@ -549,6 +587,30 @@ public class Engine {
         }
 
         /**
+         * Keeps the Vulkan pipeline cache in this file across runs, so that pipelines compiled
+         * in one run are not compiled again in the next.
+         *
+         * <p>Used only with {@link #backend(Backend)} {@link Backend#VULKAN}, for which it enables
+         * the <code>backend.vulkan.enable_pipeline_cache_persistence</code> feature. The file is
+         * read when the Engine is created, and written after a quiet spell without new pipelines
+         * and when the Engine is destroyed, on Filament's threads. Its directory is created when
+         * the file is first written, so no disk access happens on the calling thread.</p>
+         *
+         * <p>A file that does not match this device and driver is ignored and replaced. A cache
+         * past 8 MB is not written: the file is removed instead, so the next run starts empty.
+         * See {@link Engine#getPipelineCacheFileStats()} and
+         * {@link Engine#isPipelineCacheUnsaved()}.</p>
+         *
+         * @param path the file, for instance in {@code Context.getCacheDir()}
+         * @return A reference to this Builder for chaining calls.
+         */
+        @NonNull
+        public Builder pipelineCacheFile(@NonNull String path) {
+            mPipelineCacheFile = path;
+            return this;
+        }
+
+        /**
          * Creates an instance of Engine
          *
          * @return A newly created <code>Engine</code>, or <code>null</code> if the GPU driver couldn't
@@ -558,7 +620,9 @@ public class Engine {
          * @throws Error if there isn't enough memory to allocate the command buffer.
          */
         public Engine build() {
-            long nativeEngine = nBuilderBuild(mNativeBuilder);
+            long nativeEngine = (mPipelineCacheFile != null && mBackend == Backend.VULKAN)
+                    ? nBuilderBuildWithPipelineCacheFile(mNativeBuilder, mPipelineCacheFile)
+                    : nBuilderBuild(mNativeBuilder);
             if (nativeEngine == 0) throw new IllegalStateException("Couldn't create Engine");
             return new Engine(nativeEngine, mConfig);
         }
@@ -1580,6 +1644,9 @@ public class Engine {
     private static native void nSetBuilderFeature(long nativeBuilder, String name, boolean value);
     private static native void nSetBuilderColorGrading(long nativeBuilder, long nativeColorGradingBuilder);
     private static native long nBuilderBuild(long nativeBuilder);
+    private static native long nBuilderBuildWithPipelineCacheFile(long nativeBuilder, String path);
+    private static native long[] nGetPipelineCacheFileStats();
+    private static native boolean nIsPipelineCacheUnsaved();
 }
 
 // THIS FILE IS GENERATED BY APIGEN AND MUST NOT BE HAND-MODIFIED.

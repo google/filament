@@ -283,6 +283,10 @@ private:
     // data could not be read. Runs on the compiler thread, or in terminate() once it has stopped.
     bool savePipelineCache() noexcept;
 
+    // Reports through the platform's debugUpdateStat whether this cache holds pipelines its blob
+    // cache does not, when that changed since the last report. Driver thread only.
+    void reportPipelineCacheUnsaved(bool unsaved) noexcept;
+
     // Immutable state.
     VkDevice mDevice = VK_NULL_HANDLE;
 
@@ -301,6 +305,11 @@ private:
     uint32_t mPipelinesSeen = 0;
     Timestamp mPipelinesSeenAt = 0;
     std::atomic<bool> mPipelinesUnsaved = false;
+
+    // Whether a save gc() queued has not finished yet, and the last value gc() reported through
+    // the platform's debugUpdateStat (PIPELINE_CACHE_UNSAVED_STAT), so it reports changes only.
+    std::atomic<bool> mSaveQueued = false;
+    bool mReportedUnsaved = false;
 
     // Size of the data last read or written, so a save that finds the cache the same size writes
     // nothing. Only savePipelineCache() uses it after construction.

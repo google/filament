@@ -120,6 +120,7 @@ add_library(filament-jni SHARED
     src/main/cpp/MathUtils.cpp
     src/main/cpp/MorphTargetBuffer.cpp
     src/main/cpp/PBRNeutralToneMapper.cpp
+    src/main/cpp/PipelineCacheFile.cpp
     src/main/cpp/PixelBufferDescriptor.cpp
     src/main/cpp/RenderableManager.cpp
     src/main/cpp/Renderer.cpp
@@ -151,6 +152,7 @@ add_library(filament-jni SHARED
 
 target_include_directories(filament-jni PRIVATE
         ..
+        src/main/cpp
         ${FILAMENT_DIR}/include
         ../../filament/backend/include
         ../../third_party/robin-map

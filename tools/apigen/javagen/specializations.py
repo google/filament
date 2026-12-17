@@ -889,6 +889,41 @@ ENGINE_METHODS_JAVA = """    private Engine(long nativeEngine, @Nullable Config 
         if (!success) {
             throw new IllegalStateException("Object could not be destroyed (or already destroyed)");
         }
+    }
+
+    /**
+     * Statistics of the process's pipeline cache files (see
+     * {@link Builder#pipelineCacheFile(String)}), five counts, in this order:
+     * <ol start="0">
+     * <li>bytes given to the driver by the last load (0 if there was no file, or it was
+     * refused),</li>
+     * <li>files written,</li>
+     * <li>files refused when read (damaged, or not for this device and driver),</li>
+     * <li>caches not written because they were past 8 MB (the file is removed instead),</li>
+     * <li>writes that failed (the directory could not be made, the disk was full, ...).</li>
+     * </ol>
+     *
+     * @return a new array of the five counts
+     */
+    @NonNull
+    public static long[] getPipelineCacheFileStats() {
+        return nGetPipelineCacheFileStats();
+    }
+
+    /**
+     * Whether a Vulkan engine of the process with a {@link Builder#pipelineCacheFile(String)} has
+     * pipelines its file does not hold yet, as of the engine's last garbage collection. A
+     * collection runs at the end of each rendered frame (skipped frames do not count), and the
+     * file is written after 120 of them without a new pipeline.
+     *
+     * <p>For instance, an application going to the background can keep its engine alive (or
+     * render a few more frames) while this returns true, or destroy the engine, which writes the
+     * file.</p>
+     *
+     * @return true if a pipeline cache file is behind its engine's pipeline cache
+     */
+    public static boolean isPipelineCacheUnsaved() {
+        return nIsPipelineCacheUnsaved();
     }"""
 
 # Private static native declarations corresponding to `ENGINE_METHODS_JAVA` and `ENGINE_BUILDER_JAVA`.
@@ -940,6 +975,9 @@ ENGINE_NATIVE_DECLS_JAVA: List[str] = [
     "    private static native void nSetBuilderFeature(long nativeBuilder, String name, boolean value);",
     "    private static native void nSetBuilderColorGrading(long nativeBuilder, long nativeColorGradingBuilder);",
     "    private static native long nBuilderBuild(long nativeBuilder);",
+    "    private static native long nBuilderBuildWithPipelineCacheFile(long nativeBuilder, String path);",
+    "    private static native long[] nGetPipelineCacheFileStats();",
+    "    private static native boolean nIsPipelineCacheUnsaved();",
 ]
 
 # Handcrafted `Engine.Builder` inner class because `Engine.Builder` unpacks the 18-field
@@ -953,6 +991,8 @@ ENGINE_BUILDER_JAVA = """    /**
         @SuppressWarnings({"FieldCanBeLocal", "UnusedDeclaration"})
         private final BuilderFinalizer mFinalizer;
         private final long mNativeBuilder;
+        private Backend mBackend = Backend.DEFAULT;
+        private String mPipelineCacheFile;
         private Config mConfig;
 
         public Builder() {
@@ -967,6 +1007,7 @@ ENGINE_BUILDER_JAVA = """    /**
          * @return A reference to this Builder for chaining calls.
          */
         public Builder backend(Backend backend) {
+            mBackend = backend;
             nSetBuilderBackend(mNativeBuilder, backend.ordinal());
             return this;
         }
@@ -1058,6 +1099,30 @@ ENGINE_BUILDER_JAVA = """    /**
         }
 
         /**
+         * Keeps the Vulkan pipeline cache in this file across runs, so that pipelines compiled
+         * in one run are not compiled again in the next.
+         *
+         * <p>Used only with {@link #backend(Backend)} {@link Backend#VULKAN}, for which it enables
+         * the <code>backend.vulkan.enable_pipeline_cache_persistence</code> feature. The file is
+         * read when the Engine is created, and written after a quiet spell without new pipelines
+         * and when the Engine is destroyed, on Filament's threads. Its directory is created when
+         * the file is first written, so no disk access happens on the calling thread.</p>
+         *
+         * <p>A file that does not match this device and driver is ignored and replaced. A cache
+         * past 8 MB is not written: the file is removed instead, so the next run starts empty.
+         * See {@link Engine#getPipelineCacheFileStats()} and
+         * {@link Engine#isPipelineCacheUnsaved()}.</p>
+         *
+         * @param path the file, for instance in {@code Context.getCacheDir()}
+         * @return A reference to this Builder for chaining calls.
+         */
+        @NonNull
+        public Builder pipelineCacheFile(@NonNull String path) {
+            mPipelineCacheFile = path;
+            return this;
+        }
+
+        /**
          * Creates an instance of Engine
          *
          * @return A newly created <code>Engine</code>, or <code>null</code> if the GPU driver couldn't
@@ -1067,7 +1132,9 @@ ENGINE_BUILDER_JAVA = """    /**
          * @throws Error if there isn't enough memory to allocate the command buffer.
          */
         public Engine build() {
-            long nativeEngine = nBuilderBuild(mNativeBuilder);
+            long nativeEngine = (mPipelineCacheFile != null && mBackend == Backend.VULKAN)
+                    ? nBuilderBuildWithPipelineCacheFile(mNativeBuilder, mPipelineCacheFile)
+                    : nBuilderBuild(mNativeBuilder);
             if (nativeEngine == 0) throw new IllegalStateException("Couldn't create Engine");
             return new Engine(nativeEngine, mConfig);
         }
@@ -1137,6 +1204,8 @@ Java_{jni_package}_Engine_nDestroyEngine(JNIEnv *env, jclass, jlong nativeEngine
     wrapJni(env, [=]() {{
         Engine* engine = (Engine*) nativeEngine;
         Engine::destroy(&engine);
+        // After Engine::destroy(), which saved the pipeline cache a last time.
+        releasePipelineCacheFile((Engine const*) nativeEngine);
     }});
 }}
 
@@ -1302,6 +1371,41 @@ Java_{jni_package}_Engine_nBuilderBuild(JNIEnv *env, jclass, jlong nativeBuilder
     return wrapJniBackend<jlong>(env, [=]() {{
         return (jlong) builder->build();
     }});
+}}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_{jni_package}_Engine_nBuilderBuildWithPipelineCacheFile(JNIEnv *env, jclass,
+        jlong nativeBuilder, jstring path_) {{
+    Engine::Builder* builder = (Engine::Builder*) nativeBuilder;
+    const char *path = env->GetStringUTFChars(path_, 0);
+    if (!path) {{
+        return 0;
+    }}
+    jlong const engine = wrapJniBackend<jlong>(env, [=]() {{
+        return (jlong) buildEngineWithPipelineCacheFile(*builder, path);
+    }});
+    env->ReleaseStringUTFChars(path_, path);
+    return engine;
+}}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_{jni_package}_Engine_nGetPipelineCacheFileStats(JNIEnv *env, jclass) {{
+    int64_t stats[PipelineCacheFile::STAT_COUNT];
+    PipelineCacheFile::getStats(stats);
+    jlong values[PipelineCacheFile::STAT_COUNT];
+    for (size_t i = 0; i < PipelineCacheFile::STAT_COUNT; i++) {{
+        values[i] = (jlong) stats[i];
+    }}
+    jlongArray result = env->NewLongArray(PipelineCacheFile::STAT_COUNT);
+    if (result) {{
+        env->SetLongArrayRegion(result, 0, PipelineCacheFile::STAT_COUNT, values);
+    }}
+    return result;
+}}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_{jni_package}_Engine_nIsPipelineCacheUnsaved(JNIEnv*, jclass) {{
+    return (jboolean) PipelineCacheFile::isAnyUnsaved();
 }}"""
 
 
