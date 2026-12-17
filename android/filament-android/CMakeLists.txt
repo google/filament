@@ -152,7 +152,6 @@ add_library(filament-jni SHARED
 
 target_include_directories(filament-jni PRIVATE
         ..
-        src/main/cpp
         ${FILAMENT_DIR}/include
         ../../filament/backend/include
         ../../third_party/robin-map

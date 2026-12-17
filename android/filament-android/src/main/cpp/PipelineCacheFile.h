@@ -17,8 +17,6 @@
 #ifndef TNT_FILAMENT_ANDROID_PIPELINECACHEFILE_H
 #define TNT_FILAMENT_ANDROID_PIPELINECACHEFILE_H
 
-#include <filament/Engine.h>
-
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -50,7 +48,7 @@ public:
     // Largest cache written to the file.
     static constexpr size_t MAX_SIZE = 8u * 1024u * 1024u;
 
-    // The process-wide counts returned by getStats(), in this order.
+    // The process-wide counts returned by getPipelineCacheFileStats(), in this order.
     enum Stat : size_t {
         LOADED_BYTES,   // bytes the driver's cache was created from on the last load
         FILES_WRITTEN,  // files written
@@ -59,6 +57,11 @@ public:
         WRITE_FAILED,   // writes that failed (directory not created, disk full, ...)
         STAT_COUNT
     };
+
+    // Must match the backend's keys (VulkanPipelineCache.cpp).
+    static constexpr char PIPELINE_CACHE_KEY[] = "filament.vulkan.VkPipelineCache";
+    static constexpr char LOADED_STAT[] = "filament.vulkan.pipeline_cache_loaded";
+    static constexpr char UNSAVED_STAT[] = "filament.vulkan.pipeline_cache_unsaved";
 
     explicit PipelineCacheFile(std::string path);
     ~PipelineCacheFile() noexcept;
@@ -75,20 +78,6 @@ public:
     // Platform::DebugUpdateStatFunc: follows the backend's pipeline cache statistics.
     void updateStat(char const* key, uint64_t value) noexcept;
 
-    // Whether the backend this file belongs to reported pipelines the file does not hold yet.
-    bool isUnsaved() const noexcept { return mUnsaved.load(std::memory_order_relaxed); }
-
-    // Process-wide statistics, see Stat.
-    static void getStats(int64_t out[STAT_COUNT]) noexcept;
-
-    // Whether any live PipelineCacheFile of the process isUnsaved().
-    static bool isAnyUnsaved() noexcept;
-
-    // Must match the backend's keys (VulkanPipelineCache.cpp).
-    static constexpr char PIPELINE_CACHE_KEY[] = "filament.vulkan.VkPipelineCache";
-    static constexpr char LOADED_STAT[] = "filament.vulkan.pipeline_cache_loaded";
-    static constexpr char UNSAVED_STAT[] = "filament.vulkan.pipeline_cache_unsaved";
-
 private:
     bool load(std::vector<uint8_t>& data);
     bool write(void const* value, size_t valueSize, char const** what, int* error);
@@ -99,20 +88,6 @@ private:
     bool mLoaded = false;
     std::atomic<bool> mUnsaved = false;
 };
-
-/**
- * Builds an Engine whose Vulkan platform keeps its pipeline cache in the file at `path`, and
- * enables backend.vulkan.enable_pipeline_cache_persistence for it. The platform belongs to the
- * Engine: call releasePipelineCacheFile() once the Engine is destroyed. Without Vulkan support,
- * just builds the Engine.
- */
-Engine* buildEngineWithPipelineCacheFile(Engine::Builder& builder, char const* path);
-
-/**
- * Destroys the platform buildEngineWithPipelineCacheFile() made for `engine`, if any. Call it
- * after Engine::destroy(), which saves the cache a last time.
- */
-void releasePipelineCacheFile(Engine const* engine) noexcept;
 
 } // namespace filament::android
 

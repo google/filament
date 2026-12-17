@@ -24,10 +24,9 @@
 
 #include <utils/CString.h>
 
-#if defined(__ANDROID__)
 #include <android/log.h>
-#endif
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -43,7 +42,6 @@
 #include <unistd.h>
 
 #include <stdarg.h>
-#include <stdio.h>
 
 namespace filament::android {
 
@@ -72,12 +70,7 @@ void bump(PipelineCacheFile::Stat stat) noexcept {
 void logWarning(char const* format, ...) {
     va_list args;
     va_start(args, format);
-#if defined(__ANDROID__)
     __android_log_vprint(ANDROID_LOG_WARN, "Filament", format, args);
-#else
-    vfprintf(stderr, format, args);
-    fputc('\n', stderr);
-#endif
     va_end(args);
 }
 
@@ -305,13 +298,15 @@ void PipelineCacheFile::updateStat(char const* key, uint64_t value) noexcept {
     }
 }
 
-void PipelineCacheFile::getStats(int64_t out[STAT_COUNT]) noexcept {
-    for (size_t i = 0; i < STAT_COUNT; i++) {
-        out[i] = sStats[i].load(std::memory_order_relaxed);
+size_t getPipelineCacheFileStats(int64_t* stats, size_t count) noexcept {
+    count = std::min(count, size_t(PipelineCacheFile::STAT_COUNT));
+    for (size_t i = 0; i < count; i++) {
+        stats[i] = sStats[i].load(std::memory_order_relaxed);
     }
+    return count;
 }
 
-bool PipelineCacheFile::isAnyUnsaved() noexcept {
+bool isPipelineCacheUnsaved() noexcept {
     return sUnsavedCount.load(std::memory_order_relaxed) > 0;
 }
 
@@ -346,6 +341,8 @@ std::unordered_map<Engine const*, PipelineCacheFilePlatform*> sPlatforms;
 
 } // anonymous namespace
 
+// Builds an Engine whose platform keeps its pipeline cache in the file at path. The platform
+// lives until releasePipelineCacheFile(), called after Engine::destroy().
 Engine* buildEngineWithPipelineCacheFile(Engine::Builder& builder, char const* path) {
     auto platform = std::make_unique<PipelineCacheFilePlatform>(path);
     builder.platform(platform.get());
@@ -369,7 +366,6 @@ Engine* buildEngineWithPipelineCacheFile(Engine::Builder& builder, char const* p
         std::lock_guard const lock(sPlatformsLock);
         sPlatforms[engine] = platform.release();
     }
-    // Otherwise the driver thread is gone, and the platform is destroyed here.
     return engine;
 }
 

@@ -994,7 +994,6 @@ class JniEmitter:
                 "utils/EntityManager.h",
                 "utils/tribool.h",
                 "common/CallbackUtils.h",
-                "PipelineCacheFile.h",
             ])
 
         if self.name == "MaterialBuilder":

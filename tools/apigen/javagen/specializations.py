@@ -1199,12 +1199,18 @@ Java_{jni_package}_Engine_nDestroy{t}(JNIEnv *env, jclass,
     ]
     destroy_code = "\n\n".join(destroy_funcs)
 
-    return f"""extern "C" JNIEXPORT void JNICALL
+    return f"""namespace filament::android {{
+extern Engine* buildEngineWithPipelineCacheFile(Engine::Builder& builder, const char* path);
+extern void releasePipelineCacheFile(Engine const* engine) noexcept;
+extern size_t getPipelineCacheFileStats(int64_t* stats, size_t count) noexcept;
+extern bool isPipelineCacheUnsaved() noexcept;
+}} // namespace filament::android
+
+extern "C" JNIEXPORT void JNICALL
 Java_{jni_package}_Engine_nDestroyEngine(JNIEnv *env, jclass, jlong nativeEngine) {{
     wrapJni(env, [=]() {{
         Engine* engine = (Engine*) nativeEngine;
         Engine::destroy(&engine);
-        // After Engine::destroy(), which saved the pipeline cache a last time.
         releasePipelineCacheFile((Engine const*) nativeEngine);
     }});
 }}
@@ -1390,22 +1396,18 @@ Java_{jni_package}_Engine_nBuilderBuildWithPipelineCacheFile(JNIEnv *env, jclass
 
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_{jni_package}_Engine_nGetPipelineCacheFileStats(JNIEnv *env, jclass) {{
-    int64_t stats[PipelineCacheFile::STAT_COUNT];
-    PipelineCacheFile::getStats(stats);
-    jlong values[PipelineCacheFile::STAT_COUNT];
-    for (size_t i = 0; i < PipelineCacheFile::STAT_COUNT; i++) {{
-        values[i] = (jlong) stats[i];
-    }}
-    jlongArray result = env->NewLongArray(PipelineCacheFile::STAT_COUNT);
+    int64_t stats[8];
+    jsize const count = (jsize) getPipelineCacheFileStats(stats, 8);
+    jlongArray result = env->NewLongArray(count);
     if (result) {{
-        env->SetLongArrayRegion(result, 0, PipelineCacheFile::STAT_COUNT, values);
+        env->SetLongArrayRegion(result, 0, count, (jlong const*) stats);
     }}
     return result;
 }}
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_{jni_package}_Engine_nIsPipelineCacheUnsaved(JNIEnv*, jclass) {{
-    return (jboolean) PipelineCacheFile::isAnyUnsaved();
+    return (jboolean) isPipelineCacheUnsaved();
 }}"""
 
 
