@@ -481,6 +481,16 @@ public:
      * this thread. This must be called from the same thread where createContext() was called.
      */
     virtual void releaseContext() noexcept;
+
+    /**
+     * Returns true if the OpenGL context has been lost (for example, EGL_CONTEXT_LOST).
+     * Overrides must be thread-safe because this may be called from shader compiler worker
+     * threads, must stay true until the next createDriver() call once true, and must not
+     * consume GL or EGL error state. The default implementation returns false.
+     *
+     * @return true if the context is known to be lost, false otherwise.
+     */
+    virtual bool isContextLost() const noexcept;
 };
 
 } // namespace filament

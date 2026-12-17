@@ -33,6 +33,7 @@
 #include <EGL/eglplatform.h>
 
 #include <algorithm>
+#include <atomic>
 #include <initializer_list>
 #include <new>
 #include <utility>
@@ -74,6 +75,14 @@ void PlatformEGL::logEglError(const char* name) noexcept {
 
 void PlatformEGL::logEglError(const char* name, EGLint const error) noexcept {
     LOG(ERROR) << name << " failed with " << getEglErrorName(error);
+}
+
+void PlatformEGL::recordAndLogEglError(const char* name) const noexcept {
+    EGLint const error = eglGetError();
+    if (error == EGL_CONTEXT_LOST) {
+        mContextLost.store(true, std::memory_order_relaxed);
+    }
+    logEglError(name, error);
 }
 
 const char* PlatformEGL::getEglErrorName(EGLint const error) noexcept {
@@ -127,6 +136,7 @@ void PlatformEGL::setEglDisplay(EGLDisplay display) noexcept {
 }
 
 Driver* PlatformEGL::createDriver(void* sharedContext, const DriverConfig& driverConfig) {
+    mContextLost.store(false, std::memory_order_relaxed);
     if (mEGLDisplay == EGL_NO_DISPLAY) {
         mEGLDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         assert_invariant(mEGLDisplay != EGL_NO_DISPLAY);
@@ -367,6 +377,10 @@ bool PlatformEGL::isExtraContextSupported() const noexcept {
     return ext.egl.KHR_surfaceless_context;
 }
 
+bool PlatformEGL::isContextLost() const noexcept {
+    return mContextLost.load(std::memory_order_relaxed);
+}
+
 bool PlatformEGL::isProtectedContextSupported() const noexcept {
     return ext.egl.EXT_protected_content;
 }
@@ -389,11 +403,16 @@ void PlatformEGL::createContext(bool const shared) {
     if (UTILS_UNLIKELY(context == EGL_NO_CONTEXT)) {
         // eglCreateContext failed. Don't make EGL_NO_CONTEXT current, the caller would then run
         // without a context at all, which goes unnoticed in release builds.
-        logEglError("eglCreateContext");
+        recordAndLogEglError("eglCreateContext");
         return;
     }
 
-    eglMakeCurrent(mEGLDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, context);
+    if (UTILS_UNLIKELY(eglMakeCurrent(
+            mEGLDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, context) == EGL_FALSE)) {
+        recordAndLogEglError("eglMakeCurrent");
+        eglDestroyContext(mEGLDisplay, context);
+        return;
+    }
 
     {
         utils::LockGuard const lock(mAdditionalContextsLock);
@@ -486,25 +505,25 @@ EGLConfig PlatformEGL::findSwapChainConfig(
 
     if (UTILS_UNLIKELY(
             !eglChooseConfig(mEGLDisplay, configAttribs.data(), &config, 1, &configsCount))) {
-        logEglError("eglChooseConfig");
+        recordAndLogEglError("eglChooseConfig");
             return EGL_NO_CONFIG_KHR;
     }
 
     if (UTILS_UNLIKELY(configsCount == 0)) {
         if (ext.egl.ANDROID_recordable) {
             // warn and retry without EGL_RECORDABLE_ANDROID
-            logEglError(
+            recordAndLogEglError(
                     "eglChooseConfig(..., EGL_RECORDABLE_ANDROID) failed. Continuing without it.");
             configAttribs[EGL_RECORDABLE_ANDROID] = EGL_DONT_CARE;
             if (UTILS_UNLIKELY(
                     !eglChooseConfig(mEGLDisplay, configAttribs.data(), &config, 1, &configsCount)
                             || configsCount == 0)) {
-                logEglError("eglChooseConfig");
+                recordAndLogEglError("eglChooseConfig");
                 return EGL_NO_CONFIG_KHR;
             }
         } else {
             // we found zero config matching our request!
-            logEglError("eglChooseConfig() didn't find any matching config!");
+            recordAndLogEglError("eglChooseConfig() didn't find any matching config!");
             return EGL_NO_CONFIG_KHR;
         }
     }
@@ -603,7 +622,7 @@ void PlatformEGL::makeCurrent(SwapChain* drawSwapChain,
                         protectedContextAttribs.data());
                 if (UTILS_UNLIKELY(mEGLContextProtected == EGL_NO_CONTEXT)) {
                     // couldn't create the protected context
-                    logEglError("eglCreateContext[EGL_PROTECTED_CONTENT_EXT]");
+                    recordAndLogEglError("eglCreateContext[EGL_PROTECTED_CONTENT_EXT]");
                     ext.egl.EXT_protected_content = false;
                     goto error;
                 }
@@ -619,7 +638,7 @@ void PlatformEGL::makeCurrent(SwapChain* drawSwapChain,
             preContextChange();
             bool const success = makeCurrent(mCurrentContextType, drawSwapChain, readSwapChain);
             if (UTILS_UNLIKELY(!success)) {
-                logEglError("PlatformEGL::makeCurrent");
+                recordAndLogEglError("PlatformEGL::makeCurrent");
                 if (mEGLContextProtected != EGL_NO_CONTEXT) {
                     eglDestroyContext(mEGLDisplay, mEGLContextProtected);
                     mEGLContextProtected = EGL_NO_CONTEXT;
@@ -639,7 +658,7 @@ void PlatformEGL::makeCurrent(SwapChain* drawSwapChain,
 
     bool const success = makeCurrent(mCurrentContextType, drawSwapChain, readSwapChain);
     if (UTILS_UNLIKELY(!success)) {
-        logEglError("PlatformEGL::makeCurrent");
+        recordAndLogEglError("PlatformEGL::makeCurrent");
     }
 }
 
@@ -647,7 +666,13 @@ void PlatformEGL::commit(SwapChain* swapChain) noexcept {
     if (swapChain) {
         SwapChainEGL const* const sc = static_cast<SwapChainEGL const*>(swapChain);
         if (sc->sur != EGL_NO_SURFACE) {
-            eglSwapBuffers(mEGLDisplay, sc->sur);
+            if (UTILS_UNLIKELY(eglSwapBuffers(mEGLDisplay, sc->sur) == EGL_FALSE)) {
+                if (eglGetError() == EGL_CONTEXT_LOST) {
+                    if (!mContextLost.exchange(true, std::memory_order_relaxed)) {
+                        logEglError("eglSwapBuffers", EGL_CONTEXT_LOST);
+                    }
+                }
+            }
         }
     }
 }
@@ -662,6 +687,11 @@ Platform::Fence* PlatformEGL::createFence() noexcept {
     Fence* f = nullptr;
 #ifdef EGL_KHR_reusable_sync
     f = (Fence*) eglCreateSyncKHR(mEGLDisplay, EGL_SYNC_FENCE_KHR, nullptr);
+    if (UTILS_UNLIKELY(!f)) {
+        if (eglGetError() == EGL_CONTEXT_LOST) {
+            mContextLost.store(true, std::memory_order_relaxed);
+        }
+    }
 #endif
     return f;
 }
@@ -686,6 +716,9 @@ FenceStatus PlatformEGL::waitFence(
         }
         if (status == EGL_TIMEOUT_EXPIRED_KHR) {
             return FenceStatus::TIMEOUT_EXPIRED;
+        }
+        if (eglGetError() == EGL_CONTEXT_LOST) {
+            mContextLost.store(true, std::memory_order_relaxed);
         }
     }
 #endif
@@ -827,7 +860,7 @@ PlatformEGL::SwapChainEGL::SwapChainEGL(PlatformEGL const& platform, void* nativ
             // this is not fatal
             eglSurfaceAttrib(dpy, sur, EGL_SWAP_BEHAVIOR, EGL_BUFFER_DESTROYED);
         } else {
-            logEglError("PlatformEGL::createSwapChain: eglCreateWindowSurface");
+            platform.recordAndLogEglError("PlatformEGL::createSwapChain: eglCreateWindowSurface");
         }
     } else {
         // error already logged
@@ -866,7 +899,7 @@ PlatformEGL::SwapChainEGL::SwapChainEGL(PlatformEGL const& platform,
         EGLDisplay const dpy = platform.getEglDisplay();
         sur = eglCreatePbufferSurface(dpy, config, attribs.data());
         if (UTILS_UNLIKELY(sur == EGL_NO_SURFACE)) {
-            logEglError("PlatformEGL::createSwapChain: eglCreatePbufferSurface");
+            platform.recordAndLogEglError("PlatformEGL::createSwapChain: eglCreatePbufferSurface");
         }
     } else {
         // error already logged
@@ -878,7 +911,12 @@ void PlatformEGL::SwapChainEGL::terminate(PlatformEGL& platform) {
     if (sur != EGL_NO_SURFACE) {
         // - if EGL_KHR_surfaceless_context is supported, mEGLDummySurface is EGL_NO_SURFACE.
         // - this is actually a bit too aggressive, but it is a rare operation.
-        platform.egl.makeCurrent(platform.mEGLDummySurface, platform.mEGLDummySurface);
+        if (UTILS_UNLIKELY(platform.egl.makeCurrent(
+                platform.mEGLDummySurface, platform.mEGLDummySurface) == EGL_FALSE)) {
+            if (eglGetError() == EGL_CONTEXT_LOST) {
+                platform.mContextLost.store(true, std::memory_order_relaxed);
+            }
+        }
         eglDestroySurface(platform.mEGLDisplay, sur);
         sur = EGL_NO_SURFACE;
     }

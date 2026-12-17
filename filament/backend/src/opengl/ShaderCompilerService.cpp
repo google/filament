@@ -221,6 +221,7 @@ bool ShaderCompilerService::isParallelShaderCompileSupported() const noexcept {
 }
 
 void ShaderCompilerService::init() noexcept {
+    mContextLost.store(false, std::memory_order_relaxed);
     auto const* featureFlagManager = mDriver.getDriverConfig().featureFlagManager;
     if (featureFlagManager) {
         mPriorityOverrideEnabled = featureFlagManager->getFeatureFlag(
@@ -460,9 +461,6 @@ void ShaderCompilerService::compileProgram(
 GLuint ShaderCompilerService::getProgram(program_token_t& token) {
     GLuint const program = initialize(token);
     assert_invariant(token == nullptr);
-#if !FILAMENT_ENABLE_MATDBG
-    assert_invariant(program);
-#endif
     return program;
 }
 
@@ -522,19 +520,37 @@ void ShaderCompilerService::notifyWhenAllProgramsAreReady(
 
 // ------------------------------------------------------------------------------------------------
 
+bool ShaderCompilerService::isContextLost() const noexcept {
+    return mContextLost.load(std::memory_order_relaxed) || mDriver.mPlatform.isContextLost();
+}
+
+/* static */ GLenum ShaderCompilerService::drainAndRecordContextLost(
+        program_token_t const& token) noexcept {
+    GLenum const glError = GLUtils::drainGlErrorsForContextLost(
+            []() noexcept { return glGetError(); });
+    if (glError == GL_CONTEXT_LOST) {
+        token->compiler.mContextLost.store(true, std::memory_order_relaxed);
+    }
+    return glError;
+}
+
 void ShaderCompilerService::handleLinkFailure(program_token_t const& token) {
-#if FILAMENT_ENABLE_MATDBG
+    bool const contextLost = isContextLost();
+    if (contextLost) {
+        mContextLost.store(true, std::memory_order_relaxed);
+    }
+#if !FILAMENT_ENABLE_MATDBG
+    FILAMENT_CHECK_POSTCONDITION(contextLost)
+            << "OpenGL program " << token->name.c_str_safe()
+            << " failed to link or compile";
+#endif
     LOG(ERROR) << "OpenGL program " << token->name.c_str_safe()
-               << " failed to link or compile";
+               << " failed to link or compile"
+               << (contextLost ? " (context lost)" : "");
     if (token->gl.program) {
         glDeleteProgram(token->gl.program);
         token->gl.program = 0;
     }
-#else
-    FILAMENT_CHECK_POSTCONDITION(false)
-            << "OpenGL program " << token->name.c_str_safe()
-            << " failed to link or compile";
-#endif
 }
 
 GLuint ShaderCompilerService::initialize(program_token_t& token) {
@@ -561,7 +577,7 @@ GLuint ShaderCompilerService::initialize(program_token_t& token) {
 
     GLuint const program = token->gl.program;
 #if !FILAMENT_ENABLE_MATDBG
-    assert_invariant(program);
+    assert_invariant(program || isContextLost());
 #endif
 
     token = nullptr;
@@ -599,6 +615,9 @@ void ShaderCompilerService::ensureTokenIsReady(program_token_t const& token) {
         }
 
         case Mode::ASYNCHRONOUS: {
+            if (UTILS_UNLIKELY(isContextLost())) {
+                break;
+            }
             // Technically the shader compilation may not have finished yet. In that case, the
             // `linkProgram` call below will block until the shader compilation is completed as
             // the internal call `glGetShaderiv(shader, GL_COMPILE_STATUS, &status);` should
@@ -866,6 +885,8 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
             if (UTILS_LIKELY(shaderId)) {
                 glShaderSource(shaderId, GLsizei(count), shaderStrings.data(), lengths.data());
                 glCompileShader(shaderId);
+            } else {
+                drainAndRecordContextLost(token);
             }
 #ifndef NDEBUG
             // for debugging we return the original shader source (without the modifications we
@@ -878,6 +899,10 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
 }
 
 /* static */ bool ShaderCompilerService::isCompileCompleted(program_token_t const& token) noexcept {
+    if (UTILS_UNLIKELY(token->compiler.isContextLost())) {
+        return true;
+    }
+
     GLenum param = GL_COMPLETION_STATUS;
     if (UTILS_UNLIKELY(token->compiler.mMode != Mode::ASYNCHRONOUS)) {
         param = GL_COMPILE_STATUS;
@@ -912,8 +937,7 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
             continue;// Succeeded in compilation.
         }
         // Something went wrong. Log the error message.
-        GLenum const glError = GLUtils::drainGlErrorsForContextLost(
-                []() noexcept { return glGetError(); });
+        GLenum const glError = drainAndRecordContextLost(token);
         const ShaderStage type = static_cast<ShaderStage>(i);
         logCompilationError(type, token->name.c_str_safe(), shader, token->shaderSourceCode[i],
                 glError);
@@ -941,6 +965,8 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
             }
         }
         glLinkProgram(program);
+    } else {
+        drainAndRecordContextLost(token);
     }
     token->gl.program = program;
     token->trySubmittingCallback();
@@ -948,6 +974,10 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
 
 /* static */ bool ShaderCompilerService::isLinkCompleted(program_token_t const& token) noexcept {
     assert_invariant(token->gl.program);
+
+    if (UTILS_UNLIKELY(token->compiler.isContextLost())) {
+        return true;
+    }
 
     GLenum param = GL_COMPLETION_STATUS;
     if (UTILS_UNLIKELY(token->compiler.mMode != Mode::ASYNCHRONOUS)) {
@@ -972,8 +1002,7 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
     }
     if (UTILS_UNLIKELY(!linked)) {
         // Something went wrong. Log the error message.
-        GLenum const glError = GLUtils::drainGlErrorsForContextLost(
-                []() noexcept { return glGetError(); });
+        GLenum const glError = drainAndRecordContextLost(token);
         logProgramLinkError(token->name.c_str_safe(), token->gl.program, glError);
     }
     // No need to keep the shaders around regardless of the result of the program linking.

@@ -30,6 +30,7 @@
 #include <utils/JobSystem.h>
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <list>
 #include <memory>
@@ -132,6 +133,7 @@ private:
 
     bool const mParallelShaderCompileDisabled;
     bool const mAmortizedShaderCompileDisabled;
+    std::atomic<bool> mContextLost{ false };
 
     using ContainerType = std::tuple<CompilerPriorityQueue, program_token_t, Job>;
     std::vector<ContainerType> mRunAtNextTickOps;
@@ -146,6 +148,7 @@ private:
 
     GLuint initialize(program_token_t& token);
     void ensureTokenIsReady(program_token_t const& token);
+    bool isContextLost() const noexcept;
     void handleLinkFailure(program_token_t const& token);
 
     // Methods for THREAD_POOL mode.
@@ -198,6 +201,8 @@ private:
     // Try caching the program if we haven't done it yet. Cache it only when the program is valid.
     static void tryCachingProgram(OpenGLBlobCache& cache, OpenGLPlatform& platform,
             program_token_t const& token) noexcept;
+
+    static GLenum drainAndRecordContextLost(program_token_t const& token) noexcept;
 };
 
 } // namespace filament::backend

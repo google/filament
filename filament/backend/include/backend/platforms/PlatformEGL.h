@@ -28,6 +28,7 @@
 #include <EGL/eglext.h>
 #include <EGL/eglplatform.h>
 
+#include <atomic>
 #include <initializer_list>
 #include <mutex>
 #include <utility>
@@ -96,6 +97,7 @@ protected:
     bool isExtraContextSupported() const noexcept override;
     void createContext(bool shared) override;
     void releaseContext() noexcept override;
+    bool isContextLost() const noexcept override;
 
     void terminate() noexcept override;
 
@@ -238,6 +240,9 @@ private:
     } egl{ mEGLDisplay };
 
     bool checkIfMSAASwapChainSupported(uint32_t samples) const noexcept;
+    void recordAndLogEglError(const char* name) const noexcept;
+
+    mutable std::atomic<bool> mContextLost{ false };
 };
 
 } // namespace filament::backend

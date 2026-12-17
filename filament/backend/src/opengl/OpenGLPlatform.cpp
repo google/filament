@@ -247,4 +247,8 @@ void OpenGLPlatform::createContext(bool) {
 void OpenGLPlatform::releaseContext() noexcept {
 }
 
+bool OpenGLPlatform::isContextLost() const noexcept {
+    return false;
+}
+
 } // namespace filament::backend

@@ -486,11 +486,9 @@ void OpenGLDriver::setPushConstant(ShaderStage const stage, uint8_t const index,
         PushConstantVariant const value) {
     assert_invariant(stage == ShaderStage::VERTEX || stage == ShaderStage::FRAGMENT);
 
-#if FILAMENT_ENABLE_MATDBG
     if (UTILS_UNLIKELY(!mValidProgram)) {
         return;
     }
-#endif
 
     Slice<const std::pair<GLint, ConstantType>> constants;
     if (stage == ShaderStage::VERTEX) {
@@ -5155,13 +5153,10 @@ void OpenGLDriver::draw2(uint32_t const indexOffset, uint32_t const indexCount, 
     DEBUG_MARKER()
     assert_invariant(!mContext.isES2());
     assert_invariant(mBoundRenderPrimitive);
-#if FILAMENT_ENABLE_MATDBG
     if (UTILS_UNLIKELY(!mValidProgram)) {
         return;
     }
-#endif
     assert_invariant(mBoundProgram);
-    assert_invariant(mValidProgram);
 
     // When the program changes, we might have to rebind all or some descriptors
     auto const invalidDescriptorSets =
@@ -5196,13 +5191,10 @@ void OpenGLDriver::drawArrays(uint32_t const vertexOffset, uint32_t const vertex
     // VertexBuffers at FEATURE_LEVEL_0, so this path should never execute on ES2.
     assert_invariant(!mContext.isES2());
     assert_invariant(mBoundRenderPrimitive);
-#if FILAMENT_ENABLE_MATDBG
     if (UTILS_UNLIKELY(!mValidProgram)) {
         return;
     }
-#endif
     assert_invariant(mBoundProgram);
-    assert_invariant(mValidProgram);
 
     auto const invalidDescriptorSets =
             mInvalidDescriptorSetBindings | mInvalidDescriptorSetBindingOffsets;
@@ -5228,13 +5220,10 @@ void OpenGLDriver::draw2GLES2(uint32_t const indexOffset, uint32_t const indexCo
     DEBUG_MARKER()
     assert_invariant(mContext.isES2());
     assert_invariant(mBoundRenderPrimitive);
-#if FILAMENT_ENABLE_MATDBG
     if (UTILS_UNLIKELY(!mValidProgram)) {
         return;
     }
-#endif
     assert_invariant(mBoundProgram);
-    assert_invariant(mValidProgram);
 
     // When the program changes, we might have to rebind all or some descriptors
     auto const invalidDescriptorSets =
