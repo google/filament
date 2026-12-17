@@ -129,3 +129,11 @@ TEST_F(FastTest, SaturatedArithmetic) {
     EXPECT_EQ(uint16_t(65535), fast::qadd(uint16_t(a16), uint16_t(b16)));
     EXPECT_EQ(uint16_t(0),     fast::qsub(uint16_t(b16), uint16_t(a16)));
 }
+
+TEST_F(FastTest, Signbit) {
+    volatile float neg = -1.0f, negZero = -0.0f, pos = 1.0f, posZero = 0.0f;
+    EXPECT_EQ(1, fast::signbit(neg));
+    EXPECT_EQ(1, fast::signbit(negZero));
+    EXPECT_EQ(0, fast::signbit(pos));
+    EXPECT_EQ(0, fast::signbit(posZero));
+}
