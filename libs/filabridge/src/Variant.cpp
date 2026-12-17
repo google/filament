@@ -58,10 +58,6 @@ Variant Variant::filterUserVariant(
         variant.key &= ~STE;
     }
 
-    if (filterMask & uint32_t(UserVariantFilterBit::SHADOW_RECEIVER)) {
-        variant.key &= ~SRE;
-    }
-
     if (filterMask & uint32_t(UserVariantFilterBit::VSM)) {
         variant.key &= ~(MNT | S2D);
     }
@@ -209,10 +205,10 @@ static auto const gDepthVariants{ details::get_depth_variants() };
 static auto const gPostProcessVariants{ details::get_post_process_variants() };
 
 static_assert(reserved_is_not_valid());
-static_assert(reserved_variant_count() == 32);
-static_assert(valid_variant_count() == 32);
-static_assert(vertex_variant_count() == 8 + 8 + 2);                   // 18
-static_assert(fragment_variant_count() == 4 + 1 + (2 + 1) + 1);       // 9
+static_assert(reserved_variant_count() == 8);
+static_assert(valid_variant_count() == 24);
+static_assert(vertex_variant_count() == 4 + 8 + 2);                   // 14
+static_assert(fragment_variant_count() == 2 + 1 + (2 + 1) + 1);       // 7
 
 } // namespace details
 

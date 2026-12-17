@@ -356,38 +356,8 @@ class ModelViewer(
         if (!uiHelper.isReadyToRender) {
             return false
         }
-        if (framePacer.setupFrame(frameTimeNanos, vsyncPeriodNanos) != FramePacer.FrameStatus.ACCEPTED) {
-            return false
-        }
-        if (framePacer.hasGpuFallenBehind(renderer)) {
-            renderer.skipFrame(frameTimeNanos)
-            return false
-        }
-        if (framePacer.pacingStatus == FramePacer.PacingStatus.DISPLAY_STUFFED) {
-            /*
-             * DISPLAY_STUFFED indicates that our presentation timeline is currently bloated 1 frame
-             * further into the future than our ideal latency target due to an earlier slipped frame.
-             *
-             * For a simple viewer like ModelViewer where animations directly track expected presentation time,
-             * we intentionally skip this CPU render tick so SurfaceFlinger can drain the extra pre-buffered
-             * frame and instantly drop our queue depth back down to minimum latency (STEADY).
-             *
-             * Note for production engines: If an application has its own decoupled simulation/animation pacer,
-             * instead of jumping or hitching on a skip, it can time-dilate its animation clock across
-             * subsequent frames to absorb the catch-up smoothly over several intervals. Alternatively, if
-             * preserving 100% frame cadence is more important than minimum latency, an application may
-             * ignore DISPLAY_STUFFED and continue rendering to let Relative Presentation Pacing absorb the slip.
-             */
-            framePacer.resetPacing()
-            return false
-        }
-        var rendered = updateAnimationAndRender(frameTimeNanos)
-        if (rendered && framePacer.pacingStatus == FramePacer.PacingStatus.DISPLAY_STARVING) {
-            if (framePacer.setupExtraFrame()) {
-                updateAnimationAndRender(frameTimeNanos)
-            }
-        }
-        return rendered
+        val status = framePacer.setupFrame(frameTimeNanos, vsyncPeriodNanos)
+        return renderPaced(status, frameTimeNanos)
     }
 
     /**
@@ -400,11 +370,25 @@ class ModelViewer(
         if (!uiHelper.isReadyToRender) {
             return false
         }
-        if (framePacer.setupFrame(frameData, vsyncPeriodNanos) != FramePacer.FrameStatus.ACCEPTED) {
+        val status = framePacer.setupFrame(frameData, vsyncPeriodNanos)
+        return renderPaced(status, frameData.frameTimeNanos)
+    }
+
+    /**
+     * Renders a frame that has gone through [FramePacer.setupFrame], or skips it with the
+     * [Renderer.SkipFrameHint] matching the reason it is not rendered.
+     */
+    private fun renderPaced(status: FramePacer.FrameStatus, frameTimeNanos: Long): Boolean {
+        if (status != FramePacer.FrameStatus.ACCEPTED) {
+            // This VSYNC tick is not one we render on (e.g. pacing 30 FPS on a 60 Hz display).
+            // Keep the transient caches warm for the next rendered frame.
+            renderer.skipFrame(frameTimeNanos, Renderer.SkipFrameHint.SPURIOUS)
             return false
         }
         if (framePacer.hasGpuFallenBehind(renderer)) {
-            renderer.skipFrame(frameData.frameTimeNanos)
+            // Keep the caches warm (we render again as soon as the GPU catches up) and defer
+            // amortized async work so we don't add GPU load while the pipeline drains.
+            renderer.skipFrame(frameTimeNanos, Renderer.SkipFrameHint.DISPLAY_STUFFED)
             return false
         }
         if (framePacer.pacingStatus == FramePacer.PacingStatus.DISPLAY_STUFFED) {
@@ -423,12 +407,13 @@ class ModelViewer(
              * ignore DISPLAY_STUFFED and continue rendering to let Relative Presentation Pacing absorb the slip.
              */
             framePacer.resetPacing()
+            renderer.skipFrame(frameTimeNanos, Renderer.SkipFrameHint.DISPLAY_STUFFED)
             return false
         }
-        var rendered = updateAnimationAndRender(frameData.frameTimeNanos)
+        val rendered = updateAnimationAndRender(frameTimeNanos)
         if (rendered && framePacer.pacingStatus == FramePacer.PacingStatus.DISPLAY_STARVING) {
             if (framePacer.setupExtraFrame()) {
-                updateAnimationAndRender(frameData.frameTimeNanos)
+                updateAnimationAndRender(frameTimeNanos)
             }
         }
         return rendered

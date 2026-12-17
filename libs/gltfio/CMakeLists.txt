@@ -79,13 +79,6 @@ set(TRANSPARENCY default)
 
 set(UBERZ_OUTPUT_PATH "${RESOURCE_DIR}/default.uberz")
 
-set (MATC_FLAGS ${MATC_BASE_FLAGS})
-if (FILAMENT_SAMPLES_STEREO_TYPE STREQUAL "instanced")
-    set (MATC_FLAGS ${MATC_FLAGS} -PstereoscopicType=instanced)
-elseif (FILAMENT_SAMPLES_STEREO_TYPE STREQUAL "multiview")
-    set (MATC_FLAGS ${MATC_FLAGS} -PstereoscopicType=multiview)
-endif ()
-
 # NO_CLEAR_COAT builds the same source without the clear coat lobe, and marks the clear coat
 # features unsupported so only materials that don't use clear coat can pick it.
 function(build_ubershader NAME SRC SHADINGMODEL BLENDING)
@@ -118,7 +111,7 @@ function(build_ubershader NAME SRC SHADINGMODEL BLENDING)
 
     add_custom_command(
         OUTPUT "${NAME}.filamat"
-        COMMAND matc ${MATC_FLAGS} ${DEFINES} ${TEMPLATE_ARGS} -o "${NAME}.filamat" "${NAME}.mat"
+        COMMAND matc ${MATC_BASE_FLAGS} ${DEFINES} ${TEMPLATE_ARGS} -o "${NAME}.filamat" "${NAME}.mat"
         DEPENDS matc "${DEST}.mat"
         WORKING_DIRECTORY ${RESOURCE_DIR}
         COMMENT "Compiling material ${NAME}")

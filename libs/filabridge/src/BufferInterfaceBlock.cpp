@@ -17,6 +17,7 @@
 #include <private/filament/BufferInterfaceBlock.h>
 
 #include <utils/compiler.h>
+#include <utils/debug.h>
 #include <utils/Panic.h>
 
 #include <limits>
@@ -78,7 +79,7 @@ BufferInterfaceBlock::Builder& BufferInterfaceBlock::Builder::addVariableSizedAr
     return *this;
 }
 
-BufferInterfaceBlock BufferInterfaceBlock::Builder::build() {
+char const* BufferInterfaceBlock::Builder::validate() const {
     // look for the first variable-size array
     auto pos = std::find_if(mEntries.begin(), mEntries.end(),
             [](FieldInfo const& item) -> bool {
@@ -86,18 +87,48 @@ BufferInterfaceBlock BufferInterfaceBlock::Builder::build() {
     });
 
     // if there is one, check it's the last entry
-    FILAMENT_CHECK_PRECONDITION(pos == mEntries.end() || pos == mEntries.end() - 1)
-            << "the variable-size array must be the last entry";
+    if (pos != mEntries.end() && pos != mEntries.end() - 1) {
+        return "the variable-size array must be the last entry";
+    }
 
     // if we have a variable size array, we can't be a UBO
-    FILAMENT_CHECK_PRECONDITION(pos == mEntries.end() || mTarget == Target::SSBO)
-            << "variable size arrays not supported for UBOs";
+    if (pos != mEntries.end() && mTarget != Target::SSBO) {
+        return "variable size arrays not supported for UBOs";
+    }
 
     // std430 not available for UBOs
-    FILAMENT_CHECK_PRECONDITION(mAlignment == Alignment::std140 || mTarget == Target::SSBO)
-            << "UBOs must use std140";
+    if (mAlignment != Alignment::std140 && mTarget != Target::SSBO) {
+        return "UBOs must use std140";
+    }
 
-    return BufferInterfaceBlock(*this);
+    return nullptr;
+}
+
+BufferInterfaceBlock BufferInterfaceBlock::Builder::build() {
+    char const* const error = validate();
+    FILAMENT_CHECK_PRECONDITION(!error) << error;
+
+    BufferInterfaceBlock result;
+    bool const ok = result.init(*this);
+    FILAMENT_CHECK_POSTCONDITION(ok)
+            << "BufferInterfaceBlock \"" << mName.c_str_safe()
+            << "\" size exceeds maximum supported size";
+    return result;
+}
+
+bool BufferInterfaceBlock::Builder::tryBuild(BufferInterfaceBlock* out) const {
+    assert_invariant(out);
+
+    if (UTILS_UNLIKELY(validate())) {
+        return false;
+    }
+
+    BufferInterfaceBlock result;
+    if (UTILS_UNLIKELY(!result.init(*this))) {
+        return false;
+    }
+    *out = std::move(result);
+    return true;
 }
 
 bool BufferInterfaceBlock::Builder::hasVariableSizeArray() const {
@@ -111,14 +142,14 @@ BufferInterfaceBlock::BufferInterfaceBlock(BufferInterfaceBlock&& rhs) noexcept 
 BufferInterfaceBlock& BufferInterfaceBlock::operator=(BufferInterfaceBlock&& rhs) noexcept = default;
 BufferInterfaceBlock::~BufferInterfaceBlock() noexcept = default;
 
-BufferInterfaceBlock::BufferInterfaceBlock(Builder const& builder)
-    : mName(builder.mName),
-      mFieldInfoList(builder.mEntries.size()),
-      mAlignment(builder.mAlignment),
-      mTarget(builder.mTarget)
-{
+bool BufferInterfaceBlock::init(Builder const& builder) {
     auto& infoMap = mInfoMap;
     infoMap.reserve(builder.mEntries.size());
+
+    mName = builder.mName;
+    mFieldInfoList = FixedCapacityVector<FieldInfo>(builder.mEntries.size());
+    mAlignment = builder.mAlignment;
+    mTarget = builder.mTarget;
 
     auto& uniformsInfoList = mFieldInfoList;
 
@@ -140,9 +171,9 @@ BufferInterfaceBlock::BufferInterfaceBlock(Builder const& builder)
         // calculate the offset for this uniform
         size_t padding = (alignment - (offset % alignment)) % alignment;
         offset += padding;
-        FILAMENT_CHECK_POSTCONDITION(offset <= std::numeric_limits<uint16_t>::max())
-                << "BufferInterfaceBlock \"" << mName.c_str_safe()
-                << "\" field offset exceeds maximum supported size";
+        if (UTILS_UNLIKELY(offset > std::numeric_limits<uint16_t>::max())) {
+            return false;
+        }
 
         FieldInfo& info = uniformsInfoList[i];
         info = { e.name, uint16_t(offset), uint8_t(stride), e.type, e.isArray, e.size,
@@ -153,14 +184,15 @@ BufferInterfaceBlock::BufferInterfaceBlock(Builder const& builder)
 
         // advance offset to next slot
         offset += uint64_t(stride) * std::max(1u, e.size);
-        FILAMENT_CHECK_POSTCONDITION(offset <= std::numeric_limits<uint16_t>::max())
-                << "BufferInterfaceBlock \"" << mName.c_str_safe()
-                << "\" size exceeds maximum supported size";
+        if (UTILS_UNLIKELY(offset > std::numeric_limits<uint16_t>::max())) {
+            return false;
+        }
         ++i;
     }
 
     // round size to the next multiple of 4 and convert to bytes
     mSize = sizeof(uint32_t) * ((offset + 3) & ~3);
+    return true;
 }
 
 ssize_t BufferInterfaceBlock::getFieldOffset(std::string_view name, size_t index) const {

@@ -165,9 +165,15 @@ public class Engine {
     public enum StereoscopicType {
         /** No stereoscopic rendering */
         NONE,
-        /** Stereoscopic rendering is performed using instanced rendering technique. */
+        /** @deprecated Instanced stereo is no longer supported. Use MULTIVIEW instead. */
+        @Deprecated
         INSTANCED,
-        /** Stereoscopic rendering is performed using the multiview feature from the graphics backend. */
+        /**
+         * Stereoscopic rendering is performed using the multiview feature from the graphics backend.
+         *
+         * <p>Requires building Filament with FILAMENT_ENABLE_MULTIVIEW, otherwise the
+         * Engine falls back to NONE.</p>
+         */
         MULTIVIEW;
 
         /** @return the value of this enum constant as used by the native Filament engine. */
@@ -1183,7 +1189,7 @@ public class Engine {
      * @param priority Which priority queue to use, LOW or HIGH.
      * @param material The Material to compile.
      * @param view The View in which the material will be rendered.
-     * @param shadowReceiver Indicates whether to compile the shadow-receiving variants.
+     * @param shadowReceiver Indicates whether to compile the shadow receiver specializations.
      *                       Pass {@code FeatureState::INDETERMINATE} to compile both permutations.
      * @param skinning Indicates whether to compile the skinning variants.
      *                       Pass {@code FeatureState::INDETERMINATE} to compile both permutations.

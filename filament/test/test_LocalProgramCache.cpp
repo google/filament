@@ -293,12 +293,12 @@ TEST(LocalProgramCacheRegressionDeathTest, SurfaceVariantOnPostProcessMaterialIs
     ASSERT_EQ(programs.getPrograms().size(), slotMap.size());
 
     // 4. RenderPass::setupColorCommand() builds a surface variant for a renderable and
-    //    RenderPass::instanceify() feeds it to prepareProgram(). A lit renderable that receives
-    //    shadows is about as ordinary as it gets, and it has no slot in the cache.
+    //    RenderPass::instanceify() feeds it to prepareProgram(). A skinned renderable is about as
+    //    ordinary as it gets, and it has no slot in the cache.
     Variant variant{};
-    variant.key = Variant::SRE;
+    variant.key = Variant::SKN;
     ASSERT_FALSE(slotMap.hasSlot(variant, DynamicSpecConstKey{ 0 }))
-            << "SRE must not have a slot in the post-process cache, otherwise this test proves "
+            << "SKN must not have a slot in the post-process cache, otherwise this test proves "
                "nothing; pick a surface-only bit if the variant layout changes";
 
     // The Engine owns worker threads, and the default "fast" style forks without exec, which is

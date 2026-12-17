@@ -229,7 +229,7 @@ public:
     bool hasDynamicLighting() const noexcept { return mHasDynamicLighting; }
     bool hasExtraDirectionalLights() const noexcept { return mHasExtraDirectionalLights; }
 
-    // ultimately decides to use the SRE variant
+    // ultimately decides whether the shadow receiver specialization is used
     bool hasShadowing() const noexcept { return mHasShadowing; }
 
     bool needsDirectionalShadowMaps() const noexcept { return mHasShadowing && mHasDirectionalLighting; }
@@ -776,7 +776,7 @@ private:
 
     // State shared between Scene and driver callbacks.
     struct SharedState {
-        BufferPoolAllocator<3> mBufferPoolAllocator = {};
+        BufferPoolAllocator<3, alignof(PerRenderableData)> mBufferPoolAllocator = {};
     };
     std::shared_ptr<SharedState> mSharedState;
 

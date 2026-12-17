@@ -79,7 +79,9 @@ struct VulkanTextureState : public fvkmemory::Resource {
             VkDevice device, VkImage image, VkDeviceMemory deviceMemory, VmaAllocation allocation,
             VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
             VkFormat format, VkImageViewType viewType, uint8_t levels, uint8_t layerCount,
-            VkSamplerYcbcrConversion ycbcrConversion, VkImageUsageFlags usage, bool isProtected);
+            VkSamplerYcbcrConversion ycbcrConversion, VkImageUsageFlags usage, bool isProtected,
+            VkDeviceSize stagingBufferSize = 0, uint32_t stagingLogicalWidth = 0,
+            uint32_t stagingLogicalHeight = 0);
 
     ~VulkanTextureState();
 
@@ -146,8 +148,11 @@ private:
     // Note: In the case of a software decoded YUV frame we introduced a staging buffer
     // we need to copy the data from this source every time the data changes
     struct SoftwareYUVStaging{
-        VkDeviceMemory memory;
-        VkBuffer buffer;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize size = 0;
+        uint32_t logicalWidth = 0;
+        uint32_t logicalHeight = 0;
         // Note: this may or may not be acceptable on one hand this is a platform object
         // by definition it is platform agnostic. On the other hand this would be the
         // only place where a platform specific object is tied to the VulkanTexture.
@@ -181,7 +186,9 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
             VkDeviceMemory memory, VkFormat format, VkSamplerYcbcrConversion conversion,
             VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
             uint8_t levels, uint8_t samples, uint32_t width, uint32_t height, uint32_t depth,
-            TextureUsage tusage, VulkanStagePool& stagePool);
+            TextureUsage tusage, VulkanStagePool& stagePool,
+            VkDeviceSize stagingBufferSize = 0, uint32_t stagingLogicalWidth = 0,
+            uint32_t stagingLogicalHeight = 0);
 
     // Constructor for creating a texture view for wrt specific mip range
     VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice, VulkanContext const& context,
@@ -276,6 +283,18 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
 
     Platform::ExternalImageHandle getYUVStagingHandle() {
         return mState->mSoftwareYUVStaging.ahbuffer;
+    }
+
+    VkDeviceSize getYUVStagingBufferSize() const noexcept {
+        return mState->mSoftwareYUVStaging.size;
+    }
+
+    uint32_t getYUVStagingLogicalWidth() const noexcept {
+        return mState->mSoftwareYUVStaging.logicalWidth;
+    }
+
+    uint32_t getYUVStagingLogicalHeight() const noexcept {
+        return mState->mSoftwareYUVStaging.logicalHeight;
     }
 
     bool isExternallySampled() const { return mState->mYcbcr.conversion != VK_NULL_HANDLE; }

@@ -1074,6 +1074,14 @@ bool VulkanPlatform::isTransientAttachmentSupported() const noexcept {
     return mImpl->mContext.isLazilyAllocatedMemorySupported();
 }
 
+bool VulkanPlatform::isProtectedMemorySupported() const noexcept {
+    return mImpl->mContext.isProtectedMemorySupported();
+}
+
+VkPhysicalDeviceLimits const& VulkanPlatform::getPhysicalDeviceLimits() const noexcept {
+    return mImpl->mContext.getPhysicalDeviceLimits();
+}
+
 void VulkanPlatform::registerPipelineCachePrewarmExternalFormat(
         const ExternalYcbcrFormat& format) noexcept {
     mImpl->mContext.addPipelineCachePrewarmExternalFormat(format);
@@ -1354,11 +1362,6 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
                 context.mProtectedMemorySupported && hasPipelineProtectedAccess;
     }
 
-    // Only enable shaderClipDistance if we are doing instanced stereoscopic rendering.
-    if (driverConfig.stereoscopicType != StereoscopicType::INSTANCED) {
-        context.mPhysicalDeviceFeatures.features.shaderClipDistance = VK_FALSE;
-    }
-
     if (driverConfig.debugRegistry &&
             driverConfig.debugRegistry->hasProperty("d.vulkan.renderdoc_capture")) {
         driverConfig.debugRegistry->getProperty("d.vulkan.renderdoc_capture",
@@ -1553,7 +1556,6 @@ void VulkanPlatform::createLogicalDeviceAndQueues(
         .samplerAnisotropy = features.samplerAnisotropy,
         .textureCompressionETC2 = features.textureCompressionETC2,
         .textureCompressionBC = features.textureCompressionBC,
-        .shaderClipDistance = features.shaderClipDistance,
     };
 
     VkPhysicalDeviceFeatures2 enabledFeatures2 = {
@@ -1590,16 +1592,6 @@ void VulkanPlatform::createLogicalDeviceAndQueues(
     };
     if (setContains(deviceExtensions, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)) {
         chainStruct(&deviceCreateInfo, &portability);
-    }
-
-    VkPhysicalDeviceMultiviewFeaturesKHR multiview = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES_KHR,
-        .multiview = vk11Features.multiview,
-        .multiviewGeometryShader = VK_FALSE,
-        .multiviewTessellationShader = VK_FALSE,
-    };
-    if (setContains(deviceExtensions, VK_KHR_MULTIVIEW_EXTENSION_NAME)) {
-        chainStruct(&deviceCreateInfo, &multiview);
     }
 
     VkPhysicalDeviceProtectedMemoryFeatures protectedMemory = {

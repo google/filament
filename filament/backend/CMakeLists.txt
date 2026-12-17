@@ -648,14 +648,18 @@ if (FILAMENT_BUILD_TESTING)
         if (FILAMENT_SUPPORTS_VULKAN)
             list(APPEND BACKEND_TEST_SRC
                     test/test_VulkanCommandBufferAgeCounter.cpp
+                    test/test_VulkanExternalImageFallback.cpp
+                    test/test_VulkanFboCache.cpp
                     test/test_VulkanSpirvUtils.cpp
                     test/test_VulkanStagingBufferBypass.cpp
+                    test/test_VulkanYuvStaging.cpp
             )
         endif()
         if (FILAMENT_SUPPORTS_WEBGPU)
             list(APPEND BACKEND_TEST_SRC
                     test/test_WebGPUAsyncTaskCounter.cpp
                     test/test_WebGPUComposeSwizzle.cpp
+                    test/test_WebGPUPipelineCache.cpp
                     test/test_WebGPUSpecializationConstantProcessor.cpp
                     test/test_WebGPUTextureUsage.cpp
                     test/test_WebGPUVertexHelper.cpp)

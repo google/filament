@@ -3,6 +3,9 @@ jdk = "21"
 minSdk = "21"
 targetSdk = "37"
 compileSdk = "37"
+# What apps that depend on the Filament AARs must compile against. AGP 9 otherwise publishes
+# minCompileSdk = compileSdk, which forces every consumer onto compileSdk 37.
+consumerMinCompileSdk = "21"
 buildTools = "36.0.0"
 ndk = "30.0.16248370"
 cmake = "3.19.0+"

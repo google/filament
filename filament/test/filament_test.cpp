@@ -1933,6 +1933,58 @@ TEST(FilamentTest, BufferInterfaceBlockRejectsOffsetWrap) {
     EXPECT_DEATH(buildWrappedUib(), "exceeds maximum supported size");
     EXPECT_DEATH(buildMulOverflowUib(), "exceeds maximum supported size");
 #endif
+
+    BufferInterfaceBlock::Builder wrappedBuilder;
+    wrappedBuilder.name("WrappedUib");
+    wrappedBuilder.add({
+            { "pad", 4000, BufferInterfaceBlock::Type::MAT4 },
+            { "_maskThreshold", 0, BufferInterfaceBlock::Type::FLOAT },
+            { "wrap", 100, BufferInterfaceBlock::Type::MAT4 },
+    });
+    BufferInterfaceBlock out;
+    BufferInterfaceBlock::Builder validBuilder;
+    validBuilder.name("ValidUib");
+    validBuilder.add({{ "x", 0, BufferInterfaceBlock::Type::FLOAT }});
+    EXPECT_TRUE(validBuilder.tryBuild(&out));
+    EXPECT_EQ(out.getName(), "ValidUib");
+    EXPECT_TRUE(out.hasField("x"));
+    EXPECT_EQ(out.getFieldOffset("x", 0), 0);
+
+    EXPECT_FALSE(wrappedBuilder.tryBuild(&out));
+    EXPECT_EQ(out.getName(), "ValidUib");
+    EXPECT_TRUE(out.hasField("x"));
+    EXPECT_EQ(out.getFieldOffset("x", 0), 0);
+
+    // Pre-field alignment padding pushes offset from 65533 to 65536 (> UINT16_MAX).
+    BufferInterfaceBlock::Builder paddingOverflowBuilder;
+    paddingOverflowBuilder.name("PaddingOverflowUib");
+    paddingOverflowBuilder.add({
+            { "a", 16383, BufferInterfaceBlock::Type::FLOAT4 },
+            { "b", 0, BufferInterfaceBlock::Type::FLOAT },
+            { "c", 0, BufferInterfaceBlock::Type::FLOAT4 },
+    });
+    EXPECT_FALSE(paddingOverflowBuilder.tryBuild(&out));
+
+    // Variable-size array not last, variable-size array on UNIFORM, and std430 on UNIFORM.
+    {
+        BufferInterfaceBlock::Builder b;
+        b.target(BufferInterfaceBlock::Target::SSBO)
+                .addVariableSizedArray({ "v", 0, BufferInterfaceBlock::Type::FLOAT })
+                .add({{ "after", 0, BufferInterfaceBlock::Type::FLOAT }});
+        EXPECT_FALSE(b.tryBuild(&out));
+    }
+    {
+        BufferInterfaceBlock::Builder b;
+        b.addVariableSizedArray({ "v", 0, BufferInterfaceBlock::Type::FLOAT });
+        EXPECT_FALSE(b.tryBuild(&out));
+    }
+    {
+        BufferInterfaceBlock::Builder b;
+        b.alignment(BufferInterfaceBlock::Alignment::std430)
+                .add({{ "x", 0, BufferInterfaceBlock::Type::FLOAT }});
+        EXPECT_FALSE(b.tryBuild(&out));
+    }
+    EXPECT_EQ(out.getName(), "ValidUib");
 }
 
 TEST(FilamentTest, ChunkUniformInterfaceBlockUnflattenValidation) {
@@ -2008,6 +2060,33 @@ TEST(FilamentTest, ChunkUniformInterfaceBlockUnflattenValidation) {
     // Invalid fieldPrecision is rejected.
     {
         auto buf = makeUibChunk(1, 0, uint8_t(BufferInterfaceBlock::Type::FLOAT), 0xFF);
+        filaflat::Unflattener unflattener(buf.data(), buf.data() + buf.size());
+        EXPECT_FALSE(ChunkUniformInterfaceBlock::unflatten(unflattener, &uib));
+    }
+    // MAT4[4095] fits in uint16_t words, MAT4[4096] overflows.
+    {
+        auto buf = makeUibChunk(1, 4095, uint8_t(BufferInterfaceBlock::Type::MAT4),
+                uint8_t(BufferInterfaceBlock::Precision::DEFAULT));
+        filaflat::Unflattener unflattener(buf.data(), buf.data() + buf.size());
+        EXPECT_TRUE(ChunkUniformInterfaceBlock::unflatten(unflattener, &uib));
+    }
+    {
+        auto buf = makeUibChunk(1, 4096, uint8_t(BufferInterfaceBlock::Type::MAT4),
+                uint8_t(BufferInterfaceBlock::Precision::DEFAULT));
+        filaflat::Unflattener unflattener(buf.data(), buf.data() + buf.size());
+        EXPECT_FALSE(ChunkUniformInterfaceBlock::unflatten(unflattener, &uib));
+    }
+    // MAT3[5462] overflows uint16_t words despite passing the per-field cap.
+    {
+        auto buf = makeUibChunk(1, 5462, uint8_t(BufferInterfaceBlock::Type::MAT3),
+                uint8_t(BufferInterfaceBlock::Precision::DEFAULT));
+        filaflat::Unflattener unflattener(buf.data(), buf.data() + buf.size());
+        EXPECT_FALSE(ChunkUniformInterfaceBlock::unflatten(unflattener, &uib));
+    }
+    // Multiple fields whose individual sizes fit still fail when combined size overflows.
+    {
+        auto buf = makeUibChunk(2, 10000, uint8_t(BufferInterfaceBlock::Type::FLOAT4),
+                uint8_t(BufferInterfaceBlock::Precision::DEFAULT));
         filaflat::Unflattener unflattener(buf.data(), buf.data() + buf.size());
         EXPECT_FALSE(ChunkUniformInterfaceBlock::unflatten(unflattener, &uib));
     }

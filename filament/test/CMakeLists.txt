@@ -64,6 +64,7 @@ if (FILAMENT_BUILD_TESTING)
                 test_BufferAllocator.cpp
                 test_BufferAllocatorStress.cpp
                 test_BufferBounds.cpp
+                test_BufferPoolAllocator.cpp
                 test_BufferStuffingDetector.cpp
                 test_CircularQueue.cpp
                 test_compact.cpp

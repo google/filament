@@ -17,7 +17,6 @@
 #include "GLSLPostProcessor.h"
 
 #include "MetalArgumentBuffer.h"
-#include "SpirvFixup.h"
 #ifdef FILAMENT_SUPPORTS_WEBGPU
 #include "WgslExternalTextures.h"
 #endif
@@ -610,8 +609,6 @@ bool GLSLPostProcessor::spirvToWgsl(SpirvBlob* spirv, std::string* outWsl,
     // the underlying UBO conditionals are uniform across the draw call.
     writerOptions.allow_non_uniform_derivatives = true;
     writerOptions.disable_unreachable_code_warning = true;
-    // clipdistance is used with instancing-based stereo
-    writerOptions.allowed_features.extensions.insert(::tint::wgsl::Extension::kClipDistances);
     // webgpu immediates are push constants
     writerOptions.allowed_features.features.insert(
             ::tint::wgsl::LanguageFeature::kImmediateAddressSpace);
@@ -712,10 +709,6 @@ bool GLSLPostProcessor::process(const std::string& inputShader, Config const& co
     const char* shaderCString = inputShader.c_str();
     tShader.setStrings(&shaderCString, 1);
 
-    // This allows shaders to query if they will be run through glslang.
-    // OpenGL shaders without optimization, for example, won't have this define.
-    tShader.setPreamble("#define FILAMENT_GLSLANG\n");
-
     internalConfig.langVersion = GLSLTools::getGlslDefaultVersion(config.shaderModel);
     GLSLTools::prepareShaderParser(config.targetApi, config.targetLanguage, tShader,
             internalConfig.shLang, internalConfig.langVersion);
@@ -757,7 +750,6 @@ bool GLSLPostProcessor::process(const std::string& inputShader, Config const& co
                 options.generateDebugInfo = mGenerateDebugInfo;
                 GlslangToSpv(*program.getIntermediate(internalConfig.shLang),
                         *internalConfig.spirvOutput, &options);
-                fixupClipDistance(*internalConfig.spirvOutput, config);
                 if (internalConfig.mslOutput) {
                     auto sibs = SibVector::with_capacity(CONFIG_SAMPLER_BINDING_COUNT);
                     DescriptorSets descriptors {};
@@ -852,7 +844,6 @@ bool GLSLPostProcessor::preprocessOptimization(TShader& tShader,
             options.generateDebugInfo = mGenerateDebugInfo;
             GlslangToSpv(*program.getIntermediate(internalConfig.shLang),
                     *internalConfig.spirvOutput, &options);
-            fixupClipDistance(*internalConfig.spirvOutput, config);
         }
     }
 
@@ -903,8 +894,6 @@ bool GLSLPostProcessor::fullOptimization(const TShader& tShader,
             optimizeSpirv(optimizer, spirv, canonicalizeIds);
         }
     }
-
-    fixupClipDistance(spirv, config);
 
     if (internalConfig.spirvOutput) {
         *internalConfig.spirvOutput = spirv;
@@ -988,17 +977,6 @@ bool GLSLPostProcessor::fullOptimization(const TShader& tShader,
         }
 #endif
 
-        // spirv-cross automatically redeclares gl_ClipDistance if it's used. Some drivers don't
-        // like this, so we simply remove it.
-        // According to EXT_clip_cull_distance, gl_ClipDistance can be
-        // "implicitly sized by indexing it only with integral constant expressions".
-        std::string& str = *internalConfig.glslOutput;
-        const std::string clipDistanceDefinition = "out float gl_ClipDistance[2];";
-        size_t const found = str.find(clipDistanceDefinition);
-        if (found != std::string::npos) {
-            str.replace(found, clipDistanceDefinition.length(), "");
-        }
-
         // Validate the transpiled ESSL1 shader dynamically before considering it successful.
         // This proactively catches unsupported SPIR-V -> ESSL1 translation quirks (like textureLod)
         // at compile-time since we can't easily test all variants on physical GLES 2.0 devices.
@@ -1021,7 +999,7 @@ bool GLSLPostProcessor::fullOptimization(const TShader& tShader,
             // teardown order correctly and safely destroy the AST.
             GLSLangCleaner const validateCleaner;
 
-            const char* shaderCString = str.c_str();
+            const char* shaderCString = internalConfig.glslOutput->c_str();
             validateShader.setStrings(&shaderCString, 1);
 
             bool const validateOk = validateShader.parse(&DefaultTBuiltInResource, glslOptions.version, false, EShMsgDefault);
@@ -1090,23 +1068,6 @@ void GLSLPostProcessor::optimizeSpirv(OptimizerPtr optimizer, SpirvBlob& spirv,
     if (!optimizer->Run(spirv.data(), spirv.size(), &spirv)) {
         LOG(ERROR) << "SPIR-V optimizer pass failed";
         return;
-    }
-}
-
-void GLSLPostProcessor::fixupClipDistance(
-        SpirvBlob& spirv, Config const& config) const {
-    if (!config.usesClipDistance) {
-        return;
-    }
-    // This should match the version of SPIR-V used in GLSLTools::prepareShaderParser.
-    SpirvTools const tools(SPV_ENV_UNIVERSAL_1_3);
-    std::string disassembly;
-    const bool result = tools.Disassemble(spirv, &disassembly);
-    assert_invariant(result);
-    if (filamat::fixupClipDistance(disassembly)) {
-        spirv.clear();
-        tools.Assemble(disassembly, &spirv);
-        assert_invariant(tools.Validate(spirv));
     }
 }
 
