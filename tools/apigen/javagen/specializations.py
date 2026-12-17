@@ -764,6 +764,39 @@ ENGINE_METHODS_JAVA = """    private Engine(long nativeEngine, @Nullable Config 
         swapChain.clearNativeObject();
     }
 
+    /**
+     * Destroys a {@link SwapChain} like {@link #destroySwapChain}, without waiting for the
+     * driver thread, and hands its native window reference to the caller.
+     *
+     * <p>A swap chain created with {@link #createSwapChain(Object)} holds a reference to the
+     * surface's {@code ANativeWindow}. {@link #destroySwapChain} releases it after waiting for
+     * pending commands to run. Here the caller releases it with {@link #releaseNativeWindow}
+     * once the commands queued before this call have run: a {@link Fence} created after this
+     * call has signaled, or {@link #flushAndWait} has returned.</p>
+     *
+     * @param swapChain the {@link SwapChain} to destroy
+     * @return the native window reference to release, or 0 if the swap chain holds none
+     *         (headless, or created with {@link #createSwapChainFromNativeSurface})
+     */
+    public long destroySwapChainKeepingWindow(@NonNull SwapChain swapChain) {
+        boolean holdsWindow = Platform.get().validateSurface(swapChain.getNativeWindow());
+        long nativeWindow = holdsWindow ?
+                nGetSwapChainNativeWindow(getNativeObject(), swapChain.getNativeObject()) : 0;
+        assertDestroy(nDestroySwapChain(getNativeObject(), swapChain.getNativeObject(), false));
+        swapChain.clearNativeObject();
+        return nativeWindow;
+    }
+
+    /**
+     * Releases a native window reference returned by {@link #destroySwapChainKeepingWindow}.
+     * Each reference must be released once. 0 is ignored.
+     *
+     * @param nativeWindow the reference returned by {@link #destroySwapChainKeepingWindow}
+     */
+    public static void releaseNativeWindow(long nativeWindow) {
+        if (nativeWindow != 0) nReleaseNativeWindow(nativeWindow);
+    }
+
     public void destroyView(@NonNull View view) {
         assertDestroy(nDestroyView(getNativeObject(), view.getNativeObject()));
         view.clearNativeObject();
@@ -914,6 +947,8 @@ ENGINE_NATIVE_DECLS_JAVA: List[str] = [
     "    private static native boolean nDestroySkybox(long nativeEngine, long nativeSkybox);",
     "    private static native boolean nDestroyStream(long nativeEngine, long nativeStream);",
     "    private static native boolean nDestroySwapChain(long nativeEngine, long nativeSwapChain, boolean releaseNativeWindow);",
+    "    private static native long nGetSwapChainNativeWindow(long nativeEngine, long nativeSwapChain);",
+    "    private static native void nReleaseNativeWindow(long nativeWindow);",
     "    private static native boolean nDestroyTexture(long nativeEngine, long nativeTexture);",
     "    private static native boolean nDestroyVertexBuffer(long nativeEngine, long nativeVertexBuffer);",
     "    private static native boolean nDestroyView(long nativeEngine, long nativeView);",
@@ -1187,6 +1222,20 @@ Java_{jni_package}_Engine_nDestroySwapChain(JNIEnv *env, jclass,
         }}
         return success;
     }});
+}}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_{jni_package}_Engine_nGetSwapChainNativeWindow(JNIEnv*, jclass,
+        jlong nativeEngine, jlong nativeObject) {{
+    Engine* engine = (Engine*) nativeEngine;
+    SwapChain* obj = (SwapChain*) nativeObject;
+    return engine->isValid(obj) ? (jlong) obj->getNativeWindow() : 0;
+}}
+
+extern "C" JNIEXPORT void JNICALL
+Java_{jni_package}_Engine_nReleaseNativeWindow(JNIEnv*, jclass,
+        jlong nativeWindow) {{
+    releaseNativeWindow((void*) nativeWindow);
 }}
 
 extern "C" JNIEXPORT void JNICALL
