@@ -146,6 +146,7 @@ private:
 
     GLuint initialize(program_token_t& token);
     void ensureTokenIsReady(program_token_t const& token);
+    void handleLinkFailure(program_token_t const& token);
 
     // Methods for THREAD_POOL mode.
     void handleCanceledTokensForThreadPool();
@@ -163,9 +164,8 @@ private:
 
     void compileProgram(program_token_t const& token, Program&& program);
 
-    // Compile shaders with the given `shaderSource`. `gl.shaders` is always populated with valid
-    // shader IDs after this method. But this doesn't necessarily mean the shaders are successfully
-    // compiled. Errors can be checked by calling `checkCompileStatus` later.
+    // Compile shaders with the given `shaderSource`. Each entry in `gl.shaders` holds a shader ID
+    // (or 0 if creation failed on a lost context). Errors are checked by `checkCompileStatus`.
     static void compileShaders(OpenGLContext& context, Program::ShaderSource shadersSource,
             utils::FixedCapacityVector<Program::SpecializationConstant> const&
                     specializationConstants,
@@ -178,10 +178,9 @@ private:
     // Check compilation status of the shaders and log errors on failure.
     static void checkCompileStatus(program_token_t const& token);
 
-    // Create a program by linking the compiled shaders. `gl.program` is always populated with a
-    // valid program ID after this method. But this doesn't necessarily mean the program is
-    // successfully linked. Errors can be checked by calling `checkLinkStatusAndCleanupShaders`
-    // later.
+    // Create a program by linking the compiled shaders. `gl.program` holds the program ID (or 0
+    // if creation failed on a lost context). Errors are checked by
+    // `checkLinkStatusAndCleanupShaders`.
     static void linkProgram(OpenGLContext const& context, program_token_t const& token);
 
     // Check if the program link is completed. You may want to call this when the extension

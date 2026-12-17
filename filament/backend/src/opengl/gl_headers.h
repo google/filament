@@ -310,6 +310,10 @@ using namespace glext;
 #define GL_TEXTURE_EXTERNAL_OES           0x8D65
 #endif
 
+#ifndef GL_CONTEXT_LOST
+#define GL_CONTEXT_LOST                   0x0507
+#endif
+
 // This is an odd duck function that exists in WebGL 2.0 but not in OpenGL ES.
 #if defined(__EMSCRIPTEN__)
 extern "C" {

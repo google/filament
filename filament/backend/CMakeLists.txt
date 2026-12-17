@@ -645,6 +645,11 @@ if (FILAMENT_BUILD_TESTING)
             test/test_SkipFrame.cpp
             test/test_VulkanPipelineCache.cpp
         )
+        if (FILAMENT_SUPPORTS_OPENGL AND NOT FILAMENT_USE_EXTERNAL_GLES3)
+            list(APPEND BACKEND_TEST_SRC
+                    test/test_OpenGLContextLost.cpp
+            )
+        endif()
         if (FILAMENT_SUPPORTS_VULKAN)
             list(APPEND BACKEND_TEST_SRC
                     test/test_VulkanCommandBufferAgeCounter.cpp
@@ -677,6 +682,9 @@ if (FILAMENT_BUILD_TESTING)
             filamat
             SPIRV
             spirv-cross-glsl)
+        if (FILAMENT_SUPPORTS_OPENGL AND NOT FILAMENT_USE_EXTERNAL_GLES3 AND NOT IOS AND NOT ANDROID AND NOT WASM)
+            list(APPEND BACKEND_TEST_LIBS bluegl)
+        endif()
         if (FILAMENT_SUPPORTS_VULKAN)
             list(APPEND BACKEND_TEST_LIBS SPIRV-Headers)
         endif()

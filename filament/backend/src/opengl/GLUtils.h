@@ -36,6 +36,27 @@ std::string_view getGLErrorString(GLenum error) noexcept;
 GLenum checkGLError(const char* function, size_t line) noexcept;
 void assertGLError(const char* function, size_t line) noexcept;
 
+// Drain pending GL errors with a fixed cap so drivers that keep reporting an error cannot spin.
+// Returns GL_CONTEXT_LOST if seen, otherwise the first error or GL_NO_ERROR.
+template<typename GetErrorFn>
+GLenum drainGlErrorsForContextLost(GetErrorFn&& getError) noexcept {
+    GLenum firstError = GL_NO_ERROR;
+    constexpr int MAX_ITERATIONS = 16;
+    for (int i = 0; i < MAX_ITERATIONS; i++) {
+        GLenum const error = getError();
+        if (error == GL_NO_ERROR) {
+            break;
+        }
+        if (error == GL_CONTEXT_LOST) {
+            return GL_CONTEXT_LOST;
+        }
+        if (firstError == GL_NO_ERROR) {
+            firstError = error;
+        }
+    }
+    return firstError;
+}
+
 std::string_view getFramebufferStatusString(GLenum err) noexcept;
 GLenum checkFramebufferStatus(GLenum target, const char* function, size_t line) noexcept;
 void assertFramebufferStatus(GLenum target, const char* function, size_t line) noexcept;

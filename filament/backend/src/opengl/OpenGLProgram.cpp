@@ -153,8 +153,8 @@ void OpenGLProgram::initialize(OpenGLDriver& gld) {
     if (gl.program) {
         assert_invariant(lazyInitializationData);
         initializeProgramState(gld.getBackendState(), gl.program, *lazyInitializationData);
-        delete lazyInitializationData;
     }
+    delete lazyInitializationData;
 }
 
 /*

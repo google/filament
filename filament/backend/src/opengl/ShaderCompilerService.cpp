@@ -19,6 +19,7 @@
 #include "BlobCacheKey.h"
 #include "CallbackManager.h"
 #include "CompilerThreadPool.h"
+#include "GLUtils.h"
 #include "OpenGLBlobCache.h"
 #include "OpenGLDriver.h"
 #include "ThreadPriorityOverride.h"
@@ -76,8 +77,8 @@ static CString to_string(int const i) { return utils::to_string(i); }
 static CString to_string(float const f) { return "float(" + utils::to_string(f) + ")"; }
 
 static void logCompilationError(ShaderStage shaderType, const char* name, GLuint shaderId,
-        Program::ShaderBlob const& sourceCode);
-static void logProgramLinkError(char const* name, GLuint program) noexcept;
+        Program::ShaderBlob const& sourceCode, GLenum glError);
+static void logProgramLinkError(char const* name, GLuint program, GLenum glError) noexcept;
 
 static void process_GOOGLE_cpp_style_line_directive(OpenGLContext const& context, char* source,
         size_t len) noexcept;
@@ -393,19 +394,9 @@ void ShaderCompilerService::compileProgram(
                             linkProgram(gl, token);
                             // Check status of program linking. If it failed, errors will be logged.
                             bool const linked = checkLinkStatusAndCleanupShaders(token);
-                            // We panic if it failed to create the program.
-#if FILAMENT_ENABLE_MATDBG
                             if (UTILS_UNLIKELY(!linked)) {
-                                LOG(ERROR) << "OpenGL program " << token->name.c_str_safe()
-                                           << " failed to link or compile";
-                                // this will allow us to continue without crashing
-                                token->gl.program = 0;
+                                handleLinkFailure(token);
                             }
-#else
-                            FILAMENT_CHECK_POSTCONDITION(linked)
-                                    << "OpenGL program " << token->name.c_str_safe()
-                                    << " failed to link or compile";
-#endif
                         }
                         // The program blob is cached prior to signaling to ensure data integrity.
                         // Since the receiving thread may immediately modify gl.program (e.g., via
@@ -450,7 +441,7 @@ void ShaderCompilerService::compileProgram(
                     }
                     if (!token->gl.program) {
                         linkProgram(mDriver.getContext(), token);
-                        if (mMode == Mode::ASYNCHRONOUS) {
+                        if (mMode == Mode::ASYNCHRONOUS && token->gl.program) {
                             return false; // Wait until the link finishes.
                         }
                     }
@@ -531,6 +522,21 @@ void ShaderCompilerService::notifyWhenAllProgramsAreReady(
 
 // ------------------------------------------------------------------------------------------------
 
+void ShaderCompilerService::handleLinkFailure(program_token_t const& token) {
+#if FILAMENT_ENABLE_MATDBG
+    LOG(ERROR) << "OpenGL program " << token->name.c_str_safe()
+               << " failed to link or compile";
+    if (token->gl.program) {
+        glDeleteProgram(token->gl.program);
+        token->gl.program = 0;
+    }
+#else
+    FILAMENT_CHECK_POSTCONDITION(false)
+            << "OpenGL program " << token->name.c_str_safe()
+            << " failed to link or compile";
+#endif
+}
+
 GLuint ShaderCompilerService::initialize(program_token_t& token) {
 
     FILAMENT_TRACING_CALL(FILAMENT_TRACING_CATEGORY_FILAMENT);
@@ -539,26 +545,12 @@ GLuint ShaderCompilerService::initialize(program_token_t& token) {
 
     ensureTokenIsReady(token);
 
-#if !FILAMENT_ENABLE_MATDBG
-    assert_invariant(token->gl.program);
-#endif
-
-    GLuint const program = token->gl.program;
-
     if (mMode != Mode::THREAD_POOL) {
         // Check status of program linking. If it failed, errors will be logged.
         bool const linked = checkLinkStatusAndCleanupShaders(token);
-#if FILAMENT_ENABLE_MATDBG
         if (UTILS_UNLIKELY(!linked)) {
-            LOG(ERROR)
-                << "OpenGL program " << token->name.c_str_safe() << " failed to link or compile";
-            token->gl.program = 0;
+            handleLinkFailure(token);
         }
-#else
-        // We panic if it failed to create the program.
-        FILAMENT_CHECK_POSTCONDITION(linked)
-                << "OpenGL program " << token->name.c_str_safe() << " failed to link or compile";
-#endif
         // The program has been successfully created. Try caching the program blob for
         // non-THREAD_POOL modes. In the THREAD_POOL mode, caching is performed in the pool.
         tryCachingProgram(mBlobCache, mDriver.mPlatform, token);
@@ -566,6 +558,11 @@ GLuint ShaderCompilerService::initialize(program_token_t& token) {
         // the tick op list.(b/394319326)
         token->compiler.cancelTickOp(token);
     }
+
+    GLuint const program = token->gl.program;
+#if !FILAMENT_ENABLE_MATDBG
+    assert_invariant(program);
+#endif
 
     token = nullptr;
 
@@ -866,8 +863,10 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
             }
 
             GLuint const shaderId = glCreateShader(glShaderType);
-            glShaderSource(shaderId, GLsizei(count), shaderStrings.data(), lengths.data());
-            glCompileShader(shaderId);
+            if (UTILS_LIKELY(shaderId)) {
+                glShaderSource(shaderId, GLsizei(count), shaderStrings.data(), lengths.data());
+                glCompileShader(shaderId);
+            }
 #ifndef NDEBUG
             // for debugging we return the original shader source (without the modifications we
             // made here), otherwise the line numbers wouldn't match.
@@ -888,7 +887,7 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
         if (!shader) {
             continue;
         }
-        GLint status;
+        GLint status = GL_FALSE;
         glGetShaderiv(shader, param, &status);
         if (status == GL_FALSE) {
             return false;
@@ -907,14 +906,17 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
             continue;// We're not using this shader stage.
         }
         // GL_COMPILE_STATUS may block until the compilation is completed.
-        GLint status;
+        GLint status = GL_FALSE;
         glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
         if (UTILS_LIKELY(status == GL_TRUE)) {
             continue;// Succeeded in compilation.
         }
         // Something went wrong. Log the error message.
+        GLenum const glError = GLUtils::drainGlErrorsForContextLost(
+                []() noexcept { return glGetError(); });
         const ShaderStage type = static_cast<ShaderStage>(i);
-        logCompilationError(type, token->name.c_str_safe(), shader, token->shaderSourceCode[i]);
+        logCompilationError(type, token->name.c_str_safe(), shader, token->shaderSourceCode[i],
+                glError);
     }
 }
 
@@ -927,17 +929,19 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
 
     // Link program
     GLuint const program = glCreateProgram();
-    for (auto const shader: token->gl.shaders) {
-        if (shader) {
-            glAttachShader(program, shader);
+    if (UTILS_LIKELY(program)) {
+        for (auto const shader: token->gl.shaders) {
+            if (shader) {
+                glAttachShader(program, shader);
+            }
         }
-    }
-    if (UTILS_UNLIKELY(context.isES2())) {
-        for (auto const& [name, loc]: token->attributes) {
-            glBindAttribLocation(program, loc, name.c_str());
+        if (UTILS_UNLIKELY(context.isES2())) {
+            for (auto const& [name, loc]: token->attributes) {
+                glBindAttribLocation(program, loc, name.c_str());
+            }
         }
+        glLinkProgram(program);
     }
-    glLinkProgram(program);
     token->gl.program = program;
     token->trySubmittingCallback();
 }
@@ -950,7 +954,7 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
         param = GL_LINK_STATUS;
     }
 
-    GLint status;
+    GLint status = GL_FALSE;
     glGetProgramiv(token->gl.program, param, &status);
     return (status == GL_TRUE);
 }
@@ -958,22 +962,27 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
 /* static */ bool ShaderCompilerService::checkLinkStatusAndCleanupShaders(
         program_token_t const& token) noexcept {
     FILAMENT_TRACING_CALL(FILAMENT_TRACING_CATEGORY_FILAMENT);
-    assert_invariant(token->gl.program);
 
-    bool linked = true;
-    GLint status;
-    // GL_LINK_STATUS may block until the link is completed.
-    glGetProgramiv(token->gl.program, GL_LINK_STATUS, &status);
-    if (UTILS_UNLIKELY(status != GL_TRUE)) {
+    bool linked = false;
+    if (UTILS_LIKELY(token->gl.program)) {
+        GLint status = GL_FALSE;
+        // GL_LINK_STATUS may block until the link is completed.
+        glGetProgramiv(token->gl.program, GL_LINK_STATUS, &status);
+        linked = (status == GL_TRUE);
+    }
+    if (UTILS_UNLIKELY(!linked)) {
         // Something went wrong. Log the error message.
-        logProgramLinkError(token->name.c_str_safe(), token->gl.program);
-        linked = false;
+        GLenum const glError = GLUtils::drainGlErrorsForContextLost(
+                []() noexcept { return glGetError(); });
+        logProgramLinkError(token->name.c_str_safe(), token->gl.program, glError);
     }
     // No need to keep the shaders around regardless of the result of the program linking.
     UTILS_NOUNROLL
     for (GLuint& shader: token->gl.shaders) {
         if (shader) {
-            glDetachShader(token->gl.program, shader);
+            if (UTILS_LIKELY(token->gl.program)) {
+                glDetachShader(token->gl.program, shader);
+            }
             glDeleteShader(shader);
             shader = 0;
         }
@@ -1018,11 +1027,8 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
 UTILS_NOINLINE
 /* static */ void logCompilationError(ShaderStage shaderType, const char* name,
         GLuint const shaderId,
-        UTILS_UNUSED_IN_RELEASE Program::ShaderBlob const& sourceCode) {
-
-    // Collects the current GL error for additional context. While often redundant,
-    // errors like `GL_CONTEXT_LOST` can occur asynchronously after `glCompileShader`.
-    GLenum glError = glGetError();
+        UTILS_UNUSED_IN_RELEASE Program::ShaderBlob const& sourceCode,
+        GLenum const glError) {
 
     { // scope for the temporary string storage
         auto to_string = [](ShaderStage type) -> const char* {
@@ -1040,11 +1046,15 @@ UTILS_NOINLINE
         GLint length = 0;
         glGetShaderiv(shaderId, GL_INFO_LOG_LENGTH, &length);
 
-        CString infoLog(length);
-        glGetShaderInfoLog(shaderId, length, nullptr, infoLog.data());
+        CString infoLog;
+        if (length > 0) {
+            infoLog = CString(size_t(length));
+            glGetShaderInfoLog(shaderId, length, nullptr, infoLog.data());
+        }
 
         LOG(ERROR) << "Compilation error in " << to_string(shaderType) << " shader \"" << name
-                   << "\":\n - glError=" << glError << "\n - InfoLog=\"" << infoLog.c_str() << "\"";
+                   << "\":\n - glError=" << glError << " (" << GLUtils::getGLErrorString(glError)
+                   << ")\n - InfoLog=\"" << infoLog.c_str_safe() << "\"";
     }
 
 #ifndef NDEBUG
@@ -1073,20 +1083,22 @@ UTILS_NOINLINE
 }
 
 UTILS_NOINLINE
-/* static */ void logProgramLinkError(char const* name, GLuint program) noexcept {
+/* static */ void logProgramLinkError(char const* name, GLuint const program,
+        GLenum const glError) noexcept {
 
-    // Collects the current GL error for additional context. While often redundant,
-    // errors like `GL_CONTEXT_LOST` can occur asynchronously after `glLinkProgram`.
-    GLenum glError = glGetError();
+    CString infoLog;
+    if (program) {
+        GLint length = 0;
+        glGetProgramiv(program, GL_INFO_LOG_LENGTH, &length);
+        if (length > 0) {
+            infoLog = CString(size_t(length));
+            glGetProgramInfoLog(program, length, nullptr, infoLog.data());
+        }
+    }
 
-    GLint length = 0;
-    glGetProgramiv(program, GL_INFO_LOG_LENGTH, &length);
-
-    CString infoLog(length);
-    glGetProgramInfoLog(program, length, nullptr, infoLog.data());
-
-    LOG(ERROR) << "Link error in \"" << name << "\":\n - glError=" << glError << "\n - LogInfo=\""
-               << infoLog.c_str() << "\"";
+    LOG(ERROR) << "Link error in \"" << name << "\":\n - glError=" << glError << " ("
+               << GLUtils::getGLErrorString(glError) << ")\n - LogInfo=\""
+               << infoLog.c_str_safe() << "\"";
 }
 
 // If usages of the Google-style line directive are present, remove them, as some
