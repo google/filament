@@ -173,6 +173,10 @@ case $i in
     BUILD_ONLY="true"
     shift # past argument with no value
     ;;
+    --list-backends)
+    LIST_BACKENDS="true"
+    shift # past argument with no value
+    ;;
     --num_threads=*)
     NUM_THREADS="${i#*=}"
     shift # past argument=value
@@ -191,6 +195,13 @@ case "${PLATFORM}" in
         exit 1
         ;;
 esac
+
+# Prints the backends this script renders for the platform, and stops before setting anything up.
+# The postsubmit golden job reads it when a filter leaves a platform with nothing to render.
+if [[ "$LIST_BACKENDS" == "true" ]]; then
+    echo "${BACKENDS}"
+    exit 0
+fi
 
 common_setup_ || exit 1
 setup_${PLATFORM}_ || exit 1
