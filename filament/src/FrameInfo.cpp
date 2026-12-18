@@ -50,7 +50,8 @@ using namespace backend;
 
 FrameInfoManager::FrameInfoManager(FEngine& engine, DriverApi& driver) noexcept
     : mJobQueue("FrameInfoGpuComplete", JobSystem::Priority::URGENT_DISPLAY),
-      mHasTimerQueries(driver.isFrameTimeSupported()),
+      mHasTimerQueries(!engine.features.engine.frame_info.disable_timer_queries &&
+              driver.isFrameTimeSupported()),
       mDisableGpuFrameComplete(engine.features.engine.frame_info.disable_gpu_complete_metric) {
     if (mHasTimerQueries) {
         for (auto& query : mQueries) {
