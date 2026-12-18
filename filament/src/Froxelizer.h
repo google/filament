@@ -262,6 +262,7 @@ private:
 
     // 4096 froxels fits in a 16KiB buffer, the minimum guaranteed in GLES 3.x and Vulkan 1.1
     uint32_t mFroxelBufferEntryCount = 4096;
+    uint32_t mFroxelBufferByteCount = 4096 * sizeof(FroxelEntry);
 
     // 16384 entries is our minimum with a 16KiB buffer
     uint32_t mFroxelRecordBufferEntryCount = 16384;
