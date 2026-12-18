@@ -36,6 +36,10 @@
 
 #include <filaflat/ChunkContainer.h>
 
+#include <backend/DriverEnums.h>
+#include <backend/Handle.h>
+#include <backend/Program.h>
+
 #include <utils/EntityManager.h>
 #include <utils/Slice.h>
 
@@ -44,6 +48,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -386,4 +391,102 @@ TEST(MaterialDomainValidation, FeatureLevel0IncludesBothPostProcessVariants) {
                     << ", stage " << int(stage);
         }
     }
+}
+
+TEST(LocalProgramCache, SetConstants) {
+    // Disable the program cache so setConstantsImpl() clears prepared slots instead of
+    // re-acquiring them.
+    Engine* engine = Engine::Builder()
+            .backend(Engine::Backend::NOOP)
+            .feature("engine.enable_program_cache", false)
+            .build();
+    ASSERT_NE(engine, nullptr);
+
+    filamat::MaterialBuilder::init();
+    filamat::MaterialBuilder builder;
+    builder.name("test_spec_constants")
+            .materialDomain(filamat::MaterialBuilder::MaterialDomain::POST_PROCESS)
+            .materialSource(R"(
+                void postProcess(inout PostProcessInputs postProcess) {
+                    postProcess.color = float4(1.0);
+                }
+            )")
+            .constant("flag", filamat::MaterialBuilder::ConstantType::BOOL, false)
+            .constant("count", filamat::MaterialBuilder::ConstantType::INT, int32_t(1))
+            .constant("scale", filamat::MaterialBuilder::ConstantType::FLOAT, 1.0f);
+    filamat::Package const package = builder.build(downcast(engine)->getJobSystem());
+    filamat::MaterialBuilder::shutdown();
+    ASSERT_TRUE(package.isValid());
+
+    Material* material =
+            Material::Builder().package(package.getData(), package.getSize()).build(*engine);
+    ASSERT_NE(material, nullptr);
+
+    FEngine::DriverApi& driver = downcast(engine)->getDriverApi();
+    FMaterial* fmaterial = downcast(material);
+    LocalProgramCache& programs = fmaterial->getPrograms();
+    auto const& nameToIndex = fmaterial->getDefinition().specializationConstantsNameToIndex;
+    uint32_t const flagId = nameToIndex.at("flag") + CONFIG_MAX_INTERNAL_SPEC_CONSTANTS;
+    uint32_t const countId = nameToIndex.at("count") + CONFIG_MAX_INTERNAL_SPEC_CONSTANTS;
+    Variant const variant{ Variant::type_t(PostProcessVariant::OPAQUE) };
+    DynamicSpecConstKey const specKey{ 0 };
+    LocalProgramCache::CacheKey const slot =
+            fmaterial->getDefinition().getProgramSlotMap().map(variant, specKey);
+
+    auto prepare = [&]() -> backend::Handle<backend::HwProgram> {
+        return programs.prepareProgram(
+                driver, variant, specKey, backend::CompilerPriorityQueue::HIGH);
+    };
+
+    // Unchanged, empty, and unknown-name updates leave the prepared program and slice untouched.
+    auto const prepared = prepare();
+    ASSERT_TRUE(prepared);
+    auto const* initialData = programs.getSpecializationConstants().data();
+    programs.setConstants(
+            std::initializer_list<std::pair<std::string_view,
+                    backend::Program::SpecializationConstant>>{});
+    programs.setConstants({
+        { "flag", false },
+        { "missing", int32_t(99) },
+        { "count", int32_t(1) },
+    });
+    programs.setConstants(
+            std::initializer_list<std::pair<uint32_t,
+                    backend::Program::SpecializationConstant>>{});
+    programs.setConstants({ { flagId, false }, { countId, int32_t(1) } });
+    EXPECT_EQ(programs.getPrograms()[slot], prepared);
+    EXPECT_EQ(programs.getSpecializationConstants().data(), initialData);
+
+    // A change after unchanged and unknown entries updates the changed and trailing entries only.
+    programs.setConstants({
+        { "flag", false },
+        { "missing", int32_t(99) },
+        { "count", int32_t(2) },
+        { "missingAfter", true },
+        { "scale", 3.5f },
+    });
+    EXPECT_FALSE(programs.getPrograms()[slot]);
+    EXPECT_FALSE(programs.getConstant<bool>("flag"));
+    EXPECT_EQ(programs.getConstant<int32_t>("count"), 2);
+    EXPECT_EQ(programs.getConstant<float>("scale"), 3.5f);
+
+    // Duplicate entries that change then revert still release the cached program.
+    ASSERT_TRUE(prepare());
+    programs.setConstants({ { "count", int32_t(7) }, { "count", int32_t(2) } });
+    EXPECT_FALSE(programs.getPrograms()[slot]);
+    EXPECT_EQ(programs.getConstant<int32_t>("count"), 2);
+
+    ASSERT_TRUE(prepare());
+    programs.setConstants({ { countId, int32_t(2) }, { flagId, true } });
+    EXPECT_FALSE(programs.getPrograms()[slot]);
+    EXPECT_EQ(programs.getConstant<int32_t>(countId), 2);
+    EXPECT_TRUE(programs.getConstant<bool>(flagId));
+
+    ASSERT_TRUE(prepare());
+    programs.setConstants({ { countId, int32_t(9) }, { countId, int32_t(2) } });
+    EXPECT_FALSE(programs.getPrograms()[slot]);
+    EXPECT_EQ(programs.getConstant<int32_t>(countId), 2);
+
+    engine->destroy(material);
+    Engine::destroy(engine);
 }
