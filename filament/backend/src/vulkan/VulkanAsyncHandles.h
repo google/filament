@@ -101,6 +101,8 @@ struct VulkanProgram : public HwProgram, fvkmemory::ThreadSafeResource {
      */
     void flushPushConstants(VkPipelineLayout layout);
 
+    inline uint64_t getId() const noexcept { return mInfo->id; }
+
     inline VkShaderModule getVertexShader() const {
         return mInfo->shaders[0];
     }
@@ -145,10 +147,12 @@ struct VulkanProgram : public HwProgram, fvkmemory::ThreadSafeResource {
 
 private:
     struct PipelineInfo {
-        explicit PipelineInfo(backend::Program const& program) noexcept
-            : pushConstantDescription(program)
+        PipelineInfo(backend::Program const& program, uint64_t id) noexcept
+            : id(id),
+              pushConstantDescription(program)
             {}
 
+        uint64_t const id;
         VkShaderModule shaders[MAX_SHADER_MODULES] = { VK_NULL_HANDLE };
         PushConstantDescription pushConstantDescription;
     };
