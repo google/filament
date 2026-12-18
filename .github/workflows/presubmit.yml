@@ -42,6 +42,8 @@ jobs:
       renderdiff-run: ${{ steps.check.outputs.renderdiff-run }}
       renderdiff-platforms: ${{ steps.check.outputs.renderdiff-platforms }}
       renderdiff-accept: ${{ steps.check.outputs.renderdiff-accept }}
+      renderdiff-accept-filter: ${{ steps.check.outputs.renderdiff-accept-filter }}
+      renderdiff-accept-error: ${{ steps.check.outputs.renderdiff-accept-error }}
       renderdiff-golden-branch: ${{ steps.check.outputs.renderdiff-golden-branch }}
       code-correctness: ${{ steps.check.outputs.code-correctness }}
       check-headers: ${{ steps.check.outputs.check-headers }}
@@ -68,6 +70,8 @@ jobs:
                 core.setOutput('skip', 'true');
                 core.setOutput('renderdiff-platforms', JSON.stringify(['desktop', 'web']));
                 core.setOutput('renderdiff-accept', 'false');
+                core.setOutput('renderdiff-accept-filter', '');
+                core.setOutput('renderdiff-accept-error', '');
                 core.setOutput('renderdiff-golden-branch', 'main');
                 return;
               }
@@ -448,36 +452,115 @@ jobs:
             // Parse RDIFF_ACCEPT_NEW_GOLDENS and RDIFF_BRANCH here (matching
             // test/renderdiff/src/commit_msg.py) so test-renderdiff-platform can start immediately
             // without waiting on a separate VM + checkout in renderdiff-config.
-            let renderdiffAccept = false;
-            let renderdiffGoldenBranch = 'main';
-            if (renderdiffRun || jobs['renderdiff-config']) {
-              let commitBodyText = pushCommitMessage;
-              if (context.eventName === 'pull_request') {
-                const pull_number = context.payload.pull_request.number;
-                const prCommits = await github.paginate(github.rest.pulls.listCommits, {
-                  owner,
-                  repo,
-                  pull_number,
-                  per_page: 100,
-                });
-                commitBodyText = prCommits
-                  .filter(c => (c.parents || []).length <= 1)
-                  .reverse()
-                  .map(c => c.commit.message || '')
-                  .join('\n\n');
+            //
+            // The bare RDIFF_ACCEPT_NEW_GOLDENS accepts every test and skips rendering
+            // (renderdiff-accept). RDIFF_ACCEPT_NEW_GOLDENS=<filter> accepts only the test cases
+            // the filter selects (renderdiff-accept-filter): everything is still rendered and
+            // compared, but differences in those cases do not fail the run. A malformed tag is
+            // reported through renderdiff-accept-error, which fails test-renderdiff, rather than
+            // by failing this job: that would skip the required check instead of failing it.
+            //
+            // The tags are read whatever the change touches. Postsubmit reads them on every push,
+            // so a malformed tag has to fail here even on a change that renders nothing.
+
+            // BEGIN renderdiff tag parser
+            // A copy of the parser in test/renderdiff/src/commit_msg.py. test_schema.py runs both
+            // against test/renderdiff/src/commit_msg_vectors.json, extracting the code between
+            // these markers, so change the two together and add a vector. Whitespace means ASCII
+            // space and tab only, and is only stripped from the end of a line, because JavaScript
+            // and Python disagree about '\s', '.' and trim().
+            function renderdiffDescriptionLines(commitText) {
+              // Everything after the title and the line that follows it, as _parse_commit reads.
+              const lines = commitText.split('\n').slice(2).map(l => l.replace(/[ \t\r]+$/, ''));
+              while (lines.length > 0 && lines[0].length === 0) {
+                lines.shift();
               }
-              const descLines = commitBodyText.split(/\r?\n/).slice(2).map(l => l.trim());
-              while (descLines.length > 0 && descLines[0].length === 0) {
-                descLines.shift();
-              }
-              renderdiffAccept = descLines.some(l => /^RDIFF_ACCEPT_NEW_GOLDENS$/.test(l));
+              return lines;
+            }
+
+            // Returns {accept, filter, error}. filter is null when every test is accepted, and
+            // error is a message when a tag is malformed.
+            function parseRenderdiffAcceptTags(descLines) {
+              let accept = false;
+              let acceptAll = false;
+              const patterns = [];
               for (const l of descLines) {
-                const m = l.match(/^RDIFF_BRANCH\s?=\s?([a-zA-Z0-9\s\-\/]+)/);
-                if (m) {
-                  renderdiffGoldenBranch = m[1].replace(/\s+/g, '') || 'main';
-                  break;
+                const m = l.match(/^RDIFF_ACCEPT_NEW_GOLDENS(?:[ \t]*=([^\n]*))?$/);
+                if (!m) continue;
+                accept = true;
+                if (m[1] === undefined) {
+                  acceptAll = true;
+                  continue;
+                }
+                const value = m[1];
+                if (!/^[A-Za-z0-9_\-.*?!\[\], \t]*$/.test(value)) {
+                  return {accept: false, filter: null,
+                          error: `'${l}': a RDIFF_ACCEPT_NEW_GOLDENS filter may only contain ` +
+                                 `test name characters, the wildcards '*?[]!', commas and spaces`};
+                }
+                const linePatterns = [];
+                for (const rawToken of value.split(',')) {
+                  const token = rawToken.replace(/^[ \t]+|[ \t]+$/g, '');
+                  if (token.length === 0) continue;
+                  if (/[ \t]/.test(token)) {
+                    return {accept: false, filter: null,
+                            error: `'${l}': '${token}' contains a space; separate the patterns ` +
+                                   `of a RDIFF_ACCEPT_NEW_GOLDENS filter with commas`};
+                  }
+                  linePatterns.push(token);
+                }
+                if (linePatterns.length === 0) {
+                  return {accept: false, filter: null,
+                          error: `'${l}' names no test. Write RDIFF_ACCEPT_NEW_GOLDENS alone to ` +
+                                 `accept new goldens for every test.`};
+                }
+                for (const p of linePatterns) {
+                  if (!patterns.includes(p)) patterns.push(p);
                 }
               }
+              if (!accept) return {accept: false, filter: null, error: ''};
+              return {accept: true, filter: acceptAll ? null : patterns.join(','), error: ''};
+            }
+            // END renderdiff tag parser
+
+            let commitBodyText = pushCommitMessage;
+            if (context.eventName === 'pull_request') {
+              const pull_number = context.payload.pull_request.number;
+              const prCommits = await github.paginate(github.rest.pulls.listCommits, {
+                owner,
+                repo,
+                pull_number,
+                per_page: 100,
+              });
+              commitBodyText = prCommits
+                .filter(c => (c.parents || []).length <= 1)
+                .reverse()
+                .map(c => c.commit.message || '')
+                .join('\n\n');
+            }
+            const descLines = renderdiffDescriptionLines(commitBodyText);
+            const acceptTags = parseRenderdiffAcceptTags(descLines);
+            const renderdiffAcceptError = acceptTags.error;
+            const renderdiffAccept = acceptTags.accept && acceptTags.filter === null;
+            const renderdiffAcceptFilter = acceptTags.filter || '';
+            if (renderdiffAcceptError) {
+              core.error(renderdiffAcceptError);
+            }
+            let renderdiffGoldenBranch = 'main';
+            for (const l of descLines) {
+              const m = l.match(/^RDIFF_BRANCH\s?=\s?([a-zA-Z0-9\s\-\/]+)/);
+              if (m) {
+                renderdiffGoldenBranch = m[1].replace(/\s+/g, '') || 'main';
+                break;
+              }
+            }
+            // Postsubmit ignores RDIFF_BRANCH when new goldens are accepted, and regenerates the
+            // accepted ones on top of main. Compare against main, then, so that the cases that
+            // are not accepted are checked against the goldens they will actually meet.
+            if (renderdiffAcceptFilter && renderdiffGoldenBranch !== 'main') {
+              core.warning(`RDIFF_BRANCH=${renderdiffGoldenBranch} is ignored because ` +
+                  `RDIFF_ACCEPT_NEW_GOLDENS is set; comparing against main.`);
+              renderdiffGoldenBranch = 'main';
             }
 
             for (const [key, val] of Object.entries(jobs)) {
@@ -486,6 +569,8 @@ jobs:
             }
             core.setOutput('renderdiff-run', renderdiffRun ? 'true' : 'false');
             core.setOutput('renderdiff-accept', renderdiffAccept ? 'true' : 'false');
+            core.setOutput('renderdiff-accept-filter', renderdiffAcceptFilter);
+            core.setOutput('renderdiff-accept-error', renderdiffAcceptError);
             core.setOutput('renderdiff-golden-branch', renderdiffGoldenBranch);
             // Always emit a non-empty JSON array so GitHub Actions matrix evaluation
             // never fails on an empty vector when test-renderdiff-platform is skipped.
@@ -692,8 +777,9 @@ jobs:
         if: ${{ !cancelled() }}
 
   # Fast schema validation for renderdiff JSON suites. Commit-message tags (RDIFF_BRANCH and
-  # RDIFF_ACCEPT_NEW_GOLDENS) are parsed directly in check-verification so test-renderdiff-platform
-  # can start immediately in parallel with this job instead of waiting on its checkout.
+  # RDIFF_ACCEPT_NEW_GOLDENS[=<filter>]) are parsed directly in check-verification so
+  # test-renderdiff-platform can start immediately in parallel with this job instead of waiting on
+  # its checkout.
   renderdiff-config:
     name: renderdiff-config
     runs-on: 'ubuntu-24.04'
@@ -750,6 +836,7 @@ jobs:
       always() && !cancelled() && !needs.check-verification.outputs.skip
       && needs.check-verification.outputs.renderdiff-run == 'true'
       && needs.check-verification.outputs.renderdiff-accept != 'true'
+      && needs.check-verification.outputs.renderdiff-accept-error == ''
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -759,6 +846,7 @@ jobs:
         with:
           compare: 'true'
           golden-branch: ${{ needs.check-verification.outputs.renderdiff-golden-branch }}
+          accept-filter: ${{ needs.check-verification.outputs.renderdiff-accept-filter }}
           # The web build restores the cache the postsubmit build-web job writes, which also runs
           # this leg's build through generate.sh --build-only; the renderdiff action appends the
           # emsdk version.
@@ -780,7 +868,9 @@ jobs:
           retention-days: 100
 
   # The required check. It passes when RDIFF_ACCEPT_NEW_GOLDENS skipped rendering, and otherwise
-  # only when every platform leg passed.
+  # only when every platform leg passed. With RDIFF_ACCEPT_NEW_GOLDENS=<filter>, the legs pass
+  # despite differences in the test cases the filter selects. A malformed tag fails it, and makes
+  # it run even for a change that otherwise has nothing to do with renderdiff.
   #
   # It also merges the legs' outputs into the single presubmit-renderdiff-result artifact, because
   # tools outside this repository (filament-rdiff-server) expect a run to have exactly one
@@ -792,7 +882,8 @@ jobs:
     needs: [check-verification, renderdiff-config, test-renderdiff-platform]
     if: >
       always() && !cancelled() && !needs.check-verification.outputs.skip
-      && needs.check-verification.outputs.renderdiff-config == 'true'
+      && (needs.check-verification.outputs.renderdiff-config == 'true'
+          || needs.check-verification.outputs.renderdiff-accept-error != '')
     steps:
       - name: Merge renderdiff output
         if: needs.test-renderdiff-platform.result != 'skipped'
@@ -807,9 +898,14 @@ jobs:
         env:
           CONFIG: ${{ needs.renderdiff-config.result }}
           ACCEPT: ${{ needs.check-verification.outputs.renderdiff-accept }}
+          ACCEPT_ERROR: ${{ needs.check-verification.outputs.renderdiff-accept-error }}
           RENDER_RUN: ${{ needs.check-verification.outputs.renderdiff-run }}
           LEGS: ${{ needs.test-renderdiff-platform.result }}
         run: |
+          if [[ -n "${ACCEPT_ERROR}" ]]; then
+            echo "::error title=renderdiff: malformed commit message tag::${ACCEPT_ERROR}"
+            exit 1
+          fi
           if [[ "${CONFIG}" == success && "${ACCEPT}" == true ]]; then
             echo "RDIFF_ACCEPT_NEW_GOLDENS is set; rendering was skipped."
             exit 0

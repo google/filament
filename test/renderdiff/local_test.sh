@@ -22,7 +22,10 @@ if [[ "$GITHUB_WORKFLOW" ]]; then
     echo "This is meant to run locally (not part of the CI)"
     exit 1
 else
-    GOLDEN_BRANCH=$(git log -1 | python3 test/renderdiff/src/commit_msg.py)
+    # The same layout as the get-commit-msg action. Not the default 'git log' format, which indents
+    # the message, because commit_msg.py only reads a tag that starts its line.
+    GOLDEN_BRANCH=$(git log -1 --format='commit %H%nAuthor: %an <%ae>%nDate: %aI%n%n%B' \
+        | python3 test/renderdiff/src/commit_msg.py)
 fi
 
 # The goldens are rendered by presubmit on Linux/aarch64, and the golden path records only the

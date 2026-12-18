@@ -25,6 +25,20 @@ inputs:
     description: 'Test suite to render.'
     required: false
     default: 'test/renderdiff/tests/presubmit.json'
+  test-filter:
+    description: >
+      Render, and compare, only the test cases this filter selects, or every test case when empty.
+      The filter is a list of fnmatch patterns separated by commas, matched against
+      '{test}.{platform}-{backend}.{target}' (see --test_filter in test/renderdiff/README.md).
+    required: false
+    default: ''
+  accept-filter:
+    description: >
+      Test cases, in the test-filter syntax, whose differences from the goldens are expected and do
+      not fail the comparison; this is the filter of RDIFF_ACCEPT_NEW_GOLDENS=<filter>. They are
+      still compared and reported. Only read when compare is true.
+    required: false
+    default: ''
   ccache-config:
     description: >
       Compiler cache configuration to restore, or empty to build without one. See the ccache action
@@ -113,11 +127,17 @@ runs:
     # exits non-zero if any render fails, which is the whole of the signal on a runner that does
     # not compare: a sample that stops building, stops running headless, crashes, or writes no
     # image all land here.
+    #
+    # The filters come from a commit message, so they reach the shell through the environment
+    # rather than being expanded into the script.
     - name: Render
       shell: bash
+      env:
+        RENDER_TEST_FILTER: ${{ inputs.test-filter }}
       run: |
         bash test/renderdiff/generate.sh --test="${{ inputs.test-config }}" \
-            --platform="${{ inputs.platform }}"
+            --platform="${{ inputs.platform }}" \
+            ${RENDER_TEST_FILTER:+--test_filter="${RENDER_TEST_FILTER}"}
     - uses: ./.github/actions/ccache-stats
       if: ${{ !cancelled() && inputs.ccache-config != '' }}
     # Runs even when the render failed, deliberately: a single crashed sample used to skip this
@@ -137,6 +157,9 @@ runs:
     - name: Compare against goldens
       if: ${{ !cancelled() && inputs.compare == 'true' }}
       shell: bash
+      env:
+        ACCEPT_FILTER: ${{ inputs.accept-filter }}
+        COMPARE_TEST_FILTER: ${{ inputs.test-filter }}
       run: |
         TEST_DIR=test/renderdiff
         source ${TEST_DIR}/src/preamble.sh
@@ -161,4 +184,6 @@ runs:
             --out=${DIFF_OUTPUT_DIR} \
             --platform="${{ inputs.platform }}" \
             --diffimg="$(diffimg_path_ "${{ inputs.platform }}")" \
-            --test="${{ inputs.test-config }}"
+            --test="${{ inputs.test-config }}" \
+            ${COMPARE_TEST_FILTER:+--test_filter="${COMPARE_TEST_FILTER}"} \
+            ${ACCEPT_FILTER:+--accept_filter="${ACCEPT_FILTER}"}

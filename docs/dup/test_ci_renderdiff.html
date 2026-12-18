@@ -247,8 +247,16 @@ does; to judge it against the goldens, read the presubmit result.</p>
 <code>test/renderdiff/tests/presubmit.json</code>). For example, <code>--test=test/renderdiff/tests/sample.json</code>.</li>
 <li><code>--platform=&lt;desktop|web&gt;</code>: Which platform to build and render for (defaults to <code>desktop</code>).
 Passed to <code>compare.py</code> as well, which scopes the comparison to that platform's goldens.</li>
-<li><code>--test_filter=&lt;filter&gt;</code>: Run a subset of tests using fnmatch wildcards (<code>*</code>). It filters against
-the pattern <code>{test.name}.{platform}-{backend}.{target}</code>.</li>
+<li><code>--test_filter=&lt;filter&gt;</code>: Run a subset of tests. The filter is a list of fnmatch patterns (<code>*</code>,
+<code>?</code>, <code>[...]</code>) separated by commas, matched case-sensitively against
+<code>{test.name}.{platform}-{backend}.{target}</code>. Spaces around a pattern are ignored, but a pattern
+cannot contain any, and a filter that names no test is an error. A pattern also matches when it
+covers only the leading fields, so <code>MSAA</code> selects every case of the <code>MSAA</code> test (but not
+<code>MSAAFoo</code>) and <code>MSAA.desktop-vulkan</code> every <code>MSAA</code> case on that renderer. This is the same syntax
+<code>RDIFF_ACCEPT_NEW_GOLDENS=&lt;filter&gt;</code> takes (see below).</li>
+<li><code>--accept_filter=&lt;filter&gt;</code> (<code>local_test.sh</code> only): Test cases, in the <code>--test_filter</code> syntax,
+whose differences from the goldens are expected. They are still compared and reported, but do
+not fail the run. This previews what presubmit does with <code>RDIFF_ACCEPT_NEW_GOLDENS=&lt;filter&gt;</code>.</li>
 <li><code>--no_rebuild</code>: Skip rebuilding the executables (<code>gltf_viewer</code> and <code>filament-samples</code>).</li>
 <li><code>--build-only</code>: Build the executables and stop, without rendering. Used by the CI job that warms
 the compiler cache.</li>
@@ -313,6 +321,42 @@ comparison).</li>
 </ul>
 <p>The cost of this route is that nothing verifies the new goldens before they land: presubmit does
 not compare, so the first evidence that they are right is the next PR passing.</p>
+<h4 id="accepting-new-goldens-for-specific-tests-only"><a class="header" href="#accepting-new-goldens-for-specific-tests-only">Accepting new goldens for specific tests only</a></h4>
+<p>When a change is only expected to alter some tests, name them, so that every other test is still
+checked. The tag has to start its line; an indented line is not read, so an example can be quoted
+in a commit message by indenting it:</p>
+<pre><code>RDIFF_ACCEPT_NEW_GOLDENS=MSAA, Bloom.desktop-vulkan
+</code></pre>
+<p>The value is a test filter in the <code>--test_filter</code> syntax: fnmatch patterns separated by commas,
+matched against <code>{test.name}.{platform}-{backend}.{target}</code>, where a bare test name such as <code>MSAA</code>
+selects all of that test's cases. Then:</p>
+<ul>
+<li>The presubmit test <code>test-renderdiff</code> still renders and compares everything, against the <code>main</code>
+goldens. Differences in the selected cases, including a new test with no golden yet or a removed
+test whose golden remains, are listed as <em>accepted</em> in the run summary and do not fail the check.
+Any other difference does. A render that crashes or fails still fails the check, selected or not.</li>
+<li>When the PR is merged, the postsubmit CI renders only the selected cases, and replaces (or
+prunes) only their goldens; every other golden is left as it is. A platform with no selected case
+is not built at all. Postsubmit replaces every selected golden that differs at all, without the
+test's tolerance, so a selected case that passed presubmit within its tolerance is refreshed too.</li>
+</ul>
+<p>To check a filter before putting it in the commit message, run it locally with
+<code>bash test/renderdiff/local_test.sh --accept_filter='MSAA, Bloom.desktop-vulkan'</code>, or render just
+those cases with <code>--test_filter</code>. A pattern that matches no case of the test suite is reported as a
+warning in the run summary. A malformed tag fails <code>test-renderdiff</code>, whatever the change touches:
+an empty filter, patterns separated by spaces rather than commas, or any character other than test
+name characters, <code>*?[]!</code>, commas, spaces and tabs. A case that <code>diffimg</code> could not compare at all
+(an unreadable image, say) is never accepted.</p>
+<p>A few more rules:</p>
+<ul>
+<li>Several tags add up, and a bare <code>RDIFF_ACCEPT_NEW_GOLDENS</code> anywhere accepts every test.</li>
+<li>Presubmit reads the messages of every commit of the PR, but postsubmit reads only the commit that
+lands on <code>main</code>. <strong>The final commit message, which is the squash commit's message when the PR is
+squashed, must contain every tag line</strong>; a tag that only an earlier commit of the PR carried is
+honored by presubmit and then ignored by postsubmit, which leaves the old goldens in place.</li>
+<li><code>RDIFF_BRANCH</code> is ignored when <code>RDIFF_ACCEPT_NEW_GOLDENS</code> is present, in presubmit as in
+postsubmit.</li>
+</ul>
 <h3 id="using-the-renderdiff-goldens-workflow"><a class="header" href="#using-the-renderdiff-goldens-workflow">Using the 'Renderdiff Goldens' workflow</a></h3>
 <p>To see the new goldens applied in presubmit before the change lands, generate them first:</p>
 <ul>

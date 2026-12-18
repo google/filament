@@ -18,9 +18,8 @@ import shlex
 import signal
 import sys
 import concurrent.futures
-import fnmatch
 from dataclasses import dataclass, field
-from utils import execute, mkdir_p, important_print
+from utils import execute, mkdir_p, important_print, parse_test_filter_arg, matches_test_patterns
 from results import RESULT_OK, RESULT_FAILED
 
 
@@ -275,6 +274,9 @@ class BaseRenderer(abc.ABC):
         mkdir_p(named_output_dir)
 
         renderer_spec = f"{self.platform}-{self.backend}"
+        # See parse_test_patterns in utils.py for the syntax. A filter that names no test raises
+        # rather than rendering everything.
+        patterns = parse_test_filter_arg(self.test_filter)
         collected = []
         for test in test_config.tests:
             if renderer_spec not in test.renderers:
@@ -282,7 +284,7 @@ class BaseRenderer(abc.ABC):
 
             for test_case in self._create_test_cases(test, named_output_dir):
                 test_out_name = test_case.get_out_name(self)
-                if self.test_filter and not fnmatch.fnmatch(test_out_name, self.test_filter):
+                if patterns and not matches_test_patterns(test_out_name, patterns):
                     print(f'Skipping {test_out_name} because it does not match filter')
                     continue
                 collected.append(test_case)
