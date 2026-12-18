@@ -144,7 +144,7 @@ def _format_layered_includes(headers: Set[str]) -> List[str]:
     # Step 1: Partition headers into Filament's 9-tier layering hierarchy
     layers: List[List[Tuple[str, str]]] = [[] for _ in range(9)]
     for hdr in headers:
-        if hdr in ("common/CallbackUtils.h", "common/NioUtils.h"):
+        if hdr in ("BlobCache.h", "common/CallbackUtils.h", "common/NioUtils.h"):
             layers[0].append((hdr.lower(), f'#include "{hdr}"'))
         elif hdr.startswith("private/filament/"):
             layers[1].append((hdr.lower(), f"#include <{hdr}>"))
@@ -993,6 +993,7 @@ class JniEmitter:
                 "utils/Entity.h",
                 "utils/EntityManager.h",
                 "utils/tribool.h",
+                "BlobCache.h",
                 "common/CallbackUtils.h",
             ])
 

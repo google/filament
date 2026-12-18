@@ -649,6 +649,7 @@ private:
     void shutdown();
 
     int loop();
+    void setPlatformBlobFunc() noexcept;
     void flushCommandBuffer(backend::CommandBufferQueue& commandBufferQueue) const;
 
     void gcDeferredAsyncObjectDestruction();
@@ -786,6 +787,9 @@ private:
     // Creation parameters
     Config mConfig;
     std::optional<ColorGrading::Builder> mColorGradingBuilder;
+    // the Builder's blob functions, set on mPlatform when this Engine creates it
+    std::shared_ptr<Platform::InsertBlobFunc> mInsertBlob;
+    std::shared_ptr<Platform::RetrieveBlobFunc> mRetrieveBlob;
 
     std::vector<std::function<bool()>> mDeferredAsyncObjectDestruction;
 

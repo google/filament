@@ -56,15 +56,6 @@ using utils::JobSystem;
 // different devices in one application therefore replace each other's cache.
 constexpr char PIPELINE_CACHE_KEY[] = "filament.vulkan.VkPipelineCache";
 
-// Statistics reported through Platform::debugUpdateStat when persistence is enabled, so that an
-// application's blob cache can tell what happened to the data it stores:
-// - PIPELINE_CACHE_LOADED_STAT, once at creation if the blob cache returned data: the number of
-//   bytes the driver's VkPipelineCache was created from, 0 if the data was refused.
-// - PIPELINE_CACHE_UNSAVED_STAT, from gc() when it changes: 1 while pipelines were created that
-//   the blob cache does not hold yet (including while a save is queued), 0 otherwise.
-constexpr char PIPELINE_CACHE_LOADED_STAT[] = "filament.vulkan.pipeline_cache_loaded";
-constexpr char PIPELINE_CACHE_UNSAVED_STAT[] = "filament.vulkan.pipeline_cache_unsaved";
-
 // Flush events without a new pipeline (on either thread) before gc() writes the cache. A scene's
 // first frames create pipelines frame after frame, and writing inside that burst would only mean
 // writing it again. Not left to terminate() alone because mobile applications are
@@ -283,7 +274,6 @@ VulkanPipelineCache::VulkanPipelineCache(DriverBase& driver, VulkanPlatform& pla
           mHasPipelineProtectedAccess(context.isPipelineProtectedAccessSupported()),
           mContext(context) {
     std::vector<uint8_t> initialData;
-    bool retrieved = false;
     if (mContext.isPipelineCachePersistenceEnabled() && mPlatform.hasRetrieveBlobFunc()) {
         uint8_t probe = 0;
         size_t const size = mPlatform.retrieveBlob(PIPELINE_CACHE_KEY, sizeof(PIPELINE_CACHE_KEY),
@@ -294,7 +284,6 @@ VulkanPipelineCache::VulkanPipelineCache(DriverBase& driver, VulkanPlatform& pla
                         initialData.data(), size) != size) {
                 initialData.clear();
             }
-            retrieved = true;
         }
         if (!isCompatiblePipelineCache(initialData, mContext.getPhysicalDeviceProperties())) {
             initialData.clear();
@@ -317,9 +306,6 @@ VulkanPipelineCache::VulkanPipelineCache(DriverBase& driver, VulkanPlatform& pla
     }
     if (result == VK_SUCCESS) {
         mPipelineCache = cache;
-    }
-    if (retrieved && mPlatform.hasDebugUpdateStatFunc()) {
-        mPlatform.debugUpdateStat(PIPELINE_CACHE_LOADED_STAT, mSavedCacheSize);
     }
 
     if (mContext.shouldUsePipelineCachePrewarming() ||
@@ -936,12 +922,8 @@ void VulkanPipelineCache::terminate() noexcept {
     // The pool dropped any queued save, so one is made here whenever this run created a pipeline
     // (the size check skips the write if it already happened). Nothing created means nothing to
     // add, and some drivers (e.g. SwiftShader) do not return loaded data unchanged.
-    bool saved = true;
     if (mPipelinesCreated.load(std::memory_order_relaxed) > 0) {
-        saved = savePipelineCache();
-    }
-    if (mContext.isPipelineCachePersistenceEnabled()) {
-        reportPipelineCacheUnsaved(!saved);
+        savePipelineCache();
     }
     vkDestroyPipelineCache(mDevice, mPipelineCache, VKALLOC);
 }
@@ -968,13 +950,6 @@ bool VulkanPipelineCache::savePipelineCache() noexcept {
     return true;
 }
 
-void VulkanPipelineCache::reportPipelineCacheUnsaved(bool unsaved) noexcept {
-    if (unsaved != mReportedUnsaved && mPlatform.hasDebugUpdateStatFunc()) {
-        mReportedUnsaved = unsaved;
-        mPlatform.debugUpdateStat(PIPELINE_CACHE_UNSAVED_STAT, unsaved ? 1 : 0);
-    }
-}
-
 void VulkanPipelineCache::gc() noexcept {
     // The timestamp associated with a given cache entry represents "time" as a count of flush
     // events since the cache was constructed. If any cache entry was most recently used over
@@ -994,20 +969,13 @@ void VulkanPipelineCache::gc() noexcept {
             // A failed save is retried after another quiet period, not on every flush.
             mPipelinesUnsaved.store(false, std::memory_order_relaxed);
             mPipelinesSeenAt = mCurrentTime;
-            mSaveQueued.store(true, std::memory_order_relaxed);
             mCompilerThreadPool.queue(CompilerPriorityQueue::LOW, std::make_shared<ProgramToken>(),
                     [this]() {
                         if (!savePipelineCache()) {
                             mPipelinesUnsaved.store(true, std::memory_order_relaxed);
                         }
-                        // Released after mPipelinesUnsaved, so gc() never sees neither set while
-                        // a failed save still leaves pipelines unsaved.
-                        mSaveQueued.store(false, std::memory_order_release);
                     });
         }
-        bool const saveQueued = mSaveQueued.load(std::memory_order_acquire);
-        reportPipelineCacheUnsaved(
-                saveQueued || mPipelinesUnsaved.load(std::memory_order_relaxed));
     }
 
     // The Vulkan spec says: "When a command buffer begins recording, all state in that command

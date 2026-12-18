@@ -8,7 +8,7 @@ appropriate header in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
 ## Release notes for next branch cut
 - android: the Filament AARs no longer require apps to compile against API 37 (`minCompileSdk` is
   now 21 in their AAR metadata) (#10929)
-- android: `Engine.Builder.pipelineCacheFile(String)` keeps the Vulkan pipeline cache in a file
-  across runs; `Engine.getPipelineCacheFileStats()` and `Engine.isPipelineCacheUnsaved()` report
-  on it. The Vulkan backend reports the cache's load and unsaved state through
-  `Platform::debugUpdateStat` when `backend.vulkan.enable_pipeline_cache_persistence` is on.
+- engine: `Engine::Builder::blobFunc()` sets the blob cache functions of the Platform the Engine
+  creates
+- android: `Engine.Builder.blobCache(BlobCache)` lets apps provide a blob cache, e.g. for OpenGL
+  program binaries or the Vulkan pipeline cache
