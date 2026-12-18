@@ -160,10 +160,12 @@ struct AndroidExternalImageDesc {
 };
 
 bool validateAndroidExternalImageDesc(AndroidExternalImageDesc const& desc,
-        uint32_t maxImageDimension2D, bool protectedMemorySupported) noexcept;
+        uint32_t maxImageDimension2D, uint32_t maxImageArrayLayers,
+        bool protectedMemorySupported) noexcept;
 
 bool validateExternalImageProperties(VulkanPlatform::ExternalImageMetadata const& metadata,
-        bool hasGpuSampledUsage, uint64_t driverExternalFormat) noexcept;
+        bool hasGpuSampledUsage, uint64_t driverExternalFormat,
+        bool hasGpuCubeMapUsage) noexcept;
 
 } // namespace fvkutils
 
