@@ -322,8 +322,9 @@ VulkanPlatform::ExternalImageMetadata VulkanPlatformAndroid::extractExternalImag
             .hasGpuCubeMapUsage = (bufferDesc.usage & AHARDWAREBUFFER_USAGE_GPU_CUBE_MAP) != 0,
             .isProtected = isProtectedFromUsage(bufferDesc.usage),
         };
+        VkPhysicalDeviceLimits const& limits = getPhysicalDeviceLimits();
         if (!fvkutils::validateAndroidExternalImageDesc(validationDesc,
-                    getPhysicalDeviceLimits().maxImageDimension2D,
+                    limits.maxImageDimension2D, limits.maxImageArrayLayers,
                     isProtectedMemorySupported())) {
             return {};
         }
@@ -401,7 +402,7 @@ VulkanPlatform::ExternalImageMetadata VulkanPlatformAndroid::extractExternalImag
         bool const hasGpuSampledUsage =
                 (bufferDesc.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE) != 0;
         if (!fvkutils::validateExternalImageProperties(metadata, hasGpuSampledUsage,
-                    formatInfo.externalFormat)) {
+                    formatInfo.externalFormat, validationDesc.hasGpuCubeMapUsage)) {
             return {};
         }
 
@@ -444,6 +445,12 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
     auto const* fvkExternalImage =
             static_cast<ExternalImageVulkanAndroid const*>(externalImage.get());
     AHardwareBuffer* buffer = fvkExternalImage->aHardwareBuffer;
+    bool hasGpuCubeMapUsage = false;
+    if (__builtin_available(android 26, *)) {
+        AHardwareBuffer_Desc bufferDesc = {};
+        AHardwareBuffer_describe(buffer, &bufferDesc);
+        hasGpuCubeMapUsage = (bufferDesc.usage & AHARDWAREBUFFER_USAGE_GPU_CUBE_MAP) != 0;
+    }
 
     VkDevice const device = getDevice();
     VkPhysicalDevice const physicalDevice = getPhysicalDevice();
@@ -481,6 +488,9 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
                 (isFormatSrgb(metadata.format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) |
                 (any(metadata.filamentUsage & TextureUsage::PROTECTED)
                                 ? VK_IMAGE_CREATE_PROTECTED_BIT
+                                : 0u) |
+                (!isExternalFormat && hasGpuCubeMapUsage
+                                ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT
                                 : 0u);
         VkImageCreateInfo const imageInfo = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
