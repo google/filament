@@ -164,6 +164,7 @@ public:
     void unbindEverything() noexcept;
     void rebindSharedObjects() noexcept;
     void synchronizeStateAndCache(size_t index);
+    void invalidateDefaultFramebuffer() noexcept { mDefaultFbo[contextIndex].reset(); }
 
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
     GLuint getSamplerSlow(SamplerParams sp) const noexcept;
