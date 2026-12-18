@@ -18,11 +18,14 @@ import glob
 import time
 import subprocess
 import json
+import re
 
 
 from golden_manager import GoldenManager, ACCESS_TYPE_SSH, ACCESS_TYPE_TOKEN
 
 from utils import execute, ArgParseImpl, renderer_spec
+from utils import parse_test_filter_arg, matches_test_patterns, case_name_of, TestFilterError
+from results import RESULT_OK
 from utils import prompt_helper, PROMPT_YES, PROMPT_NO
 
 def line_prompt(prompt, validator=lambda a:True):
@@ -79,9 +82,58 @@ def _same_image_diffimg(diffimg_path, img1, img2):
   except json.JSONDecodeError as e:
     raise RuntimeError(f"Failed to parse diffimg output: {e}\nOutput: {output}")
 
-def _get_deletes_updates(update_dir, golden_dir, diffimg_path):
+# render.py writes one of these per renderer it ran, whether or not that renderer had any test case
+# to render, so they record which renderers a render set covered even when a filter left nothing.
+# Each holds a JSON list of {'name': <case name>, 'result': ...}, one per case it tried.
+_RENDER_RESULTS_RE = re.compile(r'^render_results_([A-Za-z0-9]+-[A-Za-z0-9]+)\.json$')
+
+def _read_render_results(update_dir):
+  """Reads the render_results_*.json files of a render set.
+
+  Returns (covered_specs, failed_cases): the 'platform-backend' renderers whose results file could
+  be read, and the names of the cases any of them failed to render. A file that cannot be read, or
+  is not such a list, is skipped, so its renderer does not count as covered.
+  """
+  covered_specs = set()
+  failed_cases = set()
+  for p in glob.glob(os.path.join(update_dir, '**', 'render_results_*.json'), recursive=True):
+    m = _RENDER_RESULTS_RE.match(os.path.basename(p))
+    if not m:
+      continue
+    try:
+      with open(p, 'r') as f:
+        results = json.load(f)
+    except (OSError, ValueError) as e:
+      print(f'Ignoring unreadable render results {p}: {e}', file=sys.stderr)
+      continue
+    if not isinstance(results, list) or \
+       not all(isinstance(r, dict) and isinstance(r.get('name'), str) for r in results):
+      print(f'Ignoring render results {p}: not a list of results', file=sys.stderr)
+      continue
+    covered_specs.add(m.group(1))
+    failed_cases.update(r['name'] for r in results if r.get('result') != RESULT_OK)
+  return covered_specs, failed_cases
+
+def _get_deletes_updates(update_dir, golden_dir, diffimg_path, test_filter=None):
+  """Works out which goldens to delete and which to add or replace.
+
+  With a test_filter (the syntax of parse_test_patterns in utils.py), only the goldens of the test
+  cases it selects are touched; every other golden, and every file that does not belong to a test
+  case (test.json, render_results_*.json), is left as it is. This is what lets
+  RDIFF_ACCEPT_NEW_GOLDENS=<filter> replace a few goldens from a render set that covered only
+  those few. A test_filter that names no test raises TestFilterError.
+
+  The goldens of a case that the render set failed to render, per its render_results_*.json, are
+  never touched either: a crash says nothing about what the image should be, so neither its
+  absence nor whatever it left behind may replace the golden.
+  """
   ret_delete = []
   ret_update = []
+  patterns = parse_test_filter_arg(test_filter) or []
+  covered_specs, failed_cases = _read_render_results(update_dir)
+
+  def selected(p):
+    return renderer_spec(p) is not None and matches_test_patterns(case_name_of(p), patterns)
 
   # Scan update_dir for files to potentially update or add
   for ext in ['tif', 'json']:
@@ -89,6 +141,13 @@ def _get_deletes_updates(update_dir, golden_dir, diffimg_path):
     # Note: glob with root_dir returns relative paths, so we use relpath for python < 3.10 compatibility
     base_files = set(os.path.join('.', os.path.relpath(p, golden_dir)) for p in glob.glob(os.path.join(golden_dir, '**', f'*.{ext}'), recursive=True) if os.path.isfile(p))
     new_files = set(os.path.join('.', os.path.relpath(p, update_dir)) for p in glob.glob(os.path.join(update_dir, '**', f'*.{ext}'), recursive=True) if os.path.isfile(p))
+
+    if patterns:
+      base_files = set(filter(selected, base_files))
+      new_files = set(filter(selected, new_files))
+    if failed_cases:
+      base_files = {p for p in base_files if case_name_of(p) not in failed_cases}
+      new_files = {p for p in new_files if case_name_of(p) not in failed_cases}
 
     # A golden absent from the new render set is only stale if this render set actually covered
     # the renderer that produced it. Each platform renders on its own CI matrix leg (desktop
@@ -98,6 +157,12 @@ def _get_deletes_updates(update_dir, golden_dir, diffimg_path):
     # platform's baselines. Files whose names do not encode a renderer are never deleted; they
     # are still refreshed through the update path below.
     rendered_specs = {spec for spec in map(renderer_spec, new_files) if spec}
+    # A filtered render set can legitimately be empty for a renderer, for instance when the change
+    # removes the test it targets. Its goldens on that renderer are stale all the same, so for a
+    # filtered update a renderer also counts as covered when it ran at all. This is limited to the
+    # filtered case, where the deletes cannot reach beyond the selected test cases anyway.
+    if patterns:
+      rendered_specs |= covered_specs
     delete_files = [p for p in (base_files - new_files)
                     if renderer_spec(p) in rendered_specs]
 
@@ -194,12 +259,24 @@ if __name__ == "__main__":
   # write-to-branch mode
   parser.add_argument('--source', help='Directory containing the new goldens')
   parser.add_argument('--commit-msg', help='Message for the commit to the golden repo')
+  parser.add_argument('--test_filter',
+                      help=('Only update the goldens of these test cases: fnmatch patterns '
+                            'separated by commas, matched against '
+                            '"{test}.{platform}-{backend}.{target}". Every other golden is left '
+                            'untouched. This is what RDIFF_ACCEPT_NEW_GOLDENS=<filter> passes.'))
 
   # merge-to-main mode (used in postsubmit)
   parser.add_argument('--merge-to-main', action="store_true", help='Merge to main the given branch')
   parser.add_argument('--filament-tag', help='Tag to append to the commit message on merge')
 
   args, _ = parser.parse_known_args(sys.argv[1:])
+  # Checked before anything else, and in particular before the golden repo is cloned: a filter that
+  # names no test must stop the update rather than turn it into a full one.
+  try:
+    parse_test_filter_arg(args.test_filter)
+  except TestFilterError as e:
+    print(f'Error: {e}', file=sys.stderr)
+    sys.exit(2)
   config = {}
   golden_manager = GoldenManager(
       os.getcwd(),
@@ -222,7 +299,8 @@ if __name__ == "__main__":
       print(f"Error: diffimg tool not found at {diffimg_path}. Please build it first (e.g., ./build.sh debug diffimg)")
       sys.exit(1)
     assert os.path.exists(args.source), f'{args.source} (--source) directory not found'
-    deletes, updates = _get_deletes_updates(args.source, base_golden_dir, diffimg_path)
+    deletes, updates = _get_deletes_updates(args.source, base_golden_dir, diffimg_path,
+                                            test_filter=args.test_filter)
     config = {
         CONFIG_PUSH_TO_REMOTE: args.push_to_remote,
         CONFIG_GOLDENS_BRANCH: args.branch,
@@ -234,7 +312,11 @@ if __name__ == "__main__":
     _do_update(golden_manager, config)
   # This is the merge-to-main mode
   elif args.branch and args.merge_to_main and args.filament_tag:
-    golden_manager.merge_to_main(branch=args.branch, tag=args.filament_tag, push_to_remote=True)
+    try:
+      golden_manager.merge_to_main(branch=args.branch, tag=args.filament_tag, push_to_remote=True)
+    except RuntimeError as e:
+      print(f'Error: {e}', file=sys.stderr)
+      sys.exit(1)
   # Else, we're in interactive mode of write-to-branch (for local execution).
   else:
     if not os.path.exists(diffimg_path):

@@ -17,7 +17,7 @@ import os
 import json
 import shutil
 
-from utils import ArgParseImpl, important_print
+from utils import ArgParseImpl, important_print, parse_test_filter_arg, TestFilterError
 
 import test_config
 from results import RESULT_OK
@@ -38,6 +38,11 @@ if __name__ == "__main__":
                       type=int)
 
   args, _ = parser.parse_known_args(sys.argv[1:])
+  try:
+    parse_test_filter_arg(args.test_filter)
+  except TestFilterError as e:
+    print(f'Error: {e}', file=sys.stderr)
+    sys.exit(2)
   test = test_config.parse_from_path(args.test)
 
   renderer = RendererFactory.create(

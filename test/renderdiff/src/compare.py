@@ -4,11 +4,12 @@ import os
 import sys
 import pprint
 import json
-import fnmatch
 import subprocess
 import tempfile
 
 from utils import execute, ArgParseImpl, important_print, mkdir_p, renderer_platform
+from utils import parse_test_filter_arg, matches_test_patterns, match_test_pattern, case_name_of
+from utils import TestFilterError
 from results import RESULT_OK, RESULT_FAILED, RESULT_MISSING, GOLDEN_MISSING
 import test_config
 
@@ -62,17 +63,44 @@ def _run_diffimg(diffimg_path, ref_path, cand_path, tolerance=None, diff_out_pat
       os.remove(config_file)
 
 
+def _mark_accepted(results, accept_patterns):
+  """Flags the failures that the change has declared to be expected.
+
+  A failure whose test case matches one of the accept patterns (from RDIFF_ACCEPT_NEW_GOLDENS=...)
+  keeps its result, so that the viewer and the artifact still show what changed, and gains
+  'accepted': True, which keeps it from failing the run. Cases that match but did not fail are
+  left alone.
+
+  A result with an 'error' is never accepted: diffimg could not compare the images at all (an
+  unreadable TIFF, say), so there is no difference to accept, and postsubmit would fail on the
+  same image rather than update its golden.
+
+  This is not the exact set of goldens postsubmit replaces. Postsubmit renders every selected case
+  and replaces each one whose image differs from its golden at all, or whose settings JSON differs
+  as text, without the per-test tolerance applied here. A selected case that passed within its
+  tolerance, or changed only its settings, is replaced as well.
+  """
+  if not accept_patterns:
+    return
+  for r in results:
+    if r['result'] == RESULT_OK or 'error' in r:
+      continue
+    if matches_test_patterns(case_name_of(r['name']), accept_patterns):
+      r['accepted'] = True
+
 def _compare_goldens(base_dir, comparison_dir, diffimg_path, out_dir=None, test_filter=None,
-                     test_config_path=None, platform=None):
-  def test_name(p):
-    return p.replace('.tif', '')
+                     test_config_path=None, platform=None, accept_filter=None):
+  # A filter that was given but names nothing raises TestFilterError rather than selecting every
+  # test (see parse_test_filter_arg).
+  filter_patterns = parse_test_filter_arg(test_filter, '--test_filter') or []
+  accept_patterns = parse_test_filter_arg(accept_filter, '--accept_filter') or []
 
   golden_files = glob.glob(os.path.join(base_dir, "./**/*.tif"), recursive=True)
   comp_files = glob.glob(os.path.join(comparison_dir, "./**/*.tif"), recursive=True)
 
-  if test_filter:
-    golden_files = [f for f in golden_files if fnmatch.fnmatch(test_name(os.path.basename(f)), test_filter)]
-    comp_files = [f for f in comp_files if fnmatch.fnmatch(test_name(os.path.basename(f)), test_filter)]
+  if filter_patterns:
+    golden_files = [f for f in golden_files if matches_test_patterns(case_name_of(f), filter_patterns)]
+    comp_files = [f for f in comp_files if matches_test_patterns(case_name_of(f), filter_patterns)]
 
   # A single CI job only renders one platform (desktop renders the native gltf_viewer against
   # Mesa, web renders the wasm build in a headless browser; each is its own matrix leg), so
@@ -161,9 +189,9 @@ def _compare_goldens(base_dir, comparison_dir, diffimg_path, out_dir=None, test_
 
     # For files that are rendered but not in the golden directory
     comparison_files = glob.glob(os.path.join(comp_test_dir, "*.tif"))
-    if test_filter:
-      comparison_files = [f for f in comparison_files \
-                          if fnmatch.fnmatch(test_name(os.path.basename(f)), test_filter)]
+    if filter_patterns:
+      comparison_files = [f for f in comparison_files
+                          if matches_test_patterns(case_name_of(f), filter_patterns)]
     # This glob is independent of the one above, so it needs the same scoping; otherwise a
     # platform-scoped run would flag another platform's renders as GOLDEN_MISSING.
     if platform:
@@ -176,6 +204,8 @@ def _compare_goldens(base_dir, comparison_dir, diffimg_path, out_dir=None, test_
           'name': test_case,
           'result': GOLDEN_MISSING,
         })
+
+    _mark_accepted(results, accept_patterns)
 
     if output_test_dir:
       # Namespaced when scoped, because the matrix legs upload into a shared artifact tree and
@@ -204,7 +234,28 @@ def _failure_stats(result):
     'n/a' if failing_pixels is None else f'{failing_pixels}',
   )
 
-def _report_to_github(results, failed):
+def _failure_line(k):
+  line = f"   {k['name']} ({k['result']})"
+  if 'stats' in k:
+    stats = k['stats']
+    if 'maxDiffFound' in stats:
+      line += f"\n     Max Diff: {stats['maxDiffFound']}"
+    if 'failingPixelCount' in stats:
+      line += f"\n     Failing Pixels: {stats['failingPixelCount']}"
+  return line
+
+def _unused_accept_patterns(results, accept_patterns, config_case_names=()):
+  """The accept patterns that match neither a compared test case nor a case of the test suite.
+
+  A platform-scoped run compares one platform only, so a pattern for the other platform matches
+  nothing here; checking the suite's case names as well, across every platform, keeps that from
+  being reported. What remains is most likely a typo. The compared results still count on their
+  own, because a test the change removed has goldens but no case in the suite.
+  """
+  names = [case_name_of(r['name']) for r in results] + list(config_case_names)
+  return [p for p in accept_patterns if not any(match_test_pattern(n, p) for n in names)]
+
+def _report_to_github(results, failed, accepted=(), unused_accept_patterns=()):
   """Reports failures to the GitHub Actions UI, in addition to the log.
 
   By the time this runs, the job's log holds several thousand lines of build and render output, so
@@ -223,27 +274,53 @@ def _report_to_github(results, failed):
     # be encoded. Only the summary is worth spelling out here; the log has the rest.
     print(f"::error title=renderdiff: {k['name']}::{k['result']} "
           f"(max diff {max_diff}, failing pixels {failing_pixels})")
+  for k in accepted:
+    max_diff, failing_pixels = _failure_stats(k)
+    print(f"::warning title=renderdiff (accepted): {k['name']}::{k['result']} "
+          f"(max diff {max_diff}, failing pixels {failing_pixels}); accepted by "
+          f"RDIFF_ACCEPT_NEW_GOLDENS, the golden will be updated in postsubmit")
+  for p in unused_accept_patterns:
+    print(f"::warning title=renderdiff: unused accept pattern::RDIFF_ACCEPT_NEW_GOLDENS pattern "
+          f"'{p}' matched no compared test case")
 
   summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
   if not summary_path:
     return
 
-  lines = [
-    '## Renderdiff',
-    '',
-    f'Compared {len(results) - len(failed)} / {len(results)} images successfully.',
-    '',
-  ]
-  if failed:
-    lines += [
+  def table(rows):
+    out = [
       '| Test | Result | Max diff | Failing pixels |',
       '| --- | --- | ---: | ---: |',
     ]
-    for k in failed:
+    for k in rows:
       max_diff, failing_pixels = _failure_stats(k)
-      lines.append(f"| `{k['name']}` | {k['result']} | {max_diff} | {failing_pixels} |")
+      out.append(f"| `{k['name']}` | {k['result']} | {max_diff} | {failing_pixels} |")
+    return out + ['']
+
+  lines = [
+    '## Renderdiff',
+    '',
+    f'Compared {len(results) - len(failed) - len(accepted)} / {len(results)} images successfully.',
+    '',
+  ]
+  if failed:
+    lines += table(failed)
+  if accepted:
     lines += [
+      f'### Accepted ({len(accepted)})',
       '',
+      'These differ from their goldens, but match `RDIFF_ACCEPT_NEW_GOLDENS` in the commit '
+      'message. They do not fail the run, and postsubmit will replace their goldens.',
+      '',
+    ] + table(accepted)
+  if unused_accept_patterns:
+    lines += [
+      'These `RDIFF_ACCEPT_NEW_GOLDENS` patterns matched no compared test case: ' +
+      ', '.join(f'`{p}`' for p in unused_accept_patterns),
+      '',
+    ]
+  if failed or accepted:
+    lines += [
       'Rendered images, goldens and diffs are attached to this run as an artifact.',
     ]
   lines.append('')
@@ -257,7 +334,13 @@ if __name__ == '__main__':
   parser.add_argument('--dest', help='Directory of the comparison of the diff.')
   parser.add_argument('--out', help='Directory of output for the result of the diff.')
   parser.add_argument('--diffimg', help='Path to the diffimg tool.', required=True)
-  parser.add_argument('--test_filter', help='Filter for the tests to run')
+  parser.add_argument('--test_filter',
+                      help=('Filter for the tests to compare: fnmatch patterns separated by commas, '
+                            'matched against "{test}.{platform}-{backend}.{target}".'))
+  parser.add_argument('--accept_filter',
+                      help=('Test cases whose differences are expected, in the --test_filter '
+                            'syntax. They are still compared and reported, but do not fail the '
+                            'run. This is what RDIFF_ACCEPT_NEW_GOLDENS=<filter> passes.'))
   parser.add_argument('--test', help='Path to test configuration JSON file for tolerance settings.')
   parser.add_argument('--platform',
                       help=('Restrict the comparison to goldens and renders produced by this '
@@ -266,6 +349,13 @@ if __name__ == '__main__':
                             'not reported as missing. Also namespaces the output JSON.'))
 
   args, _ = parser.parse_known_args(sys.argv[1:])
+
+  try:
+    accept_patterns = parse_test_filter_arg(args.accept_filter, '--accept_filter') or []
+    parse_test_filter_arg(args.test_filter, '--test_filter')
+  except TestFilterError as e:
+    print(f'Error: {e}', file=sys.stderr)
+    sys.exit(2)
 
   dest = args.dest
   if not dest:
@@ -279,35 +369,36 @@ if __name__ == '__main__':
 
   results = _compare_goldens(args.src, dest, args.diffimg, out_dir=args.out,
                              test_filter=args.test_filter, test_config_path=args.test,
-                             platform=args.platform)
+                             platform=args.platform, accept_filter=args.accept_filter)
 
   # Categorize results
-  failed = [k for k in results if k['result'] != RESULT_OK]
+  accepted = [k for k in results if k['result'] != RESULT_OK and k.get('accepted')]
+  failed = [k for k in results if k['result'] != RESULT_OK and not k.get('accepted')]
   passed = [k for k in results if k['result'] == RESULT_OK]
-
-  # Create detailed failure report
-  failed_details = []
-  for k in failed:
-    failure_line = f"   {k['name']} ({k['result']})"
-    if 'stats' in k:
-      stats = k['stats']
-      if 'maxDiffFound' in stats:
-        failure_line += f"\n     Max Diff: {stats['maxDiffFound']}"
-      if 'failingPixelCount' in stats:
-        failure_line += f"\n     Failing Pixels: {stats['failingPixelCount']}"
-    failed_details.append(failure_line)
+  config_case_names = []
+  if accept_patterns and args.test and os.path.exists(args.test):
+    try:
+      config_case_names = test_config.parse_from_path(args.test).case_names()
+    except Exception as e:
+      important_print(f"Warning: Could not parse test config {args.test}: {e}")
+  unused_accept_patterns = _unused_accept_patterns(results, accept_patterns, config_case_names)
 
   # Main summary
   success_count = len(passed)
   important_print(f'Successfully compared {success_count} / {len(results)} images')
 
-  if failed_details:
-    pstr = 'Failed:'
-    for detail in failed_details:
-      pstr += '\n' + detail
-    important_print(pstr)
+  if accepted:
+    important_print('Accepted (RDIFF_ACCEPT_NEW_GOLDENS):\n' +
+                    '\n'.join(_failure_line(k) for k in accepted))
 
-  _report_to_github(results, failed)
+  if unused_accept_patterns:
+    important_print('These RDIFF_ACCEPT_NEW_GOLDENS patterns matched no compared test case:\n' +
+                    '\n'.join(f'   {p}' for p in unused_accept_patterns))
+
+  if failed:
+    important_print('Failed:\n' + '\n'.join(_failure_line(k) for k in failed))
+
+  _report_to_github(results, failed, accepted, unused_accept_patterns)
 
   if len(failed) > 0:
     exit(1)

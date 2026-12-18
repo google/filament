@@ -95,8 +95,16 @@ renderings, do the following step
   `test/renderdiff/tests/presubmit.json`). For example, `--test=test/renderdiff/tests/sample.json`.
 - `--platform=<desktop|web>`: Which platform to build and render for (defaults to `desktop`).
   Passed to `compare.py` as well, which scopes the comparison to that platform's goldens.
-- `--test_filter=<filter>`: Run a subset of tests using fnmatch wildcards (`*`). It filters against
-  the pattern `{test.name}.{platform}-{backend}.{target}`.
+- `--test_filter=<filter>`: Run a subset of tests. The filter is a list of fnmatch patterns (`*`,
+  `?`, `[...]`) separated by commas, matched case-sensitively against
+  `{test.name}.{platform}-{backend}.{target}`. Spaces around a pattern are ignored, but a pattern
+  cannot contain any, and a filter that names no test is an error. A pattern also matches when it
+  covers only the leading fields, so `MSAA` selects every case of the `MSAA` test (but not
+  `MSAAFoo`) and `MSAA.desktop-vulkan` every `MSAA` case on that renderer. This is the same syntax
+  `RDIFF_ACCEPT_NEW_GOLDENS=<filter>` takes (see below).
+- `--accept_filter=<filter>` (`local_test.sh` only): Test cases, in the `--test_filter` syntax,
+  whose differences from the goldens are expected. They are still compared and reported, but do
+  not fail the run. This previews what presubmit does with `RDIFF_ACCEPT_NEW_GOLDENS=<filter>`.
 - `--no_rebuild`: Skip rebuilding the executables (`gltf_viewer` and `filament-samples`).
 - `--build-only`: Build the executables and stop, without rendering. Used by the CI job that warms
   the compiler cache.
@@ -171,6 +179,45 @@ This has the following effects:
 
 The cost of this route is that nothing verifies the new goldens before they land: presubmit does
 not compare, so the first evidence that they are right is the next PR passing.
+
+#### Accepting new goldens for specific tests only
+
+When a change is only expected to alter some tests, name them, so that every other test is still
+checked. The tag has to start its line; an indented line is not read, so an example can be quoted
+in a commit message by indenting it:
+
+```
+RDIFF_ACCEPT_NEW_GOLDENS=MSAA, Bloom.desktop-vulkan
+```
+
+The value is a test filter in the `--test_filter` syntax: fnmatch patterns separated by commas,
+matched against `{test.name}.{platform}-{backend}.{target}`, where a bare test name such as `MSAA`
+selects all of that test's cases. Then:
+- The presubmit test `test-renderdiff` still renders and compares everything, against the `main`
+  goldens. Differences in the selected cases, including a new test with no golden yet or a removed
+  test whose golden remains, are listed as *accepted* in the run summary and do not fail the check.
+  Any other difference does. A render that crashes or fails still fails the check, selected or not.
+- When the PR is merged, the postsubmit CI renders only the selected cases, and replaces (or
+  prunes) only their goldens; every other golden is left as it is. A platform with no selected case
+  is not built at all. Postsubmit replaces every selected golden that differs at all, without the
+  test's tolerance, so a selected case that passed presubmit within its tolerance is refreshed too.
+
+To check a filter before putting it in the commit message, run it locally with
+`bash test/renderdiff/local_test.sh --accept_filter='MSAA, Bloom.desktop-vulkan'`, or render just
+those cases with `--test_filter`. A pattern that matches no case of the test suite is reported as a
+warning in the run summary. A malformed tag fails `test-renderdiff`, whatever the change touches:
+an empty filter, patterns separated by spaces rather than commas, or any character other than test
+name characters, `*?[]!`, commas, spaces and tabs. A case that `diffimg` could not compare at all
+(an unreadable image, say) is never accepted.
+
+A few more rules:
+- Several tags add up, and a bare `RDIFF_ACCEPT_NEW_GOLDENS` anywhere accepts every test.
+- Presubmit reads the messages of every commit of the PR, but postsubmit reads only the commit that
+  lands on `main`. **The final commit message, which is the squash commit's message when the PR is
+  squashed, must contain every tag line**; a tag that only an earlier commit of the PR carried is
+  honored by presubmit and then ignored by postsubmit, which leaves the old goldens in place.
+- `RDIFF_BRANCH` is ignored when `RDIFF_ACCEPT_NEW_GOLDENS` is present, in presubmit as in
+  postsubmit.
 
 ### Using the 'Renderdiff Goldens' workflow
 
