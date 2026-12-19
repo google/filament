@@ -23,6 +23,9 @@ on:
   release:
     types: [created]
 
+permissions:
+  contents: read
+
 jobs:
   build-linux:
     name: build-linux
@@ -233,9 +236,21 @@ jobs:
     # Depends on the the Android build for the Android binaries.
     # Depends on the Mac, Linux, and Windows builds for host tools.
     needs: [build-mac, build-linux, build-windows, build-android]
-    if: github.event_name == 'release' || github.event.inputs.platform == 'android'
+    if: github.repository == 'google/filament' && (github.event_name == 'release' || github.event.inputs.platform == 'android')
+    concurrency:
+      group: sonatype-publish-${{ github.event.inputs.release_tag || github.ref }}
+      cancel-in-progress: false
     permissions:
-      contents: write
+      contents: read
+      id-token: write
+    env:
+      AR_PROJECT: "oss-exit-gate-prod"
+      AR_LOCATION: "us"
+      AR_REPO: "filament--mavencentral"
+      AR_MAVEN_URL: "https://us-maven.pkg.dev/oss-exit-gate-prod/filament--mavencentral"
+      PKG_NAMESPACE: "com.google.android.filament"
+      FILAMENT_ARTIFACTS: "cmgen filamat-android filament-android filament-utils-android gltfio-android matc"
+      MANIFEST_BUCKET: "gs://oss-exit-gate-prod-projects-bucket/filament/mavencentral/manifests"
     steps:
       - name: Decide Git ref
         id: git_ref
@@ -255,27 +270,117 @@ jobs:
       - uses: ./.github/actions/linux-prereq
       - name: Download Android Release
         run: |
-          gh release download ${TAG} \
-            --repo ${{ github.repository }} \
+          gh release download "${TAG}" \
+            --repo "${GH_REPO}" \
             --pattern 'filament-*-android-native.tgz'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.git_ref.outputs.tag }}
       - name: Unzip Android Release
         run: |
           mkdir -p out/android-release
-          tar -xzvf filament-${TAG}-android-native.tgz -C out/android-release/
+          tar -xzvf "filament-${TAG}-android-native.tgz" -C out/android-release/
         env:
           TAG: ${{ steps.git_ref.outputs.tag }}
-      - name: Publish To Sonatype
-        run: |
-          cd android
-          ./gradlew publishToSonatype closeAndReleaseSonatypeStagingRepository
+      - name: Validate release version
+        id: release_version
+        shell: bash
         env:
-          ORG_GRADLE_PROJECT_sonatypeUsername: ${{ secrets.SONATYPE_USERNAME }}
-          ORG_GRADLE_PROJECT_sonatypePassword: ${{ secrets.SONATYPE_PASSWORD }}
+          TAG: ${{ steps.git_ref.outputs.tag }}
+        run: |
+          set -euo pipefail
+          RELEASE_VERSION="$(grep '^VERSION_NAME=' android/gradle.properties | cut -d= -f2- | tr -d '[:space:]')"
+          EXPECTED_VERSION="${TAG#v}"
+          if [ -z "${RELEASE_VERSION}" ]; then
+            echo "error: VERSION_NAME in android/gradle.properties is empty" >&2
+            exit 1
+          fi
+          if [[ "${RELEASE_VERSION^^}" == *SNAPSHOT* ]]; then
+            echo "error: refusing to publish SNAPSHOT version '${RELEASE_VERSION}' to OSS Exit Gate" >&2
+            exit 1
+          fi
+          if [ "${RELEASE_VERSION}" != "${EXPECTED_VERSION}" ]; then
+            echo "error: VERSION_NAME '${RELEASE_VERSION}' does not match release tag '${TAG}'" >&2
+            exit 1
+          fi
+          echo "version=${RELEASE_VERSION}" >> "${GITHUB_OUTPUT}"
+      - name: Build and sign Maven publications before GCP authentication
+        shell: bash
+        env:
           ORG_GRADLE_PROJECT_signingKey: ${{ secrets.MAVEN_SIGNING_KEY }}
           ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd android
+          ./gradlew publishToMavenLocal
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Clear stale Artifact Registry versions (version-scoped)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.release_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          packages_json="$(gcloud artifacts packages list \
+            --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+            --format=json)"
+          for artifact in ${FILAMENT_ARTIFACTS}; do
+            ar_pkg="${PKG_NAMESPACE}:${artifact}"
+            existing_pkg="$(printf '%s' "${packages_json}" | jq -r --arg pkg "${ar_pkg}" \
+              '.[] | select(.name == $pkg or (.name | endswith("/packages/" + $pkg))) | .name')"
+            if [ -n "${existing_pkg}" ]; then
+              existing_ver="$(gcloud artifacts versions list \
+                --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+                --package="${ar_pkg}" --format=json | jq -r --arg ver "${RELEASE_VERSION}" \
+                  '.[] | select(.name == $ver or (.name | endswith("/versions/" + $ver))) | .name')"
+              if [ -n "${existing_ver}" ]; then
+                gcloud artifacts versions delete "${RELEASE_VERSION}" \
+                  --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+                  --package="${ar_pkg}" --quiet
+              fi
+            fi
+          done
+      - name: Stage signed artifacts to OSS Exit Gate Artifact Registry
+        shell: bash
+        env:
+          ORG_GRADLE_PROJECT_RELEASE_REPOSITORY_URL: "https://us-maven.pkg.dev/oss-exit-gate-prod/filament--mavencentral"
+          ORG_GRADLE_PROJECT_SNAPSHOT_REPOSITORY_URL: "https://us-maven.pkg.dev/oss-exit-gate-prod/filament--mavencentral"
+          ORG_GRADLE_PROJECT_SONATYPE_NEXUS_USERNAME: "oauth2accesstoken"
+          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.MAVEN_SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TOKEN="$(gcloud auth print-access-token)"
+          echo "::add-mask::${TOKEN}"
+          cd android
+          ORG_GRADLE_PROJECT_SONATYPE_NEXUS_PASSWORD="${TOKEN}" \
+            ./gradlew publishAllPublicationsToMavenRepository
+          unset TOKEN
+      - name: Upload OSS Exit Gate release manifest
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.release_version.outputs.version }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+          manifest="${RUNNER_TEMP}/manifest-filament-${RELEASE_VERSION}-${RUN_ID}-${RUN_ATTEMPT}.json"
+          trap 'rm -f "${manifest}"' EXIT
+          jq -n \
+            --arg ns "${PKG_NAMESPACE}" \
+            --arg ver "${RELEASE_VERSION}" \
+            --arg arts "${FILAMENT_ARTIFACTS}" \
+            '{publish_all: false, publishing_groups: [{namespace: $ns, packages: ($arts | split(" ") | map({name: ., version: $ver}))}]}' \
+            > "${manifest}"
+          unset CLOUDSDK_CORE_PROJECT
+          gcloud storage cp --if-generation-match=0 "${manifest}" \
+            "${MANIFEST_BUCKET}/manifest-filament-${RELEASE_VERSION}-${RUN_ID}-${RUN_ATTEMPT}.json"
 
   build-ios:
     name: build-ios
