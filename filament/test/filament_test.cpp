@@ -4419,6 +4419,44 @@ protected:
 
 } // namespace
 
+TEST_F(SceneCacheTest, ChangingOnlyDrawRangeReusesRenderPrimitive) {
+    auto& rcm = engine->getRenderableManager();
+    Entity const e = createEntity();
+    VertexBuffer* const vb = VertexBuffer::Builder()
+            .vertexCount(6)
+            .bufferCount(1)
+            .attribute(VertexAttribute::POSITION, 0, VertexBuffer::AttributeType::FLOAT3)
+            .build(*engine);
+    mVertexBuffers.push_back(vb);
+    IndexBuffer* const ib = IndexBuffer::Builder()
+            .indexCount(6)
+            .bufferType(IndexBuffer::IndexType::USHORT)
+            .build(*engine);
+    mIndexBuffers.push_back(ib);
+    auto const type = RenderableManager::PrimitiveType::TRIANGLES;
+    RenderableManager::Builder(1)
+            .boundingBox({{ 0, 0, 0 }, { 1, 1, 1 }})
+            .geometry(0, type, vb, ib, 0, 6)
+            .build(*engine, e);
+
+    auto const ri = rcm.getInstance(e);
+    auto const& primitive = downcast(rcm).getRenderPrimitives(ri, 0)[0];
+    auto const indexed = primitive.getHwHandle();
+    rcm.setGeometryAt(ri, 0, type, vb, ib, 3, 3);
+    EXPECT_EQ(indexed, primitive.getHwHandle());
+    EXPECT_EQ(3u, primitive.getOffset());
+    EXPECT_EQ(3u, primitive.getCount());
+
+    rcm.setGeometryAt(ri, 0, type, vb, 0, 6);
+    auto const nonIndexed = primitive.getHwHandle();
+    EXPECT_NE(indexed, nonIndexed);
+    EXPECT_FALSE(primitive.isIndexed());
+    rcm.setGeometryAt(ri, 0, type, vb, 3, 3);
+    EXPECT_EQ(nonIndexed, primitive.getHwHandle());
+    EXPECT_EQ(3u, primitive.getOffset());
+    EXPECT_EQ(3u, primitive.getCount());
+}
+
 TEST_F(SceneCacheTest, DestroyedEntityIsEvictedFromAllViews) {
     Scene* scene = createScene();
     View* x = createView();
