@@ -32,12 +32,22 @@
 #include "vulkan/utils/Definitions.h"
 #include "vulkan/VulkanCommands.h"
 
+#include <backend/DriverEnums.h>
+#include <backend/Program.h>
+
+#include <bluevk/BlueVK.h>
+
 #include <utils/bitset.h>
+#include <utils/CString.h>
 #include <utils/FixedCapacityVector.h>
 #include <utils/Mutex.h>
 #include <utils/StructureOfArrays.h>
 
 #include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace filament::backend {
 
@@ -247,6 +257,128 @@ struct VulkanMemoryMappedBuffer : public HwMemoryMappedBuffer, Resource {
     MapBufferAccessFlags access{};
     uint32_t size = 0;
     uint32_t offset = 0;
+};
+
+struct PushConstantDescription {
+    explicit PushConstantDescription(backend::Program const& program);
+
+    VkPushConstantRange const* getVkRanges() const noexcept { return mRanges; }
+    uint32_t getVkRangeCount() const noexcept { return mRangeCount; }
+    void write(VkCommandBuffer cmdbuf, VkPipelineLayout layout, backend::ShaderStage stage,
+            uint8_t index, backend::PushConstantVariant const& value);
+
+private:
+    static constexpr uint32_t ENTRY_SIZE = sizeof(uint32_t);
+
+    struct ConstantDescription {
+        utils::FixedCapacityVector<backend::ConstantType> types;
+        uint32_t offset = 0;
+    };
+
+    // Describes the constants in each shader stage.
+    ConstantDescription mDescriptions[Program::SHADER_TYPE_COUNT];
+    VkPushConstantRange mRanges[Program::SHADER_TYPE_COUNT];
+    uint32_t mRangeCount;
+};
+
+// Encapsulates a VkShaderModule pair. The shader modules and cancellation flag live in a
+// ref-counted ProgramInfo so async pipeline prewarming can keep VkShaderModules alive on the
+// compiler thread without making VulkanProgram itself a ThreadSafeResource.
+struct VulkanProgram : public HwProgram, fvkmemory::Resource {
+    // TODO: handle compute shaders.
+    // The expected order of shaders - from frontend to backend - is vertex, fragment, compute.
+    static constexpr uint8_t const MAX_SHADER_MODULES = 2;
+
+    struct ProgramInfo {
+        ProgramInfo(VulkanContext const& context, VkDevice device, Program const& builder) noexcept;
+        ~ProgramInfo();
+
+        ProgramInfo(ProgramInfo const&) = delete;
+        ProgramInfo& operator=(ProgramInfo const&) = delete;
+
+        inline void cancelParallelCompilation() noexcept {
+            mParallelCompilationCanceled.store(true, std::memory_order_release);
+        }
+
+        inline bool isParallelCompilationCanceled() const noexcept {
+            return mParallelCompilationCanceled.load(std::memory_order_acquire);
+        }
+
+        inline VkShaderModule getVertexShader() const noexcept { return mShaders[0]; }
+
+        inline VkShaderModule getFragmentShader() const noexcept { return mShaders[1]; }
+
+        PushConstantDescription pushConstantDescription;
+        utils::CString programString;
+        VkDevice const device;
+
+    private:
+        VkShaderModule mShaders[MAX_SHADER_MODULES] = { VK_NULL_HANDLE };
+        std::atomic<bool> mParallelCompilationCanceled{ false };
+    };
+
+    VulkanProgram(VulkanContext const& context, VkDevice device, Program const& builder) noexcept;
+    ~VulkanProgram() = default;
+
+    /**
+     * Cancels any parallel compilation jobs that have not yet run for this
+     * program.
+     */
+    inline void cancelParallelCompilation() noexcept {
+        mInfo->cancelParallelCompilation();
+    }
+
+    /**
+     * Writes out any queued push constants using the provided VkPipelineLayout.
+     *
+     * @param layout The layout that is to be used along with these push constants,
+     *               in the next draw call.
+     */
+    void flushPushConstants(VkPipelineLayout layout);
+
+    inline VkShaderModule getVertexShader() const noexcept { return mInfo->getVertexShader(); }
+
+    inline VkShaderModule getFragmentShader() const noexcept { return mInfo->getFragmentShader(); }
+
+    inline uint32_t getPushConstantRangeCount() const noexcept {
+        return mInfo->pushConstantDescription.getVkRangeCount();
+    }
+
+    inline VkPushConstantRange const* getPushConstantRanges() const noexcept {
+        return mInfo->pushConstantDescription.getVkRanges();
+    }
+
+    inline std::shared_ptr<ProgramInfo> const& getProgramInfo() const noexcept {
+        return mInfo;
+    }
+
+    inline utils::CString const& getProgramString() const noexcept {
+        return mInfo->programString;
+    }
+
+    inline void writePushConstant(VkCommandBuffer cmdbuf, VkPipelineLayout layout,
+            backend::ShaderStage stage, uint8_t index, backend::PushConstantVariant const& value) {
+        // It's possible that we don't have the layout yet. When external samplers are used, bindPipeline()
+        // in VulkanDriver returns early, without binding a layout. If that happens, the layout is not
+        // set until draw time. Any push constants that are written during that time should be saved for
+        // later, and flushed when the layout is set.
+        if (layout != VK_NULL_HANDLE) {
+            mInfo->pushConstantDescription.write(cmdbuf, layout, stage, index, value);
+        } else {
+            mQueuedPushConstants.push_back({cmdbuf, stage, index, value});
+        }
+    }
+
+private:
+    struct PushConstantInfo {
+        VkCommandBuffer cmdbuf;
+        backend::ShaderStage stage;
+        uint8_t index;
+        backend::PushConstantVariant value;
+    };
+
+    std::shared_ptr<ProgramInfo> mInfo;
+    std::vector<PushConstantInfo> mQueuedPushConstants;
 };
 
 // The render target bundles together a set of attachments, each of which can have one of the
