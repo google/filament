@@ -266,14 +266,14 @@ private:
     // Creates a pipeline, with all optional dynamic pipeline states disabled.
     // Note - because PipelineDynamicOptions is defined within VulkanPipelineCache,
     // we cannot define the function with a default arg for it explicitly.
-    inline VkPipeline createPipeline(const PipelineKey& key, VkRenderPass renderPass,
-            size_t* outBinarySize) noexcept {
-        return createPipeline(key, renderPass, {}, outBinarySize);
+    inline std::pair<VkPipeline, size_t> createPipeline(const PipelineKey& key, 
+            VkRenderPass renderPass, bool getBinarySize) noexcept {
+        return createPipeline(key, renderPass, {}, getBinarySize);
     }
 
     // These helpers all return unstable pointers that should not be stored.
-    VkPipeline createPipeline(const PipelineKey& key, VkRenderPass renderPass,
-            const PipelineDynamicOptions& dynamicOptions, size_t* outBinarySize) noexcept;
+    std::pair<VkPipeline, size_t> createPipeline(const PipelineKey& key, VkRenderPass renderPass,
+            const PipelineDynamicOptions& dynamicOptions, bool getBinarySize) noexcept;
 
     uint16_t computeDirtyDynamicState() noexcept;
 
