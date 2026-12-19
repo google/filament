@@ -555,6 +555,44 @@ class AndroidFlagBuilderTest(unittest.TestCase):
         self.assertIn("--resolution 1920x1080", quality_1080p)
         self.assertIn("-b", quality_1080p)
 
+    def test_android_dev_and_benchmark_filter_flag_builder(self) -> None:
+        from run_android_benchmark import build_harness_flags
+
+        dev_only = build_harness_flags(
+            api="vulkan",
+            json_filename="taa_dev.json",
+            upscaling="2",
+            perf_resolution="1920x1080",
+            perf_warmup=64,
+            perf_frames=128,
+            run_perf=False,
+            run_quality=True,
+            dump_dirname="dump_dev",
+            dev=True,
+            benchmark_filter="fox_obj_translate,boombox_obj_spin",
+        )
+        self.assertIn("-b", dev_only)
+        self.assertIn("--dev", dev_only)
+        self.assertNotIn("--dev-all-frames", dev_only)
+        self.assertIn("--benchmark-filter fox_obj_translate,boombox_obj_spin", dev_only)
+        self.assertIn("-d dump_dev", dev_only)
+
+        dev_all = build_harness_flags(
+            api="vulkan",
+            json_filename="taa_dev_all.json",
+            upscaling="2",
+            perf_resolution="1920x1080",
+            perf_warmup=64,
+            perf_frames=128,
+            run_perf=False,
+            run_quality=True,
+            dump_dirname="dump_dev_all",
+            dev=True,
+            dev_all_frames=True,
+        )
+        self.assertIn("--dev-all-frames", dev_all)
+        self.assertIn("-d dump_dev_all", dev_all)
+
 
 if __name__ == "__main__":
     unittest.main()
