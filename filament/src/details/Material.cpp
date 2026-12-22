@@ -387,6 +387,10 @@ bool FMaterial::hasParameter(std::string_view name) const noexcept {
 }
 
 bool FMaterial::isSampler(const char* name) const noexcept {
+    return isSampler(std::string_view{ name });
+}
+
+bool FMaterial::isSampler(std::string_view name) const noexcept {
     return mDefinition.samplerInterfaceBlock.hasSampler(name);
 }
 

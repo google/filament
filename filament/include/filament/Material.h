@@ -403,6 +403,10 @@ public:
     //! Indicates whether an existing parameter is a sampler or not.
     bool isSampler(const char* UTILS_NONNULL name) const noexcept;
 
+    //! Indicates whether an existing parameter is a sampler or not.
+    UTILS_NOAPIGEN
+    bool isSampler(std::string_view name) const noexcept;
+
     /**
      * Returns a view of the material source (.mat which is a JSON-ish file) string,
      * if it has been set. Otherwise, it returns a view of an empty string.
@@ -420,6 +424,10 @@ public:
      */
     const char* UTILS_NULLABLE getParameterTransformName(
             const char* UTILS_NONNULL samplerName) const noexcept;
+
+    UTILS_NOAPIGEN
+    const char* UTILS_NULLABLE getParameterTransformName(
+            std::string_view samplerName) const noexcept;
 
     template<typename T>
     using is_supported_parameter_t = MaterialInstance::is_supported_parameter_t<T>;
