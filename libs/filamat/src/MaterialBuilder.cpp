@@ -37,6 +37,7 @@
 
 #include <private/filament/BufferInterfaceBlock.h>
 #include <private/filament/ConstantInfo.h>
+#include <private/filament/DescriptorSets.h>
 #include <private/filament/SamplerInterfaceBlock.h>
 #include <private/filament/UibStructs.h>
 #include <private/filament/Variant.h>
@@ -723,6 +724,37 @@ void MaterialBuilder::prepareToBuild(MaterialInfo& info) noexcept {
 
     info.sib = sbb.name("MaterialParams").build();
     info.uib = ibb.name("MaterialParams").build();
+
+    using namespace backend;
+    info.descriptorSetLayout.descriptors =
+            FixedCapacityVector<DescriptorSetLayoutDescriptor>::with_capacity(
+                    1 + info.sib.getSize());
+    info.descriptorBindings = Program::DescriptorBindingsInfo::with_capacity(
+            info.descriptorSetLayout.descriptors.capacity());
+
+    info.descriptorSetLayout.descriptors.push_back({
+        .type = DescriptorType::UNIFORM_BUFFER,
+        .stageFlags = ShaderStageFlags::VERTEX | ShaderStageFlags::FRAGMENT,
+        .binding = +PerMaterialBindingPoints::MATERIAL_PARAMS,
+        .flags = DescriptorFlags::DYNAMIC_OFFSET,
+    });
+    info.descriptorBindings.push_back({
+        descriptor_sets::getDescriptorName(DescriptorSetBindingPoints::PER_MATERIAL,
+                +PerMaterialBindingPoints::MATERIAL_PARAMS),
+        DescriptorType::UNIFORM_BUFFER,
+        +PerMaterialBindingPoints::MATERIAL_PARAMS,
+    });
+    for (auto const& sampler : info.sib.getSamplerInfoList()) {
+        DescriptorType const descriptorType =
+                descriptor_sets::getDescriptorType(sampler.type, sampler.format);
+        info.descriptorSetLayout.descriptors.push_back({
+            .type = descriptorType,
+            .stageFlags = sampler.stages,
+            .binding = sampler.binding,
+            .flags = sampler.filterable ? DescriptorFlags::NONE : DescriptorFlags::UNFILTERABLE,
+        });
+        info.descriptorBindings.push_back({ sampler.uniformName, descriptorType, sampler.binding });
+    }
 
     info.isLit = isLit();
     info.hasDoubleSidedCapability = mDoubleSidedCapability;
@@ -1761,8 +1793,8 @@ void MaterialBuilder::writeCommonChunks(ChunkContainer& container, MaterialInfo&
     container.push<MaterialSamplerInterfaceBlockChunk>(info.sib);
 
     // Descriptor layout and descriptor name/binding mapping
-    container.push<MaterialDescriptorBindingsChuck>(info.sib);
-    container.push<MaterialDescriptorSetLayoutChunk>(info.sib);
+    container.push<MaterialDescriptorBindingsChuck>(info.descriptorBindings);
+    container.push<MaterialDescriptorSetLayoutChunk>(info.descriptorSetLayout);
 
     // User constant parameters
     FixedCapacityVector<MaterialConstant> constantsEntry(mConstants.size());
