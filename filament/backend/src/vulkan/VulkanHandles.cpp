@@ -43,15 +43,18 @@ namespace {
 size_t DESCRIPTOR_SET_GC_LIMIT = 10;
 
 inline VulkanBufferBinding getBufferObjectBinding(BufferObjectBinding bindingType) noexcept {
-    switch (bindingType) {
-        case BufferObjectBinding::VERTEX:
+    switch (uint8_t(bindingType)) {
+        case uint8_t(BufferObjectBinding::VERTEX):
             return VulkanBufferBinding::VERTEX;
-        case BufferObjectBinding::UNIFORM:
+        case uint8_t(BufferObjectBinding::UNIFORM):
             return VulkanBufferBinding::UNIFORM;
-        case BufferObjectBinding::SHADER_STORAGE:
+        case uint8_t(BufferObjectBinding::SHADER_STORAGE):
             return VulkanBufferBinding::SHADER_STORAGE;
-            // when adding more buffer-types here, make sure to update VulkanBuffer::loadFromCpu()
-            // if necessary.
+        case uint8_t(BufferObjectBinding::VERTEX) |
+                uint8_t(BufferObjectBinding::SHADER_STORAGE):
+            return VulkanBufferBinding::VERTEX_AND_SHADER_STORAGE;
+        default:
+            break;
     }
     return VulkanBufferBinding::UNKNOWN;
 }

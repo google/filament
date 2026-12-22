@@ -882,18 +882,25 @@ constexpr std::string_view to_string(ElementType type) noexcept {
     return "UNKNOWN";
 }
 
-//! Buffer object binding type
-enum class BufferObjectBinding : uint8_t {
-    VERTEX,
-    UNIFORM,
-    SHADER_STORAGE
+//! Bitmask describing the intended BufferObject binding type
+enum class UTILS_APIGEN_FLAGS BufferObjectBinding : uint8_t {
+    NONE            = 0x00,
+    VERTEX          = 0x01, //!< Buffer can be bound to a VertexBuffer
+    UNIFORM         = 0x02, //!< Buffer can be bound as a uniform buffer
+    SHADER_STORAGE  = 0x04, //!< Buffer can be bound as a shader storage buffer
 };
 
 constexpr std::string_view to_string(BufferObjectBinding type) noexcept {
-    switch (type) {
-        case BufferObjectBinding::VERTEX:           return "VERTEX";
-        case BufferObjectBinding::UNIFORM:          return "UNIFORM";
-        case BufferObjectBinding::SHADER_STORAGE:   return "SHADER_STORAGE";
+    switch (uint8_t(type)) {
+        case uint8_t(BufferObjectBinding::NONE):            return "NONE";
+        case uint8_t(BufferObjectBinding::VERTEX):          return "VERTEX";
+        case uint8_t(BufferObjectBinding::UNIFORM):         return "UNIFORM";
+        case uint8_t(BufferObjectBinding::SHADER_STORAGE):  return "SHADER_STORAGE";
+        case uint8_t(BufferObjectBinding::VERTEX) |
+                uint8_t(BufferObjectBinding::SHADER_STORAGE):
+            return "VERTEX | SHADER_STORAGE";
+        default:
+            break;
     }
     return "UNKNOWN";
 }
@@ -1865,6 +1872,8 @@ template<> struct utils::EnableBitMaskOperators<filament::backend::TextureUsage>
 template<> struct utils::EnableBitMaskOperators<filament::backend::StencilFace>
         : public std::true_type {};
 template<> struct utils::EnableBitMaskOperators<filament::backend::BufferUsage>
+        : public std::true_type {};
+template<> struct utils::EnableBitMaskOperators<filament::backend::BufferObjectBinding>
         : public std::true_type {};
 template<> struct utils::EnableBitMaskOperators<filament::backend::MapBufferAccessFlags>
         : public std::true_type {};

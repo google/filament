@@ -44,8 +44,7 @@ class Engine;
  * only when you need to share data between multiple VertexBuffer instances. It also allows you to
  * efficiently swap-out the buffers in VertexBuffer.
  *
- * NOTE: For now this is only used for vertex data, but in the future we may use it for other things
- * (e.g. compute).
+ * Buffer objects can also be used as shader storage buffers by compute and surface materials.
  *
  * @see VertexBuffer
  */
@@ -74,8 +73,19 @@ public:
         Builder& size(uint32_t byteCount) noexcept;
 
         /**
-         * The binding type for this buffer object. (defaults to VERTEX)
-         * @param bindingType Distinguishes between SSBO, VBO, etc. For now this must be VERTEX.
+         * Bitmask specifying the binding types for this buffer object. (defaults to VERTEX)
+         *
+         * BindingType::VERTEX and BindingType::SHADER_STORAGE may be combined
+         * (BindingType::VERTEX | BindingType::SHADER_STORAGE) so a single buffer can be accessed by
+         * compute/surface shaders as an SSBO and bound to a VertexBuffer. BindingType::UNIFORM
+         * cannot be combined with other binding types.
+         *
+         * Note: GLSL std430 aligns vec3 to 16 bytes, whereas tightly packed FLOAT3 vertex streams
+         * use a 12-byte stride. Ensure your VertexBuffer attribute strides/offsets and shader
+         * buffer declarations match (for example via 16-byte stride attributes, 16-byte-aligned
+         * C++ structs, or scalar float[]/uint[] arrays in GLSL).
+         *
+         * @param bindingType Bitmask of BindingType flags.
          * @return A reference to this Builder for chaining calls.
          */
         Builder& bindingType(BindingType bindingType) noexcept;

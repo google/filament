@@ -116,26 +116,38 @@ constexpr GLenum getBufferUsage(BufferUsage const usage) noexcept {
 }
 
 constexpr GLenum getBufferBindingType(BufferObjectBinding const bindingType) noexcept {
-    switch (bindingType) {
-        case BufferObjectBinding::VERTEX:
+    switch (uint8_t(bindingType)) {
+        case uint8_t(BufferObjectBinding::VERTEX):
             return GL_ARRAY_BUFFER;
-        case BufferObjectBinding::UNIFORM:
+        case uint8_t(BufferObjectBinding::UNIFORM):
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
             return GL_UNIFORM_BUFFER;
 #else
             utils::panic(__func__, __FILE__, __LINE__, "UNIFORM not supported");
             return 0x8A11;
 #endif
-        case BufferObjectBinding::SHADER_STORAGE:
+        case uint8_t(BufferObjectBinding::SHADER_STORAGE):
 #ifdef BACKEND_OPENGL_LEVEL_GLES31
             return GL_SHADER_STORAGE_BUFFER;
 #else
             utils::panic(__func__, __FILE__, __LINE__, "SHADER_STORAGE not supported");
             return 0x90D2; // just to return something
 #endif
+        case uint8_t(BufferObjectBinding::VERTEX) |
+                uint8_t(BufferObjectBinding::SHADER_STORAGE):
+#ifdef BACKEND_OPENGL_LEVEL_GLES31
+            // GL buffers do not have immutable usage targets; use GL_ARRAY_BUFFER as the primary
+            // target for allocation, uploads, and vertex attachment while GLDescriptorSet still
+            // binds the buffer to GL_SHADER_STORAGE_BUFFER.
+            return GL_ARRAY_BUFFER;
+#else
+            utils::panic(__func__, __FILE__, __LINE__, "SHADER_STORAGE not supported");
+            return 0x90D2; // just to return something
+#endif
+        default:
+            utils::panic(__func__, __FILE__, __LINE__, "Invalid BufferObjectBinding");
+            return GL_ARRAY_BUFFER;
     }
-    // should never happen
-    return GL_ARRAY_BUFFER;
 }
 
 constexpr GLboolean getNormalization(bool const normalized) noexcept {
