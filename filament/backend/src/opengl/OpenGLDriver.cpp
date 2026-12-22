@@ -4469,54 +4469,50 @@ void OpenGLDriver::readTexture(Handle<HwTexture> src, uint8_t level, uint16_t la
 
 void OpenGLDriver::readBufferSubData(BufferObjectHandle boh,
         uint32_t const offset, uint32_t size, BufferDescriptor&& p) {
-    UTILS_UNUSED_IN_RELEASE auto& gl = getBackendState();
-    assert_invariant(!gl.isES2());
+    auto& gl = getBackendState();
+    if (UTILS_UNLIKELY(gl.isES2() || size == 0 || !p.buffer || p.size == 0)) {
+        scheduleDestroy(std::move(p));
+        return;
+    }
 
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
     GLBufferObject const* bo = handle_cast<GLBufferObject const*>(boh);
+    FILAMENT_CHECK_PRECONDITION(offset <= bo->byteCount && size <= bo->byteCount - offset)
+            << "readBufferSubData out of bounds.";
 
-    // TODO: measure the two solutions
-    if constexpr (true) {
-        // schedule a copy of the buffer we're reading into a PBO, this *should* happen
-        // asynchronously without stalling the CPU.
-        GLuint pbo;
-        glGenBuffers(1, &pbo);
+    // Schedule an asynchronous copy into a STREAM_READ PBO without stalling the CPU.
+    GLuint pbo = 0;
+    glGenBuffers(1, &pbo);
+    gl.bindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, GLsizeiptr(size), nullptr, GL_STREAM_READ);
+    glBindBuffer(GL_COPY_READ_BUFFER, bo->gl.id);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_PIXEL_PACK_BUFFER, offset, 0, size);
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    gl.bindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    CHECK_GL_ERROR()
+
+    auto* pUserBuffer = new BufferDescriptor(std::move(p));
+    whenGpuCommandsComplete([this, size, pbo, pUserBuffer]() mutable {
+        BufferDescriptor& p = *pUserBuffer;
+        auto& gl = getBackendState();
         gl.bindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
-        glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)size, nullptr, GL_STATIC_DRAW);
-        gl.bindBuffer(bo->gl.binding, bo->gl.id);
-        glCopyBufferSubData(bo->gl.binding, GL_PIXEL_PACK_BUFFER, offset, 0, size);
-        gl.bindBuffer(bo->gl.binding, 0);
-        gl.bindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-        CHECK_GL_ERROR()
-
-        // then, we schedule a mapBuffer of the PBO later, once the fence has signaled
-        auto* pUserBuffer = new BufferDescriptor(std::move(p));
-        whenGpuCommandsComplete([this, size, pbo, pUserBuffer]() mutable {
-            BufferDescriptor& p = *pUserBuffer;
-            auto& gl = getBackendState();
-            gl.bindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
-            if (void const* vaddr = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, size, GL_MAP_READ_BIT)) {
-                memcpy(p.buffer, vaddr, size);
-                glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-            }
-            gl.bindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            glDeleteBuffers(1, &pbo);
-            scheduleDestroy(std::move(p));
-            delete pUserBuffer;
-            CHECK_GL_ERROR()
-        });
-    } else {
-        gl.bindBuffer(bo->gl.binding, bo->gl.id);
-        // TODO: this glMapBufferRange may stall. Ideally we want to use whenGpuCommandsComplete
-        //       but that's tricky because boh could be destroyed right after this call.
-        if (void const* vaddr = glMapBufferRange(bo->gl.binding, offset, size, GL_MAP_READ_BIT)) {
-            memcpy(p.buffer, vaddr, size);
-            glUnmapBuffer(bo->gl.binding);
+        size_t const copySize = std::min<size_t>(size, p.size);
+#if defined(__EMSCRIPTEN__)
+        glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, copySize, p.buffer);
+#else
+        if (void const* vaddr = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, size, GL_MAP_READ_BIT)) {
+            memcpy(p.buffer, vaddr, copySize);
+            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
         }
-        gl.bindBuffer(bo->gl.binding, 0);
+#endif
+        gl.bindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glDeleteBuffers(1, &pbo);
         scheduleDestroy(std::move(p));
+        delete pUserBuffer;
         CHECK_GL_ERROR()
-    }
+    });
+#else
+    scheduleDestroy(std::move(p));
 #endif
 }
 

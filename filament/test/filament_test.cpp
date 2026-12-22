@@ -3617,6 +3617,41 @@ TEST(FilamentTest, FlushAndWaitDispatchesCallbacksOfPendingCommands) {
     Engine::destroy(&engine);
 }
 
+TEST(FilamentTest, BufferObjectReadBufferTest) {
+    Engine* engine = Engine::create(Engine::Backend::NOOP);
+
+    BufferObject* bo = BufferObject::Builder()
+            .size(64)
+            .bindingType(BufferObject::BindingType::VERTEX)
+            .build(*engine);
+
+    std::array<float, 16> readback{};
+    bool callbackInvoked = false;
+    bo->readBuffer(*engine, BufferObject::BufferDescriptor(
+            readback.data(), sizeof(readback),
+            [](void*, size_t, void* user) {
+                *static_cast<bool*>(user) = true;
+            },
+            &callbackInvoked));
+
+    engine->flushAndWait();
+    EXPECT_TRUE(callbackInvoked);
+
+#if UTILS_HAS_EXCEPTIONS
+    // byteOffset must be a multiple of 4
+    EXPECT_THROW(bo->readBuffer(*engine, BufferObject::BufferDescriptor(readback.data(), 16), 2),
+            utils::PreConditionPanic);
+    // Out-of-bounds read should throw PreConditionPanic
+    EXPECT_THROW(bo->readBuffer(*engine, BufferObject::BufferDescriptor(readback.data(), 64), 4),
+            utils::PreConditionPanic);
+    // Null non-empty buffer should throw PreConditionPanic
+    EXPECT_THROW(bo->readBuffer(*engine, BufferObject::BufferDescriptor(nullptr, 16), 0),
+            utils::PreConditionPanic);
+#endif
+
+    engine->destroy(bo);
+    Engine::destroy(&engine);
+}
 // Source compatibility: these constructors are public since 1.72.
 static_assert(std::is_constructible_v<FrameHistoryStream::NewFramesRange,
         FixedCapacityVector<Renderer::FrameInfo>, uint32_t*>);

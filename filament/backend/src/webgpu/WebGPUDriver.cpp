@@ -2021,26 +2021,43 @@ void WebGPUDriver::readTextureToBuffer(wgpu::Texture srcTexture, uint32_t level,
     };
     commandEncoder.CopyTextureToBuffer(&source, &destination, &copySize);
 
-    // Map the buffer to read the data
+    mapReadStagingBuffer(std::move(stagingBuffer), bufferSize, std::move(pixelBufferDescriptor),
+            [unpaddedBytesPerRow, paddedBytesPerRow, width, height = actualHeight](
+                    const char* src, PixelBufferDescriptor& p) {
+                char* dst = static_cast<char*>(p.buffer);
+                size_t const stride = p.stride ? p.stride : width;
+                size_t const bpp =
+                        PixelBufferDescriptor::computeDataSize(p.format, p.type, 1, 1, 1);
+                size_t const dstBpr = PixelBufferDescriptor::computeDataSize(
+                        p.format, p.type, stride, 1, p.alignment);
+                char* const pDstStart = dst + p.left * bpp + p.top * dstBpr;
+                if (dstBpr == paddedBytesPerRow) {
+                    memcpy(pDstStart, src, dstBpr * height);
+                } else {
+                    for (uint32_t i = 0; i < height; ++i) {
+                        memcpy(pDstStart + i * dstBpr, src + i * paddedBytesPerRow,
+                                unpaddedBytesPerRow);
+                    }
+                }
+            });
+}
+
+template<typename Desc, typename CopyFn>
+void WebGPUDriver::mapReadStagingBuffer(wgpu::Buffer stagingBuffer, uint64_t mapSize,
+        Desc&& descriptor, CopyFn&& copyFn) {
     struct UserData final {
-        PixelBufferDescriptor pixelBufferDescriptor;
+        std::decay_t<Desc> descriptor;
         wgpu::Buffer buffer;
-        size_t unpaddedBytesPerRow;
-        size_t paddedBytesPerRow;
-        uint32_t width;
-        uint32_t height;
-        WebGPUDriver *driver;
+        std::decay_t<CopyFn> copyFn;
+        WebGPUDriver* driver;
         std::weak_ptr<bool> driverLifetime;
     };
     auto userData = std::make_unique<UserData>(UserData{
-            .pixelBufferDescriptor = std::move(pixelBufferDescriptor),
-            .buffer = std::move(stagingBuffer),
-            .unpaddedBytesPerRow = unpaddedBytesPerRow,
-            .paddedBytesPerRow = paddedBytesPerRow,
-            .width = width,
-            .height = actualHeight,
-            .driver = this,
-            .driverLifetime = mLifetimeToken,
+        .descriptor = std::move(descriptor),
+        .buffer = std::move(stagingBuffer),
+        .copyFn = std::forward<CopyFn>(copyFn),
+        .driver = this,
+        .driverLifetime = mLifetimeToken,
     });
 
     mReadPixelMapsCounter.startTask();
@@ -2048,43 +2065,26 @@ void WebGPUDriver::readTextureToBuffer(wgpu::Texture srcTexture, uint32_t level,
     // pending to be submitted.
     mQueueManager.flush();
     userData->buffer.MapAsync(
-            wgpu::MapMode::Read, 0, bufferSize, FILAMENT_WEBGPU_MAP_ASYNC_CALLBACK_MODE,
+            wgpu::MapMode::Read, 0, mapSize, FILAMENT_WEBGPU_MAP_ASYNC_CALLBACK_MODE,
             [](wgpu::MapAsyncStatus status, wgpu::StringView message, UserData* userdata) {
-                std::unique_ptr<UserData> data(static_cast<UserData*>(userdata));
+                std::unique_ptr<UserData> data(userdata);
                 if (UTILS_UNLIKELY(data->driverLifetime.expired())) {
                     // The driver was destroyed before the readback completed, which can only
                     // happen under Emscripten. Its callback handler may be gone as well, so we
                     // clear the release callback rather than risk invoking client code that has
                     // already been torn down. The client's buffer is leaked.
-                    data->pixelBufferDescriptor.setCallback(nullptr);
+                    data->descriptor.setCallback(nullptr);
                     return;
                 }
                 if (UTILS_LIKELY(status == wgpu::MapAsyncStatus::Success)) {
-                    const char* src{ static_cast<const char*>(
-                            data->buffer.GetConstMappedRange(0, data->buffer.GetSize())) };
-                    char* dst{ static_cast<char*>(data->pixelBufferDescriptor.buffer) };
-                    PixelBufferDescriptor& p = data->pixelBufferDescriptor;
-                    size_t const stride = p.stride ? p.stride : data->width;
-                    size_t const bpp =
-                            PixelBufferDescriptor::computeDataSize(p.format, p.type, 1, 1, 1);
-                    size_t const dstBpr = PixelBufferDescriptor::computeDataSize(p.format, p.type,
-                            stride, 1, p.alignment);
-                    char* const pDstStart = dst + p.left * bpp + p.top * dstBpr;
-
-                    // If padding was added for alignment, we need to copy row by row.
-                    if (dstBpr == data->paddedBytesPerRow) {
-                        memcpy(pDstStart, src, dstBpr * data->height);
-                    } else {
-                        for (uint32_t i{ 0 }; i < data->height; ++i) {
-                            memcpy(pDstStart + i * dstBpr, src + i * data->paddedBytesPerRow,
-                                    data->unpaddedBytesPerRow);
-                        }
-                    }
+                    const char* src = static_cast<const char*>(
+                            data->buffer.GetConstMappedRange(0, data->buffer.GetSize()));
+                    data->copyFn(src, data->descriptor);
                     data->buffer.Unmap();
                 } else {
                     FWGPU_LOGE << "Failed to map staging buffer: " << std::string_view(message);
                 }
-                data->driver->scheduleDestroy(std::move(data->pixelBufferDescriptor));
+                data->driver->scheduleDestroy(std::move(data->descriptor));
                 data->driver->mReadPixelMapsCounter.finishTask();
             },
             userData.release());
@@ -2092,8 +2092,57 @@ void WebGPUDriver::readTextureToBuffer(wgpu::Texture srcTexture, uint32_t level,
 
 void WebGPUDriver::readBufferSubData(Handle<HwBufferObject> bufferObjectHandle,
         const uint32_t offset, const uint32_t size, backend::BufferDescriptor&& bufferDescriptor) {
-    // todo
-    scheduleDestroy(std::move(bufferDescriptor));
+    FWGPU_SYSTRACE_SCOPE();
+    FILAMENT_CHECK_PRECONDITION(mRenderPassEncoder == nullptr)
+            << "readBufferSubData cannot be called inside a render pass.";
+    const auto bo = handleCast<WebGPUBufferObject>(bufferObjectHandle);
+    assert_invariant(bo);
+
+    if (UTILS_UNLIKELY(size == 0 || !bufferDescriptor.buffer || bufferDescriptor.size == 0)) {
+        scheduleDestroy(std::move(bufferDescriptor));
+        return;
+    }
+
+    FILAMENT_CHECK_PRECONDITION(offset <= bo->byteCount && size <= bo->byteCount - offset)
+            << "readBufferSubData out of bounds: offset=" << offset << " size=" << size
+            << " byteCount=" << bo->byteCount;
+
+    const uint32_t copySize =
+            static_cast<uint32_t>(std::min<size_t>(size, bufferDescriptor.size));
+
+    if (bo->readPendingVertexData(offset, copySize, bufferDescriptor.buffer)) {
+        scheduleDestroy(std::move(bufferDescriptor));
+        return;
+    }
+
+    if (UTILS_UNLIKELY(!bo->getBuffer())) {
+        scheduleDestroy(std::move(bufferDescriptor));
+        return;
+    }
+
+    const uint64_t alignedOffset = offset & ~uint64_t(FILAMENT_WEBGPU_BUFFER_SIZE_MODULUS - 1);
+    const uint32_t subOffset = uint32_t(offset - alignedOffset);
+    const uint64_t unalignedCopySize = uint64_t(subOffset) + copySize;
+    const uint64_t alignedSize = std::min<uint64_t>(
+            (unalignedCopySize + (FILAMENT_WEBGPU_BUFFER_SIZE_MODULUS - 1)) &
+                    ~uint64_t(FILAMENT_WEBGPU_BUFFER_SIZE_MODULUS - 1),
+            bo->getBuffer().GetSize() - alignedOffset);
+
+    const wgpu::BufferDescriptor stagingDesc{
+        .usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead,
+        .size = alignedSize,
+    };
+    wgpu::Buffer stagingBuffer = mDevice.CreateBuffer(&stagingDesc);
+    assert_invariant(stagingBuffer);
+
+    wgpu::CommandEncoder commandEncoder = mQueueManager.getCommandEncoder();
+    commandEncoder.CopyBufferToBuffer(
+            bo->getBuffer(), alignedOffset, stagingBuffer, 0, alignedSize);
+
+    mapReadStagingBuffer(std::move(stagingBuffer), alignedSize, std::move(bufferDescriptor),
+            [subOffset, copySize](const char* src, backend::BufferDescriptor& desc) {
+                memcpy(desc.buffer, src + subOffset, copySize);
+            });
 }
 
 void WebGPUDriver::readTexture(Handle<HwTexture> src, uint8_t level, uint16_t layer, uint32_t x,

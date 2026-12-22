@@ -79,6 +79,10 @@ public:
             WebGPUVertexBufferInfo const& vertexBufferInfo, uint32_t bufferIndex,
             wgpu::Device const&, WebGPUQueueManager*, WebGPUStagePool*);
 
+    // Reads from CPU-side pendingData if this is an unattached VERTEX buffer, or panics if it
+    // was repacked into a converted layout. Returns false if the GPU buffer should be read instead.
+    bool readPendingVertexData(uint32_t offset, uint32_t size, void* dst) const;
+
 private:
     struct VertexState;
     struct SlotTransform;

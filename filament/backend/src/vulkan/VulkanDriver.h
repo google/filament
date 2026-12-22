@@ -26,7 +26,7 @@
 #include "VulkanMemory.h"
 #include "VulkanPipelineCache.h"
 #include "VulkanQueryManager.h"
-#include "VulkanReadPixels.h"
+#include "VulkanReadData.h"
 #include "VulkanSamplerCache.h"
 #include "VulkanSemaphoreManager.h"
 #include "VulkanSmallImagePool.h"
@@ -186,7 +186,7 @@ private:
     VulkanYcbcrConversionCache mYcbcrConversionCache;
     VulkanSamplerCache mSamplerCache;
     VulkanBlitter mBlitter;
-    VulkanReadPixels mReadPixels;
+    VulkanReadData mReadData;
     VulkanDescriptorSetLayoutCache mDescriptorSetLayoutCache;
     VulkanDescriptorSetCache mDescriptorSetCache;
     VulkanQueryManager mQueryManager;
