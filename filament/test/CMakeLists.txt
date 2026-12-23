@@ -79,6 +79,7 @@ if (FILAMENT_BUILD_TESTING)
                 test_TextureCache.cpp
                 test_UboManager.cpp
                 test_VertexBuffer.cpp
+                test_FrameInfo.cpp
                 filament_test_exposure.cpp
                 filament_rendering_test.cpp
                 filament_shadow_test.cpp

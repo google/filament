@@ -334,8 +334,8 @@ void FrameInfoManager::updateUserHistory(FSwapChain* swapChain, DriverApi& drive
         auto& entry = history[i];
 
         // retrieve the displayPresentTime only when we don't already have it
-        if (entry.displayPresent == Renderer::FrameInfo::PENDING ||
-            entry.displayPresent == Renderer::FrameInfo::INVALID) {
+        if (entry.displayPresent == Renderer::FrameInfo::INITIAL ||
+            entry.displayPresent == Renderer::FrameInfo::PENDING) {
             FrameTimestamps frameTimestamps{
                 .displayPresentTime = FrameTimestamps::INVALID
             };
@@ -344,9 +344,6 @@ void FrameInfoManager::updateUserHistory(FSwapChain* swapChain, DriverApi& drive
                 bool const success = driver.queryFrameTimestamps(swapChain->getHwHandle(),
                         entry.frameId, &frameTimestamps);
                 if (success) {
-                    assert_invariant(entry.displayPresent < 0 ||
-                            entry.displayPresent == frameTimestamps.displayPresentTime);
-
                     entry.displayPresent = frameTimestamps.displayPresentTime;
                 }
             } else {
@@ -375,7 +372,8 @@ void FrameInfoManager::updateUserHistory(FSwapChain* swapChain, DriverApi& drive
                 .backendEndFrame                = toTimepoint(entry.backendEndFrame),
                 .gpuFrameComplete               = toTimepoint(entry.gpuFrameComplete),
                 .vsync                          = toTimepoint(entry.vsync),
-                .displayPresent                 = entry.displayPresent,
+                .displayPresent                 = entry.displayPresent == Renderer::FrameInfo::INITIAL
+                                                    ? Renderer::FrameInfo::INVALID : entry.displayPresent,
                 .presentDeadline                = entry.presentDeadline,
                 .displayPresentInterval         = entry.displayPresentInterval,
                 .compositionToPresentLatency    = entry.compositionToPresentLatency,
