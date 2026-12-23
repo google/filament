@@ -186,7 +186,9 @@ FView::FView(FEngine& engine)
     }
 #endif
 
-    mIsDynamicResolutionSupported = driver.isFrameTimeSupported();
+    mIsDynamicResolutionSupported =
+            !engine.features.engine.frame_info.disable_timer_queries &&
+            driver.isFrameTimeSupported();
 
     BufferObjectHandle const dummyUbo = engine.getDummyUniformBuffer();
     for (auto&& colorPassDescriptorSet : mColorPassDescriptorSet) {
