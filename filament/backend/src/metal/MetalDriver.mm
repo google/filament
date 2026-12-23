@@ -2219,8 +2219,47 @@ void MetalDriver::readTextureCommon(id<MTLTexture> srcTexture, uint8_t level, ui
 
 void MetalDriver::readBufferSubData(backend::BufferObjectHandle boh,
         uint32_t offset, uint32_t size, backend::BufferDescriptor&& p) {
-    // TODO: implement readBufferSubData
-    scheduleDestroy(std::move(p));
+    FILAMENT_CHECK_PRECONDITION(!isInRenderPass(mContext))
+            << "readBufferSubData must be called outside of a render pass.";
+    if (UTILS_UNLIKELY(size == 0 || !p.buffer || p.size == 0)) {
+        scheduleDestroy(std::move(p));
+        return;
+    }
+
+    auto* bo = handle_cast<MetalBufferObject>(boh);
+    id<MTLBuffer> srcBuffer = bo->getBuffer()->getGpuBufferForDraw();
+    assert_invariant(srcBuffer != nil);
+    FILAMENT_CHECK_PRECONDITION(offset <= srcBuffer.length && size <= srcBuffer.length - offset)
+            << "readBufferSubData out of bounds.";
+
+    id<MTLBuffer> stagingBuffer =
+            [mContext->device newBufferWithLength:size options:MTLResourceStorageModeShared];
+    FILAMENT_CHECK_POSTCONDITION(stagingBuffer != nil)
+            << "readBufferSubData unable to allocate staging buffer of size " << size;
+
+    id<MTLCommandBuffer> cmdBuffer = getPendingCommandBuffer(mContext);
+    id<MTLBlitCommandEncoder> blitEncoder = [cmdBuffer blitCommandEncoder];
+    blitEncoder.label = @"readBufferSubData blit";
+    [blitEncoder copyFromBuffer:srcBuffer
+                   sourceOffset:offset
+                       toBuffer:stagingBuffer
+              destinationOffset:0
+                           size:size];
+    [blitEncoder endEncoding];
+
+    BufferDescriptor* bd = new BufferDescriptor(std::move(p));
+    std::weak_ptr<DriverLifetimeTracker> weakDriverLifetime = mContext->driverLifetimeTracker;
+    [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+        if (auto driverTracker = weakDriverLifetime.lock()) {
+            utils::LockGuard const lock(driverTracker->mutex);
+            if (driverTracker->driver) {
+                memcpy(bd->buffer, stagingBuffer.contents,
+                        std::min(static_cast<size_t>(size), bd->size));
+                driverTracker->driver->scheduleDestroy(std::move(*bd));
+            }
+        }
+        delete bd;
+    }];
 }
 
 void MetalDriver::resolve(
