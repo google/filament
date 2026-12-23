@@ -921,7 +921,7 @@ void OpenGLDriver::createBufferObjectName(Handle<HwBufferObject> boh,
 void OpenGLDriver::createBufferObjectCommon(OpenGLState& gl, Handle<HwBufferObject> boh, uint32_t byteCount,
         BufferObjectBinding bindingType, BufferUsage usage, utils::ImmutableCString&& tag) {
     assert_invariant(byteCount > 0);
-    if (bindingType == BufferObjectBinding::VERTEX) {
+    if (any(bindingType & BufferObjectBinding::VERTEX)) {
         gl.bindVertexArray(nullptr);
     }
 
@@ -3389,7 +3389,7 @@ void OpenGLDriver::setVertexBufferObjectCommon(Handle<HwVertexBuffer> vbh,
     GLVertexBuffer* vb = handle_cast<GLVertexBuffer *>(vbh);
     GLBufferObject const* bo = handle_cast<GLBufferObject *>(boh);
 
-    assert_invariant(bo->gl.binding == GL_ARRAY_BUFFER);
+    assert_invariant(any(bo->bindingType & BufferObjectBinding::VERTEX));
 
     // If the specified VBO handle is different from what's already in the slot, then update the
     // slot and bump the cyclical version number. Dependent VAOs use the version number to detect

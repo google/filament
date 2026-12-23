@@ -3617,6 +3617,63 @@ TEST(FilamentTest, FlushAndWaitDispatchesCallbacksOfPendingCommands) {
     Engine::destroy(&engine);
 }
 
+TEST(FilamentTest, BufferObjectVertexAndShaderStorageBindingTest) {
+    Engine* engine = Engine::create(Engine::Backend::NOOP);
+
+    BufferObject* sharedBo = BufferObject::Builder()
+            .size(64)
+            .bindingType(BufferObject::BindingType::VERTEX |
+                    BufferObject::BindingType::SHADER_STORAGE)
+            .build(*engine);
+    ASSERT_NE(sharedBo, nullptr);
+
+    BufferObject* ssboOnly = BufferObject::Builder()
+            .size(64)
+            .bindingType(BufferObject::BindingType::SHADER_STORAGE)
+            .build(*engine);
+    ASSERT_NE(ssboOnly, nullptr);
+
+    VertexBuffer* vb = VertexBuffer::Builder()
+            .vertexCount(4)
+            .bufferCount(1)
+            .attribute(VertexAttribute::POSITION, 0, VertexBuffer::AttributeType::FLOAT4, 0, 16)
+            .enableBufferObjects(true)
+            .build(*engine);
+    ASSERT_NE(vb, nullptr);
+
+    // VERTEX | SHADER_STORAGE can be attached to a VertexBuffer.
+    vb->setBufferObjectAt(*engine, 0, sharedBo);
+
+#if UTILS_HAS_EXCEPTIONS
+    // SHADER_STORAGE without VERTEX must be rejected by VertexBuffer::setBufferObjectAt.
+    EXPECT_THROW(vb->setBufferObjectAt(*engine, 0, ssboOnly), utils::PreConditionPanic);
+
+    // NONE and UNIFORM combined with other flags must be rejected by BufferObject::Builder::build.
+    EXPECT_THROW(BufferObject::Builder()
+                         .size(64)
+                         .bindingType(BufferObject::BindingType::NONE)
+                         .build(*engine),
+            utils::PreConditionPanic);
+    EXPECT_THROW(BufferObject::Builder()
+                         .size(64)
+                         .bindingType(BufferObject::BindingType::UNIFORM |
+                                 BufferObject::BindingType::VERTEX)
+                         .build(*engine),
+            utils::PreConditionPanic);
+    EXPECT_THROW(BufferObject::Builder()
+                         .size(64)
+                         .bindingType(BufferObject::BindingType::UNIFORM |
+                                 BufferObject::BindingType::SHADER_STORAGE)
+                         .build(*engine),
+            utils::PreConditionPanic);
+#endif
+
+    engine->destroy(vb);
+    engine->destroy(ssboOnly);
+    engine->destroy(sharedBo);
+    Engine::destroy(&engine);
+}
+
 // Source compatibility: these constructors are public since 1.72.
 static_assert(std::is_constructible_v<FrameHistoryStream::NewFramesRange,
         FixedCapacityVector<Renderer::FrameInfo>, uint32_t*>);

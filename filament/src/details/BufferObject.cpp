@@ -71,6 +71,15 @@ BufferObject::Builder& BufferObject::Builder::name(utils::ImmutableCString const
 }
 
 BufferObject* BufferObject::Builder::build(Engine& engine) const {
+    BindingType const bindingType = mImpl->mBindingType;
+    constexpr BindingType kValidMask =
+            BindingType::VERTEX | BindingType::UNIFORM | BindingType::SHADER_STORAGE;
+    FILAMENT_CHECK_PRECONDITION(bindingType != BindingType::NONE &&
+            none(bindingType & ~kValidMask))
+            << "Invalid BufferObject bindingType: " << to_string(bindingType);
+    FILAMENT_CHECK_PRECONDITION(!any(bindingType & BindingType::UNIFORM) ||
+            bindingType == BindingType::UNIFORM)
+            << "BufferObject::BindingType::UNIFORM cannot be combined with other binding types.";
     return downcast(engine).createBufferObject(*this);
 }
 

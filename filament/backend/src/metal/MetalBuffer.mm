@@ -35,7 +35,7 @@ MetalBuffer::MetalBuffer(MetalContext& context, BufferObjectBinding bindingType,
     : mBufferSize(size), mContext(context) {
     const MetalBumpAllocator& allocator = *mContext.bumpAllocator;
     // VERTEX is also used for index buffers
-    if (allocator.getCapacity() > 0 && bindingType == BufferObjectBinding::VERTEX) {
+    if (allocator.getCapacity() > 0 && any(bindingType & BufferObjectBinding::VERTEX)) {
         mUploadStrategy = UploadStrategy::BUMP_ALLOCATOR;
     } else {
         mUploadStrategy = UploadStrategy::POOL;
