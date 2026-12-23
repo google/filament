@@ -66,6 +66,7 @@
 #include <private/filament/UibStructs.h>
 #include <private/filament/Variant.h>
 
+#include <filament/Exposure.h>
 #include <filament/Material.h>
 #include <filament/MaterialEnums.h>
 #include <filament/Options.h>
@@ -921,6 +922,73 @@ void PostProcessManager::readbackMotionVectors(FrameGraph& fg,
     // The texture is read outside the FrameGraph. This keeps the pass (and the motion vectors
     // pass it reads from) from being culled, and its output from being discarded.
     fg.present(target);
+}
+
+void PostProcessManager::copyTextureForTaaDebug(FrameGraph& fg, utils::StaticString const passName,
+        FrameGraphId<FrameGraphTexture> const src, Texture* const dstTexture,
+        uint32_t const materialTag) noexcept {
+    if (!src || !dstTexture) {
+        return;
+    }
+
+    FTexture const* const dst = downcast(dstTexture);
+    auto const srcDesc = fg.getDescriptor(src);
+    uint32_t const dstW = uint32_t(dst->getWidth());
+    uint32_t const dstH = uint32_t(dst->getHeight());
+    uint32_t const copyW = std::min(srcDesc.width, dstW);
+    uint32_t const copyH = std::min(srcDesc.height, dstH);
+    if (copyW == 0 || copyH == 0) {
+        return;
+    }
+
+    FrameGraphId<FrameGraphTexture> target = fg.import(passName, {
+            .width = dstW,
+            .height = dstH,
+            .format = dst->getFormat(),
+    }, FrameGraphTexture::Usage::COLOR_ATTACHMENT,
+            FrameGraphTexture{ .handle = dst->getHwHandle() });
+
+    struct TaaDebugCopyData {
+        FrameGraphId<FrameGraphTexture> input;
+        FrameGraphId<FrameGraphTexture> output;
+    };
+
+    float2 const uvScale{
+        float(copyW) / float(srcDesc.width),
+        float(copyH) / float(srcDesc.height),
+    };
+
+    auto const& pass = fg.addPass<TaaDebugCopyData>(passName.c_str(),
+            [&](FrameGraph::Builder& builder, auto& data) {
+                data.input = builder.read(src, FrameGraphTexture::Usage::SAMPLEABLE);
+                data.output = builder.write(target, FrameGraphTexture::Usage::COLOR_ATTACHMENT);
+                builder.declareRenderPass(passName, {
+                        .attachments = { .color = { data.output } },
+                        .viewport = { 0, 0, dstW, dstH },
+                });
+            },
+            [=, this](FrameGraphResources const& resources, auto const& data, DriverApi& driver) {
+                bindPostProcessDescriptorSet(driver);
+                bindPerRenderableDescriptorSet(driver);
+
+                auto const& material = getPostProcessMaterial("taaDebugCopy");
+                FMaterial const* const ma = material.getMaterial(mEngine);
+                FMaterialInstance* const mi = getMaterialInstanceWithTag(driver, ma, materialTag);
+                mi->setParameter("source", resources.getTexture(data.input), SamplerParams{});
+                mi->setParameter("uvScale", uvScale);
+                mi->commit(driver, getUboManager());
+                mi->use(driver);
+
+                auto out = resources.getRenderPassInfo();
+                out.params.viewport = { 0, 0, copyW, copyH };
+                auto const pipeline = getPipelineState(mi);
+                driver.beginRenderPass(out.target, out.params);
+                driver.draw(pipeline, mFullScreenQuadRph, 0, 3, 1);
+                driver.endRenderPass();
+                unbindAllDescriptorSets(driver);
+            });
+
+    fg.present(pass->output);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3260,6 +3328,8 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::taa(FrameGraph& fg,
         FrameGraphId<FrameGraphTexture> const objectMotionVectors,
         filament::Viewport const& xvp,
         filament::Viewport const& vp,
+        CameraInfo const& cameraInfo,
+        math::mat4f const& unpaddedProjection,
         FrameHistory& frameHistory,
         FrameHistoryEntry::TemporalAA FrameHistoryEntry::*pTaa,
         TemporalAntiAliasingOptions const& taaOptions,
@@ -3268,6 +3338,47 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::taa(FrameGraph& fg,
 
     auto const& previous = frameHistory.getPrevious().*pTaa;
     auto& current = frameHistory.getCurrent().*pTaa;
+    auto const dbgTargets = mEngine.getDebugRegistry().getTaaDebugCapture();
+    bool const dbgCapture = dbgTargets.enabled;
+    if (UTILS_UNLIKELY(dbgCapture)) {
+        mEngine.debug.taa.lastFrameMetadata = {};
+    }
+
+    auto const makeVulkanProjection = [](mat4f proj) noexcept {
+        proj[0][1] = -proj[0][1];
+        proj[1][1] = -proj[1][1];
+        proj[2][1] = -proj[2][1];
+        proj[3][1] = -proj[3][1];
+        return proj;
+    };
+    auto const computeVkOffset = [](uint32_t const texHeight, int32_t const left,
+            int32_t const bottom, uint32_t const height) noexcept {
+        int32_t const top = static_cast<int32_t>(texHeight) -
+                (bottom + static_cast<int32_t>(height));
+        return math::int2{ left, std::max<int32_t>(0, top) };
+    };
+
+    auto const preTaaColor = input;
+    auto const preTaaColorDesc = fg.getDescriptor(input);
+    auto const& prevMvHist = frameHistory.getPrevious().motionVectors;
+    auto const& currMvHist = frameHistory.getCurrent().motionVectors;
+    float2 const defaultPrevClipScale =
+            (prevMvHist.valid && prevMvHist.clipTransform.x > 0.0f &&
+                    prevMvHist.clipTransform.y > 0.0f)
+            ? prevMvHist.clipTransform.xy
+            : ((currMvHist.valid && currMvHist.clipTransform.x > 0.0f &&
+                       currMvHist.clipTransform.y > 0.0f)
+                      ? currMvHist.clipTransform.xy
+                      : float2{ float(xvp.width) / float(preTaaColorDesc.width),
+                                float(xvp.height) / float(preTaaColorDesc.height) });
+    float2 const defaultMvScale{
+        -float(xvp.width) / defaultPrevClipScale.x,
+        -float(xvp.height) / defaultPrevClipScale.y,
+    };
+    float const defaultRawExposure = Exposure::exposure(cameraInfo.ev100);
+    bool const hasPrevColorHistory = bool(previous.color.handle);
+    bool const hasPrevDepthHistory = bool(previous.depth.handle);
+    float2 const prevJitterVal = previous.jitter;
 
     // TaaJitterCamera (above) only sees camera motion; if objectMotionVectors is non-null a
     // visible renderable moved this frame, so also hold motionAdaptiveHistory at full strength
@@ -3394,9 +3505,10 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::taa(FrameGraph& fg,
                 mi->setParameter("jitter",  -current.jitter);
                 mi->setParameter("scale",  taaOptions.upscaling);
 
-                mi->setParameter("reprojection",
+                mat4f const reprojectionMatrix =
                         mat4f{ historyProjection * inverse(current.projection) } *
-                        normalizedToClip);
+                        normalizedToClip;
+                mi->setParameter("reprojection", reprojectionMatrix);
 
                 mi->setParameter("colorViewport",
                         float4{
@@ -3470,6 +3582,74 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::taa(FrameGraph& fg,
                 }
                 driver.endRenderPass();
                 unbindAllDescriptorSets(driver);
+
+                if (UTILS_UNLIKELY(dbgCapture)) {
+                    auto const& inDepthDesc = resources.getDescriptor(data.depth);
+                    auto const& outTaaDesc = resources.getDescriptor(data.output);
+                    auto& meta = mEngine.debug.taa.lastFrameMetadata;
+                    meta.valid = 1;
+                    meta.sequenceIndex = mEngine.debug.taa.defaultDispatchIndex++;
+                    meta.sourceTextureWidth = colorDesc.width;
+                    meta.sourceTextureHeight = colorDesc.height;
+                    meta.outputTextureWidth = outTaaDesc.width;
+                    meta.outputTextureHeight = outTaaDesc.height;
+                    meta.colorFormat = uint32_t(colorDesc.format);
+                    meta.depthFormat = uint32_t(inDepthDesc.format);
+                    meta.motionVectorsFormat = data.objectMotionVectors ?
+                            uint32_t(resources.getDescriptor(data.objectMotionVectors).format) :
+                            uint32_t(TextureFormat::UNUSED);
+                    meta.outputFormat = uint32_t(outTaaDesc.format);
+                    meta.hasMotionVectors = data.objectMotionVectors ? 1u : 0u;
+                    meta.hasDepthHistory = hasPrevDepthHistory ? 1u : 0u;
+                    filament::Viewport targetVp = xvp;
+                    if (taaOptions.upscaling > 1.0f) {
+                        targetVp.left = int32_t(float(xvp.left) * taaOptions.upscaling);
+                        targetVp.bottom = int32_t(float(xvp.bottom) * taaOptions.upscaling);
+                        targetVp.width = uint32_t(float(xvp.width) * taaOptions.upscaling);
+                        targetVp.height = uint32_t(float(xvp.height) * taaOptions.upscaling);
+                    }
+                    meta.sourceViewport[0] = xvp.left;
+                    meta.sourceViewport[1] = xvp.bottom;
+                    meta.sourceViewport[2] = int32_t(xvp.width);
+                    meta.sourceViewport[3] = int32_t(xvp.height);
+                    meta.targetViewport[0] = targetVp.left;
+                    meta.targetViewport[1] = targetVp.bottom;
+                    meta.targetViewport[2] = int32_t(targetVp.width);
+                    meta.targetViewport[3] = int32_t(targetVp.height);
+                    auto const srcOff = computeVkOffset(colorDesc.height,
+                            xvp.left, xvp.bottom, xvp.height);
+                    auto const dstOff = computeVkOffset(outTaaDesc.height,
+                            targetVp.left, targetVp.bottom, targetVp.height);
+                    meta.vkSourceViewOffset[0] = srcOff.x;
+                    meta.vkSourceViewOffset[1] = srcOff.y;
+                    meta.vkTargetViewOffset[0] = dstOff.x;
+                    meta.vkTargetViewOffset[1] = dstOff.y;
+                    meta.jitter[0] = -current.jitter.x;
+                    meta.jitter[1] = -current.jitter.y;
+                    float2 const effectivePrevJitter =
+                            -(hasPrevDepthHistory ? prevJitterVal : current.jitter);
+                    meta.previousJitter[0] = effectivePrevJitter.x;
+                    meta.previousJitter[1] = effectivePrevJitter.y;
+                    meta.motionVectorScale[0] = defaultMvScale.x;
+                    meta.motionVectorScale[1] = defaultMvScale.y;
+                    meta.motionVectorOffset[0] = 0.0f;
+                    meta.motionVectorOffset[1] = 0.0f;
+                    meta.upscaling = taaOptions.upscaling;
+                    meta.sharpness = taaOptions.sharpness;
+                    meta.feedback = taaOptions.feedback;
+                    meta.varianceGamma = varianceGamma;
+                    meta.motionHoldAmount = motionHoldAmount;
+                    meta.ev100 = cameraInfo.ev100;
+                    meta.rawExposure = defaultRawExposure;
+                    meta.minDepth = 0.0f;
+                    meta.maxDepth = 1.0f;
+                    mat4f const vkProj = makeVulkanProjection(unpaddedProjection);
+                    mat4f const userView = mat4f{ cameraInfo.getUserViewMatrix() };
+                    std::memcpy(meta.projection, &unpaddedProjection, sizeof(meta.projection));
+                    std::memcpy(meta.vulkanProjection, &vkProj, sizeof(meta.vulkanProjection));
+                    std::memcpy(meta.view, &userView, sizeof(meta.view));
+                    std::memcpy(meta.reprojection, &reprojectionMatrix, sizeof(meta.reprojection));
+                }
             });
 
     input = colorGradingConfig.asSubpass ? taaPass->tonemappedOutput : taaPass->output;
@@ -3480,6 +3660,18 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::taa(FrameGraph& fg,
         input = rcas(fg, taaOptions.sharpness,
                 input, fg.getDescriptor(input),
                 colorGradingConfig.translucent ? RcasMode::ALPHA_PASSTHROUGH : RcasMode::OPAQUE);
+    }
+
+    if (UTILS_UNLIKELY(dbgCapture)) {
+        copyTextureForTaaDebug(fg, "TAA Debug Color Input", preTaaColor, dbgTargets.colorInput, 0);
+        copyTextureForTaaDebug(fg, "TAA Debug Depth Input", depth, dbgTargets.depthInput, 1);
+        if (objectMotionVectors && hasPrevColorHistory) {
+            copyTextureForTaaDebug(fg, "TAA Debug MV Input", objectMotionVectors,
+                    dbgTargets.motionVectorsInput, 2);
+        }
+        FrameGraphId<FrameGraphTexture> const hdrOutput =
+                colorGradingConfig.asSubpass ? taaPass->output : input;
+        copyTextureForTaaDebug(fg, "TAA Debug Output", hdrOutput, dbgTargets.colorOutput, 3);
     }
 
     struct ExportHistoryData {

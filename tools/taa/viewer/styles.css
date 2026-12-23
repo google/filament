@@ -782,3 +782,155 @@ body {
   display: flex;
   align-items: center;
 }
+
+/* Dev Inspector Mode Additions */
+.dev-controls {
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+}
+
+.dev-sub-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.dev-tag {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(199, 125, 255, 0.16);
+  color: #c77dff;
+  border: 1px solid rgba(199, 125, 255, 0.45);
+  flex-shrink: 0;
+}
+
+.sc-tags-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dev-loupe-section {
+  margin-top: 4px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border);
+}
+
+.dev-loupe-title {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  color: #c77dff;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 3px;
+}
+
+.dev-val-nan {
+  color: #ff4dff;
+  font-weight: 700;
+}
+
+.dev-val-mv {
+  color: #2ec4b6;
+}
+
+.dev-val-cam {
+  color: var(--warn);
+}
+
+.dev-metadata-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.dev-meta-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dev-meta-heading {
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent);
+  padding: 2px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.dev-meta-row-changed {
+  background: rgba(255, 209, 102, 0.12);
+}
+
+.dev-meta-row-changed td:last-child {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.dev-meta-row-warn td:last-child {
+  color: var(--bad);
+  font-weight: 700;
+}
+
+.dev-repro-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 4px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+}
+
+.dev-repro-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.dev-repro-cmd {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-1);
+  word-break: break-all;
+  user-select: text;
+  line-height: 1.35;
+}
+
+.dev-matrix-details {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 6px;
+  background: var(--bg-0);
+}
+
+.dev-matrix-details summary {
+  cursor: pointer;
+  color: var(--text-1);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.dev-matrix-pre {
+  margin: 4px 0 0;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.tile-badge-warn {
+  color: #ff4dff !important;
+  font-weight: 700;
+}

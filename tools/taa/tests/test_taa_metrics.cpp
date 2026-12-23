@@ -18,6 +18,8 @@
 
 #include <image/LinearImage.h>
 
+#include <utils/Path.h>
+
 #include <math/scalar.h>
 #include <math/vec2.h>
 #include <math/vec3.h>
@@ -27,7 +29,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -467,6 +474,152 @@ TEST(TaaMetricsTest, MotionCurveMetricsFloorSubtractionRecoveryAndFailure) {
     MotionCurveMetrics const unrec = computeMotionCurveMetrics(unrecovered, 8);
     EXPECT_DOUBLE_EQ(unrec.edgeRecoveryFrames, -1.0);
     EXPECT_NEAR(unrec.edgeTailError, 0.03, 1e-9);
+}
+
+TEST(TaaMetricsTest, HalfToFloatHandlesSpecialsAndSubnormals) {
+    EXPECT_FLOAT_EQ(halfToFloat(0x0000), 0.0f);
+    EXPECT_FLOAT_EQ(halfToFloat(0x8000), -0.0f);
+    EXPECT_FLOAT_EQ(halfToFloat(0x3C00), 1.0f);
+    EXPECT_FLOAT_EQ(halfToFloat(0xBC00), -1.0f);
+    EXPECT_FLOAT_EQ(halfToFloat(0x4000), 2.0f);
+    EXPECT_NEAR(halfToFloat(0x0001), std::ldexp(1.0f, -24), 1e-10f);
+    EXPECT_TRUE(std::isinf(halfToFloat(0x7C00)) && halfToFloat(0x7C00) > 0.0f);
+    EXPECT_TRUE(std::isinf(halfToFloat(0xFC00)) && halfToFloat(0xFC00) < 0.0f);
+    EXPECT_TRUE(std::isnan(halfToFloat(0x7E00)));
+}
+
+TEST(TaaMetricsTest, WriteNpyFormatAndAlignment) {
+    float const payload[6] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f };
+    std::ostringstream ss(std::ios::binary);
+    ASSERT_TRUE(writeNpy(ss, "<f4", { 2u, 3u }, payload, sizeof(payload)));
+    std::string const bytes = ss.str();
+    ASSERT_GE(bytes.size(), 64u + sizeof(payload));
+    EXPECT_EQ(bytes.substr(0, 6), std::string("\x93NUMPY", 6));
+    EXPECT_EQ(uint8_t(bytes[6]), 1u);
+    EXPECT_EQ(uint8_t(bytes[7]), 0u);
+    uint16_t const hdrLen = uint16_t(uint8_t(bytes[8])) | (uint16_t(uint8_t(bytes[9])) << 8);
+    EXPECT_EQ((10u + hdrLen) % 64u, 0u);
+    EXPECT_EQ(bytes.size(), 10u + hdrLen + sizeof(payload));
+    std::string const hdr = bytes.substr(10, hdrLen);
+    EXPECT_NE(hdr.find("'descr': '<f4'"), std::string::npos);
+    EXPECT_NE(hdr.find("'shape': (2, 3)"), std::string::npos);
+    EXPECT_EQ(hdr.back(), '\n');
+    float decoded[6] = {};
+    std::memcpy(decoded, bytes.data() + 10 + hdrLen, sizeof(decoded));
+    for (int i = 0; i < 6; i++) {
+        EXPECT_FLOAT_EQ(decoded[i], payload[i]);
+    }
+}
+
+TEST(TaaMetricsTest, DevPreviewRenderersAndNanDetection) {
+    // 2x1 RGBA16F: pixel 0 = (1.0, 0.0, 0.0, 1.0), pixel 1 = (NaN, 0.0, 0.0, 1.0)
+    uint16_t const hdr[8] = { 0x3C00, 0x0000, 0x0000, 0x3C00, 0x7E00, 0x0000, 0x0000, 0x3C00 };
+    BufferStats hdrStats{};
+    LinearImage const hdrImg = renderHdrPreview(hdr, 2, 1, &hdrStats);
+    ASSERT_EQ(hdrImg.getWidth(), 2u);
+    EXPECT_EQ(hdrStats.nanCount, 1u);
+    EXPECT_NEAR(hdrImg.getPixelRef(0, 0)[0], 0.5f, 1e-4f); // Reinhard(1) = 0.5
+    // NaN pixel highlighted in bright magenta (1, 0, 1)
+    EXPECT_FLOAT_EQ(hdrImg.getPixelRef(1, 0)[0], 1.0f);
+    EXPECT_FLOAT_EQ(hdrImg.getPixelRef(1, 0)[1], 0.0f);
+    EXPECT_FLOAT_EQ(hdrImg.getPixelRef(1, 0)[2], 1.0f);
+
+    // 2x1 Depth: sky (0.0) and foreground (0.25)
+    float const depth[2] = { 0.0f, 0.25f };
+    BufferStats depthStats{};
+    LinearImage const depthImg = renderDepthPreview(depth, 2, 1, &depthStats);
+    ASSERT_EQ(depthImg.getWidth(), 2u);
+    EXPECT_EQ(depthStats.nanCount, 0u);
+    EXPECT_GT(luma(depthImg.getPixelRef(1, 0)), luma(depthImg.getPixelRef(0, 0)));
+
+    // 2x1 Motion vectors: zero vs moving (+0.05 UV * -100 = -5 px)
+    uint16_t const mv[4] = { 0x0000, 0x0000, 0x2A66, 0x0000 }; // ~0.05 in f16
+    BufferStats mvStats{};
+    LinearImage const mvImg = renderMotionVectorsPreview(mv, 2, 1, { -100.0f, -100.0f }, &mvStats);
+    EXPECT_FLOAT_EQ(luma(mvImg.getPixelRef(0, 0)), 0.0f);
+    EXPECT_GT(luma(mvImg.getPixelRef(1, 0)), 0.01f);
+    EXPECT_GT(mvStats.maxVal, 4.0);
+
+}
+
+TEST(TaaMetricsTest, ComputeTimingDiscrepancyMsBimodalAndSpoofing) {
+    // Bimodal clock step mid-window: 76 frames at 8.8 ms then 52 frames at 22.2 ms. Median stays
+    // at 8.8 ms while window mean (and wall-clock per frame) is ~14.24 ms. Mean-vs-mean
+    // cross-check must pass instead of fabricating a >5 ms discrepancy from p50 vs wall mean.
+    std::vector<double> bimodalFrame(76, 8.8);
+    bimodalFrame.insert(bimodalFrame.end(), 52, 22.2);
+    std::vector<double> steadyBase(128, 0.72);
+    double fP50 = 0.0, fP95 = 0.0, fIqr = 0.0, fMean = 0.0, fStd = 0.0;
+    double bP50 = 0.0, bP95 = 0.0, bIqr = 0.0, bMean = 0.0, bStd = 0.0;
+    computeDistributionStats(bimodalFrame, &fP50, &fP95, &fIqr, &fMean, &fStd);
+    computeDistributionStats(steadyBase, &bP50, &bP95, &bIqr, &bMean, &bStd);
+    EXPECT_NEAR(fP50, 8.8, 1e-6);
+    EXPECT_GT(fMean - fP50, 5.0);
+    double const bimodalDisc = computeTimingDiscrepancyMs(fMean, bMean, fMean + 0.05, bMean + 0.08);
+    EXPECT_NEAR(bimodalDisc, 0.0, 1e-6);
+    EXPECT_LE(bimodalDisc, std::max(0.5, 0.25 * fP50));
+
+    // Slightly higher upscaled wall overhead still stays well within tolerance.
+    EXPECT_NEAR(computeTimingDiscrepancyMs(fMean, bMean, fMean + 0.15, bMean + 0.05), 0.10, 1e-6);
+
+    // All three spoofing directions are caught when means disagree with wall-clock means:
+    // 1. Under-reported upscaler GPU cost vs incremental wall time.
+    EXPECT_NEAR(computeTimingDiscrepancyMs(4.0, 1.0, 10.0, 1.2), 5.8, 1e-6);
+    // 2. Over-reported baseline GPU time above baseline wall time.
+    EXPECT_NEAR(computeTimingDiscrepancyMs(8.0, 3.5, 7.5, 1.5), 2.0, 1e-6);
+    // 3. Over-reported upscaled frame GPU time above upscaled wall time.
+    EXPECT_NEAR(computeTimingDiscrepancyMs(12.0, 1.0, 9.0, 1.1), 3.0, 1e-6);
+}
+
+TEST(TaaMetricsTest, WriteTextFileCreatesParentsAndFailsOnUnwritablePath) {
+    namespace fs = std::filesystem;
+    char const* const tmpEnv = std::getenv("TMPDIR");
+    fs::path const baseDir = (tmpEnv && tmpEnv[0] != '\0')
+            ? fs::path(tmpEnv)
+            : fs::current_path();
+    fs::path const rootDir = baseDir / "test_taa_metrics_write_text_file";
+    std::error_code ec;
+    fs::remove_all(rootDir, ec);
+    ASSERT_TRUE(fs::create_directories(rootDir, ec));
+
+    // Nested non-existent parent directories are created and exact contents are written.
+    fs::path const nestedFile = rootDir / "nested" / "sub" / "dir" / "out.json";
+    std::string const payload = "{\n  \"ok\": true\n}\n";
+    std::string err;
+    EXPECT_TRUE(writeTextFile(utils::Path(nestedFile.string()), payload, &err)) << err;
+    EXPECT_TRUE(err.empty());
+    ASSERT_TRUE(fs::is_regular_file(nestedFile));
+    {
+        std::ifstream in(nestedFile, std::ios::binary);
+        std::string const readBack(
+                (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(readBack, payload);
+    }
+
+    // Empty output path fails cleanly.
+    err.clear();
+    EXPECT_FALSE(writeTextFile(utils::Path(""), payload, &err));
+    EXPECT_FALSE(err.empty());
+
+    // Parent component that is an existing regular file fails cleanly (both direct and nested).
+    fs::path const blocker = rootDir / "blocker_file";
+    ASSERT_TRUE(writeTextFile(utils::Path(blocker.string()), "x", &err)) << err;
+
+    err.clear();
+    EXPECT_FALSE(writeTextFile(utils::Path((blocker / "out.json").string()), payload, &err));
+    EXPECT_FALSE(err.empty());
+
+    err.clear();
+    EXPECT_FALSE(writeTextFile(
+            utils::Path((blocker / "deeper" / "out.json").string()), payload, &err));
+    EXPECT_FALSE(err.empty());
+
+    // Existing directory as target file fails cleanly.
+    err.clear();
+    EXPECT_FALSE(writeTextFile(utils::Path((rootDir / "nested").string()), payload, &err));
+    EXPECT_FALSE(err.empty());
+
+    fs::remove_all(rootDir, ec);
 }
 
 } // namespace
