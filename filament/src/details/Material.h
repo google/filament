@@ -126,6 +126,7 @@ public:
     bool hasParameter(std::string_view name) const noexcept;
 
     bool isSampler(const char* name) const noexcept;
+    bool isSampler(std::string_view name) const noexcept;
 
     BufferInterfaceBlock::FieldInfo const* reflect(std::string_view name) const noexcept;
 
