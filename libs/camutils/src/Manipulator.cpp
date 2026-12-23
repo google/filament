@@ -290,7 +290,7 @@ bool Manipulator<FLOAT>::raycast(int x, int y, vec3* result) const {
 template <typename FLOAT>
 filament::math::vec3<FLOAT> Manipulator<FLOAT>::raycastFarPlane(int x, int y) const {
     const filament::math::vec3<FLOAT> gaze = normalize(mTarget - mEye);
-    const vec3 right = cross(gaze, mProps.upVector);
+    const vec3 right = normalize(cross(gaze, mProps.upVector));
     const vec3 upward = cross(right, gaze);
     const FLOAT width = mProps.viewport[0];
     const FLOAT height = mProps.viewport[1];
