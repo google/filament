@@ -39,6 +39,7 @@ set(COMMON_SRCS
         src/eiff/MaterialInterfaceBlockChunk.cpp
         src/eiff/SimpleFieldChunk.cpp
         src/shaders/CodeGenerator.cpp
+        src/shaders/ShaderBufferParser.cpp
         src/shaders/ShaderGenerator.cpp
         src/shaders/SibGenerator.cpp
         src/shaders/UibGenerator.cpp
