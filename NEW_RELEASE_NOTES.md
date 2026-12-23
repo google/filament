@@ -8,3 +8,5 @@ appropriate header in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
 ## Release notes for next branch cut
 - android: the Filament AARs no longer require apps to compile against API 37 (`minCompileSdk` is
   now 21 in their AAR metadata) (#10929)
+- backend: fix `Engine::flushAndWait()` hanging on Linux if libstdc++ was built against glibc older
+  than 2.30 (#11018)
