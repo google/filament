@@ -412,15 +412,20 @@ bool packYuv420ToNv12(Yuv420SourcePlanes const& src, uint32_t const srcWidth,
 }
 
 bool validateAndroidExternalImageDesc(AndroidExternalImageDesc const& desc,
-        uint32_t const maxImageDimension2D, bool const protectedMemorySupported) noexcept {
+        uint32_t const maxImageDimension2D, uint32_t const maxImageArrayLayers,
+        bool const protectedMemorySupported) noexcept {
     if (desc.width == 0 || desc.height == 0 ||
             desc.width > maxImageDimension2D || desc.height > maxImageDimension2D) {
         LOG(ERROR) << "Unsupported AHardwareBuffer dimensions: " << desc.width << "x" << desc.height
                    << " (maxImageDimension2D=" << maxImageDimension2D << ")";
         return false;
     }
-    if (desc.layers != 1) {
-        LOG(ERROR) << "Unsupported AHardwareBuffer layer count: " << desc.layers;
+    // VulkanTextureState stores layerCount as uint8_t, so cap at 255 to avoid truncation.
+    uint32_t const maxLayers = std::min(
+            maxImageArrayLayers, uint32_t(std::numeric_limits<uint8_t>::max()));
+    if (desc.layers == 0 || desc.layers > maxLayers) {
+        LOG(ERROR) << "Unsupported AHardwareBuffer layer count: " << desc.layers
+                   << " (maxLayers=" << maxLayers << ")";
         return false;
     }
     if (desc.isBlobFormat) {
@@ -432,8 +437,12 @@ bool validateAndroidExternalImageDesc(AndroidExternalImageDesc const& desc,
                    << "image.";
         return false;
     }
-    if (desc.hasGpuCubeMapUsage) {
-        LOG(ERROR) << "AHARDWAREBUFFER_USAGE_GPU_CUBE_MAP is not supported as an external image.";
+    // Match Vulkan (VUID-VkImageCreateInfo-flags-08865/08866) and Android AHardwareBuffer
+    // requirements for cubemap and cubemap-array buffers.
+    if (desc.hasGpuCubeMapUsage &&
+            (desc.width != desc.height || desc.layers < 6 || (desc.layers % 6) != 0)) {
+        LOG(ERROR) << "Unsupported cubemap AHardwareBuffer descriptor: " << desc.width << "x"
+                   << desc.height << ", layers=" << desc.layers;
         return false;
     }
     if (desc.isProtected && !protectedMemorySupported) {
@@ -444,16 +453,29 @@ bool validateAndroidExternalImageDesc(AndroidExternalImageDesc const& desc,
 }
 
 bool validateExternalImageProperties(VulkanPlatform::ExternalImageMetadata const& metadata,
-        bool const hasGpuSampledUsage, uint64_t const driverExternalFormat) noexcept {
+        bool const hasGpuSampledUsage, uint64_t const driverExternalFormat,
+        bool const hasGpuCubeMapUsage) noexcept {
     if (metadata.isStagingRequired) {
+        // Software YUV staging packs and copies a single 2D layer without cubemap flags.
+        if (metadata.layers != 1 || hasGpuCubeMapUsage) {
+            LOG(ERROR) << "Unsupported staged AHardwareBuffer properties "
+                       << "(layers=" << metadata.layers
+                       << ", hasGpuCubeMapUsage=" << hasGpuCubeMapUsage << ")";
+            return false;
+        }
         return true;
     }
+    // Allow allocationSize == 0. Some drivers (e.g. Android emulator Goldfish/gfxstream for
+    // GPU-only buffers) report 0 here and only fill in the real size during vkAllocateMemory.
+    // Vulkan requires passing the driver's reported size unchanged, so if 0 is actually invalid,
+    // let vkAllocateMemory reject it and fall back cleanly in createVkImageFromExternal.
     if (metadata.isChromaConversionRequired) {
-        if (driverExternalFormat == 0 || !hasGpuSampledUsage ||
-                metadata.allocationSize == 0 || metadata.memoryTypeBits == 0) {
+        if (driverExternalFormat == 0 || !hasGpuSampledUsage || hasGpuCubeMapUsage ||
+                metadata.memoryTypeBits == 0) {
             LOG(ERROR) << "Unsupported external format AHardwareBuffer properties "
                        << "(externalFormat=" << driverExternalFormat
                        << ", hasGpuSampledUsage=" << hasGpuSampledUsage
+                       << ", hasGpuCubeMapUsage=" << hasGpuCubeMapUsage
                        << ", allocationSize=" << metadata.allocationSize
                        << ", memoryTypeBits=" << metadata.memoryTypeBits << ")";
             return false;
@@ -461,7 +483,7 @@ bool validateExternalImageProperties(VulkanPlatform::ExternalImageMetadata const
         return true;
     }
     if (metadata.format == VK_FORMAT_UNDEFINED || metadata.usage == 0 ||
-            metadata.allocationSize == 0 || metadata.memoryTypeBits == 0) {
+            metadata.memoryTypeBits == 0) {
         LOG(ERROR) << "Unsupported AHardwareBuffer Vulkan properties "
                    << "(format=" << metadata.format << ", usage=" << metadata.usage
                    << ", allocationSize=" << metadata.allocationSize
