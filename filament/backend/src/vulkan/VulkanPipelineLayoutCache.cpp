@@ -20,7 +20,7 @@ namespace filament::backend {
 
 VkPipelineLayout VulkanPipelineLayoutCache::getLayout(
         DescriptorSetLayoutArray const& descriptorSetLayouts,
-        fvkmemory::resource_ptr<VulkanProgram> program) {
+        fvkmemory::resource_ptr<VulkanProgram> const& program) {
     PipelineLayoutKey key = {};
     uint8_t descSetLayoutCount = 0;
     key.descSetLayouts = descriptorSetLayouts;

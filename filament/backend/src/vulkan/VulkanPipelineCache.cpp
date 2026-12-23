@@ -346,7 +346,7 @@ VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipelin
         // if on, store the binary size. Note outBinarySize is allowed to be null
         // for the prewarm use case where we don't cache the info about the pipeline
         if ((pipeline.binarySize == 0) &&
-            mContext.getPipelineCacheEvictionPolicy() == PipelineCacheEvictionPolicy::SIZE) {
+                mContext.getPipelineCacheEvictionPolicy() == PipelineCacheEvictionPolicy::SIZE) {
             pipeline.binarySize = queryPipelineBinarySize(mDevice, pipeline.handle);
             mTotalPipelineBinarySize += pipeline.binarySize;
         }
@@ -403,16 +403,14 @@ void VulkanPipelineCache::bindPipeline(VulkanCommandBuffer* commands) {
     bindDynamicState(cmdbuffer, dirtyMask);
 }
 
-void VulkanPipelineCache::asyncPrewarmCache(
-        resource_ptr<VulkanProgram> vprogram,
-        VkPipelineLayout layout,
-        StereoscopicType stereoscopicType,
-        uint8_t stereoscopicViewCount,
+void VulkanPipelineCache::asyncPrewarmCache(resource_ptr<VulkanProgram> const& vprogram,
+        VkPipelineLayout layout, StereoscopicType stereoscopicType, uint8_t stereoscopicViewCount,
         CompilerPriorityQueue priority) {
-    PipelineKey key {
+    std::shared_ptr<VulkanProgram::ProgramInfo> programInfo = vprogram->getProgramInfo();
+    PipelineKey key{
         .shaders = {
-            vprogram->getVertexShader(),
-            vprogram->getFragmentShader(),
+            programInfo->getVertexShader(),
+            programInfo->getFragmentShader(),
         },
         // We're using dynamic rendering, so this should be empty.
         .compatibleRenderPassHash = 0,
@@ -470,36 +468,36 @@ void VulkanPipelineCache::asyncPrewarmCache(
 
     CallbackManager::Handle cmh = mCallbackManager.get();
     auto token = std::make_shared<ProgramToken>();
-    // Note: we keep a ref to vprogram in this lambda so that the shader modules don't get
-    // destroyed before we call createPipeline(). We can catch this in some cases, to avoid
-    // compiling too many unnecessary already-destroyed-materials.
-    mCompilerThreadPool.queue(
-        priority, token, [this, vprogram, key, dynamicOptions, cmh, priority]() mutable {
-            UTILS_UNUSED_WITHOUT_TRACING const CompilerPriorityQueue priorityQueue = priority;
-            FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
-                    "asyncPrewarmCache(Job)",
-                    "program", vprogram->programString.c_str_safe(),
-                    "priority", static_cast<uint32_t>(priorityQueue));
-            if (vprogram->isParallelCompilationCanceled()) {
-                FVK_LOGD << "Skipping prewarm for a program that has been destroyed already.";
-                // The condition must still be met on this path, otherwise the
-                // notifyWhenAllProgramsAreReady callback never fires. Nothing else submits this
-                // handle. It is captured by value and ProgramToken has no destructor hook.
-                mCallbackManager.put(cmh);
-                return;
-            }
+    // Keep a shared_ptr to ProgramInfo (not resource_ptr<VulkanProgram>) so the shader modules
+    // stay alive until createPipeline() finishes without requiring VulkanProgram itself to be
+    // thread-safe. We still check cancellation to avoid compiling already-destroyed materials.
+    mCompilerThreadPool.queue(priority, token,
+            [this, programInfo = std::move(programInfo), key, dynamicOptions, cmh,
+                    priority]() mutable {
+                UTILS_UNUSED_WITHOUT_TRACING const CompilerPriorityQueue priorityQueue = priority;
+                FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT, "asyncPrewarmCache(Job)",
+                        "program", programInfo->programString.c_str_safe(), "priority",
+                        static_cast<uint32_t>(priorityQueue));
+                if (programInfo->isParallelCompilationCanceled()) {
+                    FVK_LOGD << "Skipping prewarm for a program that has been destroyed already.";
+                    // The condition must still be met on this path, otherwise the
+                    // notifyWhenAllProgramsAreReady callback never fires. Nothing else submits this
+                    // handle. It is captured by value and ProgramToken has no destructor hook.
+                    mCallbackManager.put(cmh);
+                    return;
+                }
 
-            VkPipeline pipeline = createPipeline(key, VK_NULL_HANDLE, dynamicOptions, nullptr);
-            mCallbackManager.put(cmh);
-            // We don't actually need this pipeline, we just wanted to force the
-            // driver to cache the pipeline's information.
-            if (pipeline != VK_NULL_HANDLE) {
-                vkDestroyPipeline(mDevice, pipeline, VKALLOC);
-            } else {
-                FVK_LOGW << "Failed to create a pipeline during prewarming, draw-time pipeline "
-                            "creation may fail.";
-            }
-        });
+                VkPipeline pipeline = createPipeline(key, VK_NULL_HANDLE, dynamicOptions, nullptr);
+                mCallbackManager.put(cmh);
+                // We don't actually need this pipeline, we just wanted to force the
+                // driver to cache the pipeline's information.
+                if (pipeline != VK_NULL_HANDLE) {
+                    vkDestroyPipeline(mDevice, pipeline, VKALLOC);
+                } else {
+                    FVK_LOGW << "Failed to create a pipeline during prewarming, draw-time pipeline "
+                                "creation may fail.";
+                }
+            });
 }
 
 VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderPass renderPass,
@@ -785,10 +783,11 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
     return pipeline;
 }
 
-void VulkanPipelineCache::bindProgram(fvkmemory::resource_ptr<VulkanProgram> program) noexcept {
+void VulkanPipelineCache::bindProgram(
+        fvkmemory::resource_ptr<VulkanProgram> const& program) noexcept {
     mStaticPipelineKey.shaders[0] = program->getVertexShader();
     mStaticPipelineKey.shaders[1] = program->getFragmentShader();
-    mBoundProgram = program->programString;
+    mBoundProgram = program->getProgramString();
 
     // If this is a debug build, validate the current shader.
 #if FVK_ENABLED(FVK_DEBUG_SHADER_MODULE)

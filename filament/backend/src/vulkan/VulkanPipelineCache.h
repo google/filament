@@ -120,9 +120,9 @@ public:
     // compiling the pipeline on the main thread at draw time. This is very dependent
     // on the implementation of the driver on the current device; it's expected to work
     // on devices with VK_EXT_vertex_input_dynamic_state and VK_KHR_dynamic_rendering.
-    void asyncPrewarmCache(resource_ptr<VulkanProgram> vprogram, VkPipelineLayout layout,
-                           StereoscopicType stereoscopicType, uint8_t stereoscopicViewCount,
-                           CompilerPriorityQueue priority);
+    void asyncPrewarmCache(resource_ptr<VulkanProgram> const& vprogram, VkPipelineLayout layout,
+            StereoscopicType stereoscopicType, uint8_t stereoscopicViewCount,
+            CompilerPriorityQueue priority);
 
     // Notifies the callback once all in-flight async cache prewarm jobs are complete.
     // This typically signals that it is safe to use a material at draw time without
@@ -136,7 +136,7 @@ public:
 
     // Each of the following methods are fast and do not make Vulkan calls.
     void bindLayout(VkPipelineLayout layout) noexcept;
-    void bindProgram(fvkmemory::resource_ptr<VulkanProgram> program) noexcept;
+    void bindProgram(fvkmemory::resource_ptr<VulkanProgram> const& program) noexcept;
     void bindRasterState(RasterState const& rasterState) noexcept;
     void bindStencilState(StencilState const& stencilState) noexcept;
     void bindRenderPass(fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,
