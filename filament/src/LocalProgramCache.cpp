@@ -175,19 +175,16 @@ void LocalProgramCache::setConstants(
                 constants) noexcept {
     assert_invariant(mMaterial != nullptr);
 
-    auto newSpecializationConstants =
-            FixedCapacityVector<Program::SpecializationConstant>(mSpecializationConstants.get());
-
-    bool hasChanged = false;
-    for (const auto& [id, value] : constants) {
-        if (newSpecializationConstants[id] != value) {
-            newSpecializationConstants[id] = value;
-            hasChanged = true;
+    SpecializationConstants const current = mSpecializationConstants.get();
+    for (auto it = constants.begin(); it != constants.end(); ++it) {
+        if (current[it->first] != it->second) {
+            FixedCapacityVector<Program::SpecializationConstant> updated(current);
+            for (; it != constants.end(); ++it) {
+                updated[it->first] = it->second;
+            }
+            setConstantsImpl(std::move(updated));
+            return;
         }
-    }
-
-    if (hasChanged) {
-        setConstantsImpl(std::move(newSpecializationConstants));
     }
 }
 
@@ -196,24 +193,25 @@ void LocalProgramCache::setConstants(
                 constants) noexcept {
     assert_invariant(mMaterial != nullptr);
 
-    auto newSpecializationConstants =
-            FixedCapacityVector<Program::SpecializationConstant>(mSpecializationConstants.get());
-
-    bool hasChanged = false;
-    for (const auto& [name, value] : constants) {
-        MaterialDefinition const& definition = mMaterial->getDefinition();
-        auto it = definition.specializationConstantsNameToIndex.find(name);
-        if (it != definition.specializationConstantsNameToIndex.cend()) {
-            uint32_t id = it->second + CONFIG_MAX_INTERNAL_SPEC_CONSTANTS;
-            if (newSpecializationConstants[id] != value) {
-                newSpecializationConstants[id] = value;
-                hasChanged = true;
-            }
+    auto const& nameToIndex = mMaterial->getDefinition().specializationConstantsNameToIndex;
+    SpecializationConstants const current = mSpecializationConstants.get();
+    for (auto it = constants.begin(); it != constants.end(); ++it) {
+        auto const found = nameToIndex.find(it->first);
+        if (found == nameToIndex.cend()) {
+            continue;
         }
-    }
-
-    if (hasChanged) {
-        setConstantsImpl(std::move(newSpecializationConstants));
+        uint32_t const id = found->second + CONFIG_MAX_INTERNAL_SPEC_CONSTANTS;
+        if (current[id] != it->second) {
+            FixedCapacityVector<Program::SpecializationConstant> updated(current);
+            updated[id] = it->second;
+            for (++it; it != constants.end(); ++it) {
+                if (auto const next = nameToIndex.find(it->first); next != nameToIndex.cend()) {
+                    updated[next->second + CONFIG_MAX_INTERNAL_SPEC_CONSTANTS] = it->second;
+                }
+            }
+            setConstantsImpl(std::move(updated));
+            return;
+        }
     }
 }
 
