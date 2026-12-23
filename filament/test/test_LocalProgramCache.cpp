@@ -82,7 +82,7 @@ std::vector<Program> getCacheablePrograms(MaterialDomain const domain, bool cons
 // Every (variant, specKey) the renderer can ask a material of this kind for, derived from the
 // filtering the callers apply rather than from the variant lists the slot map is built from:
 // - RenderPass::setupColorCommand(): Variant::filterVariant() then filterProgramSpecKey().
-// - RenderPass depth commands: depth variants, filterProgramSpecKey() as if lit.
+// - RenderPass depth commands: depth variants, MaterialDefinition::resolveProgram().
 // - PostProcessManager: post-process variants with specKey 0.
 std::vector<Program> getRequestablePrograms(MaterialDomain const domain, bool const isLit) {
     std::vector<Program> programs;
@@ -194,15 +194,16 @@ TEST(ProgramSlotMap, HasTheExpectedSize) {
     EXPECT_EQ(makeSlotMap(MaterialDomain::COMPUTE, false).size(), 1u);
 }
 
-TEST(ProgramSlotMap, DepthIgnoresSpecialization) {
-    // Depth variants are decoupled from the dynamic specialization space, so every specialization
-    // key must collapse onto the depth variant's own slot (i.e. as if specKey were 0).
+TEST(ProgramSlotMap, DepthIgnoresUnsupportedSpecialization) {
+    // A key a depth variant can't have must collapse onto the slot of its filtered key.
     for (bool const isLit : { true, false }) {
         ProgramSlotMap const slotMap = makeSlotMap(MaterialDomain::SURFACE, isLit);
         for (Variant const variant : VariantUtils::getDepthVariants()) {
-            uint32_t const slot = slotMap.map(variant, DynamicSpecConstKey{ 0 });
             for (uint16_t key = 0; key < DYNAMIC_SPEC_CONST_KEY_COUNT; ++key) {
-                EXPECT_EQ(slotMap.map(variant, DynamicSpecConstKey{ key }), slot)
+                DynamicSpecConstKey const filtered = DynamicSpecConstKey::filterProgramSpecKey(
+                        variant, DynamicSpecConstKey{ key }, MaterialDomain::SURFACE, isLit);
+                EXPECT_EQ(slotMap.map(variant, DynamicSpecConstKey{ key }),
+                        slotMap.map(variant, filtered))
                         << "variant=" << +variant.key << " specKey=" << key;
             }
         }

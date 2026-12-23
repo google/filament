@@ -26,6 +26,7 @@
 #include <utils/Panic.h>
 #include <utils/Slice.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace filament {
@@ -53,12 +54,17 @@ ProgramSlotMap::ProgramSlotMap(Slice<const Variant> const variants,
                 DynamicSpecConstKey::getValidKeys(variant, materialDomain, isVariantLit);
         assert_invariant(keys.size > 0);
 
+        for (DynamicSpecConstKey const key : keys) {
+            row[key.key] = uint16_t(mSize++);
+        }
+
         if (materialDomain == MaterialDomain::SURFACE && Variant::isValidDepthVariant(variant)) {
-            // Depth variants ignore the specialization key: all keys share one slot.
-            row.fill(uint16_t(mSize++));
-        } else {
-            for (DynamicSpecConstKey const key : keys) {
-                row[key.key] = uint16_t(mSize++);
+            // Depth variants ignore the specialization key bits they don't support.
+            for (size_t k = 0; k < row.size(); ++k) {
+                DynamicSpecConstKey const key = DynamicSpecConstKey::filterProgramSpecKey(variant,
+                        DynamicSpecConstKey{ DynamicSpecConstKey::type_t(k) },
+                        materialDomain, isVariantLit);
+                row[k] = row[key.key];
             }
         }
     };
