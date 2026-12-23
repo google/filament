@@ -152,7 +152,8 @@ struct CommandBufferPool {
     // shares `ageCounter`; it is invoked when the counter has no room for a new age.
     CommandBufferPool(VulkanContext const& context, VkDevice device, VkQueue queue,
             uint8_t queueFamilyIndex, VulkanSemaphoreManager* semaphoreManager, bool isProtected,
-            fvkutils::CommandBufferAgeCounter& ageCounter, std::function<void()> drainAllPools);
+            uint32_t timeBeforeEvictionFenceMs, fvkutils::CommandBufferAgeCounter& ageCounter,
+            std::function<void()> drainAllPools);
     ~CommandBufferPool();
 
     VulkanCommandBuffer& getRecording();
@@ -219,7 +220,8 @@ class VulkanCommands {
 public:
     VulkanCommands(VkDevice device, VkQueue queue, uint32_t queueFamilyIndex,
             VkQueue protectedQueue, uint32_t protectedQueueFamilyIndex,
-            VulkanContext const& context, VulkanSemaphoreManager* semaphoreManager);
+            VulkanContext const& context, VulkanSemaphoreManager* semaphoreManager,
+            uint32_t timeBeforeEvictionFenceMs);
 
     void terminate();
 
@@ -284,6 +286,7 @@ private:
     VkQueue const mProtectedQueue;
     // For defered initialization if/when we need protected content
     uint32_t const mProtectedQueueFamilyIndex;
+    uint32_t const mTimeBeforeEvictionFenceMs;
     VulkanContext const& mContext;
     VulkanSemaphoreManager* mSemaphoreManager;
 
