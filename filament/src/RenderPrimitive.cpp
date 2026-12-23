@@ -62,17 +62,19 @@ void FRenderPrimitive::set(HwRenderPrimitiveFactory& factory, backend::DriverApi
         RenderableManager::PrimitiveType const type,
         FVertexBuffer const* vertexBuffer, FIndexBuffer const* indexBuffer,
         size_t const offset, size_t const count) noexcept {
-    if (mHandle) {
-        factory.destroy(driver, mHandle);
-    }
-
     AttributeBitset const enabledAttributes = vertexBuffer->getDeclaredAttributes();
 
     auto const& ebh = vertexBuffer->getHwHandle();
     // A null IndexBuffer is permitted for non-indexed (attribute-less) rendering.
     auto const ibh = indexBuffer ? indexBuffer->getHwHandle() : backend::IndexBufferHandle{};
 
-    mHandle = factory.create(driver, ebh, ibh, type);
+    // Range-only updates use the same factory key. Acquire the new reference
+    // first so releasing the last owner doesn't evict a primitive we still need.
+    auto const next = factory.create(driver, ebh, ibh, type);
+    if (mHandle) {
+        factory.destroy(driver, mHandle);
+    }
+    mHandle = next;
     mVertexBufferInfoHandle = vertexBuffer->getVertexBufferInfoHandle();
 
     mPrimitiveType = type;
