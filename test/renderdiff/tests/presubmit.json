@@ -465,15 +465,8 @@
             }
         },
         {
-            // TODO: add "desktop-webgpu" to the two Procedural* tests below.
-            // Attribute-less vertex buffers (VertexBuffer with bufferCount(0),
-            // geometry derived from getVertexIndex()) currently render a blank
-            // frame on WebGPU: the sample exits 0 in under 1.5s but the
-            // screenshot is a single uniform color. Until that is fixed these
-            // two tests are restricted to OpenGL and Vulkan.
             "name": "ProceduralEffect",
             "description": "Attribute-less vertex buffer driving a procedural fragment shader",
-            "renderers": ["desktop-opengl", "desktop-vulkan"],
             "apply_presets": ["base_sample"],
             "sample_test": {
                 "executable": "procedural_effect"
@@ -482,7 +475,6 @@
         {
             "name": "ProceduralTextureQuad",
             "description": "Attribute-less vertex buffer with texture sampling",
-            "renderers": ["desktop-opengl", "desktop-vulkan"],
             "apply_presets": ["base_sample"],
             "sample_test": {
                 "executable": "procedural_texture_quad"
