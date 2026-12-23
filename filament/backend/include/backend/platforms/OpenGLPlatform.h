@@ -170,6 +170,9 @@ public:
      *
      * This method can be called either on the regular or protected OpenGL contexts and can return
      * a different or identical name, since these names exist in different namespaces.
+     * The cached default FBO for the active context is invalidated on every makeCurrent(), so
+     * platforms that rotate per-frame FBOs in makeCurrent() do not need to trigger
+     * postContextChange.
      *
      * @return a GLuint casted to a uint32_t that is an OpenGL framebuffer object.
      */
