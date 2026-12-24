@@ -478,6 +478,22 @@ class RenderTestConfig:
     test_names = [t.name for t in self.tests]
     assert len(test_names) == len(set(test_names)), f"Duplicate test names detected: {test_names}"
 
+  def case_names(self, platform=None):
+    """The '{test}.{platform}-{backend}.{target}' name of every case the suite renders.
+
+    These are the names the renderers give their output (RenderTestCase.get_out_name), worked out
+    without a renderer, so that a test filter can be checked against the suite without building
+    anything. With a platform, only that platform's cases are listed.
+    """
+    names = []
+    for t in self.tests:
+      targets = t.gltf_test.models if t.is_gltf_test else [t.sample_test.target]
+      for spec in t.renderers:
+        if platform and spec.split('-')[0] != platform:
+          continue
+        names += [f'{t.name}.{spec}.{target}' for target in targets]
+    return names
+
 
 def _remove_comments_from_json_txt(json_txt):
   res = []

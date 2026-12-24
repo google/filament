@@ -52,6 +52,7 @@ namespace {
 
 constexpr uint32_t SIZE = 64;
 constexpr uint32_t MAX_IMAGE_DIM = 4096;
+constexpr uint32_t MAX_IMAGE_ARRAY_LAYERS = 512;
 constexpr size_t MIN_CMD_BUFFER_SIZE = 1 * 1024 * 1024;
 constexpr size_t CMD_BUFFER_SIZE = 3 * MIN_CMD_BUFFER_SIZE;
 
@@ -173,85 +174,155 @@ protected:
 
 TEST(VulkanExternalImageValidationTest, AcceptsValidExternalImageDescriptorsAndProperties) {
     auto const desc = makeValidAndroidDesc();
-    EXPECT_TRUE(fvkutils::validateAndroidExternalImageDesc(desc, MAX_IMAGE_DIM, false));
+    EXPECT_TRUE(fvkutils::validateAndroidExternalImageDesc(
+            desc, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
 
     auto protectedDesc = desc;
     protectedDesc.isProtected = true;
-    EXPECT_TRUE(fvkutils::validateAndroidExternalImageDesc(protectedDesc, MAX_IMAGE_DIM, true));
+    EXPECT_TRUE(fvkutils::validateAndroidExternalImageDesc(
+            protectedDesc, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, true));
+
+    auto stereoDesc = desc;
+    stereoDesc.layers = 2;
+    EXPECT_TRUE(fvkutils::validateAndroidExternalImageDesc(
+            stereoDesc, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
+
+    auto maxLayersDesc = desc;
+    maxLayersDesc.layers = 255;
+    EXPECT_TRUE(fvkutils::validateAndroidExternalImageDesc(
+            maxLayersDesc, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
+
+    auto cubemapDesc = desc;
+    cubemapDesc.layers = 6;
+    cubemapDesc.hasGpuCubeMapUsage = true;
+    EXPECT_TRUE(fvkutils::validateAndroidExternalImageDesc(
+            cubemapDesc, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
+
+    auto cubemapArrayDesc = cubemapDesc;
+    cubemapArrayDesc.layers = 12;
+    EXPECT_TRUE(fvkutils::validateAndroidExternalImageDesc(
+            cubemapArrayDesc, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
 
     auto const rgbaMeta = makeValidRgbaMetadata();
     EXPECT_TRUE(rgbaMeta.valid());
-    EXPECT_TRUE(fvkutils::validateExternalImageProperties(rgbaMeta, true, 0));
+    EXPECT_TRUE(fvkutils::validateExternalImageProperties(rgbaMeta, true, 0, false));
+
+    auto cubemapRgbaMeta = rgbaMeta;
+    cubemapRgbaMeta.layers = 6;
+    EXPECT_TRUE(fvkutils::validateExternalImageProperties(cubemapRgbaMeta, true, 0, true));
+
+    // Drivers such as Goldfish/gfxstream report allocationSize == 0 for GPU-only AHardwareBuffers.
+    auto zeroAllocRgbaMeta = rgbaMeta;
+    zeroAllocRgbaMeta.allocationSize = 0;
+    EXPECT_TRUE(fvkutils::validateExternalImageProperties(zeroAllocRgbaMeta, true, 0, false));
 
     auto hwYuvMeta = rgbaMeta;
     hwYuvMeta.format = VK_FORMAT_UNDEFINED;
     hwYuvMeta.isChromaConversionRequired = true;
-    EXPECT_TRUE(fvkutils::validateExternalImageProperties(hwYuvMeta, true, 0x1234u));
+    EXPECT_TRUE(fvkutils::validateExternalImageProperties(hwYuvMeta, true, 0x1234u, false));
+
+    auto zeroAllocHwYuvMeta = hwYuvMeta;
+    zeroAllocHwYuvMeta.allocationSize = 0;
+    EXPECT_TRUE(fvkutils::validateExternalImageProperties(zeroAllocHwYuvMeta, true, 0x1234u, false));
 
     auto swYuvMeta = rgbaMeta;
     swYuvMeta.isStagingRequired = true;
     swYuvMeta.allocationSize = 0;
     swYuvMeta.memoryTypeBits = 0;
-    EXPECT_TRUE(fvkutils::validateExternalImageProperties(swYuvMeta, false, 0));
+    EXPECT_TRUE(fvkutils::validateExternalImageProperties(swYuvMeta, false, 0, false));
 }
 
-// Repro trigger (a): AHB with layers=6 and GPU_SAMPLED_IMAGE | GPU_CUBE_MAP.
-TEST(VulkanExternalImageValidationTest, RejectsCubemapAndMultiLayerAhb) {
-    auto cubemapTrigger = makeValidAndroidDesc();
-    cubemapTrigger.layers = 6;
-    cubemapTrigger.hasGpuCubeMapUsage = true;
-    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(cubemapTrigger, MAX_IMAGE_DIM, false));
-
-    auto multiLayerOnly = makeValidAndroidDesc();
-    multiLayerOnly.layers = 6;
-    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(multiLayerOnly, MAX_IMAGE_DIM, false));
-
+TEST(VulkanExternalImageValidationTest, RejectsInvalidLayerCountsAndCubemapAhb) {
     auto zeroLayers = makeValidAndroidDesc();
     zeroLayers.layers = 0;
-    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(zeroLayers, MAX_IMAGE_DIM, false));
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            zeroLayers, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
+
+    // Capped at uint8_t max (255) even when maxImageArrayLayers is larger.
+    auto tooManyLayersForUint8 = makeValidAndroidDesc();
+    tooManyLayersForUint8.layers = 256;
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            tooManyLayersForUint8, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
+
+    auto exceedsDeviceLimit = makeValidAndroidDesc();
+    exceedsDeviceLimit.layers = 5;
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            exceedsDeviceLimit, MAX_IMAGE_DIM, /*maxImageArrayLayers=*/4, false));
+
+    auto cubemapOneLayer = makeValidAndroidDesc();
+    cubemapOneLayer.hasGpuCubeMapUsage = true;
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            cubemapOneLayer, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
+
+    auto cubemapFiveLayers = makeValidAndroidDesc();
+    cubemapFiveLayers.layers = 5;
+    cubemapFiveLayers.hasGpuCubeMapUsage = true;
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            cubemapFiveLayers, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
+
+    auto cubemapNonMultipleOfSix = makeValidAndroidDesc();
+    cubemapNonMultipleOfSix.layers = 7;
+    cubemapNonMultipleOfSix.hasGpuCubeMapUsage = true;
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            cubemapNonMultipleOfSix, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
+
+    auto cubemapNonSquare = makeValidAndroidDesc();
+    cubemapNonSquare.width = 64;
+    cubemapNonSquare.height = 32;
+    cubemapNonSquare.layers = 6;
+    cubemapNonSquare.hasGpuCubeMapUsage = true;
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            cubemapNonSquare, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
 }
 
-// Repro trigger (b) and variants: GPU_CUBE_MAP alone, unmapped usage yielding VkImageUsageFlags=0
-// (e.g. GPU_MIPMAP_COMPLETE alone), GPU_DATA_BUFFER, and BLOB format.
+// Unmapped usage yielding VkImageUsageFlags=0 (e.g. GPU_CUBE_MAP or GPU_MIPMAP_COMPLETE alone),
+// GPU_DATA_BUFFER, and BLOB format.
 TEST(VulkanExternalImageValidationTest, RejectsZeroUsageAndUnsupportedAhbUsages) {
-    auto cubeMapOnly = makeValidAndroidDesc();
-    cubeMapOnly.hasGpuCubeMapUsage = true;
-    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(cubeMapOnly, MAX_IMAGE_DIM, false));
+    auto cubeMapZeroUsage = makeValidRgbaMetadata();
+    cubeMapZeroUsage.layers = 6;
+    cubeMapZeroUsage.usage = 0;
+    EXPECT_FALSE(fvkutils::validateExternalImageProperties(cubeMapZeroUsage, false, 0, true));
 
     auto zeroMappedUsage = makeValidRgbaMetadata();
     zeroMappedUsage.usage = 0;
-    EXPECT_FALSE(fvkutils::validateExternalImageProperties(zeroMappedUsage, false, 0));
+    EXPECT_FALSE(fvkutils::validateExternalImageProperties(zeroMappedUsage, false, 0, false));
 
     auto dataBuffer = makeValidAndroidDesc();
     dataBuffer.hasGpuDataBufferUsage = true;
-    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(dataBuffer, MAX_IMAGE_DIM, false));
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            dataBuffer, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
 
     auto blobFormat = makeValidAndroidDesc();
     blobFormat.isBlobFormat = true;
-    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(blobFormat, MAX_IMAGE_DIM, false));
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            blobFormat, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
 }
 
 TEST(VulkanExternalImageValidationTest, RejectsInvalidDimensionsAndUnsupportedProtected) {
     auto zeroWidth = makeValidAndroidDesc();
     zeroWidth.width = 0;
-    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(zeroWidth, MAX_IMAGE_DIM, false));
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            zeroWidth, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
 
     auto zeroHeight = makeValidAndroidDesc();
     zeroHeight.height = 0;
-    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(zeroHeight, MAX_IMAGE_DIM, false));
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            zeroHeight, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
 
     auto oversizedWidth = makeValidAndroidDesc();
     oversizedWidth.width = MAX_IMAGE_DIM + 1;
-    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(oversizedWidth, MAX_IMAGE_DIM, false));
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            oversizedWidth, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
 
     auto oversizedHeight = makeValidAndroidDesc();
     oversizedHeight.height = MAX_IMAGE_DIM + 1;
-    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(oversizedHeight, MAX_IMAGE_DIM, false));
+    EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
+            oversizedHeight, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
 
     auto protectedWithoutSupport = makeValidAndroidDesc();
     protectedWithoutSupport.isProtected = true;
     EXPECT_FALSE(fvkutils::validateAndroidExternalImageDesc(
-            protectedWithoutSupport, MAX_IMAGE_DIM, false));
+            protectedWithoutSupport, MAX_IMAGE_DIM, MAX_IMAGE_ARRAY_LAYERS, false));
 }
 
 TEST(VulkanExternalImageValidationTest, RejectsInvalidExternalFormatAndNonYuvProperties) {
@@ -259,28 +330,33 @@ TEST(VulkanExternalImageValidationTest, RejectsInvalidExternalFormatAndNonYuvPro
     hwYuv.format = VK_FORMAT_UNDEFINED;
     hwYuv.isChromaConversionRequired = true;
 
-    EXPECT_FALSE(fvkutils::validateExternalImageProperties(hwYuv, true, 0));
-    EXPECT_FALSE(fvkutils::validateExternalImageProperties(hwYuv, false, 0x1234u));
+    EXPECT_FALSE(fvkutils::validateExternalImageProperties(hwYuv, true, 0, false));
+    EXPECT_FALSE(fvkutils::validateExternalImageProperties(hwYuv, false, 0x1234u, false));
 
-    auto hwYuvZeroAlloc = hwYuv;
-    hwYuvZeroAlloc.allocationSize = 0;
-    EXPECT_FALSE(fvkutils::validateExternalImageProperties(hwYuvZeroAlloc, true, 0x1234u));
+    auto hwYuvCubeMap = hwYuv;
+    hwYuvCubeMap.layers = 6;
+    EXPECT_FALSE(fvkutils::validateExternalImageProperties(hwYuvCubeMap, true, 0x1234u, true));
 
     auto hwYuvZeroMemBits = hwYuv;
     hwYuvZeroMemBits.memoryTypeBits = 0;
-    EXPECT_FALSE(fvkutils::validateExternalImageProperties(hwYuvZeroMemBits, true, 0x1234u));
+    EXPECT_FALSE(fvkutils::validateExternalImageProperties(hwYuvZeroMemBits, true, 0x1234u, false));
+
+    auto swYuvMultiLayer = makeValidRgbaMetadata();
+    swYuvMultiLayer.isStagingRequired = true;
+    swYuvMultiLayer.layers = 2;
+    EXPECT_FALSE(fvkutils::validateExternalImageProperties(swYuvMultiLayer, false, 0, false));
+
+    auto swYuvCubeMap = swYuvMultiLayer;
+    swYuvCubeMap.layers = 6;
+    EXPECT_FALSE(fvkutils::validateExternalImageProperties(swYuvCubeMap, false, 0, true));
 
     auto undefinedFormat = makeValidRgbaMetadata();
     undefinedFormat.format = VK_FORMAT_UNDEFINED;
-    EXPECT_FALSE(fvkutils::validateExternalImageProperties(undefinedFormat, true, 0));
-
-    auto zeroAlloc = makeValidRgbaMetadata();
-    zeroAlloc.allocationSize = 0;
-    EXPECT_FALSE(fvkutils::validateExternalImageProperties(zeroAlloc, true, 0));
+    EXPECT_FALSE(fvkutils::validateExternalImageProperties(undefinedFormat, true, 0, false));
 
     auto zeroMemBits = makeValidRgbaMetadata();
     zeroMemBits.memoryTypeBits = 0;
-    EXPECT_FALSE(fvkutils::validateExternalImageProperties(zeroMemBits, true, 0));
+    EXPECT_FALSE(fvkutils::validateExternalImageProperties(zeroMemBits, true, 0, false));
 
     VulkanPlatform::ExternalImageMetadata zeroMips = makeValidRgbaMetadata();
     zeroMips.mipLevels = 0;

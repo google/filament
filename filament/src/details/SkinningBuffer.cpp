@@ -124,7 +124,11 @@ void FSkinningBuffer::setBones(FEngine& engine,
         return;
     }
 
-    setBones(engine, mHandle, transforms, count, offset);
+    // Overwriting all logical bones from offset 0; physical UBO padding past mBoneCount is unused.
+    // Full-buffer uploads already orphan via updateBufferObject().
+    bool const unsynchronizedUpdate = (offset == 0 && count == mBoneCount &&
+            mBoneCount < getPhysicalBoneCount(mBoneCount));
+    setBones(engine, mHandle, transforms, count, offset, unsynchronizedUpdate);
 }
 
 void FSkinningBuffer::setBones(FEngine& engine,
@@ -140,7 +144,11 @@ void FSkinningBuffer::setBones(FEngine& engine,
         return;
     }
 
-    setBones(engine, mHandle, transforms, count, offset);
+    // Overwriting all logical bones from offset 0; physical UBO padding past mBoneCount is unused.
+    // Full-buffer uploads already orphan via updateBufferObject().
+    bool const unsynchronizedUpdate = (offset == 0 && count == mBoneCount &&
+            mBoneCount < getPhysicalBoneCount(mBoneCount));
+    setBones(engine, mHandle, transforms, count, offset, unsynchronizedUpdate);
 }
 
 UTILS_UNUSED
@@ -151,7 +159,8 @@ static uint32_t packHalf2x16(half2 v) noexcept {
 }
 
 void FSkinningBuffer::setBones(FEngine& engine, Handle<HwBufferObject> handle,
-        RenderableManager::Bone const* transforms, size_t const boneCount, size_t const offset) noexcept {
+        RenderableManager::Bone const* transforms, size_t const boneCount, size_t const offset,
+        bool const unsynchronizedUpdate) noexcept {
     FILAMENT_CHECK_PRECONDITION(boneCount == 0 || transforms != nullptr)
             << "transforms cannot be null";
 
@@ -167,9 +176,16 @@ void FSkinningBuffer::setBones(FEngine& engine, Handle<HwBufferObject> handle,
         transform[3] = float4{ transforms[i].translation, 1.0f };
         out[i] = makeBone(transform);
     }
-    driverApi.updateBufferObject(handle, {
-                    out, boneCount * sizeof(PerRenderableBoneUib::BoneData) },
-            offset * sizeof(PerRenderableBoneUib::BoneData));
+    if (unsynchronizedUpdate) {
+        assert_invariant(offset == 0);
+        driverApi.resetBufferObject(handle);
+        driverApi.updateBufferObjectUnsynchronized(handle, {
+                out, boneCount * sizeof(PerRenderableBoneUib::BoneData) }, 0);
+    } else {
+        driverApi.updateBufferObject(handle, {
+                        out, boneCount * sizeof(PerRenderableBoneUib::BoneData) },
+                offset * sizeof(PerRenderableBoneUib::BoneData));
+    }
 }
 
 PerRenderableBoneUib::BoneData FSkinningBuffer::makeBone(mat4f transform) noexcept {
@@ -187,7 +203,8 @@ PerRenderableBoneUib::BoneData FSkinningBuffer::makeBone(mat4f transform) noexce
 }
 
 void FSkinningBuffer::setBones(FEngine& engine, Handle<HwBufferObject> handle,
-        mat4f const* transforms, size_t const boneCount, size_t const offset) noexcept {
+        mat4f const* transforms, size_t const boneCount, size_t const offset,
+        bool const unsynchronizedUpdate) noexcept {
     FILAMENT_CHECK_PRECONDITION(boneCount == 0 || transforms != nullptr)
             << "transforms cannot be null";
 
@@ -201,8 +218,16 @@ void FSkinningBuffer::setBones(FEngine& engine, Handle<HwBufferObject> handle,
         // the transform is stored in row-major, last row is not stored.
         out[i] = makeBone(transforms[i]);
     }
-    driverApi.updateBufferObject(handle, { out, boneCount * sizeof(PerRenderableBoneUib::BoneData) },
-            offset * sizeof(PerRenderableBoneUib::BoneData));
+    if (unsynchronizedUpdate) {
+        assert_invariant(offset == 0);
+        driverApi.resetBufferObject(handle);
+        driverApi.updateBufferObjectUnsynchronized(handle, {
+                out, boneCount * sizeof(PerRenderableBoneUib::BoneData) }, 0);
+    } else {
+        driverApi.updateBufferObject(handle, {
+                        out, boneCount * sizeof(PerRenderableBoneUib::BoneData) },
+                offset * sizeof(PerRenderableBoneUib::BoneData));
+    }
 }
 
 // This value is limited by ES3.0, ES3.0 only guarantees 2048.
