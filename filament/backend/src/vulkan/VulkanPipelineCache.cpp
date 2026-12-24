@@ -341,7 +341,7 @@ VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipelin
         auto& pipeline = pipelineIter.value();
         pipeline.lastUsed = mCurrentTime;
         FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
-                "Pipeline(Hit)", "program", mBoundProgram.c_str_safe());
+                "Pipeline(Hit)", "program", mBoundProgramName);
 
         // if on, store the binary size. Note outBinarySize is allowed to be null
         // for the prewarm use case where we don't cache the info about the pipeline
@@ -353,7 +353,7 @@ VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipelin
         return &pipeline;
     }
     FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
-            "Pipeline(Miss)", "program", mBoundProgram.c_str_safe());
+            "Pipeline(Miss)", "program", mBoundProgramName);
     PipelineCacheEntry cacheEntry {
         .handle = VK_NULL_HANDLE,
         .lastUsed = mCurrentTime,
@@ -788,7 +788,7 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
 void VulkanPipelineCache::bindProgram(fvkmemory::resource_ptr<VulkanProgram> program) noexcept {
     mStaticPipelineKey.shaders[0] = program->getVertexShader();
     mStaticPipelineKey.shaders[1] = program->getFragmentShader();
-    mBoundProgram = program->programString;
+    mBoundProgramName = program->programString.c_str_safe();
 
     // If this is a debug build, validate the current shader.
 #if FVK_ENABLED(FVK_DEBUG_SHADER_MODULE)
@@ -914,6 +914,7 @@ void VulkanPipelineCache::terminate() noexcept {
     }
     mPipelines.clear();
     resetBoundPipeline();
+    mBoundProgramName = "";
     unbindRenderPass();
 
     mCallbackManager.terminate();
