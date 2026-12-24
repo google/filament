@@ -21,6 +21,8 @@
 
 #include <private/filament/Variant.h>
 
+#include <filament/MaterialEnums.h>
+
 #include <backend/CallbackHandler.h>
 #include <backend/DriverEnums.h>
 #include <backend/Handle.h>
@@ -31,11 +33,15 @@
 #include <utils/Invocable.h>
 #include <utils/RefCountedMap.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace filament {
 
 class Material;
+class ProgramSlotMap;
 
 class MaterialCache {
     // A newtype around a material parser used as a key for the material cache. The material file's
@@ -108,8 +114,24 @@ public:
     // Main thread only, like material creation.
     uint64_t allocateDefinitionId() noexcept { return ++mNextDefinitionId; }
 
+    // Returns the shared slot map for (domain, isVariantLit), creating it on first use.
+    // Ignores isVariantLit outside SURFACE; the returned reference stays valid for the lifetime of
+    // this MaterialCache (including after terminate()). Main thread only, like material creation.
+    ProgramSlotMap const& getProgramSlotMap(MaterialDomain domain, bool isVariantLit) noexcept;
+
 private:
+    enum : size_t {
+        SLOT_MAP_SURFACE_LIT,
+        SLOT_MAP_SURFACE_UNLIT,
+        SLOT_MAP_POST_PROCESS,
+        SLOT_MAP_COMPUTE,
+        SLOT_MAP_COUNT,
+    };
+
     // TODO: investigate using custom allocators for the below data structures?
+
+    // Declared before mDefinitions so MaterialDefinitions are destroyed before the maps they use.
+    std::array<std::unique_ptr<ProgramSlotMap>, SLOT_MAP_COUNT> mProgramSlotMaps;
 
     // We use unique_ptr here because we need these pointers to be stable.
     //
