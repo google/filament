@@ -67,31 +67,26 @@ VkCommandBuffer createCommandBuffer(VkDevice device, VkCommandPool pool) {
 
 } // anonymous namespace
 
-void VulkanGroupMarkers::push(CString const& marker, Timestamp start) noexcept {
-    mMarkers.push_back({marker,
+void VulkanGroupMarkers::push(char const* marker, Timestamp start) noexcept {
+    mEntries.push_back({ CString{ marker },
         start.time_since_epoch().count() > 0.0
         ? start
-        : std::chrono::high_resolution_clock::now()});
+        : std::chrono::high_resolution_clock::now() });
 }
 
-std::pair<CString, Timestamp> VulkanGroupMarkers::pop() noexcept {
-    auto ret = mMarkers.back();
-    mMarkers.pop_back();
-    return ret;
-}
-
-std::pair<CString, Timestamp> VulkanGroupMarkers::pop_bottom() noexcept {
-    auto ret = mMarkers.front();
-    mMarkers.pop_front();
-    return ret;
-}
-
-std::pair<CString, Timestamp> const& VulkanGroupMarkers::top() const {
+VulkanGroupMarkers::Entry VulkanGroupMarkers::pop() noexcept {
     assert_invariant(!empty());
-    return mMarkers.back();
+    Entry entry = std::move(mEntries.back());
+    mEntries.pop_back();
+    return entry;
 }
 
-bool VulkanGroupMarkers::empty() const noexcept { return mMarkers.empty(); }
+VulkanGroupMarkers::Entry const& VulkanGroupMarkers::top() const {
+    assert_invariant(!empty());
+    return mEntries.back();
+}
+
+bool VulkanGroupMarkers::empty() const noexcept { return mEntries.empty(); }
 
 VulkanCommandBuffer::VulkanCommandBuffer(VulkanContext const& context,
         VulkanFencePool& fencePool, VkDevice device, VkQueue queue,
@@ -250,11 +245,13 @@ fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
 
 CommandBufferPool::CommandBufferPool(VulkanContext const& context, VkDevice device, VkQueue queue,
         uint8_t queueFamilyIndex, VulkanSemaphoreManager* semaphoreManager, bool isProtected,
-        fvkutils::CommandBufferAgeCounter& ageCounter, std::function<void()> drainAllPools)
+        fvkutils::CommandBufferAgeCounter& ageCounter, VulkanGroupMarkers const& groupMarkers,
+        std::function<void()> drainAllPools)
     : mDevice(device),
       mRecording(INVALID),
       mFencePool(context, device, CAPACITY),
       mCounter(ageCounter),
+      mGroupMarkers(groupMarkers),
       mDrainAllPools(std::move(drainAllPools)) {
     VkCommandPoolCreateInfo createInfo = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -306,14 +303,11 @@ VulkanCommandBuffer& CommandBufferPool::getRecording() {
     auto& recording = *mBuffers[mRecording];
     recording.begin(mCounter.count());
 
-    if (mGroupMarkers) {
-        std::unique_ptr<VulkanGroupMarkers> markers = std::make_unique<VulkanGroupMarkers>();
-        while (!mGroupMarkers->empty()) {
-            auto [marker, timestamp] = mGroupMarkers->pop_bottom();
-            recording.pushMarker(marker.c_str());
-            markers->push(marker, timestamp);
-        }
-        std::swap(mGroupMarkers, markers);
+    // While a command buffer is recording, its open labels must match the stack of open groups.
+    // pushMarker() and popMarker() preserve this, but do nothing while the pool is idle.
+    for (auto const& entry: mGroupMarkers.entries()) {
+        // An empty CString holds a null pointer, but the label name must be a valid string.
+        recording.pushMarker(entry.marker.c_str_safe());
     }
 
     return recording;
@@ -395,34 +389,23 @@ void CommandBufferPool::waitFor(VkSemaphore previousAction, VkPipelineStageFlags
     recording->insertWait(previousAction, waitStage);
 }
 
-CString CommandBufferPool::topMarker() const {
-    if (!mGroupMarkers || mGroupMarkers->empty()) {
-        return "";
-    }
-    return std::get<0>(mGroupMarkers->top());
-}
-
-void CommandBufferPool::pushMarker(char const* marker, VulkanGroupMarkers::Timestamp timestamp) {
-    if (!mGroupMarkers) {
-        mGroupMarkers = std::make_unique<VulkanGroupMarkers>();
-    }
-    mGroupMarkers->push(CString{ marker }, timestamp);
-    getRecording().pushMarker(marker);
-}
-
-std::pair<CString, VulkanGroupMarkers::Timestamp> CommandBufferPool::popMarker() {
-    assert_invariant(mGroupMarkers && !mGroupMarkers->empty());
-    auto ret = mGroupMarkers->pop();
-
-    // Note that if we're popping a marker while not recording, we would just pop the conceptual
-    // stack of marker (i.e. mGroupMarkers) and not carry out the pop on the command buffer.
+void CommandBufferPool::pushMarker(char const* marker) {
     if (isRecording()) {
-        getRecording().popMarker();
+        mBuffers[mRecording]->pushMarker(marker);
     }
-    return ret;
 }
 
-void CommandBufferPool::insertEvent(char const* marker) { getRecording().insertEvent(marker); }
+void CommandBufferPool::popMarker() {
+    if (isRecording()) {
+        mBuffers[mRecording]->popMarker();
+    }
+}
+
+void CommandBufferPool::insertEvent(char const* marker) {
+    if (isRecording()) {
+        mBuffers[mRecording]->insertEvent(marker);
+    }
+}
 
 VulkanCommands::VulkanCommands(VkDevice device, VkQueue queue, uint32_t queueFamilyIndex,
         VkQueue protectedQueue, uint32_t protectedQueueFamilyIndex, VulkanContext const& context,
@@ -433,7 +416,8 @@ VulkanCommands::VulkanCommands(VkDevice device, VkQueue queue, uint32_t queueFam
       mContext(context),
       mSemaphoreManager(semaphoreManager),
       mPool(std::make_unique<CommandBufferPool>(context, device, queue, queueFamilyIndex,
-              semaphoreManager, false, mAgeCounter, [this] { drainAllPools(); })) {}
+              semaphoreManager, false, mAgeCounter, mGroupMarkers,
+              [this] { drainAllPools(); })) {}
 
 void VulkanCommands::drainAllPools() {
     // Waiting on every submitted fence and reclaiming the buffers releases every submitted age,
@@ -460,7 +444,7 @@ VulkanCommandBuffer& VulkanCommands::getProtected() {
     if (!mProtectedPool) {
         mProtectedPool = std::make_unique<CommandBufferPool>(mContext, mDevice, mProtectedQueue,
                 mProtectedQueueFamilyIndex, mSemaphoreManager, true, mAgeCounter,
-                [this] { drainAllPools(); });
+                mGroupMarkers, [this] { drainAllPools(); });
     }
     auto& ret = mProtectedPool->getRecording();
     return ret;
@@ -560,9 +544,11 @@ void VulkanCommands::pushGroupMarker(char const* str, VulkanGroupMarkers::Timest
     if (UTILS_LIKELY(!isGroupMarkerEnabled(mContext))) {
         return;
     }
-    mPool->pushMarker(str, timestamp);
-    if (mProtectedPool) {
-        mProtectedPool->pushMarker(str, timestamp);
+    mGroupMarkers.push(str, timestamp);
+    for (auto pool: {mPool.get(), mProtectedPool.get()}) {
+        if (pool) {
+            pool->pushMarker(str);
+        }
     }
 #if FVK_ENABLED(FVK_DEBUG_PRINT_GROUP_MARKERS)
     FVK_LOGD << "----> " << str;
@@ -573,38 +559,40 @@ void VulkanCommands::popGroupMarker() {
     if (UTILS_LIKELY(!isGroupMarkerEnabled(mContext))) {
         return;
     }
+    assert_invariant(!mGroupMarkers.empty());
+
+    for (auto pool: {mPool.get(), mProtectedPool.get()}) {
+        if (pool) {
+            pool->popMarker();
+        }
+    }
 
 #if FVK_ENABLED(FVK_DEBUG_PRINT_GROUP_MARKERS)
-    auto ret = mPool->popMarker();
-    auto const& marker = ret.first;
-    auto const& startTime = ret.second;
+    auto const [marker, startTime] = mGroupMarkers.pop();
     auto const endTime = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> diff = endTime - startTime;
     FVK_LOGD << "<---- " << marker << " elapsed: " << (diff.count() * 1000) << " ms";
 #else
-    mPool->popMarker();
+    mGroupMarkers.pop();
 #endif // FVK_DEBUG_PRINT_GROUP_MARKERS
-
-    if (mProtectedPool) {
-        mProtectedPool->popMarker();
-    }
 }
 
 void VulkanCommands::insertEventMarker(char const* str, uint32_t len) {
     if (UTILS_LIKELY(!isGroupMarkerEnabled(mContext))) {
         return;
     }
-    mPool->insertEvent(str);
-    if (mProtectedPool) {
-        mProtectedPool->insertEvent(str);
+    for (auto pool: {mPool.get(), mProtectedPool.get()}) {
+        if (pool) {
+            pool->insertEvent(str);
+        }
     }
 }
 
 CString VulkanCommands::getTopGroupMarker() const {
-    if (mProtectedPool) {
-        return mProtectedPool->topMarker();
+    if (mGroupMarkers.empty()) {
+        return "";
     }
-    return mPool->topMarker();
+    return mGroupMarkers.top().marker;
 }
 
 } // namespace filament::backend
