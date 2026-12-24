@@ -261,13 +261,18 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
         bool const clear = any(config.clear & flag);
         bool const discardStart = any(config.discardStart & flag);
         bool const discardEnd = any(config.discardEnd & flag);
+        bool const needsResolve = (config.base.needsResolveMask & (1u << i)) != 0;
+        // Auto-resolved MSAA sidecars are transient to the pass: hardware resolves into the 1x
+        // resolve attachment before storeOp runs, so their samples never need to be stored or
+        // reloaded across passes on any GPU.
+        bool const discardMsaaStore =
+                discardEnd || needsResolve || ((config.usesLazilyAllocatedMemory & (1u << i)) != 0);
 
         attachments[attachmentIndex++] = {
             .format = config.base.colorFormat[i],
             .samples = (VkSampleCountFlagBits) config.base.samples,
-            .loadOp = clear ? kClear : (discardStart ? kDontCare : kKeep),
-            .storeOp = (discardEnd || (config.usesLazilyAllocatedMemory & (1 << i))) ? kDisableStore
-                                                                                     : kEnableStore,
+            .loadOp = clear ? kClear : ((discardStart || needsResolve) ? kDontCare : kKeep),
+            .storeOp = discardMsaaStore ? kDisableStore : kEnableStore,
             .stencilLoadOp = kDontCare,
             .stencilStoreOp = kDisableStore,
             .initialLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
