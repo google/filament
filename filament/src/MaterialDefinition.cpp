@@ -374,6 +374,7 @@ MaterialDefinition::MaterialDefinition(FEngine& engine,
           mMaterialParser(std::move(materialParser)) {
 
     processMain();
+    mProgramSlotMap = &engine.getMaterialCache().getProgramSlotMap(materialDomain, isVariantLit);
     processBlendingMode();
     processSpecializationConstants(engine);
     processPushConstants();
@@ -475,15 +476,6 @@ void MaterialDefinition::processMain() {
     }
 
     isVariantLit = shading != Shading::UNLIT || hasShadowMultiplier;
-
-    if (UTILS_UNLIKELY(materialDomain == MaterialDomain::COMPUTE)) {
-        // TODO: implement MaterialDomain::COMPUTE
-        Variant const computeVariants[] = { Variant{ 0 } };
-        mProgramSlotMap = ProgramSlotMap({ computeVariants, 1 }, {}, materialDomain, false);
-    } else {
-        mProgramSlotMap = ProgramSlotMap(getVariants(), getDepthVariants(), materialDomain,
-                isVariantLit);
-    }
 
     // color write
     bool colorWrite = false;
