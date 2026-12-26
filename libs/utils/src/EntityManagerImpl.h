@@ -337,35 +337,47 @@ public:
     void advanceEpoch() noexcept {
         flushNotifications();
 
-        std::unique_ptr<PagedArenaBitset> newBitset;
-        {
-            LockGuard const lock(mCreationLock);
-            if (UTILS_LIKELY(!mBitsetPool.empty())) {
-                newBitset = std::move(mBitsetPool.back());
-                mBitsetPool.pop_back();
-            } else {
-                newBitset = std::make_unique<PagedArenaBitset>();
-            }
-        }
-
         constexpr size_t BATCH_SIZE = RECLAMATION_EPOCH_BATCH_SIZE;
         std::array<GarbageEpoch, BATCH_SIZE> batch;
         size_t count = 0;
+        std::unique_ptr<PagedArenaBitset> newBitset;
         {
-            LockGuard const lock(mTimelineLock);
-            
-            // Read the current epoch (relaxed is safe because we hold the exclusive lock)
+            UniqueLock<Mutex> timelineLock(mTimelineLock);
+            if (!mTimeline.back().garbageBits->empty()) {
+                // Release mTimelineLock before acquiring mCreationLock to keep the two locks
+                // strictly disjoint.
+                timelineLock.unlock();
+
+                {
+                    LockGuard const creationLock(mCreationLock);
+                    if (UTILS_LIKELY(!mBitsetPool.empty())) {
+                        newBitset = std::move(mBitsetPool.back());
+                        mBitsetPool.pop_back();
+                    } else {
+                        newBitset = std::make_unique<PagedArenaBitset>();
+                    }
+                }
+
+                timelineLock.lock();
+            }
+
+            // Read the current epoch under mTimelineLock (covers the re-acquire race above).
             uint64_t const nextEpoch = mCurrentEpochID.load(std::memory_order_relaxed) + 1;
-            
-            // Mutate the heavy data structures
-            mTimeline.push_back({nextEpoch, std::move(newBitset)});
+            if (mTimeline.back().garbageBits->empty()) {
+                // Safe to reuse mTimeline.back() in place because getMissedGarbage() only
+                // exposes sealed epochs (id < currentEpoch).
+                mTimeline.back().id = nextEpoch;
+            } else {
+                mTimeline.push_back({nextEpoch, std::move(newBitset)});
+            }
 
-            // mCurrentEpochID is not publishing data, the lock is, but we keep it at the end -- even if not required for
-            // correctness.
             mCurrentEpochID.store(nextEpoch, std::memory_order_relaxed);
-
-            // this must be done after we write mCurrentEpochID 
             count = getExpiredEpochsLocked(batch.data(), BATCH_SIZE);
+        }
+
+        if (newBitset) {
+            LockGuard const creationLock(mCreationLock);
+            returnBitsetLocked(std::move(newBitset));
         }
 
         // Do the heavy lifting outside the lock
@@ -420,6 +432,13 @@ public:
     uint64_t getLatestEpochID() const noexcept UTILS_NO_THREAD_SAFETY_ANALYSIS {
         // this cannot be used to acquire data (mCurrentEpochID is not releasing data)
         return mCurrentEpochID.load(std::memory_order_relaxed);
+    }
+
+    static constexpr size_t MAX_BITSET_POOL_SIZE = 32;
+
+    size_t getBitsetPoolSize() const noexcept {
+        LockGuard const lock(mCreationLock);
+        return mBitsetPool.size();
     }
 
     void registerChangeCallback(void const* token, ChangeCallback callback) noexcept {
@@ -501,6 +520,13 @@ private:
         }
     }
 
+    void returnBitsetLocked(std::unique_ptr<PagedArenaBitset> bitset) noexcept
+            UTILS_REQUIRES(mCreationLock) {
+        if (mBitsetPool.size() < MAX_BITSET_POOL_SIZE) {
+            mBitsetPool.push_back(std::move(bitset));
+        }
+    }
+
     UTILS_NOINLINE void recycleGarbageEpochs(GarbageEpoch* batch, size_t const count) noexcept {
         // Only lock the free-list. Never blocks destroy().
         LockGuard const lock(mCreationLock);
@@ -515,7 +541,7 @@ private:
                 mFreeList.push_back(index); // FIXME: this will heap allocate (std::deque)
             });
             garbageBits->clear();
-            mBitsetPool.push_back(std::move(garbageBits));
+            returnBitsetLocked(std::move(garbageBits));
         }
     }
 
@@ -531,17 +557,24 @@ private:
                 uint64_t wm = info.watermark->load(std::memory_order_acquire);
                 if (info.entityBitset && wm < currentEpoch - 1) {
                     uint64_t newWm = wm;
+                    bool blocked = false;
 
                     { // scope for *info.entityBitsetLock
                         UniqueLock<Mutex> lock(*info.entityBitsetLock);
                         for (auto const& epoch : mTimeline) {
                             if (epoch.id > wm && epoch.id < currentEpoch) {
                                 if (PagedArenaBitset::intersectSize(*(epoch.garbageBits), *(info.entityBitset)) > 0) {
+                                    newWm = std::max(newWm, epoch.id - 1);
+                                    blocked = true;
                                     break;
                                 }
                                 newWm = epoch.id;
                             }
                         }
+                    }
+
+                    if (!blocked) {
+                        newWm = currentEpoch - 1;
                     }
 
                     if (newWm > wm) {
@@ -556,16 +589,29 @@ private:
         }
 
         // EBR Stall Diagnostics
-        // Only print the warning when it crosses a 64-epoch threshold to prevent I/O freezing
-        if (UTILS_UNLIKELY(mTimeline.size() > 128 && (mTimeline.size() % 64 == 0))) {
+        // Only print the warning when it crosses a 64-epoch threshold to prevent I/O freezing,
+        // and at most once per epoch so reclaimSafeEpochs() calls do not re-log it.
+        uint64_t const stallAge =
+                (currentEpoch > safeThreshold) ? (currentEpoch - safeThreshold) : 0;
+        if (UTILS_UNLIKELY(stallAge > 128 && (stallAge % 64 == 0) &&
+                mLastStallWarningEpoch != currentEpoch)) {
+            mLastStallWarningEpoch = currentEpoch;
             for (auto const& info : mActiveWatermarks) {
                 uint64_t const wm = info.watermark->load(std::memory_order_relaxed);
-                if (wm < currentEpoch - 64) {
-                    LOG(WARNING)
-                            << "EBR Stall Warning: Component Manager '" << info.name.c_str()
-                            << "' is stalling reclamation! Its watermark is stuck at epoch "
-                            << wm << ", blocking the recycling of "
-                            << mTimeline.front().garbageBits->size() << " dead entities.";
+                if (currentEpoch > wm && (currentEpoch - wm) > 64) {
+                    size_t blockedEntities = 0;
+                    for (auto const& epoch : mTimeline) {
+                        if (epoch.id >= wm && epoch.id < currentEpoch) {
+                            blockedEntities += epoch.garbageBits->size();
+                        }
+                    }
+                    if (blockedEntities > 0) {
+                        LOG(WARNING)
+                                << "EBR Stall Warning: Component Manager '" << info.name.c_str()
+                                << "' is stalling reclamation! Its watermark is stuck at epoch "
+                                << wm << ", blocking the recycling of "
+                                << blockedEntities << " dead entities.";
+                    }
                 }
             }
         }
@@ -655,6 +701,7 @@ private:
     std::atomic<uint64_t> mCurrentEpochID UTILS_GUARDED_BY(mTimelineLock){1}; // doesn't publish data, the mutex does
     std::vector<GarbageEpoch> mTimeline UTILS_GUARDED_BY(mTimelineLock);
     std::vector<WatermarkInfo> mActiveWatermarks UTILS_GUARDED_BY(mTimelineLock);
+    uint64_t mLastStallWarningEpoch UTILS_GUARDED_BY(mTimelineLock) = 0;
 #ifndef NDEBUG
     // Tracks every bit that is dead but not yet recycled
     PagedArenaBitset UTILS_GUARDED_BY(mTimelineLock) mDebugGlobalPurgatory;
