@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-#include <camutils/Manipulator.h>
-
-#include <math/scalar.h>
-
 #include "FreeFlightManipulator.h"
 #include "MapManipulator.h"
 #include "OrbitManipulator.h"
+
+#include <camutils/Manipulator.h>
+
+#include <math/scalar.h>
 
 using namespace filament::math;
 
