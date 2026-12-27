@@ -1,5 +1,7 @@
 struct Light {
+#if !defined(SHADING_MODEL_UNLIT)
     vec4 colorIntensity;  // rgb, pre-exposed intensity
+#endif
     vec3 l;
     float attenuation;
     highp vec3 worldPosition;
@@ -13,6 +15,7 @@ struct Light {
     int channels;
 };
 
+#if !defined(SHADING_MODEL_UNLIT)
 struct PixelParams {
     vec3 diffuseColor;
     float perceptualRoughness;
@@ -212,3 +215,4 @@ void getRoughnessPixelParams(
     pixel.secondRoughnessWeight = material.secondRoughnessWeight;
 #endif
 }
+#endif // !defined(SHADING_MODEL_UNLIT)

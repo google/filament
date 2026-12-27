@@ -1522,6 +1522,24 @@ TEST_F(MaterialCompiler, WgslConversionSandboxLitTransparent) {
     const Package result = builder.build(*jobSystem);
     EXPECT_TRUE(result.isValid());
 }
+
+TEST_F(MaterialCompiler, WgslUnlitShadowMultiplier) {
+    std::string const code(R"(
+        void material(inout MaterialInputs material) {
+            prepareMaterial(material);
+            material.baseColor = vec4(0.0, 0.0, 0.0, 0.7);
+        }
+    )");
+    MaterialBuilder builder;
+    builder.name("WgslUnlitShadowMultiplier")
+            .targetApi(MaterialBuilderBase::TargetApi::WEBGPU)
+            .shading(MaterialBuilder::Shading::UNLIT)
+            .blending(filament::BlendingMode::TRANSPARENT)
+            .shadowMultiplier(true)
+            .material(code.c_str());
+    const Package result = builder.build(*jobSystem);
+    EXPECT_TRUE(result.isValid());
+}
 #endif
 
 namespace {
@@ -2053,6 +2071,96 @@ TEST_F(MaterialCompiler, MetalSkipsStereoVariants) {
         EXPECT_FALSE(filament::Variant::isStereoVariant(variant));
     });
     EXPECT_TRUE(sawVertex);
+}
+
+TEST_F(MaterialCompiler, UnlitShadowMultiplierCompilesAcrossTargetsAndFeatureLevels) {
+    static const std::string kShadowPlaneCode = R"(
+        void material(inout MaterialInputs material) {
+            prepareMaterial(material);
+            material.baseColor = vec4(0.0, 0.0, 0.0, 0.7);
+        }
+    )";
+
+    auto buildAndCheck = [&](MaterialBuilder::Platform platform,
+            MaterialBuilder::TargetApi targetApi, FeatureLevel featureLevel,
+            filament::UserVariantFilterMask variantFilter = 0) {
+        MaterialBuilder builder;
+        builder.name("ShadowMultiplierCompileTest")
+                .shading(MaterialBuilder::Shading::UNLIT)
+                .blending(MaterialBuilder::BlendingMode::TRANSPARENT)
+                .shadowMultiplier(true)
+                .platform(platform)
+                .targetApi(targetApi)
+                .featureLevel(featureLevel)
+                .variantFilter(variantFilter)
+                .material(kShadowPlaneCode.c_str());
+        Package const pkg = builder.build(*jobSystem);
+        EXPECT_TRUE(pkg.isValid())
+                << "platform=" << int(platform)
+                << " targetApi=" << int(targetApi)
+                << " featureLevel=" << int(featureLevel)
+                << " variantFilter=" << variantFilter;
+    };
+
+    // Feature Level 0 (ESSL 1.0, OpenGL mobile): shadowing is unsupported, must still compile.
+    buildAndCheck(MaterialBuilder::Platform::MOBILE, MaterialBuilder::TargetApi::OPENGL,
+            FeatureLevel::FEATURE_LEVEL_0);
+
+    // Feature Level 1 across Desktop & Mobile for OpenGL, Vulkan, Metal, and WebGPU.
+    constexpr MaterialBuilder::Platform platforms[] = {
+        MaterialBuilder::Platform::DESKTOP,
+        MaterialBuilder::Platform::MOBILE,
+    };
+    for (auto const platform : platforms) {
+        buildAndCheck(platform, MaterialBuilder::TargetApi::OPENGL, FeatureLevel::FEATURE_LEVEL_1);
+        buildAndCheck(platform, MaterialBuilder::TargetApi::VULKAN, FeatureLevel::FEATURE_LEVEL_1);
+        buildAndCheck(platform, MaterialBuilder::TargetApi::METAL, FeatureLevel::FEATURE_LEVEL_1);
+#if FILAMENT_SUPPORTS_WEBGPU
+        buildAndCheck(platform, MaterialBuilder::TargetApi::WEBGPU, FeatureLevel::FEATURE_LEVEL_1);
+#endif
+    }
+
+    // Feature Level 2 smoke test.
+    buildAndCheck(MaterialBuilder::Platform::MOBILE, MaterialBuilder::TargetApi::OPENGL,
+            FeatureLevel::FEATURE_LEVEL_2);
+
+    // Variant filters (e.g. VSM stripped, shadowReceiver stripped) must also compile cleanly.
+    buildAndCheck(MaterialBuilder::Platform::MOBILE, MaterialBuilder::TargetApi::VULKAN,
+            FeatureLevel::FEATURE_LEVEL_1,
+            filament::UserVariantFilterMask(filament::UserVariantFilterBit::VSM));
+    buildAndCheck(MaterialBuilder::Platform::MOBILE, MaterialBuilder::TargetApi::VULKAN,
+            FeatureLevel::FEATURE_LEVEL_1,
+            filament::UserVariantFilterMask(filament::UserVariantFilterBit::SHADOW_RECEIVER));
+
+    // Also verify shadowStrength property compiles with unlit shadowMultiplier across targets.
+    static const std::string kShadowStrengthCode = R"(
+        void material(inout MaterialInputs material) {
+            prepareMaterial(material);
+            material.baseColor = vec4(0.0, 0.0, 0.0, 0.7);
+            material.shadowStrength = 0.5;
+        }
+    )";
+    constexpr MaterialBuilder::TargetApi strengthTargets[] = {
+        MaterialBuilder::TargetApi::OPENGL,
+        MaterialBuilder::TargetApi::VULKAN,
+        MaterialBuilder::TargetApi::METAL,
+#if FILAMENT_SUPPORTS_WEBGPU
+        MaterialBuilder::TargetApi::WEBGPU,
+#endif
+    };
+    for (auto const targetApi : strengthTargets) {
+        MaterialBuilder builder;
+        builder.name("ShadowMultiplierStrengthTest")
+                .shading(MaterialBuilder::Shading::UNLIT)
+                .blending(MaterialBuilder::BlendingMode::TRANSPARENT)
+                .shadowMultiplier(true)
+                .platform(MaterialBuilder::Platform::MOBILE)
+                .targetApi(targetApi)
+                .featureLevel(FeatureLevel::FEATURE_LEVEL_1)
+                .material(kShadowStrengthCode.c_str());
+        Package const pkg = builder.build(*jobSystem);
+        EXPECT_TRUE(pkg.isValid()) << "targetApi=" << int(targetApi);
+    }
 }
 
 int main(int argc, char** argv) {
