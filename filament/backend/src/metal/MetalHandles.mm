@@ -37,6 +37,7 @@
 
 #include <math/scalar.h>
 
+#include <algorithm>
 #include <memory>
 
 #include <math.h>
@@ -1524,6 +1525,8 @@ void MetalFence::cancel() {
 
 MetalDescriptorSetLayout::MetalDescriptorSetLayout(DescriptorSetLayout&& l) noexcept
     : mLayout(std::move(l)) {
+    std::sort(mLayout.descriptors.begin(), mLayout.descriptors.end(),
+            [](const auto& a, const auto& b) { return a.binding < b.binding; });
     size_t dynamicBindings = 0;
     for (const auto& binding : mLayout.descriptors) {
         if (any(binding.flags & DescriptorFlags::DYNAMIC_OFFSET)) {
@@ -1537,9 +1540,7 @@ id<MTLArgumentEncoder> MetalDescriptorSetLayout::getArgumentEncoder(id<MTLDevice
         utils::FixedCapacityVector<MTLTextureType> const& textureTypes) {
     auto const index = static_cast<size_t>(stage);
     assert_invariant(index < mCachedArgumentEncoder.size());
-    if (mCachedArgumentEncoder[index] &&
-            std::equal(
-                    textureTypes.begin(), textureTypes.end(), mCachedTextureTypes[index].begin())) {
+    if (mCachedArgumentEncoder[index] && textureTypes == mCachedTextureTypes[index]) {
         return mCachedArgumentEncoder[index];
     }
     mCachedArgumentEncoder[index] = getArgumentEncoderSlow(device, stage, textureTypes);
@@ -1551,8 +1552,8 @@ id<MTLArgumentEncoder> MetalDescriptorSetLayout::getArgumentEncoderSlow(id<MTLDe
         ShaderStage stage, utils::FixedCapacityVector<MTLTextureType> const& textureTypes) {
     auto const& bindings = getBindings();
     NSMutableArray<MTLArgumentDescriptor*>* arguments = [NSMutableArray new];
-    // Important! The bindings must be sorted by binding number. This has already been done inside
-    // createDescriptorSetLayout.
+    // Important! The bindings must be sorted by binding number. This is guaranteed by
+    // MetalDescriptorSetLayout's constructor.
     size_t textureIndex = 0;
     for (auto const& binding : bindings) {
         if (!hasShaderType(binding.stageFlags, stage)) {
@@ -1686,13 +1687,13 @@ id<MTLBuffer> MetalDescriptorSet::finalizeAndGetBuffer(MetalDriver* driver, Shad
     auto const& bindings = layout->getBindings();
     auto textureTypes = utils::FixedCapacityVector<MTLTextureType>::with_capacity(bindings.size());
     for (auto const& binding : bindings) {
-        if (!hasShaderType(binding.stageFlags, stage)) {
+        if (!hasShaderType(binding.stageFlags, stage) ||
+                !DescriptorSetLayoutDescriptor::isSampler(binding.type)) {
             continue;
         }
         MTLTextureType textureType = MTLTextureType2D;
         if (auto found = textures.find(binding.binding); found != textures.end()) {
-            auto const& textureBinding = textures[binding.binding];
-            textureType = textureBinding.texture.textureType;
+            textureType = found->second.texture.textureType;
         }
         textureTypes.push_back(textureType);
     }

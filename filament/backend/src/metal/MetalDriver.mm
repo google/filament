@@ -983,28 +983,29 @@ const char* toString(DescriptorType type) {
 
 void MetalDriver::createDescriptorSetLayoutR(
         Handle<HwDescriptorSetLayout> dslh, DescriptorSetLayout&& info, utils::ImmutableCString&& tag) {
+    UTILS_UNUSED auto* layout = construct_handle<MetalDescriptorSetLayout>(dslh, std::move(info));
+    mHandleAllocator.associateTagToHandle(dslh.getId(), std::move(tag));
 #if FILAMENT_METAL_DEBUG_LOG == 1
     const char* labelStr = "";
     std::visit([&labelStr](auto&& arg) {
         using T = std::decay_t<decltype(arg)>;
-        if constexpr (std::is_same_v<T, utils::ImmutableCString> || std::is_same_v<T, utils::StaticString>) {
-            labelStr = arg.c_str();
+        if constexpr (std::is_same_v<T, utils::CString>) {
+            labelStr = arg.c_str_safe();
+        } else if constexpr (std::is_same_v<T, utils::StaticString>) {
+            labelStr = arg.c_str() ? arg.c_str() : "";
         }
-    }, info.label);
-    std::sort(info.descriptors.begin(), info.descriptors.end(),
-            [](const auto& a, const auto& b) { return a.binding < b.binding; });
+    }, layout->getLabel());
+    auto const& bindings = layout->getBindings();
     DEBUG_LOG("createDescriptorSetLayoutR(dslh = %d, info = { label = %s,\n", dslh.getId(),
             labelStr);
-    for (size_t i = 0; i < info.descriptors.size(); i++) {
+    for (size_t i = 0; i < bindings.size(); i++) {
         DEBUG_LOG("    {binding = %d, type = %s, count = %d, stage = %s, flags = %s},\n",
-                info.descriptors[i].binding, toString(info.descriptors[i].type),
-                info.descriptors[i].count, toString(info.descriptors[i].stageFlags).c_str_safe(),
-                toString(info.descriptors[i].flags));
+                bindings[i].binding, toString(bindings[i].type),
+                bindings[i].count, toString(bindings[i].stageFlags).c_str_safe(),
+                toString(bindings[i].flags));
     }
     DEBUG_LOG("})\n");
 #endif
-    construct_handle<MetalDescriptorSetLayout>(dslh, std::move(info));
-    mHandleAllocator.associateTagToHandle(dslh.getId(), std::move(tag));
 }
 
 void MetalDriver::createDescriptorSetR(

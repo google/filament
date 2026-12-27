@@ -515,6 +515,7 @@ public:
     MetalDescriptorSetLayout(DescriptorSetLayout&& layout) noexcept;
 
     const auto& getBindings() const noexcept { return mLayout.descriptors; }
+    const auto& getLabel() const noexcept { return mLayout.label; }
 
     size_t getDynamicOffsetCount() const noexcept { return mDynamicOffsetCount; }
 
