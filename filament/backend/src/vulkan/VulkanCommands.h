@@ -33,6 +33,7 @@
 #include <utils/bitset.h>
 #include <utils/Condition.h>
 #include <utils/CString.h>
+#include <utils/debug.h>
 #include <utils/FixedCapacityVector.h>
 #include <utils/Mutex.h>
 
@@ -73,12 +74,18 @@ struct VulkanCommandBuffer {
     VulkanCommandBuffer(VulkanCommandBuffer const&) = delete;
     VulkanCommandBuffer& operator=(VulkanCommandBuffer const&) = delete;
 
+    // Holds a reference to `resource`, which must not be null, until the GPU is done with this
+    // command buffer. begin() must have been called. Acquiring a resource again is skipped, unless
+    // another command buffer acquired it in between. It is then held twice, which is harmless.
     template <typename T,
               typename = std::enable_if_t<
                 std::is_base_of_v<fvkmemory::Resource, T> ||
                 std::is_base_of_v<fvkmemory::ThreadSafeResource, T>>>
-    inline void acquire(fvkmemory::resource_ptr<T> resource) {
-        mResources.push_back(resource);
+    inline void acquire(fvkmemory::resource_ptr<T> const& resource) {
+        assert_invariant(mAge != 0);
+        if (resource.get()->markAcquired(mAge)) {
+            mResources.emplace_back(resource);
+        }
     }
 
     void reset() noexcept;
