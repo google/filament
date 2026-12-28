@@ -53,6 +53,7 @@
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VulkanBufferCacheTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -70,6 +71,7 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VulkanBufferCacheTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;
 

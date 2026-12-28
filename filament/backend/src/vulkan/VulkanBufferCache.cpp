@@ -23,11 +23,17 @@
 #include "memory/Resource.h"
 #include "memory/ResourceManager.h"
 
-#include <utility>
+#include <algorithm>
+#include <limits>
 
 namespace filament::backend {
 
 namespace {
+
+// Buffers at least this large get their own VkDeviceMemory so vmaDestroyBuffer() returns the
+// memory directly to the driver on eviction instead of stranding it in a shared VMA block.
+// Matches VulkanTexture's threshold.
+constexpr uint32_t DEDICATED_ALLOCATION_THRESHOLD = 2u * 1024u * 1024u;
 
 VkBufferUsageFlags getVkBufferUsage(VulkanBufferBinding usage) {
     switch (usage) {
@@ -60,12 +66,32 @@ fvkmemory::resource_ptr<VulkanBuffer> VulkanBufferCache::acquire(VulkanBufferBin
 
     BufferPool& bufferPool = getPool(binding);
 
-    // First check if an allocation exists whose capacity is greater than or equal to the requested
-    // size.
-    auto iter = bufferPool.lower_bound(numBytes);
-    if (iter != bufferPool.end()) {
-        VulkanGpuBuffer const* gpuBuffer = iter->second.gpuBuffer;
-        bufferPool.erase(iter);
+    // Reuse a free buffer that fits with capacity slack capped at 2x so a one-off large buffer is
+    // not pinned by smaller allocations. Candidates form the key range [numBytes, maxBytes].
+    constexpr uint64_t MAX_SLACK_MULTIPLIER = 2;
+    uint32_t const maxBytes = uint32_t(std::min<uint64_t>(
+            MAX_SLACK_MULTIPLIER * uint64_t(numBytes), std::numeric_limits<uint32_t>::max()));
+    auto const first = bufferPool.lower_bound(numBytes);
+    auto const last = bufferPool.upper_bound(maxBytes);
+
+    // Pick the most recently released candidate (largest lastAccessed) so steady churn keeps
+    // reusing the same buffer and lets surplus buffers age out in gc(). On a same-frame tie,
+    // strict '>' preserves the earlier (smaller capacity) bucket.
+    auto best = last;
+    for (auto iter = first; iter != last; ++iter) {
+        assert_invariant(!iter->second.empty());
+        if (best == last ||
+                iter->second.back().lastAccessed > best->second.back().lastAccessed) {
+            best = iter;
+        }
+    }
+
+    if (best != last) {
+        VulkanGpuBuffer const* gpuBuffer = best->second.back().gpuBuffer;
+        best->second.pop_back();
+        if (best->second.empty()) {
+            bufferPool.erase(best);
+        }
         return fvkmemory::resource_ptr<VulkanBuffer>::construct(&mResourceManager, gpuBuffer,
                 [this](VulkanGpuBuffer const* gpuBuffer) { this->release(gpuBuffer); });
     }
@@ -91,15 +117,24 @@ void VulkanBufferCache::gc() noexcept {
     // Destroy buffers that have not been used for several frames.
     for (auto& bufferPool: mGpuBufferPools) {
         for (auto poolIter = bufferPool.begin(); poolIter != bufferPool.end();) {
-            if (poolIter->second.lastAccessed < evictionTime) {
+            auto& bucket = poolIter->second;
+            // release() always appends at the current non-decreasing frame number, so expired
+            // entries form a prefix of the bucket.
+            auto const firstFresh = std::find_if(bucket.begin(), bucket.end(),
+                    [evictionTime](UnusedGpuBuffer const& entry) {
+                        return entry.lastAccessed >= evictionTime;
+                    });
+            for (auto it = bucket.begin(); it != firstFresh; ++it) {
 #if FVK_ENABLED(FVK_DEBUG_VULKAN_BUFFER_CACHE)
                 FVK_LOGD << "VulkanBufferCache - Destroyed vkBuffer "
-                         << poolIter->second.gpuBuffer->vkbuffer << " with binding "
-                         << static_cast<int>(poolIter->second.gpuBuffer->binding)
+                         << it->gpuBuffer->vkbuffer << " with binding "
+                         << static_cast<int>(it->gpuBuffer->binding)
                          << utils::io::endl;
 #endif // FVK_DEBUG_VULKAN_BUFFER_CACHE
-
-                destroy(poolIter->second.gpuBuffer);
+                destroy(it->gpuBuffer);
+            }
+            bucket.erase(bucket.begin(), firstFresh);
+            if (bucket.empty()) {
                 poolIter = bufferPool.erase(poolIter);
             } else {
                 ++poolIter;
@@ -115,8 +150,10 @@ void VulkanBufferCache::evictAll() noexcept {
     FVK_SYSTRACE_START("VulkanBufferCache::evictAll");
 
     for (auto& bufferPool: mGpuBufferPools) {
-        for (auto& poolEntry: bufferPool) {
-            destroy(poolEntry.second.gpuBuffer);
+        for (auto& [numBytes, bucket]: bufferPool) {
+            for (auto& poolEntry: bucket) {
+                destroy(poolEntry.gpuBuffer);
+            }
         }
         bufferPool.clear();
     }
@@ -132,10 +169,10 @@ void VulkanBufferCache::release(VulkanGpuBuffer const* gpuBuffer) noexcept {
     assert_invariant(gpuBuffer != nullptr);
 
     BufferPool& bufferPool = getPool(gpuBuffer->binding);
-    bufferPool.insert(std::make_pair(gpuBuffer->numBytes, UnusedGpuBuffer{
-                                                              .lastAccessed = mCurrentFrame,
-                                                              .gpuBuffer = gpuBuffer,
-                                                          }));
+    bufferPool[gpuBuffer->numBytes].push_back(UnusedGpuBuffer{
+        .lastAccessed = mCurrentFrame,
+        .gpuBuffer = gpuBuffer,
+    });
 }
 
 VulkanGpuBuffer const* VulkanBufferCache::allocate(VulkanBufferBinding binding,
@@ -158,18 +195,28 @@ VulkanGpuBuffer const* VulkanBufferCache::allocate(VulkanBufferBinding binding,
                 VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
         vkFlags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     }
+    if (numBytes >= DEDICATED_ALLOCATION_THRESHOLD) {
+        vmaFlags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    }
 
     VulkanGpuBuffer* gpuBuffer = new VulkanGpuBuffer{
         .numBytes = numBytes,
         .binding = binding,
     };
-    VmaAllocationCreateInfo const allocInfo{
+    VmaAllocationCreateInfo allocInfo{
         .flags = vmaFlags,
         .usage = VMA_MEMORY_USAGE_AUTO,
         .requiredFlags = vkFlags,
     };
-    UTILS_UNUSED_IN_RELEASE VkResult result = vmaCreateBuffer(mAllocator, &bufferInfo, &allocInfo,
+    VkResult result = vmaCreateBuffer(mAllocator, &bufferInfo, &allocInfo,
             &gpuBuffer->vkbuffer, &gpuBuffer->vmaAllocation, &gpuBuffer->allocationInfo);
+    // Fall back to a standard VMA allocation if dedicated allocation fails.
+    if (result != VK_SUCCESS &&
+            (allocInfo.flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)) {
+        allocInfo.flags &= ~VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        result = vmaCreateBuffer(mAllocator, &bufferInfo, &allocInfo,
+                &gpuBuffer->vkbuffer, &gpuBuffer->vmaAllocation, &gpuBuffer->allocationInfo);
+    }
 
 #if FVK_ENABLED(FVK_DEBUG_VULKAN_BUFFER_CACHE)
     if (result != VK_SUCCESS) {
