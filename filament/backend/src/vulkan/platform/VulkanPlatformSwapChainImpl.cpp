@@ -162,6 +162,7 @@ VulkanPlatformSurfaceSwapChain::VulkanPlatformSurfaceSwapChain(VulkanContext con
       mIsProtected((flags & backend::SWAP_CHAIN_CONFIG_PROTECTED_CONTENT) != 0),
       mNativeWindow(nativeWindow) {
     assert_invariant(surface);
+    assert_invariant(!mIsProtected || context.isProtectedMemorySupported());
     create();
 }
 

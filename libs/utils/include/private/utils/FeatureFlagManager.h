@@ -91,6 +91,9 @@ public:
                 bool enable_pipeline_dynamic_state = false;
                 // Persist the VkPipelineCache across runs through the Platform's blob cache.
                 bool enable_pipeline_cache_persistence = false;
+                // Enable Vulkan protected memory (protectedMemory device feature, protected queue,
+                // and VK_EXT_pipeline_protected_access) when supported by the device.
+                bool enable_protected_memory = true;
             } vulkan;
             bool disable_parallel_shader_compile = false;
             bool disable_amortized_shader_compile = true;
