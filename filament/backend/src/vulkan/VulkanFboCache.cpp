@@ -392,10 +392,10 @@ void VulkanFboCache::gcFramebuffers() noexcept {
     // If this is one of the first few frames, return early to avoid wrapping unsigned integers.
     ++mCurrentTime;
 
-    if (UTILS_UNLIKELY(mCurrentTime > mTimeBeforeEvictionFbo)) {
+    if (UTILS_UNLIKELY(mCurrentTime > mTimeBeforeEvictionFbo) && !mFramebufferCache.empty()) {
         const uint32_t evictTimeFbo = mCurrentTime - mTimeBeforeEvictionFbo;
         for (FboMap::iterator iter = mFramebufferCache.begin(); iter != mFramebufferCache.end();) {
-            const FboVal fbo = iter->second;
+            FboVal const& fbo = iter->second;
             if (fbo.timestamp < evictTimeFbo && fbo.handle) {
                 // erase(iterator) returns the iterator to the next element.
                 iter = mFramebufferCache.erase(iter);
@@ -418,7 +418,7 @@ void VulkanFboCache::gc() noexcept {
 
     ++mRenderPassTime;
 
-    if (UTILS_UNLIKELY(mRenderPassTime > TIME_BEFORE_EVICTION)) {
+    if (UTILS_UNLIKELY(mRenderPassTime > TIME_BEFORE_EVICTION) && !mRenderPassCache.empty()) {
         const uint32_t evictTimeRp = mRenderPassTime - TIME_BEFORE_EVICTION;
         for (RenderPassMap::iterator iter = mRenderPassCache.begin();
                 iter != mRenderPassCache.end();) {
