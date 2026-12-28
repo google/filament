@@ -591,7 +591,16 @@ void VulkanDriver::collectGarbage() {
     mFramebufferCache.gc();
     mPipelineCache.gc();
 
-    mResourceManager.gc();
+    // Destroy what the command buffers and caches above released, including whatever those
+    // resources own, and make the staging buffers that are now empty available to the next frame.
+    //
+    // This is done after the pools were collected so that everything returned to them can be reused
+    // for at least one frame before it is considered for eviction. The other way around, a staging
+    // image used by a command buffer that takes 3 frames to complete would always be destroyed as
+    // soon as it is returned, and so would all but one of the staging buffers that a scene fills
+    // on every frame.
+    mResourceManager.drain();
+    mStagePool.reclaimCompleted();
 
 #if FVK_ENABLED(FVK_DEBUG_RESOURCE_LEAK)
     mResourceManager.print();
@@ -660,14 +669,14 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
     // Fence polling, readback cleanup, command buffer recycling, and resetting the transient
     // descriptor-set stash do not evict reusable caches or advance frame-aging counters. Run them
     // unconditionally so completed GPU work and explicitly destroyed handles can be reclaimed
-    // regardless of flags, and before mResourceManager.gc()/drain() below.
+    // regardless of flags, and before mResourceManager.drain() below.
     mCommands.updateFences();
     mReadPixels.gc();
     mCommands.gc();
     mDescriptorSetCache.gc();
 
     if (any(flags & SkipFrameFlags::KEEP_CACHES)) {
-        mResourceManager.gc();
+        mResourceManager.drain();
         mStagePool.reclaimCompleted();
     } else if (any(flags & SkipFrameFlags::EVICT_CACHES)) {
         // Evict framebuffers first, then drain ResourceManager so retired staging segments,
@@ -678,13 +687,15 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
         mStagePool.evictAll();
         mBufferCache.evictAll();
     } else {
-        // Free what the retired command buffers released so the stage pool sees completed
-        // segments as empty, then age out ref-counted transient caches.
-        mResourceManager.gc();
-        mStagePool.gc();
-        mBufferCache.gc();
+        // Age out framebuffers, then free everything that they and the retired command buffers
+        // released. Unlike collectGarbage(), do this before the pools are collected: there is no
+        // upload in a skipped frame that could reuse what is returned to them.
         mFramebufferCache.gcFramebuffers();
-        mResourceManager.gc();
+        mResourceManager.drain();
+        mStagePool.gc();
+        // In the first few frames, gc() returns before it resets the completed stages.
+        mStagePool.reclaimCompleted();
+        mBufferCache.gc();
     }
 
     // Do not advance mPipelineCache (or render passes in mFramebufferCache, which mPipelineCache

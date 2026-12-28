@@ -46,8 +46,13 @@ public:
         mHandleAllocatorImpl.associateTagToHandle(id, std::move(tag));
     }
 
+    // Destroys the resources released so far. Resources that are released by these destructors stay
+    // queued for the next call, except for the thread-safe ones, which are destroyed as well.
     void gc() noexcept;
+
+    // Same as gc(), but also destroys everything that the destroyed resources were holding on to.
     void drain() noexcept;
+
     void print() const noexcept;
     void terminate() noexcept;
 

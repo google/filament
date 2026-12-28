@@ -35,37 +35,36 @@ ResourceManager::ResourceManager(size_t arenaSize, bool disableUseAfterFreeCheck
 void ResourceManager::gc() noexcept {
     FVK_SYSTRACE_CONTEXT();
     FVK_SYSTRACE_START("ResourceManager::gc");
-    auto destroyAll = [this](GcList& list) {
+    auto destroyAll = [this](GcList const& list) {
         for (auto const& [type, id]: list) {
             destroyWithType(type, id);
         }
-        list.clear();
     };
-
-    {
-        // Note that we're not copying mThreadSafeGcList because the objects here do not have
-        // resource_ptrs to other handle objects, so their desctruction would not add more elements
-        // to mThreadSafeGcList.
-        std::unique_lock<utils::Mutex> lock(mThreadSafeGcListMutex);
-        destroyAll(mThreadSafeGcList);
-    }
 
     GcList gcs;
     std::swap(gcs, mGcList);
     destroyAll(gcs);
+
+    // This comes second because the resources above can hold the last reference to a thread-safe
+    // resource (e.g. a texture and its stream). The destructors run without the lock, so that they
+    // never block a thread that is releasing a resource.
+    GcList threadSafeGcs;
+    {
+        utils::LockGuard const lock(mThreadSafeGcListMutex);
+        std::swap(threadSafeGcs, mThreadSafeGcList);
+    }
+    destroyAll(threadSafeGcs);
     FVK_SYSTRACE_END();
 }
 
 void ResourceManager::drain() noexcept {
-    while (true) {
-        {
-            utils::LockGuard const lock(mThreadSafeGcListMutex);
-            if (mThreadSafeGcList.empty() && mGcList.empty()) {
-                return;
-            }
-        }
+    // Only this thread adds to mGcList, and ownership between resources has no cycles, so this
+    // ends after at most as many passes as the longest ownership chain. mThreadSafeGcList is
+    // deliberately not part of the condition: thread-safe resources do not own other resources, so
+    // whatever is in there after a pass was released by another thread and can wait.
+    do {
         gc();
-    }
+    } while (!mGcList.empty());
 }
 
 void ResourceManager::terminate() noexcept {

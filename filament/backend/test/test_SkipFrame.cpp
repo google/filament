@@ -32,6 +32,7 @@
 #endif
 
 #if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+#include "vulkan/VulkanAsyncHandles.h"
 #include "vulkan/VulkanBufferCache.h"
 #include "vulkan/VulkanConstants.h"
 #include "vulkan/VulkanDriver.h"
@@ -39,6 +40,7 @@
 #include "vulkan/VulkanPipelineCache.h"
 #include "vulkan/VulkanStagePool.h"
 #include "vulkan/memory/ResourceManager.h"
+#include "vulkan/memory/ResourcePointer.h"
 #endif
 
 #include <backend/BufferDescriptor.h>
@@ -52,7 +54,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <thread>
+#include <utility>
 
 namespace test {
 
@@ -64,6 +69,10 @@ struct SkipFrameTestPeer {
 #if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
     static size_t stageCount(VulkanDriver const& driver) noexcept {
         return driver.mStagePool.mStages.size();
+    }
+
+    static size_t freeLargeStageCount(VulkanDriver const& driver) noexcept {
+        return driver.mStagePool.mFreeLargeStages.size();
     }
 
     static size_t freeStageImageCount(VulkanDriver const& driver) noexcept {
@@ -113,9 +122,24 @@ struct SkipFrameTestPeer {
     }
 
     static size_t pendingGcCount(VulkanDriver& driver) noexcept {
-        utils::LockGuard const lock(driver.mResourceManager.mThreadSafeGcListMutex);
-        return driver.mResourceManager.mThreadSafeGcList.size() +
-               driver.mResourceManager.mGcList.size();
+        return pendingGcCount(driver.mResourceManager);
+    }
+
+    static size_t pendingGcCount(fvkmemory::ResourceManager& manager) noexcept {
+        utils::LockGuard const lock(manager.mThreadSafeGcListMutex);
+        return manager.mThreadSafeGcList.size() + manager.mGcList.size();
+    }
+
+    // Whether another thread could release a thread-safe resource right now.
+    static bool canReleaseFromOtherThread(fvkmemory::ResourceManager& manager) {
+        bool acquired = false;
+        std::thread([&manager, &acquired]() {
+            if (manager.mThreadSafeGcListMutex.try_lock()) {
+                acquired = true;
+                manager.mThreadSafeGcListMutex.unlock();
+            }
+        }).join();
+        return acquired;
     }
 
     static size_t renderPassCacheSize(VulkanDriver const& driver) noexcept {
@@ -374,13 +398,12 @@ TEST_F(BackendTest, VulkanSkipFrameReclaimsAndEvictsCaches) {
     uint64_t const bufferFrameBeforeKeep = SkipFrameTestPeer::bufferCacheCurrentFrame(vkDriver);
     uint32_t const fboTimeBeforeKeep = SkipFrameTestPeer::fboCacheCurrentTime(vkDriver);
 
-    // Run KEEP_CACHES twice: first pass frees VulkanBufferObject -> queues VulkanBuffer and
-    // calls VulkanStagePool::reclaimCompleted(); second pass frees VulkanBuffer -> returns
-    // VulkanGpuBuffer to VulkanBufferCache.
-    api.skipFrame(SkipFrameFlags::KEEP_CACHES);
+    // A single KEEP_CACHES must free VulkanBufferObject -> VulkanBuffer, which returns its
+    // VulkanGpuBuffer to VulkanBufferCache, and call VulkanStagePool::reclaimCompleted().
     api.skipFrame(SkipFrameFlags::KEEP_CACHES);
     executeCommands();
 
+    EXPECT_EQ(SkipFrameTestPeer::pendingGcCount(vkDriver), 0u);
     EXPECT_GE(SkipFrameTestPeer::stageCount(vkDriver), 1u);
     EXPECT_TRUE(SkipFrameTestPeer::allStagesReset(vkDriver));
     EXPECT_GE(SkipFrameTestPeer::freeStageImageCount(vkDriver), 1u);
@@ -498,6 +521,275 @@ TEST_F(BackendTest, VulkanSkipFrameDoesNotAdvancePipelineCache) {
     EXPECT_EQ(pixel2[1], 255);
     EXPECT_EQ(pixel2[2], 0);
     EXPECT_EQ(pixel2[3], 255);
+}
+
+namespace {
+
+// The resources of a small scene that own each other, so that they can only be destroyed one after
+// the other: render primitive -> vertex buffer -> buffer object -> buffer, and render target ->
+// texture -> its state -> multisampled texture -> its state.
+struct OwnershipChains {
+    explicit OwnershipChains(DriverApi& api)
+        : vertexBufferInfo(api.createVertexBufferInfo(1, 1,
+                  { Attribute{ .stride = 16, .buffer = 0, .type = ElementType::FLOAT4 } })),
+          vertexBuffer(api.createVertexBuffer(3, vertexBufferInfo)),
+          bufferObject(api.createBufferObject(48, BufferObjectBinding::VERTEX,
+                  BufferUsage::STATIC)),
+          indexBuffer(api.createIndexBuffer(ElementType::USHORT, 3, BufferUsage::STATIC)),
+          color(api.createTexture(SamplerType::SAMPLER_2D, 1, TextureFormat::RGBA8, 1,
+                  kOffscreenSize, kOffscreenSize, 1,
+                  TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLEABLE)) {
+        api.setVertexBufferObject(vertexBuffer, 0, bufferObject);
+        primitive = api.createRenderPrimitive(vertexBuffer, indexBuffer, PrimitiveType::TRIANGLES);
+        renderTarget = api.createRenderTarget(TargetBufferFlags::COLOR, kOffscreenSize,
+                kOffscreenSize, 4, 1, {{ color }}, {}, {});
+    }
+
+    void destroy(DriverApi& api) const {
+        // The owners go last, so that destroying them releases everything else.
+        api.destroyBufferObject(bufferObject);
+        api.destroyVertexBuffer(vertexBuffer);
+        api.destroyVertexBufferInfo(vertexBufferInfo);
+        api.destroyIndexBuffer(indexBuffer);
+        api.destroyRenderPrimitive(primitive);
+        api.destroyTexture(color);
+        api.destroyRenderTarget(renderTarget);
+    }
+
+    Handle<HwVertexBufferInfo> vertexBufferInfo;
+    Handle<HwVertexBuffer> vertexBuffer;
+    Handle<HwBufferObject> bufferObject;
+    Handle<HwIndexBuffer> indexBuffer;
+    Handle<HwTexture> color;
+    Handle<HwRenderPrimitive> primitive;
+    Handle<HwRenderTarget> renderTarget;
+};
+
+PixelBufferDescriptor makeRgbaPixels(uint32_t size) {
+    size_t const byteCount = size_t(size) * size * 4;
+    return { std::calloc(byteCount, 1), byteCount, PixelDataFormat::RGBA, PixelDataType::UBYTE,
+        [](void* buffer, size_t, void*) { std::free(buffer); } };
+}
+
+} // namespace
+
+TEST_F(BackendTest, VulkanEndFrameMakesCompletedStagesReusable) {
+    SKIP_IF_NOT(Backend::VULKAN, "Vulkan-specific stage pool verification");
+
+    auto& api = getDriverApi();
+    auto& vkDriver = static_cast<VulkanDriver&>(getDriver());
+
+    // Each upload fills a whole 1 MiB stage.
+    constexpr uint32_t kSize = 512;
+    constexpr size_t kUploadsPerFrame = 3;
+    auto texture = addCleanup(api.createTexture(SamplerType::SAMPLER_2D, 1, TextureFormat::RGBA8, 1,
+            kSize, kSize, 1, TextureUsage::DEFAULT));
+
+    // This covers the first frames, in which the stage pool does not evict anything yet, as well as
+    // the ones after.
+    for (int frame = 0; frame < 8; ++frame) {
+        {
+            RenderFrame const renderFrame(api);
+            for (size_t i = 0; i < kUploadsPerFrame; ++i) {
+                api.update3DImage(texture, 0, 0, 0, 0, kSize, kSize, 1, makeRgbaPixels(kSize));
+            }
+            // Complete the copies, so that endFrame() can reclaim them.
+            api.finish();
+        }
+        executeCommands();
+
+        // If the stages were not reset until the next frame, that frame would need new ones. If
+        // they were trimmed right away, all but one would be missing here.
+        EXPECT_TRUE(SkipFrameTestPeer::allStagesReset(vkDriver)) << "frame " << frame;
+        EXPECT_EQ(SkipFrameTestPeer::stageCount(vkDriver), kUploadsPerFrame) << "frame " << frame;
+    }
+
+    // The surplus is destroyed once a frame did not need it.
+    {
+        RenderFrame const renderFrame(api);
+    }
+    executeCommands();
+    EXPECT_EQ(SkipFrameTestPeer::stageCount(vkDriver), 1u);
+}
+
+TEST_F(BackendTest, VulkanSkipFrameMakesCompletedStagesReusable) {
+    SKIP_IF_NOT(Backend::VULKAN, "Vulkan-specific stage pool verification");
+
+    auto& api = getDriverApi();
+    auto& vkDriver = static_cast<VulkanDriver&>(getDriver());
+
+    // Each upload fills a whole 1 MiB stage.
+    constexpr uint32_t kSize = 512;
+    auto texture = addCleanup(api.createTexture(SamplerType::SAMPLER_2D, 1, TextureFormat::RGBA8, 1,
+            kSize, kSize, 1, TextureUsage::DEFAULT));
+
+    // As above, this covers the first frames as well as the ones after.
+    for (int frame = 0; frame < 8; ++frame) {
+        api.update3DImage(texture, 0, 0, 0, 0, kSize, kSize, 1, makeRgbaPixels(kSize));
+        api.finish();
+        api.skipFrame(SkipFrameFlags::NONE);
+        executeCommands();
+        EXPECT_TRUE(SkipFrameTestPeer::allStagesReset(vkDriver)) << "frame " << frame;
+        EXPECT_EQ(SkipFrameTestPeer::stageCount(vkDriver), 1u) << "frame " << frame;
+    }
+}
+
+TEST_F(BackendTest, VulkanFrameDestroysWholeOwnershipChains) {
+    SKIP_IF_NOT(Backend::VULKAN, "Vulkan-specific ResourceManager verification");
+
+    auto& api = getDriverApi();
+    auto& vkDriver = static_cast<VulkanDriver&>(getDriver());
+
+    // Start without command buffers or resources left over from the creation of the driver.
+    flushAndWait();
+    api.skipFrame(SkipFrameFlags::EVICT_CACHES);
+    executeCommands();
+    ASSERT_EQ(SkipFrameTestPeer::pendingGcCount(vkDriver), 0u);
+    ASSERT_EQ(SkipFrameTestPeer::bufferCachePoolCount(vkDriver), 0u);
+
+    auto const destroyDuring = [&](auto const& endFrame) {
+        OwnershipChains const chains(api);
+        flushAndWait();
+        chains.destroy(api);
+        executeCommands();
+        EXPECT_GT(SkipFrameTestPeer::pendingGcCount(vkDriver), 0u);
+        endFrame();
+        executeCommands();
+        EXPECT_EQ(SkipFrameTestPeer::pendingGcCount(vkDriver), 0u);
+        // The vertex and the index buffer.
+        EXPECT_EQ(SkipFrameTestPeer::bufferCachePoolCount(vkDriver), 2u);
+    };
+
+    destroyDuring([&]() { RenderFrame const renderFrame(api); });
+    destroyDuring([&]() { api.skipFrame(SkipFrameFlags::KEEP_CACHES); });
+    destroyDuring([&]() { api.skipFrame(SkipFrameFlags::NONE); });
+}
+
+TEST_F(BackendTest, VulkanFrameDestroysStreamHeldByTexture) {
+    SKIP_IF_NOT(Backend::VULKAN, "Vulkan-specific ResourceManager verification");
+
+    auto& api = getDriverApi();
+    auto& vkDriver = static_cast<VulkanDriver&>(getDriver());
+
+    auto texture = api.createTexture(SamplerType::SAMPLER_2D, 1, TextureFormat::RGBA8, 1, 8, 8, 1,
+            TextureUsage::DEFAULT);
+    auto stream = api.createStreamAcquired();
+    api.setExternalStream(texture, stream);
+    flushAndWait();
+
+    // The stream is a thread-safe resource, which is queued separately. It is released last, when
+    // nothing else is left to destroy.
+    api.destroyStream(stream);
+    api.destroyTexture(texture);
+    {
+        RenderFrame const renderFrame(api);
+    }
+    executeCommands();
+    EXPECT_EQ(SkipFrameTestPeer::pendingGcCount(vkDriver), 0u);
+}
+
+TEST_F(BackendTest, VulkanFrameDestroysWhatExpiredFramebuffersHold) {
+    SKIP_IF_NOT(Backend::VULKAN, "Vulkan-specific ResourceManager verification");
+
+    auto& api = getDriverApi();
+    auto& vkDriver = static_cast<VulkanDriver&>(getDriver());
+    auto swapChain = addCleanup(createSwapChain());
+    api.makeCurrent(swapChain, swapChain);
+
+    auto const expireDuring = [&](auto const& endFrame) {
+        OwnershipChains const chains(api);
+        RenderPassParams params = getClearColorDepthRenderPass();
+        params.viewport = { 0, 0, kOffscreenSize, kOffscreenSize };
+        {
+            RenderFrame const renderFrame(api);
+            api.beginRenderPass(chains.renderTarget, params);
+            api.endRenderPass();
+        }
+        flushAndWait();
+        chains.destroy(api);
+        executeCommands();
+        ASSERT_EQ(SkipFrameTestPeer::framebufferCacheSize(vkDriver), 1u);
+
+        // The cached framebuffer keeps the render target and its textures alive. They must be
+        // destroyed in the same frame as the framebuffer.
+        for (int i = 0; i < 10 && SkipFrameTestPeer::framebufferCacheSize(vkDriver) > 0; ++i) {
+            endFrame();
+            executeCommands();
+            EXPECT_EQ(SkipFrameTestPeer::pendingGcCount(vkDriver), 0u);
+        }
+        EXPECT_EQ(SkipFrameTestPeer::framebufferCacheSize(vkDriver), 0u);
+    };
+
+    expireDuring([&]() { RenderFrame const renderFrame(api); });
+    expireDuring([&]() { api.skipFrame(SkipFrameFlags::NONE); });
+}
+
+TEST_F(BackendTest, VulkanSkipFrameEvictsLargeStages) {
+    SKIP_IF_NOT(Backend::VULKAN, "Vulkan-specific stage pool verification");
+
+    auto& api = getDriverApi();
+    auto& vkDriver = static_cast<VulkanDriver&>(getDriver());
+
+    // 4 MiB, which does not fit in a regular stage.
+    constexpr uint32_t kSize = 1024;
+    auto texture = addCleanup(api.createTexture(SamplerType::SAMPLER_2D, 1, TextureFormat::RGBA8, 1,
+            kSize, kSize, 1, TextureUsage::DEFAULT));
+    api.update3DImage(texture, 0, 0, 0, 0, kSize, kSize, 1, makeRgbaPixels(kSize));
+    flushAndWait();
+
+    api.skipFrame(SkipFrameFlags::KEEP_CACHES);
+    executeCommands();
+    EXPECT_EQ(SkipFrameTestPeer::freeLargeStageCount(vkDriver), 1u);
+
+    api.skipFrame(SkipFrameFlags::EVICT_CACHES);
+    executeCommands();
+    EXPECT_EQ(SkipFrameTestPeer::freeLargeStageCount(vkDriver), 0u);
+
+    // The pool must still be able to serve large uploads.
+    api.update3DImage(texture, 0, 0, 0, 0, kSize, kSize, 1, makeRgbaPixels(kSize));
+    flushAndWait();
+    api.skipFrame(SkipFrameFlags::KEEP_CACHES);
+    executeCommands();
+    EXPECT_EQ(SkipFrameTestPeer::freeLargeStageCount(vkDriver), 1u);
+}
+
+TEST(VulkanResourceManager, DrainIsBoundedAndDestroysWithoutLock) {
+    using namespace filament::backend::fvkmemory;
+
+    ResourceManager manager(1024 * 1024, false, false);
+
+    // Every fence releases another one when it is destroyed. This stands for a thread that keeps
+    // releasing resources while drain() is running.
+    constexpr int kMaxReleases = 100;
+    int destroyed = 0;
+    bool locked = false;
+    std::function<void()> const releaseFence = [&]() {
+        auto fence = resource_ptr<VulkanFence>::construct(&manager);
+        fence->setFence(std::make_shared<VulkanCmdFence>(VkFence(VK_NULL_HANDLE), [&](VkFence) {
+            ++destroyed;
+            // Releasing a fence would deadlock if the lock is held.
+            locked = locked || !SkipFrameTestPeer::canReleaseFromOtherThread(manager);
+            if (!locked && destroyed < kMaxReleases) {
+                releaseFence();
+            }
+        }));
+    };
+    releaseFence();
+    ASSERT_EQ(SkipFrameTestPeer::pendingGcCount(manager), 1u);
+
+    manager.drain();
+    EXPECT_FALSE(locked);
+    EXPECT_EQ(destroyed, 1);
+    EXPECT_EQ(SkipFrameTestPeer::pendingGcCount(manager), 1u);
+
+    // What was released in the meantime is destroyed by the next call.
+    manager.drain();
+    EXPECT_EQ(destroyed, 2);
+
+    // Stop releasing, so that nothing is left when the manager goes away.
+    destroyed = kMaxReleases;
+    manager.terminate();
+    EXPECT_EQ(SkipFrameTestPeer::pendingGcCount(manager), 0u);
 }
 #endif // FILAMENT_DRIVER_SUPPORTS_VULKAN
 
