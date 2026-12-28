@@ -25,20 +25,22 @@
 
 #include <backend/DriverEnums.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
-
-#include <stddef.h>
 
 namespace test {
 struct SkipFrameTestPeer;
+struct StagePoolTestPeer;
 } // namespace test
 
 namespace filament::backend {
 
 class VulkanCommands;
+class VulkanStagePool;
 
 // Object representing a shared CPU-GPU staging area, which can be subdivided
 // into smaller buffers as needed.
@@ -58,20 +60,14 @@ public:
 
     class Segment : public fvkmemory::Resource {
     public:
-        using OnRecycle = std::function<void(uint32_t offset)>;
-
         Segment(VulkanStage* parentStage, uint32_t capacity, uint32_t offset,
-                OnRecycle&& onRecycleFn)
+                VulkanStagePool* returnPool = nullptr)
             : mParentStage(parentStage),
               mCapacity(capacity),
               mOffset(offset),
-              mOnRecycleFn(onRecycleFn) {}
+              mReturnPool(returnPool) {}
 
-        ~Segment() {
-            if (mOnRecycleFn) {
-                mOnRecycleFn(offset());
-            }
-        }
+        ~Segment();
 
         // Should not be copying this around.
         Segment(const Segment& other) = delete;
@@ -91,13 +87,10 @@ public:
         }
 
     private:
-        // Ensure parent class can access the terminate method.
-        friend class VulkanStage;
-
         VulkanStage* const mParentStage;
         const uint32_t mCapacity;
         const uint32_t mOffset;
-        OnRecycle mOnRecycleFn;
+        VulkanStagePool* const mReturnPool;
     };
 
     inline VmaAllocation memory() const { return mMemory; }
@@ -105,9 +98,9 @@ public:
     inline uint32_t capacity() const { return mCapacity; }
     inline void* mapping() const { return mMapping; }
 
-    inline uint32_t currentOffset() { return mCurrentOffset; }
+    inline uint32_t currentOffset() const { return mCurrentOffset; }
 
-    inline bool isSafeToReset() const { return mSegments.empty(); }
+    inline bool isSafeToReset() const { return mActiveSegmentCount == 0; }
 
     inline void reset() { mCurrentOffset = 0; }
 
@@ -115,12 +108,14 @@ public:
     // the allocated region to the caller. Note: this assumes that numBytes
     // is aligned to the physical device's nonCoherentAtomSize.
     // Takes the offset to use as the segment's start offset. It is assumed
-    // that this is greater than the segment's current offset, and it is
-    // undefined behavior if not.
+    // that this is greater than or equal to the stage's current offset, and it
+    // is undefined behavior if not.
     fvkmemory::resource_ptr<Segment> acquireSegment(fvkmemory::ResourceManager* resManager,
             uint32_t segmentOffset, uint32_t numBytes);
 
 private:
+    void releaseSegment() noexcept;
+
     const VmaAllocation mMemory;
     const VkBuffer mBuffer;
     const uint32_t mCapacity;
@@ -128,11 +123,7 @@ private:
     void* mMapping;
 
     uint32_t mCurrentOffset = 0;
-
-    // Maps the start offset of a vulkan stage block to the stage block,
-    // for easy deletions later. This is managed by the blocks themselves, in an
-    // RAII pattern, during construction and destruction.
-    std::unordered_map<uint32_t, Segment*> mSegments;
+    uint32_t mActiveSegmentCount = 0;
 };
 
 class VulkanStageImage {
@@ -254,7 +245,9 @@ public:
     void terminate() noexcept;
 
 private:
+    friend class VulkanStage::Segment;
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::StagePoolTestPeer;
     VmaAllocator mAllocator;
     fvkmemory::ResourceManager* mResManager;
     VulkanCommands* mCommands;
@@ -280,14 +273,17 @@ private:
     // free (in mFreeLargeStages). Releasing the segment returns the stage to the free map.
     fvkmemory::resource_ptr<VulkanStage::Segment> acquireLargeStage(uint32_t numBytes);
 
+    // Returns a released large stage to mFreeLargeStages so it can be reused or evicted by gc().
+    void recycleLargeStage(VulkanStage* stage) noexcept;
+
     // Performs any bookkeeping required to delete a VulkanStage object; namely,
     // unmapping memory, freeing the allocation, and deleting the VulkanStage
     // object. Note: takes an r-value because after this call, `stage` won't
     // exist.
     void destroyStage(VulkanStage const* stage);
 
-    // Use an ordered multimap for quick (capacity => stage) lookups using lower_bound().
-    std::multimap<uint32_t, VulkanStage*> mStages;
+    // Standard (STAGE_SIZE) staging blocks, updated in place.
+    std::vector<VulkanStage*> mStages;
 
     struct FreeLargeStage {
         VulkanStage* stage;
@@ -298,7 +294,7 @@ private:
     // never land on (and pin) a large allocation.
     std::multimap<uint32_t, FreeLargeStage> mFreeLargeStages;
 
-    std::unordered_set<VulkanStageImage*> mFreeImages;
+    std::vector<VulkanStageImage*> mFreeImages;
 
     // Caches the result of getStageImageTiling() per format.
     std::unordered_map<VkFormat, VkImageTiling> mStageImageTilings;

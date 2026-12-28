@@ -23,6 +23,7 @@
 #include "vulkan/utils/Conversion.h"
 #include "vulkan/utils/Image.h"
 
+#include <utils/compiler.h>
 #include <utils/Panic.h>
 
 #include <algorithm>
@@ -52,12 +53,26 @@ VkDeviceSize alignValue(VkDeviceSize valueToAlign, VkDeviceSize alignment) {
 
 }// namespace
 
+VulkanStage::Segment::~Segment() {
+    if (UTILS_UNLIKELY(mReturnPool != nullptr)) {
+        mReturnPool->recycleLargeStage(mParentStage);
+    } else {
+        mParentStage->releaseSegment();
+    }
+}
+
+void VulkanStage::releaseSegment() noexcept {
+    assert_invariant(mActiveSegmentCount > 0);
+    --mActiveSegmentCount;
+}
+
 fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStage::acquireSegment(
         fvkmemory::ResourceManager* resManager, uint32_t segmentOffset, uint32_t numBytes) {
+    assert_invariant(segmentOffset >= mCurrentOffset);
     assert_invariant(numBytes <= mCapacity && segmentOffset <= mCapacity - numBytes);
     auto segment = fvkmemory::resource_ptr<Segment>::construct(resManager, this, numBytes,
-            segmentOffset, [this](uint32_t offset) { mSegments.erase(offset); });
-    mSegments.insert({ segmentOffset, segment.get() });
+            segmentOffset);
+    ++mActiveSegmentCount;
     mCurrentOffset = segmentOffset + numBytes;
     return segment;
 }
@@ -69,7 +84,9 @@ VulkanStagePool::VulkanStagePool(VmaAllocator allocator, fvkmemory::ResourceMana
           mResManager(resManager),
           mCommands(commands),
           mPhysicalDevice(physicalDevice),
-          mDeviceLimits(deviceLimits) {}
+          mDeviceLimits(deviceLimits) {
+    mStages.reserve(4);
+}
 
 fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireStage(size_t requestedBytes,
         uint32_t alignment) {
@@ -90,46 +107,33 @@ fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireStage(size
         return acquireLargeStage(numBytes);
     }
 
-    // First check if a stage segment exists whose capacity is greater than or
-    // equal to the requested size.
-    auto iter = mStages.lower_bound(numBytes);
-
-    // If we have potential buffer candidates, loop through and try to find one
-    // that works with our alignment. Also, set the offset for the buffer.
-    // If we have no buffer, create a new one.
+    // Scan for the stage with the tightest remaining space that fits after alignment.
+    // All standard stages have identical capacity (STAGE_SIZE), so minimizing pre-alignment
+    // remaining space also minimizes post-alignment remaining space.
     VulkanStage* pStage = nullptr;
     uint32_t segmentOffset = 0;
-    while (iter != mStages.end()) {
-        VkDeviceSize const offset = alignValue(iter->second->currentOffset(), alignment);
-
-        // Check if there's space.
-        if (iter->second->capacity() >= offset + numBytes) {
-            // This buffer has enough space.
-            segmentOffset = uint32_t(offset);
-            pStage = iter->second;
-            mStages.erase(iter);
-            break;
+    uint32_t bestRemaining = 0;
+    for (VulkanStage* stage : mStages) {
+        uint32_t const remaining = stage->capacity() - stage->currentOffset();
+        if (remaining < numBytes || (pStage && remaining >= bestRemaining)) {
+            continue;
         }
-
-        // This buffer wasn't suitable. Check the next larger one.
-        ++iter;
+        VkDeviceSize const offset = alignValue(stage->currentOffset(), alignment);
+        if (stage->capacity() >= offset + numBytes) {
+            bestRemaining = remaining;
+            segmentOffset = uint32_t(offset);
+            pStage = stage;
+        }
     }
 
     if (!pStage) {
         pStage = allocateNewStage(STAGE_SIZE);
+        mStages.push_back(pStage);
     }
 
-    // Note: this allocation updates `currentOffset` and `segments` within
-    // the parent stage. When destroyed, it will update `segments`.
-    fvkmemory::resource_ptr<VulkanStage::Segment> pSegment =
-            pStage->acquireSegment(mResManager, segmentOffset, numBytes);
-
-    // Update the stage's metadata, and reinsert it with the remaining segment
-    // capacity.
-    uint32_t spaceRemaining = pStage->capacity() - pStage->currentOffset();
-    mStages.insert({ spaceRemaining, pStage });
-
-    return pSegment;
+    // Note: this allocation updates `currentOffset` and active segment count within
+    // the parent stage. When destroyed, the segment decrements the active segment count.
+    return pStage->acquireSegment(mResManager, segmentOffset, numBytes);
 }
 
 fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireLargeStage(
@@ -168,12 +172,14 @@ fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireLargeStage
         pStage = allocateNewStage(numBytes);
     }
 
-    // The segment is not tracked by the stage's segment list; instead, its release returns the
-    // whole stage to the free map.
+    // The segment is not tracked by the stage's active segment count; instead, its release returns
+    // the whole stage to the free map.
     return fvkmemory::resource_ptr<VulkanStage::Segment>::construct(mResManager, pStage,
-            numBytes, 0, [this, pStage](uint32_t) {
-                mFreeLargeStages.insert({ pStage->capacity(), { pStage, mCurrentFrame } });
-            });
+            numBytes, 0, this);
+}
+
+void VulkanStagePool::recycleLargeStage(VulkanStage* stage) noexcept {
+    mFreeLargeStages.insert({ stage->capacity(), { stage, mCurrentFrame } });
 }
 
 VkDeviceSize VulkanStagePool::alignToNonCoherentAtomSize(VkDeviceSize bytes) {
@@ -268,16 +274,21 @@ fvkmemory::resource_ptr<VulkanStageImage::Resource> VulkanStagePool::acquireImag
     // be held by command buffers until no longer needed.
     auto wrapAsResource = [this](VulkanStageImage* image) {
         auto recycleFn = [this](VulkanStageImage* image) {
-            this->mFreeImages.insert(image);
+            this->mFreeImages.push_back(image);
         };
         return fvkmemory::resource_ptr<VulkanStageImage::Resource>::construct(
             this->mResManager, image, recycleFn);
     };
 
+    // Scan from the back so the most recently released matching image is reused first; taking from
+    // the front while appending to the back would rotate through surplus images of the same size
+    // and keep refreshing their timestamps past gc() eviction.
     const VkFormat vkformat = fvkutils::getVkFormat(format, type);
-    for (auto stageImage : mFreeImages) {
-        if (stageImage->format() == vkformat && stageImage->width() == width && stageImage->height() == height) {
-            mFreeImages.erase(stageImage);
+    for (size_t i = mFreeImages.size(); i-- > 0;) {
+        VulkanStageImage* stageImage = mFreeImages[i];
+        if (stageImage->format() == vkformat && stageImage->width() == width &&
+                stageImage->height() == height) {
+            mFreeImages.erase(mFreeImages.begin() + i);
             stageImage->mLastAccessed = mCurrentFrame;
             return wrapAsResource(stageImage);
         }
@@ -331,14 +342,9 @@ void VulkanStagePool::reclaimCompleted() noexcept {
     FVK_SYSTRACE_CONTEXT();
     FVK_SYSTRACE_START("stagepool::reclaimCompleted");
 
-    decltype(mStages) stages;
-    stages.swap(mStages);
-    for (auto& pair : stages) {
-        if (pair.second->isSafeToReset()) {
-            pair.second->reset();
-            mStages.insert({ pair.second->capacity(), pair.second });
-        } else {
-            mStages.insert(pair);
+    for (VulkanStage* stage : mStages) {
+        if (stage->isSafeToReset()) {
+            stage->reset();
         }
     }
 
@@ -353,17 +359,18 @@ void VulkanStagePool::evictAll() noexcept {
     FVK_SYSTRACE_CONTEXT();
     FVK_SYSTRACE_START("stagepool::evictAll");
 
-    decltype(mStages) stages;
-    stages.swap(mStages);
-    for (auto& pair : stages) {
-        if (pair.second->isSafeToReset()) {
-            destroyStage(pair.second);
+    size_t keep = 0;
+    for (size_t i = 0; i < mStages.size(); ++i) {
+        VulkanStage* stage = mStages[i];
+        if (stage->isSafeToReset()) {
+            destroyStage(stage);
         } else {
-            mStages.insert(pair);
+            mStages[keep++] = stage;
         }
     }
+    mStages.resize(keep);
 
-    for (auto image : mFreeImages) {
+    for (VulkanStageImage* image : mFreeImages) {
         vmaDestroyImage(mAllocator, image->image(), image->memory());
         delete image;
     }
@@ -382,36 +389,34 @@ void VulkanStagePool::gc() noexcept {
     }
     const uint64_t evictionTime = mCurrentFrame - TIME_BEFORE_EVICTION;
 
-    decltype(mStages) freeStages;
-    freeStages.swap(mStages);
-    uint8_t freeStageCount = 0;  // Assuming we'll never have > 255 free stages
-    for (auto& pair : freeStages) {
+    size_t keepStages = 0;
+    uint32_t freeStageCount = 0;
+    for (size_t i = 0; i < mStages.size(); ++i) {
+        VulkanStage* stage = mStages[i];
         // First, find any stages that have no segments within them.
-        if (pair.second->isSafeToReset()) {
+        if (stage->isSafeToReset()) {
             if (++freeStageCount > MAX_EMPTY_STAGES_TO_RETAIN) {
 #if FVK_ENABLED(FVK_DEBUG_STAGING_ALLOCATION)
-                FVK_LOGD << "Destroying a staging buffer with hndl " << pair.second->buffer()
+                FVK_LOGD << "Destroying a staging buffer with hndl " << stage->buffer()
                          << utils::io::endl;
 #endif
-                destroyStage(pair.second);
+                destroyStage(stage);
                 continue;
             }
 
 #if FVK_ENABLED(FVK_DEBUG_STAGING_ALLOCATION)
-            if (pair.first == 0) {
-                FVK_LOGD << "Recycling an unused staging buffer with hndl " << pair.second->buffer()
+            if (stage->currentOffset() == stage->capacity()) {
+                FVK_LOGD << "Recycling an unused staging buffer with hndl " << stage->buffer()
                          << utils::io::endl;
             }
 #endif
 
-            // Note - this segment is free, make sure the structure is cleared
-            // and reinsert it into our free stage list.
-            pair.second->reset();
-            mStages.insert({ pair.second->capacity(), pair.second });
-        } else {
-            mStages.insert(pair);
+            // Note - this stage has no live segments; reset its offset for reuse.
+            stage->reset();
         }
+        mStages[keepStages++] = stage;
     }
+    mStages.resize(keepStages);
 
     // Keep free large stages only while recently used, so that recurring large uploads reuse
     // their allocations without pinning one-off spikes.
@@ -429,23 +434,24 @@ void VulkanStagePool::gc() noexcept {
     }
 
     // Destroy images that have not been used for several frames.
-    decltype(mFreeImages) freeImages;
-    freeImages.swap(mFreeImages);
-    for (auto image : freeImages) {
+    size_t keepImages = 0;
+    for (size_t i = 0; i < mFreeImages.size(); ++i) {
+        VulkanStageImage* image = mFreeImages[i];
         if (image->mLastAccessed < evictionTime) {
             vmaDestroyImage(mAllocator, image->image(), image->memory());
             delete image;
         } else {
-            mFreeImages.insert(image);
+            mFreeImages[keepImages++] = image;
         }
     }
+    mFreeImages.resize(keepImages);
 
     FVK_SYSTRACE_END();
 }
 
 void VulkanStagePool::terminate() noexcept {
-    for (auto& pair : mStages) {
-        destroyStage(pair.second);
+    for (VulkanStage* stage : mStages) {
+        destroyStage(stage);
     }
     mStages.clear();
 
@@ -454,7 +460,7 @@ void VulkanStagePool::terminate() noexcept {
     }
     mFreeLargeStages.clear();
 
-    for (auto image : mFreeImages) {
+    for (VulkanStageImage* image : mFreeImages) {
         vmaDestroyImage(mAllocator, image->image(), image->memory());
         delete image;
     }
