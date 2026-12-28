@@ -18,6 +18,7 @@
 #include "LocalProgramCache.h"
 #include "ProgramSlotMap.h"
 
+#include "details/Engine.h"
 #include "details/Material.h"
 #include "details/View.h"
 
@@ -46,11 +47,14 @@
 #include <utils/Entity.h>
 #include <utils/EntityManager.h>
 #include <utils/FixedCapacityVector.h>
+#include <utils/tribool.h>
 
 #include <math/vec3.h>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -298,4 +302,80 @@ TEST_F(ShadowTest, PcfViewRendersLitShadowReceiver) {
 
     EXPECT_TRUE(downcast(mView)->hasShadowing());
     EXPECT_EQ(getColorPrograms(material), ColorPrograms({ { Variant::NO_VARIANT, true } }));
+}
+
+class ShadowDepthVariantTest : public ShadowTest,
+                               public testing::WithParamInterface<std::tuple<ShadowType, bool>> {
+protected:
+    // The depth variants `material` was drawn with.
+    static std::vector<Variant::type_t> getRenderedDepthVariants(Material const* const material) {
+        FMaterial const* const fmaterial = downcast(material);
+        LocalProgramCache::Programs const programs = fmaterial->getPrograms().getPrograms();
+        ProgramSlotMap const& slotMap = fmaterial->getDefinition().getProgramSlotMap();
+        std::vector<Variant::type_t> result;
+        for (Variant const variant : VariantUtils::getDepthVariants()) {
+            DynamicSpecConstKey const specKey{};
+            if (slotMap.hasSlot(variant, specKey) && programs[slotMap.map(variant, specKey)]) {
+                result.push_back(variant.key);
+            }
+        }
+        return result;
+    }
+};
+
+TEST_P(ShadowDepthVariantTest, CompileCoversFirstFrame) {
+    auto const [shadowType, postProcessing] = GetParam();
+    Material const* const material = createLitMaterial();
+    ASSERT_NE(material, nullptr);
+    mView->setShadowType(shadowType);
+    mView->setPostProcessingEnabled(postProcessing);
+
+    // addLitScene() can't be used: its default material caster doesn't support VSM.
+    Entity const sun = createEntity();
+    LightManager::Builder(LightManager::Type::DIRECTIONAL)
+            .direction({ 0, -1, 0 })
+            .castShadows(true)
+            .build(*mEngine, sun);
+    mScene->addEntity(sun);
+    addBox({ 0, -0.5f, 0 }, { 50, 0.5f, 50 }, false, true, material->getDefaultInstance());
+    addBox({ 0, 1, 0 }, { 1, 1, 1 }, true, true, material->getDefaultInstance());
+    mCamera->setProjection(45.0, 1.0, 0.1, 100.0);
+    mCamera->lookAt({ 0, 1.6, 10 }, { 0, 0, 0 }, { 0, 1, 0 });
+
+    auto const compiled = FEngine::getMaterialCompileVariants(downcast(mView), downcast(material),
+            /* skinning= */ utils::tribool(false));
+    ASSERT_NO_FATAL_FAILURE(render());
+
+    ASSERT_TRUE(downcast(mView)->hasShadowing());
+    std::vector<Variant::type_t> const rendered = getRenderedDepthVariants(material);
+    EXPECT_FALSE(rendered.empty());
+    for (Variant::type_t const key : rendered) {
+        EXPECT_TRUE(std::any_of(compiled.begin(), compiled.end(),
+                [key](Variant const variant) { return variant.key == key; }))
+                << "depth variant " << int(key) << " was not precompiled";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(ShadowTest, ShadowDepthVariantTest,
+        testing::Combine(
+                testing::Values(ShadowType::PCF, ShadowType::VSM, ShadowType::DPCF,
+                        ShadowType::PCSS),
+                testing::Bool()));
+
+// Worst case: 2 color + 2 depth + 2 depth moments (+ 2 motion vectors) variants.
+TEST_F(ShadowTest, CompileVariantsWithDepthMomentsFitCapacity) {
+    Material const* const material = createLitMaterial();
+    ASSERT_NE(material, nullptr);
+    addLitScene(/* lightCastsShadows= */ true, material);
+    mView->setShadowType(ShadowType::VSM);
+    size_t expectedCount = 6;
+#if defined(FILAMENT_SUPPORTS_MOTION_VECTORS)
+    View::MotionVectorsOptions options;
+    options.enabled = true;
+    mView->setMotionVectorsOptions(options);
+    expectedCount += 2;
+#endif
+    auto const variants = FEngine::getMaterialCompileVariants(downcast(mView), downcast(material),
+            /* skinning= */ utils::tribool{});
+    EXPECT_EQ(variants.size(), expectedCount);
 }

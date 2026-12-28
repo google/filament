@@ -1501,6 +1501,11 @@ public:
      * (e.g. dynamic lighting, fog, stereo, shadowing, motion vectors), alongside the specified
      * shadow receiver and skinning configurations.
      *
+     * The lighting and shadowing features depend on the lights in the View's Scene at the time of
+     * this call, so the Scene must be set on the View and its lights added beforehand.
+     * Point and spot lights are assumed to be visible: the specialization used when they're all
+     * outside of the camera's frustum is not compiled.
+     *
      * After issuing several Engine::compile() calls in a row, it is recommended to call
      * Engine::flush() such that the backend can start the compilation work as soon as possible.
      * The provided callback is guaranteed to be called on the main thread after all computed

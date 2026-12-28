@@ -30,11 +30,15 @@
 #include "generated/resources/materials.h"
 
 #include <filament/Engine.h>
+#include <filament/LightManager.h>
 #include <filament/Material.h>
 #include <filament/MaterialInstance.h>
+#include <filament/Scene.h>
 
 #include <filamat/MaterialBuilder.h>
 
+#include <utils/Entity.h>
+#include <utils/EntityManager.h>
 #include <utils/Panic.h>
 
 #include <gtest/gtest.h>
@@ -2155,6 +2159,201 @@ TEST(Material, MultiviewConfigFollowsBuildOption) {
 #else
     EXPECT_EQ(engine->getConfig().stereoscopicType, Engine::StereoscopicType::NONE);
 #endif
+    Engine::destroy(&engine);
+}
+
+TEST(Material, CompileEvaluatesSceneLightingBeforeFirstFrame) {
+    Engine::Config config{};
+    config.enableMultipleDirectionalLights = true;
+    Engine* engine = Engine::Builder()
+                             .backend(Engine::Backend::NOOP)
+                             .config(&config)
+                             .build();
+    ASSERT_NE(engine, nullptr);
+
+    filamat::MaterialBuilder litBuilder;
+    litBuilder.init();
+    litBuilder.name("LitMaterial");
+    litBuilder.shading(Shading::LIT);
+    filamat::Package litPkg = litBuilder.build(engine->getJobSystem());
+    ASSERT_TRUE(litPkg.isValid());
+    Material* litMaterial = Material::Builder()
+                                    .package(litPkg.getData(), litPkg.getSize())
+                                    .build(*engine);
+
+    filamat::MaterialBuilder unlitBuilder;
+    unlitBuilder.init();
+    unlitBuilder.name("UnlitMaterial");
+    unlitBuilder.shading(Shading::UNLIT);
+    filamat::Package unlitPkg = unlitBuilder.build(engine->getJobSystem());
+    ASSERT_TRUE(unlitPkg.isValid());
+    Material* unlitMaterial = Material::Builder()
+                                      .package(unlitPkg.getData(), unlitPkg.getSize())
+                                      .build(*engine);
+
+    Scene* scene = engine->createScene();
+    View* view = engine->createView();
+    view->setPostProcessingEnabled(false);
+    view->setScene(scene);
+
+    auto hasDepthVariant = [](auto const& variants) {
+        for (auto const v : variants) {
+            if (Variant::isValidDepthVariant(v)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    utils::EntityManager& em = engine->getEntityManager();
+    utils::Entity const sun = em.create();
+    utils::Entity const extraSun = em.create();
+    utils::Entity const inactivePoint = em.create();
+    utils::Entity const unlitPoint = em.create();
+    utils::Entity const activePoint = em.create();
+
+    // Add before building the LightManager component to verify deferred entity insertion.
+    scene->addEntity(sun);
+    LightManager::Builder(LightManager::Type::SUN)
+            .intensity(100000.0f)
+            .castShadows(false)
+            .build(*engine, sun);
+
+    // Non-dominant extra directional light does not cast shadows.
+    LightManager::Builder(LightManager::Type::DIRECTIONAL)
+            .intensity(1000.0f)
+            .castShadows(true)
+            .build(*engine, extraSun);
+    scene->addEntity(extraSun);
+
+    // Positional lights with intensity <= 0 or castLight(false) are ignored.
+    LightManager::Builder(LightManager::Type::POINT)
+            .intensity(0.0f)
+            .castShadows(true)
+            .build(*engine, inactivePoint);
+    scene->addEntity(inactivePoint);
+
+    LightManager::Builder(LightManager::Type::POINT)
+            .intensity(100.0f)
+            .castLight(false)
+            .castShadows(true)
+            .build(*engine, unlitPoint);
+    scene->addEntity(unlitPoint);
+
+    // FView::prepare() has not run, so latched flags remain false.
+    EXPECT_FALSE(downcast(view)->hasDirectionalLighting());
+    EXPECT_FALSE(downcast(view)->hasExtraDirectionalLights());
+    EXPECT_FALSE(downcast(view)->hasDynamicLighting());
+    EXPECT_FALSE(downcast(view)->hasShadowing());
+
+    auto specKeys = FEngine::getMaterialCompileDynamicSpecConstKey(
+            downcast(view), downcast(litMaterial), utils::tribool(false));
+    ASSERT_EQ(specKeys.size(), 1u);
+    EXPECT_TRUE(specKeys[0].hasDirectionalLighting());
+    EXPECT_TRUE(specKeys[0].hasExtraDirectionalLights());
+    EXPECT_FALSE(specKeys[0].hasDynamicLighting());
+
+    EXPECT_FALSE(hasDepthVariant(FEngine::getMaterialCompileVariants(
+            downcast(view), downcast(litMaterial), utils::tribool(false))));
+
+    // Add an active shadow-casting point light.
+    LightManager::Builder(LightManager::Type::POINT)
+            .intensity(100.0f)
+            .castShadows(true)
+            .build(*engine, activePoint);
+    scene->addEntity(activePoint);
+
+    specKeys = FEngine::getMaterialCompileDynamicSpecConstKey(
+            downcast(view), downcast(litMaterial), utils::tribool(false));
+    ASSERT_EQ(specKeys.size(), 1u);
+    EXPECT_TRUE(specKeys[0].hasDynamicLighting());
+
+    EXPECT_TRUE(hasDepthVariant(FEngine::getMaterialCompileVariants(
+            downcast(view), downcast(litMaterial), utils::tribool(false))));
+
+    view->setShadowingEnabled(false);
+    EXPECT_FALSE(hasDepthVariant(FEngine::getMaterialCompileVariants(
+            downcast(view), downcast(litMaterial), utils::tribool(false))));
+    view->setShadowingEnabled(true);
+
+    // Unlit materials never enable lighting spec-const bits.
+    auto const unlitKeys = FEngine::getMaterialCompileDynamicSpecConstKey(
+            downcast(view), downcast(unlitMaterial), utils::tribool(false));
+    ASSERT_EQ(unlitKeys.size(), 1u);
+    EXPECT_FALSE(unlitKeys[0].hasDirectionalLighting());
+    EXPECT_FALSE(unlitKeys[0].hasExtraDirectionalLights());
+    EXPECT_FALSE(unlitKeys[0].hasDynamicLighting());
+
+    // Removing the active point light immediately clears dynamic lighting and shadowing.
+    scene->remove(activePoint);
+    specKeys = FEngine::getMaterialCompileDynamicSpecConstKey(
+            downcast(view), downcast(litMaterial), utils::tribool(false));
+    ASSERT_EQ(specKeys.size(), 1u);
+    EXPECT_FALSE(specKeys[0].hasDynamicLighting());
+    EXPECT_FALSE(hasDepthVariant(FEngine::getMaterialCompileVariants(
+            downcast(view), downcast(litMaterial), utils::tribool(false))));
+
+    // Detaching the scene clears all lighting flags.
+    view->setScene(nullptr);
+    specKeys = FEngine::getMaterialCompileDynamicSpecConstKey(
+            downcast(view), downcast(litMaterial), utils::tribool(false));
+    ASSERT_EQ(specKeys.size(), 1u);
+    EXPECT_FALSE(specKeys[0].hasDirectionalLighting());
+    EXPECT_FALSE(specKeys[0].hasExtraDirectionalLights());
+    EXPECT_FALSE(specKeys[0].hasDynamicLighting());
+
+    for (utils::Entity const e : { sun, extraSun, inactivePoint, unlitPoint, activePoint }) {
+        scene->remove(e);
+        engine->destroy(e);
+        em.destroy(e);
+    }
+    engine->destroy(view);
+    engine->destroy(scene);
+    engine->destroy(litMaterial);
+    engine->destroy(unlitMaterial);
+    Engine::destroy(&engine);
+}
+
+TEST(Material, CompileRespectsEnableMultipleDirectionalLightsConfig) {
+    Engine* engine = Engine::create(Engine::Backend::NOOP);
+    ASSERT_NE(engine, nullptr);
+
+    filamat::MaterialBuilder builder;
+    builder.init();
+    builder.name("LitMaterial");
+    builder.shading(Shading::LIT);
+    filamat::Package pkg = builder.build(engine->getJobSystem());
+    ASSERT_TRUE(pkg.isValid());
+    Material* material = Material::Builder()
+                                 .package(pkg.getData(), pkg.getSize())
+                                 .build(*engine);
+
+    Scene* scene = engine->createScene();
+    View* view = engine->createView();
+    view->setScene(scene);
+
+    utils::EntityManager& em = engine->getEntityManager();
+    utils::Entity const sun1 = em.create();
+    utils::Entity const sun2 = em.create();
+    LightManager::Builder(LightManager::Type::SUN).intensity(100000.0f).build(*engine, sun1);
+    LightManager::Builder(LightManager::Type::DIRECTIONAL).intensity(1000.0f).build(*engine, sun2);
+    scene->addEntity(sun1);
+    scene->addEntity(sun2);
+
+    auto const specKeys = FEngine::getMaterialCompileDynamicSpecConstKey(
+            downcast(view), downcast(material), utils::tribool(false));
+    ASSERT_EQ(specKeys.size(), 1u);
+    EXPECT_TRUE(specKeys[0].hasDirectionalLighting());
+    EXPECT_FALSE(specKeys[0].hasExtraDirectionalLights());
+
+    for (utils::Entity const e : { sun1, sun2 }) {
+        scene->remove(e);
+        engine->destroy(e);
+        em.destroy(e);
+    }
+    engine->destroy(view);
+    engine->destroy(scene);
+    engine->destroy(material);
     Engine::destroy(&engine);
 }
 

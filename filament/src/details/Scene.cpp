@@ -987,6 +987,79 @@ size_t FScene::getLightCount() const noexcept {
 }
 
 UTILS_NOINLINE
+FScene::LightingState FScene::evaluateLightingState() const noexcept {
+    FEngine& engine = mEngine;
+    EntityManager const& em = engine.getEntityManager();
+    FLightManager const& lcm = engine.getLightManager();
+
+    EntitySet const& lightEntities = lcm.getEntityBitset();
+    EntitySet const& sceneEntities = mSceneManager.getEntityBitset();
+    bool const iterateLights = lightEntities.size() <= sceneEntities.size();
+    EntitySet const& smaller = iterateLights ? lightEntities : sceneEntities;
+    EntitySet const& larger = iterateLights ? sceneEntities : lightEntities;
+
+    if (smaller.empty()) {
+        return {};
+    }
+
+    bool const extraDirectionalAllowed = engine.getConfig().enableMultipleDirectionalLights;
+    LightingState state{};
+    size_t directionalCount = 0;
+
+    // Only the dominant directional light casts shadows (see processDeferredUpdates() and
+    // FView::prepareShadowing()), so track it with the same intensity + entity-id tie-break.
+    FLightManager::Instance dominantDirectional{};
+    float dominantIntensity = 0.0f;
+    uint32_t dominantEntityId = 0;
+    bool hasPositionalShadowCaster = false;
+
+    smaller.forEachSetBit([&](uint32_t const index) {
+        if (!larger[index]) {
+            return true;
+        }
+        // Guard against destroyed or recycled generations not yet evicted by
+        // pruneDestroyedEntities().
+        Entity const e = em.getEntity(index);
+        if (!em.isAlive(e) || !mSceneManager.hasComponent(e)) {
+            return true;
+        }
+        FLightManager::Instance const li = lcm.getInstance(e);
+        if (!li) {
+            return true;
+        }
+
+        if (lcm.isDirectionalLight(li)) {
+            ++directionalCount;
+            state.hasDirectionalLighting = true;
+            if (extraDirectionalAllowed && directionalCount > DIRECTIONAL_LIGHTS_COUNT) {
+                state.hasExtraDirectionalLights = true;
+            }
+            float const intensity = lcm.getIntensity(li);
+            uint32_t const entityId = e.getId();
+            if (!dominantDirectional || intensity > dominantIntensity ||
+                    (intensity == dominantIntensity && entityId < dominantEntityId)) {
+                dominantDirectional = li;
+                dominantIntensity = intensity;
+                dominantEntityId = entityId;
+            }
+        } else if (lcm.isLightCaster(li) && lcm.getIntensity(li) > 0.0f) {
+            // Mirrors FView::prepareVisibleLights(), excluding frustum culling.
+            state.hasDynamicLighting = true;
+            hasPositionalShadowCaster |= lcm.isShadowCaster(li);
+        }
+
+        return !(state.hasDirectionalLighting &&
+                (!extraDirectionalAllowed || state.hasExtraDirectionalLights) &&
+                state.hasDynamicLighting &&
+                hasPositionalShadowCaster);
+    });
+
+    state.hasShadowCaster = hasPositionalShadowCaster ||
+            (dominantDirectional && lcm.isShadowCaster(dominantDirectional));
+    return state;
+}
+
+UTILS_NOINLINE
 bool FScene::hasEntity(Entity const entity) const noexcept {
     return mSceneManager.hasComponent(entity);
 }

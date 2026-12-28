@@ -459,6 +459,17 @@ public:
             backend::Handle<backend::HwBufferObject> lightUbh,
             LightSoa& lightData) const noexcept;
 
+    struct LightingState {
+        bool hasDirectionalLighting = false;
+        bool hasExtraDirectionalLights = false;
+        bool hasDynamicLighting = false;
+        bool hasShadowCaster = false;
+    };
+
+    // Evaluates lighting state directly from the scene's current live entities, without relying
+    // on FView::prepare() having run (or frustum culling).
+    LightingState evaluateLightingState() const noexcept;
+
     bool hasContactShadows(SceneCacheData const& cache) const noexcept;
 
     static uint32_t getPrimitiveCount(RenderableSoa const& soa,
