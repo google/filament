@@ -27,6 +27,8 @@
 #include <utils/Mutex.h>
 #include <utils/Slice.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <vector>
 
 VK_DEFINE_HANDLE(VmaAllocator)
@@ -64,8 +66,71 @@ struct VulkanRenderPassContext {
     fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget {};
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass {};
     RenderPassParams params = {};
+    VkRect2D renderArea = {};
     int currentSubpass = 0;
 };
+
+namespace fvkutils {
+
+// Converts a client-space (bottom-left origin) Viewport to a VkRect2D clamped to
+// [0, extent.width] x [0, extent.height] in client space without integer overflow.
+inline VkRect2D clampViewportToExtent(Viewport const& vp, VkExtent2D extent) noexcept {
+    int64_t const fbW = extent.width;
+    int64_t const fbH = extent.height;
+    int64_t const left = vp.left;
+    int64_t const bottom = vp.bottom;
+    int64_t const right = left + int64_t(vp.width);
+    int64_t const top = bottom + int64_t(vp.height);
+
+    int64_t const clampedLeft = std::clamp<int64_t>(left, 0, fbW);
+    int64_t const clampedRight = std::clamp<int64_t>(right, 0, fbW);
+    int64_t const clampedBottom = std::clamp<int64_t>(bottom, 0, fbH);
+    int64_t const clampedTop = std::clamp<int64_t>(top, 0, fbH);
+
+    return {
+        .offset = { int32_t(clampedLeft), int32_t(clampedBottom) },
+        .extent = {
+            uint32_t(std::max<int64_t>(0, clampedRight - clampedLeft)),
+            uint32_t(std::max<int64_t>(0, clampedTop - clampedBottom)),
+        },
+    };
+}
+
+// Intersects two platform-space VkRect2D rectangles. If they do not overlap, returns a
+// zero-extent rectangle positioned at bounds.offset so the result always lies within bounds.
+inline VkRect2D intersectRects(VkRect2D const& rect, VkRect2D const& bounds) noexcept {
+    int64_t const left = std::max<int64_t>(rect.offset.x, bounds.offset.x);
+    int64_t const top = std::max<int64_t>(rect.offset.y, bounds.offset.y);
+    int64_t const right = std::min<int64_t>(
+            int64_t(rect.offset.x) + rect.extent.width,
+            int64_t(bounds.offset.x) + bounds.extent.width);
+    int64_t const bottom = std::min<int64_t>(
+            int64_t(rect.offset.y) + rect.extent.height,
+            int64_t(bounds.offset.y) + bounds.extent.height);
+    if (right <= left || bottom <= top) {
+        return { .offset = bounds.offset, .extent = { 0, 0 } };
+    }
+    return {
+        .offset = { int32_t(left), int32_t(top) },
+        .extent = { uint32_t(right - left), uint32_t(bottom - top) },
+    };
+}
+
+// Returns true when renderArea can be narrowed to params.viewport without changing observable
+// clear semantics: no present color attachment is cleared, and every present depth or stencil
+// attachment that is cleared is also in discardEndVal (so its contents outside the viewport are
+// undefined after the pass anyway).
+inline bool canNarrowRenderArea(TargetBufferFlags presentAttachments, TargetBufferFlags clearVal,
+        TargetBufferFlags discardEndVal) noexcept {
+    TargetBufferFlags const activeClear = clearVal & presentAttachments;
+    if (any(activeClear & TargetBufferFlags::COLOR_ALL)) {
+        return false;
+    }
+    TargetBufferFlags const clearedDepthStencil = activeClear & TargetBufferFlags::DEPTH_AND_STENCIL;
+    return none(clearedDepthStencil & ~discardEndVal);
+}
+
+} // namespace fvkutils
 
 /** 
  * For pipeline cache eviction policy.
