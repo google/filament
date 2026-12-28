@@ -219,6 +219,7 @@ void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands,
     });
     // The VkDescriptorSet cannot be recycled until this command buffer has completed.
     ageCounter.markInFlight(mSets[mCurrentSetIndex].ages, commands.age());
+    mReferencedAge = commands.age();
 }
 
 
@@ -263,6 +264,7 @@ void VulkanDescriptorSet::addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycle
     recycleRetiredSets(ageCounter);
     mCurrentSetIndex = mSets.size();
     mSets.push_back({ vkSet, std::move(onRecycleFn) });
+    mReferencedAge = 0;
 }
 
 // Creates a special "default" render target (i.e. associated with the swap chain)
