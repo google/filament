@@ -138,9 +138,9 @@ void ImGuiHelper::applyDarkPastelStyle() {
     // Tabs
     colors[ImGuiCol_Tab]                  = ImVec4(0.26f, 0.30f, 0.42f, 0.80f);
     colors[ImGuiCol_TabHovered]           = ImVec4(0.36f, 0.42f, 0.58f, 1.00f);
-    colors[ImGuiCol_TabActive]            = ImVec4(0.42f, 0.50f, 0.68f, 1.00f);
-    colors[ImGuiCol_TabUnfocused]         = ImVec4(0.20f, 0.24f, 0.32f, 0.80f);
-    colors[ImGuiCol_TabUnfocusedActive]   = ImVec4(0.30f, 0.36f, 0.50f, 1.00f);
+    colors[ImGuiCol_TabSelected]          = ImVec4(0.42f, 0.50f, 0.68f, 1.00f);
+    colors[ImGuiCol_TabDimmed]            = ImVec4(0.20f, 0.24f, 0.32f, 0.80f);
+    colors[ImGuiCol_TabDimmedSelected]    = ImVec4(0.30f, 0.36f, 0.50f, 1.00f);
 
     // Titles
     colors[ImGuiCol_TitleBg]              = ImVec4(0.20f, 0.25f, 0.30f, 1.00f);
