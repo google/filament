@@ -32,8 +32,6 @@
 #include <vector>
 
 #include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
 using namespace utils;
 
@@ -104,11 +102,72 @@ bool clearException(JNIEnv* env) noexcept {
     return false;
 }
 
-struct FreeDeleter {
-    void operator()(uint8_t* p) const noexcept { free(p); }
-};
+// Keeps a decoded bitmap locked, so that Filament can read its pixels without a copy. This is the
+// same idea as AutoBitmap in filament-android's TextureHelper.cpp. Filament can release the pixels
+// after the provider is destroyed, so this doesn't refer to the provider or its decoder.
+class LockedBitmap {
+public:
+    // Takes over the bitmap, and recycles it when the LockedBitmap is destroyed. Returns null if
+    // the bitmap isn't RGBA8, doesn't have the expected dimensions, or can't be locked.
+    static std::unique_ptr<LockedBitmap> make(JavaVM* vm, JNIEnv* env, jobject bitmap,
+            jmethodID recycle, uint32_t width, uint32_t height) {
+        std::unique_ptr<LockedBitmap> locked(new LockedBitmap(vm, env, bitmap, recycle));
+        AndroidBitmapInfo& info = locked->mInfo;
+        if (!locked->mBitmap ||
+                AndroidBitmap_getInfo(env, locked->mBitmap, &info) !=
+                        ANDROID_BITMAP_RESULT_SUCCESS ||
+                info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+                info.width != width || info.height != height) {
+            return nullptr;
+        }
+        if (AndroidBitmap_lockPixels(env, locked->mBitmap, &locked->mPixels) !=
+                ANDROID_BITMAP_RESULT_SUCCESS) {
+            clearException(env);
+            locked->mPixels = nullptr;
+            return nullptr;
+        }
+        return locked;
+    }
 
-using Texels = std::unique_ptr<uint8_t, FreeDeleter>;
+    ~LockedBitmap() {
+        ScopedJniEnv const scopedEnv(mVm);
+        JNIEnv* const env = scopedEnv.get();
+        if (!env || !mBitmap) {
+            return;
+        }
+        if (mPixels) {
+            AndroidBitmap_unlockPixels(env, mBitmap);
+        }
+        // Don't wait for the garbage collector, a model can have many large textures.
+        env->CallVoidMethod(mBitmap, mRecycle);
+        clearException(env);
+        env->DeleteGlobalRef(mBitmap);
+    }
+
+    LockedBitmap(LockedBitmap const&) = delete;
+    LockedBitmap& operator=(LockedBitmap const&) = delete;
+
+    // The bitmap is destroyed when Filament is done with the pixels.
+    static Texture::PixelBufferDescriptor toPixelBufferDescriptor(
+            std::unique_ptr<LockedBitmap> bitmap) {
+        AndroidBitmapInfo const& info = bitmap->mInfo;
+        void const* const pixels = bitmap->mPixels;
+        return { pixels, size_t(info.height) * info.stride,
+                Texture::Format::RGBA, Texture::Type::UBYTE, 1, 0, 0, info.stride / 4,
+                [](void*, size_t, void* user) { delete static_cast<LockedBitmap*>(user); },
+                bitmap.release() };
+    }
+
+private:
+    LockedBitmap(JavaVM* vm, JNIEnv* env, jobject bitmap, jmethodID recycle) noexcept
+            : mVm(vm), mBitmap(env->NewGlobalRef(bitmap)), mRecycle(recycle) {}
+
+    JavaVM* const mVm;
+    jobject const mBitmap;
+    jmethodID const mRecycle;
+    AndroidBitmapInfo mInfo{};
+    void* mPixels = nullptr;
+};
 
 // The few parts of android.graphics that are needed to decode an image. Immutable once initialized,
 // so it can be used from any thread.
@@ -173,9 +232,9 @@ public:
         return true;
     }
 
-    // Decodes an image to tightly packed RGBA8 texels. Returns null if the image can't be decoded,
-    // or if its dimensions aren't the expected ones.
-    Texels getTexels(JNIEnv* env, uint8_t const* data, size_t byteCount,
+    // Decodes an image to an RGBA8 bitmap. Returns null if the image can't be decoded, or if its
+    // dimensions aren't the expected ones.
+    std::unique_ptr<LockedBitmap> getBitmap(JNIEnv* env, uint8_t const* data, size_t byteCount,
             uint32_t width, uint32_t height) const {
         ScopedLocalFrame const frame(env, 4);
         jobject const options =
@@ -190,11 +249,7 @@ public:
         if (!bitmap) {
             return nullptr;
         }
-        Texels texels = copyTexels(env, bitmap, width, height);
-        // Don't wait for the garbage collector, a model can have many large textures.
-        env->CallVoidMethod(bitmap, mRecycle);
-        clearException(env);
-        return texels;
+        return LockedBitmap::make(mVm, env, bitmap, mRecycle, width, height);
     }
 
 private:
@@ -208,30 +263,6 @@ private:
         jobject const bitmap = env->CallStaticObjectMethod(mFactoryClass, mDecodeByteArray,
                 bytes, jint(0), jint(byteCount), options);
         return clearException(env) ? nullptr : bitmap;
-    }
-
-    static Texels copyTexels(JNIEnv* env, jobject bitmap, uint32_t width, uint32_t height) {
-        AndroidBitmapInfo info{};
-        if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
-                info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-                info.width != width || info.height != height) {
-            return nullptr;
-        }
-        void* pixels = nullptr;
-        if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) {
-            clearException(env);
-            return nullptr;
-        }
-        size_t const rowSize = size_t(width) * 4;
-        Texels texels(static_cast<uint8_t*>(malloc(rowSize * height)));
-        if (texels) {
-            for (size_t y = 0; y < height; y++) {
-                memcpy(texels.get() + y * rowSize,
-                        static_cast<uint8_t const*>(pixels) + y * info.stride, rowSize);
-            }
-        }
-        AndroidBitmap_unlockPixels(env, bitmap);
-        return texels;
     }
 
     JavaVM* mVm = nullptr;
@@ -300,7 +331,7 @@ private:
         std::vector<uint8_t> source;
         // Written by the job, and read on the foreground thread once "decoded" is true. Null means
         // that decoding failed.
-        Texels texels;
+        std::unique_ptr<LockedBitmap> bitmap;
         std::atomic_bool decoded{ false };
     };
 
@@ -352,7 +383,7 @@ Texture* PlatformWebpProvider::pushTexture(uint8_t const* data, size_t byteCount
     info->decoderJob = jobs::createJob(js, mDecoderRootJob, [this, info, width, height] {
         ScopedJniEnv const env(mDecoder.getJavaVM());
         if (env.get()) {
-            info->texels = mDecoder.getTexels(env.get(), info->source.data(), info->source.size(),
+            info->bitmap = mDecoder.getBitmap(env.get(), info->source.data(), info->source.size(),
                     width, height);
         }
         info->source.clear();
@@ -391,13 +422,10 @@ void PlatformWebpProvider::updateQueue() {
         if (info->decoderJob) {
             js.waitAndRelease(info->decoderJob);
         }
-        if (info->texels) {
+        if (info->bitmap) {
             Texture* const texture = info->texture;
-            size_t const size = texture->getWidth() * texture->getHeight() * 4;
-            Texture::PixelBufferDescriptor pbd(info->texels.release(), size,
-                    Texture::Format::RGBA, Texture::Type::UBYTE,
-                    [](void* buffer, size_t, void*) { free(buffer); });
-            texture->setImage(*mEngine, 0, std::move(pbd));
+            texture->setImage(*mEngine, 0,
+                    LockedBitmap::toPixelBufferDescriptor(std::move(info->bitmap)));
             texture->generateMipmaps(*mEngine);
             info->complete = true;
         }
@@ -428,7 +456,7 @@ void PlatformWebpProvider::cancelDecoding() {
     waitForCompletion();
     for (auto& info : mTextures) {
         if (info->state == TextureState::DECODING) {
-            info->texels.reset();
+            info->bitmap.reset();
             info->state = TextureState::POPPED;
         }
     }
