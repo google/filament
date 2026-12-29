@@ -51,16 +51,13 @@ public class ResourceLoader {
         mNativeObject = nCreateResourceLoader(nativeEngine, false);
         mNativeStbProvider = nCreateStbProvider(nativeEngine);
         mNativeKtx2Provider = nCreateKtx2Provider(nativeEngine);
+        mNativeWebpProvider = nCreateWebpProvider(nativeEngine);
 
         nAddTextureProvider(mNativeObject, "image/jpeg", mNativeStbProvider);
         nAddTextureProvider(mNativeObject, "image/png", mNativeStbProvider);
         nAddTextureProvider(mNativeObject, "image/ktx2", mNativeKtx2Provider);
-        if (nIsWebpSupported()) {
-            mNativeWebpProvider = nCreateWebpProvider(nativeEngine);            
+        if (mNativeWebpProvider != 0) {
             nAddTextureProvider(mNativeObject, "image/webp", mNativeWebpProvider);
-        }
-        else {
-            mNativeWebpProvider = 0;
         }
     }
 
@@ -77,16 +74,13 @@ public class ResourceLoader {
         mNativeObject = nCreateResourceLoader(nativeEngine, normalizeSkinningWeights);
         mNativeStbProvider = nCreateStbProvider(nativeEngine);
         mNativeKtx2Provider = nCreateKtx2Provider(nativeEngine);
+        mNativeWebpProvider = nCreateWebpProvider(nativeEngine);
  
         nAddTextureProvider(mNativeObject, "image/jpeg", mNativeStbProvider);
         nAddTextureProvider(mNativeObject, "image/png", mNativeStbProvider);
         nAddTextureProvider(mNativeObject, "image/ktx2", mNativeKtx2Provider);
-        if (nIsWebpSupported()) {
-            mNativeWebpProvider = nCreateWebpProvider(nativeEngine);            
+        if (mNativeWebpProvider != 0) {
             nAddTextureProvider(mNativeObject, "image/webp", mNativeWebpProvider);
-        }
-        else {
-            mNativeWebpProvider = 0;
         }
     }
 
@@ -97,8 +91,8 @@ public class ResourceLoader {
         nDestroyResourceLoader(mNativeObject);
         nDestroyTextureProvider(mNativeStbProvider);
         nDestroyTextureProvider(mNativeKtx2Provider);
-        if (nIsWebpSupported()) {       
-            nDestroyTextureProvider(mNativeWebpProvider);        
+        if (mNativeWebpProvider != 0) {
+            nDestroyTextureProvider(mNativeWebpProvider);
         }
     }
 
@@ -211,7 +205,6 @@ public class ResourceLoader {
 
     private static native long nCreateStbProvider(long nativeEngine);
     private static native long nCreateKtx2Provider(long nativeEngine);
-    private static native boolean nIsWebpSupported();
     private static native long nCreateWebpProvider(long nativeEngine);
 
     private static native void nAddTextureProvider(long nativeLoader, String url, long nativeProvider);

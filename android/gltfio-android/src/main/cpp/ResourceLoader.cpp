@@ -23,6 +23,8 @@
 
 #include <utils/Log.h>
 
+#include "PlatformWebpProvider.h"
+
 #include "common/NioUtils.h"
 
 using namespace filament;
@@ -128,16 +130,13 @@ Java_com_google_android_filament_gltfio_ResourceLoader_nCreateKtx2Provider(JNIEn
     return (jlong) createKtx2Provider(engine);
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_google_android_filament_gltfio_ResourceLoader_nIsWebpSupported(JNIEnv*, jclass) {
-    return (jboolean) isWebpSupported();
-}
-
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_google_android_filament_gltfio_ResourceLoader_nCreateWebpProvider(JNIEnv*, jclass,
+Java_com_google_android_filament_gltfio_ResourceLoader_nCreateWebpProvider(JNIEnv* env, jclass,
         jlong nativeEngine) {
     Engine* engine = (Engine*) nativeEngine;
-    return (jlong) createWebpProvider(engine);
+    // Without libwebp, which is off by default because of its size, use the platform's decoder.
+    return (jlong) (isWebpSupported() ? createWebpProvider(engine)
+                                      : createPlatformWebpProvider(env, engine));
 }
 
 extern "C" JNIEXPORT void JNICALL
