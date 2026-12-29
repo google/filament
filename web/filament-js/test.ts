@@ -63,6 +63,17 @@ function smoke_entity_manager() {
 }
 
 function smoke_engine() {
+    Filament.Engine.create(canvas, { backend: Filament.Backend.OPENGL });
+    const config: Filament.Engine$Config = Filament.Engine.createDefaultConfig();
+    Filament.Engine.create(canvas, { backend: Filament.Backend.OPENGL }, config);
+    Filament.Engine.create(canvas, undefined, {
+        commandBufferSizeMB: 8,
+        disableParallelShaderCompile: true,
+        asynchronousMode: Filament.AsynchronousMode.NONE,
+    });
+    // @ts-expect-error Buffer sizes must be numbers.
+    Filament.Engine.create(canvas, undefined, { commandBufferSizeMB: "8" });
+
     const backend: Filament.Backend = engine.getBackend();
     const em: Filament.EntityManager = engine.getEntityManager();
     const fl: Filament.FeatureLevel = engine.getActiveFeatureLevel();
