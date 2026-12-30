@@ -32,6 +32,8 @@
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>
 
+#include <limits>
+
 using namespace bluevk;
 
 namespace filament::backend {
@@ -290,6 +292,121 @@ void adjustedMemcpy(void* mapped, PixelBufferDescriptor const& p, size_t width, 
         // should fall back to the buffer's size.
         size_t const writeSize = pixelSize > 0 ? pixelSize * (width * height * depth) : p.size;
         memcpy(mapped, buf, writeSize);
+    }
+}
+
+bool needsRgbReshape(PixelBufferDescriptor const& data) noexcept {
+    if (data.format != PixelDataFormat::RGB && data.format != PixelDataFormat::RGB_INTEGER) {
+        return false;
+    }
+    switch (data.type) {
+        case PixelDataType::BYTE:
+        case PixelDataType::UBYTE:
+        case PixelDataType::SHORT:
+        case PixelDataType::USHORT:
+        case PixelDataType::HALF:
+        case PixelDataType::INT:
+        case PixelDataType::UINT:
+        case PixelDataType::FLOAT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct RgbSubregionLayout {
+    size_t rowSize = 0;
+    size_t layerSize = 0;
+};
+
+bool computeRgbSubregionLayout(PixelBufferDescriptor const& p, size_t width, size_t height,
+        size_t depth, RgbSubregionLayout& out) noexcept {
+    if (width == 0 || height == 0 || depth == 0) {
+        return false;
+    }
+    size_t const srcPixelSize = PixelBufferDescriptor::computePixelSize(p.format, p.type);
+    if (srcPixelSize == 0 || p.alignment == 0) {
+        return false;
+    }
+    size_t const pbdStride = p.stride ? p.stride : width;
+    if (p.left > pbdStride || width > pbdStride - p.left) {
+        return false;
+    }
+    size_t const alignMask = size_t(p.alignment) - 1;
+    if (pbdStride > (std::numeric_limits<size_t>::max() - alignMask) / srcPixelSize) {
+        return false;
+    }
+    size_t const pbdRowSize = (pbdStride * srcPixelSize + alignMask) & ~alignMask;
+    if (pbdRowSize == 0) {
+        return false;
+    }
+    bool const isSubrect = p.left > 0 || p.top > 0 || pbdStride > width;
+    size_t const pbdHeight = isSubrect ? (p.size / pbdRowSize / depth) : height;
+    if (p.top > pbdHeight || height > pbdHeight - p.top) {
+        return false;
+    }
+    if (pbdHeight > std::numeric_limits<size_t>::max() / pbdRowSize) {
+        return false;
+    }
+    size_t const pbdLayerSize = pbdRowSize * pbdHeight;
+    if (pbdLayerSize > p.size / depth) {
+        return false;
+    }
+    out = { pbdRowSize, pbdLayerSize };
+    return true;
+}
+
+template<typename T>
+void reshapeSubregion(uint8_t* dst, PixelBufferDescriptor const& p, size_t width, size_t height,
+        size_t depth, RgbSubregionLayout const& layout) noexcept {
+    constexpr size_t SRC_PIXEL_SIZE = 3 * sizeof(T);
+    constexpr size_t DST_PIXEL_SIZE = 4 * sizeof(T);
+    T const alpha = getMaxValue<T>();
+    size_t const dstRowSize = width * DST_PIXEL_SIZE;
+    size_t const dstLayerSize = dstRowSize * height;
+
+    uint8_t const* const srcBase = static_cast<uint8_t const*>(p.buffer);
+    for (size_t z = 0; z < depth; z++) {
+        for (size_t y = 0; y < height; y++) {
+            // Source rows may have arbitrary byte alignment (e.g. alignment == 1), so copy
+            // components via memcpy rather than dereferencing T const*.
+            uint8_t const* srcRow = srcBase +
+                    ((p.left * SRC_PIXEL_SIZE) + ((y + p.top) * layout.rowSize) +
+                            (z * layout.layerSize));
+            uint8_t* dstRow = dst + (y * dstRowSize + z * dstLayerSize);
+            for (size_t x = 0; x < width; x++) {
+                memcpy(dstRow, srcRow, SRC_PIXEL_SIZE);
+                memcpy(dstRow + SRC_PIXEL_SIZE, &alpha, sizeof(T));
+                srcRow += SRC_PIXEL_SIZE;
+                dstRow += DST_PIXEL_SIZE;
+            }
+        }
+    }
+}
+
+void adjustedReshapeAndCopy(void* mapped, PixelBufferDescriptor const& p, size_t width,
+        size_t height, size_t depth, RgbSubregionLayout const& layout) noexcept {
+    uint8_t* const dst = static_cast<uint8_t*>(mapped);
+    switch (p.type) {
+        case PixelDataType::BYTE:
+        case PixelDataType::UBYTE:
+            reshapeSubregion<uint8_t>(dst, p, width, height, depth, layout);
+            break;
+        case PixelDataType::SHORT:
+        case PixelDataType::USHORT:
+        case PixelDataType::HALF:
+            reshapeSubregion<uint16_t>(dst, p, width, height, depth, layout);
+            break;
+        case PixelDataType::INT:
+        case PixelDataType::UINT:
+            reshapeSubregion<uint32_t>(dst, p, width, height, depth, layout);
+            break;
+        case PixelDataType::FLOAT:
+            reshapeSubregion<float>(dst, p, width, height, depth, layout);
+            break;
+        default:
+            assert_invariant(false && "Unsupported PixelDataType for RGB reshape");
+            break;
     }
 }
 
@@ -598,32 +715,39 @@ void VulkanTexture::updateImage(const PixelBufferDescriptor& data, uint32_t widt
     assert_invariant(depth <= this->depth * ((target == SamplerType::SAMPLER_CUBEMAP ||
                         target == SamplerType::SAMPLER_CUBEMAP_ARRAY) ? 6 : 1));
     assert_invariant(!mState->mIsProtected);
-    const PixelBufferDescriptor* hostData = &data;
-    PixelBufferDescriptor reshapedData;
-
-    // First, reshape 3-component data into 4-component data. The fourth component is usually
-    // set to 1 (one exception is when type = HALF). In practice, alpha is just a dummy channel.
-    // Note that the reshaped data is freed at the end of this method due to the callback.
-    if (reshape(data, reshapedData)) {
-        hostData = &reshapedData;
-    }
+    bool const shouldReshape = needsRgbReshape(data);
+    PixelDataFormat const effectiveFormat = shouldReshape
+            ? (data.format == PixelDataFormat::RGB ? PixelDataFormat::RGBA
+                                                   : PixelDataFormat::RGBA_INTEGER)
+            : data.format;
 
     // If format conversion is both required and supported, use vkCmdBlitImage.
-    const VkFormat hostFormat = fvkutils::getVkFormat(hostData->format, hostData->type);
+    const VkFormat hostFormat = fvkutils::getVkFormat(effectiveFormat, data.type);
     const VkFormat deviceFormat = fvkutils::getVkFormatLinear(mState->mVkFormat);
     if (hostFormat != deviceFormat && hostFormat != VK_FORMAT_UNDEFINED) {
+        PixelBufferDescriptor reshapedData;
+        PixelBufferDescriptor const* hostData = &data;
+        if (shouldReshape && reshape(data, reshapedData)) {
+            hostData = &reshapedData;
+        }
         updateImageWithBlit(*hostData, width, height, depth, xoffset, yoffset, zoffset, miplevel);
         return;
     }
 
-    assert_invariant(hostData->size > 0 && "Data is empty");
+    assert_invariant(data.size > 0 && "Data is empty");
+
+    RgbSubregionLayout rgbLayout;
+    if (shouldReshape && !computeRgbSubregionLayout(data, width, height, depth, rgbLayout)) {
+        FVK_LOGE << "RGB upload sub-region exceeds source buffer dimensions";
+        return;
+    }
 
     // Otherwise, use vkCmdCopyBufferToImage.
     size_t const bpp =
-            PixelBufferDescriptor::computeDataSize(hostData->format, hostData->type, 1, 1, 1);
+            PixelBufferDescriptor::computeDataSize(effectiveFormat, data.type, 1, 1, 1);
     // Note: if bpp = 0, we're dealing with a compressed format; we should fall
     // back to the buffer's size.
-    size_t const writeSize = bpp > 0 ? size_t(width) * height * depth * bpp : hostData->size;
+    size_t const writeSize = bpp > 0 ? size_t(width) * height * depth * bpp : data.size;
 
     // Note: the following stageSegment must be stored within the command buffer
     // before going out of scope, to ensure proper bookkeeping within the
@@ -632,7 +756,11 @@ void VulkanTexture::updateImage(const PixelBufferDescriptor& data, uint32_t widt
     fvkmemory::resource_ptr<VulkanStage::Segment> stageSegment =
             mState->mStagePool.acquireStage(writeSize, alignment);
     assert_invariant(stageSegment->memory());
-    adjustedMemcpy(stageSegment->mapping(), *hostData, width, height, depth);
+    if (shouldReshape) {
+        adjustedReshapeAndCopy(stageSegment->mapping(), data, width, height, depth, rgbLayout);
+    } else {
+        adjustedMemcpy(stageSegment->mapping(), data, width, height, depth);
+    }
     vmaFlushAllocation(mState->mAllocator, stageSegment->memory(), stageSegment->offset(),
             writeSize);
 

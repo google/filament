@@ -235,24 +235,23 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
 #if FVK_ENABLED(FVK_DEBUG_READ_PIXELS)
     FVK_LOGD << "readPixels created staging area buffer"
              << " to copy from image=" << srcTexture->getVkImage()
-             << " src-layout=" << srcTexture->getLayout(level, layer);
+             << " src-layout=" << srcTexture->getLayout(layer, level);
 #endif
 
     VkDeviceMemory stagingMemory;
 
-    uint32_t memoryTypeIndex = mContext.selectMemoryType(memReqs.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-    bool hostCachedStaging = true;
+    ReadbackStagingMemory const stagingMem = selectReadbackStagingMemory(
+            [this](uint32_t types, VkFlags reqs) {
+                return mContext.selectMemoryType(types, reqs);
+            },
+            memReqs.memoryTypeBits);
+    uint32_t const memoryTypeIndex = stagingMem.memoryTypeIndex;
+    bool const isCached = stagingMem.isCached;
+    bool const isCoherent = stagingMem.isCoherent;
 
-    // If VK_MEMORY_PROPERTY_HOST_CACHED_BIT is not supported, we try only
-    // HOST_VISIBLE+HOST_COHERENT.  HOST_CACHED helps a lot with readpixels performance.
-    if (memoryTypeIndex >= VK_MAX_MEMORY_TYPES) {
-        memoryTypeIndex = mContext.selectMemoryType(memReqs.memoryTypeBits,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        hostCachedStaging = false;
+    if (!isCached && memoryTypeIndex < VK_MAX_MEMORY_TYPES) {
         FVK_LOGW << "readPixels: VK_MEMORY_PROPERTY_HOST_CACHED_BIT is not available; "
-                    "reshaping through a cached bounce copy";
+                    "falling back to uncached HOST_COHERENT staging memory";
     }
 
     FILAMENT_CHECK_POSTCONDITION(memoryTypeIndex < VK_MAX_MEMORY_TYPES)
@@ -297,7 +296,7 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
     // needed: those are for ordering across queues.
     //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-pipeline-barriers
     //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-submission-order
-    VulkanLayout const srcLayout = srcTexture->getLayout(level, layer);
+    VulkanLayout const srcLayout = srcTexture->getLayout(layer, level);
     if (!srcTexture->transitionLayout(cmdbuffer, srcRange, VulkanLayout::TRANSFER_SRC)) {
         // transitionLayout() emits nothing when the image is already in TRANSFER_SRC, which would
         // leave this command buffer with no barrier at all, and therefore nothing tying the copy to
@@ -394,7 +393,7 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
     // Note that the task owns `pbd` and the right to retire the request: whether or not it gets to
     // run, it must give both back (to the client, and to us respectively).
     mTaskHandler->post([this, device, width, height, swizzle, bpp, componentType, componentCount,
-                               hostCachedStaging, stagingMemory, fence = readCompleteFence,
+                               isCached, isCoherent, stagingMemory, fence = readCompleteFence,
                                pbd = std::move(pbd)](bool const executed) mutable {
         // The command buffer was submitted before this task was posted, so the GPU may still be
         // using the request's resources. We must wait for the fence even when the task was
@@ -405,32 +404,58 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
         VkResult const status = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
         if (UTILS_LIKELY(executed && status == VK_SUCCESS)) {
             // Map memory so that we can start copying from it.
-            uint8_t const* srcPixels;
-            vkMapMemory(device, stagingMemory, 0, VK_WHOLE_SIZE, 0, (void**) &srcPixels);
+            uint8_t const* srcPixels = nullptr;
+            VkResult const mapStatus =
+                    vkMapMemory(device, stagingMemory, 0, VK_WHOLE_SIZE, 0, (void**) &srcPixels);
+            if (UTILS_LIKELY(mapStatus == VK_SUCCESS)) {
+                VkResult invalidateStatus = VK_SUCCESS;
+                // Non-coherent mappings require an explicit invalidate to make the GPU writes
+                // made available by the TRANSFER_WRITE -> HOST_READ barrier visible to the CPU
+                // cache. stagingMemory is a dedicated allocation mapped from offset 0, so
+                // VK_WHOLE_SIZE always satisfies nonCoherentAtomSize alignment.
+                if (!isCoherent) {
+                    VkMappedMemoryRange const range = {
+                        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                        .memory = stagingMemory,
+                        .offset = 0,
+                        .size = VK_WHOLE_SIZE,
+                    };
+                    invalidateStatus = vkInvalidateMappedMemoryRanges(device, 1, &range);
+                }
 
-            // If MSAA, MoltenVK returns samples in planar layout (Sample 0 is the first
-            // width * height pixels). So we can simply ask DataReshaper to read width * height
-            // elements with standard row pitch!
-            int const rowPitch = width * bpp;
+                if (UTILS_LIKELY(invalidateStatus == VK_SUCCESS)) {
+                    // If MSAA, MoltenVK returns samples in planar layout (Sample 0 is the first
+                    // width * height pixels). So we can simply ask DataReshaper to read width *
+                    // height elements with standard row pitch!
+                    int const rowPitch = width * bpp;
 
-            // Without HOST_CACHED the mapping is uncached, and DataReshaper's per-texel loop turns
-            // every 2-4 byte load into its own memory transaction. Bounce the mapped range into
-            // cached heap memory with one bulk memcpy (which the CPU can issue as wide, streaming
-            // loads) and reshape from there; reshape only ever reads the first sample plane.
-            uint8_t const* reshapeSrc = srcPixels;
-            std::unique_ptr<uint8_t[]> cachedCopy;
-            if (!hostCachedStaging) {
-                size_t const size = size_t(rowPitch) * height;
-                cachedCopy = std::make_unique_for_overwrite<uint8_t[]>(size);
-                memcpy(cachedCopy.get(), srcPixels, size);
-                reshapeSrc = cachedCopy.get();
+                    // Without HOST_CACHED the mapping is uncached, and DataReshaper's per-texel
+                    // loop turns every 2-4 byte load into its own memory transaction. Bounce the
+                    // mapped range into cached heap memory with one bulk memcpy when reshapeImage
+                    // cannot take copyImage directly; reshape only ever reads the first sample
+                    // plane.
+                    uint8_t const* reshapeSrc = srcPixels;
+                    std::unique_ptr<uint8_t[]> cachedCopy;
+                    if (!isCached && !DataReshaper::canCopyDirectly(pbd.format, pbd.type,
+                                componentType, componentCount, swizzle)) {
+                        size_t const size = size_t(rowPitch) * height;
+                        cachedCopy = std::make_unique_for_overwrite<uint8_t[]>(size);
+                        memcpy(cachedCopy.get(), srcPixels, size);
+                        reshapeSrc = cachedCopy.get();
+                    }
+                    if (!DataReshaper::reshapeImage(&pbd, componentType, componentCount,
+                                reshapeSrc, rowPitch, static_cast<int>(width),
+                                static_cast<int>(height), swizzle)) {
+                        FVK_LOGE << "Unsupported PixelDataFormat or PixelDataType";
+                    }
+                } else {
+                    FVK_LOGE << "Failed to invalidate readPixels staging memory";
+                }
+
+                vkUnmapMemory(device, stagingMemory);
+            } else {
+                FVK_LOGE << "Failed to map readPixels staging memory";
             }
-            if (!DataReshaper::reshapeImage(&pbd, componentType, componentCount, reshapeSrc,
-                        rowPitch, static_cast<int>(width), static_cast<int>(height), swizzle)) {
-                FVK_LOGE << "Unsupported PixelDataFormat or PixelDataType";
-            }
-
-            vkUnmapMemory(device, stagingMemory);
         } else if (status != VK_SUCCESS) {
             FVK_LOGE << "Failed to wait for readPixels fence";
         } else {

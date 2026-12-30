@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -124,6 +125,27 @@ void reshapeImageImpl(uint8_t* UTILS_RESTRICT dest, const uint8_t* UTILS_RESTRIC
     }
 }
 
+void swizzleBGRAtoRGBA(uint8_t* UTILS_RESTRICT dest, const uint8_t* UTILS_RESTRICT src,
+        size_t srcBytesPerRow, size_t /*srcChannelCount*/, size_t dstRowOffset,
+        size_t dstColumnOffset, size_t dstBytesPerRow, size_t /*dstChannelCount*/,
+        size_t width, size_t height, bool /*swizzle*/) {
+    dest += (dstRowOffset * dstBytesPerRow) + (dstColumnOffset * 4);
+    for (size_t row = 0; row < height; ++row) {
+        uint8_t const* in = src;
+        uint8_t* out = dest;
+        for (size_t column = 0; column < width; ++column) {
+            out[0] = in[2];
+            out[1] = in[1];
+            out[2] = in[0];
+            out[3] = in[3];
+            in += 4;
+            out += 4;
+        }
+        src += srcBytesPerRow;
+        dest += dstBytesPerRow;
+    }
+}
+
 struct UnpackerR11G11B10 {
     static void unpack(const uint8_t* src, float* out) {
         uint32_t p;
@@ -209,41 +231,121 @@ public:
         }
     }
 
-    static void copyImage(uint8_t* UTILS_RESTRICT dest,
-                          const uint8_t* UTILS_RESTRICT src,
-                          size_t srcBytesPerRow, size_t /*srcChannelCount*/,
-                          size_t /*dstRowOffset */, size_t /*dstColumnOffset */,
-                          size_t dstBytesPerRow, size_t /*dstChannelCount*/,
-                          size_t /*width*/, size_t height, bool /*swizzle*/) {
-        if (srcBytesPerRow == dstBytesPerRow) {
-            std::memcpy(dest, src, height * srcBytesPerRow);
-            return;
-        }
-        const size_t minBytesPerRow = std::min(srcBytesPerRow, dstBytesPerRow);
-        for (size_t i = 0; i < height; ++i, src += srcBytesPerRow, dest += dstBytesPerRow) {
-            std::memcpy(dest, src, minBytesPerRow);
+    static constexpr size_t getChannelCount(PixelDataFormat format) noexcept {
+        switch (format) {
+            case PixelDataFormat::R_INTEGER:
+            case PixelDataFormat::R:
+            case PixelDataFormat::DEPTH_COMPONENT:
+                return 1;
+            case PixelDataFormat::RG_INTEGER:
+            case PixelDataFormat::RG:
+            case PixelDataFormat::DEPTH_STENCIL:
+                return 2;
+            case PixelDataFormat::RGB_INTEGER:
+            case PixelDataFormat::RGB:
+                return 3;
+            case PixelDataFormat::RGBA_INTEGER:
+            case PixelDataFormat::RGBA:
+                return 4;
+            default:
+                return 0;
         }
     }
 
-    // Converts a n-channel image of UBYTE, INT, UINT, or FLOAT to a different type.
+    static constexpr bool canCopyDirectly(PixelDataFormat dstFormat, PixelDataType dstType,
+            PixelDataType srcType, size_t srcChannelCount, bool swizzle) noexcept {
+        size_t const dstChannelCount = getChannelCount(dstFormat);
+        if (dstChannelCount == 0 || dstChannelCount != srcChannelCount || dstType != srcType ||
+                swizzle) {
+            return false;
+        }
+        switch (dstType) {
+            case PixelDataType::UBYTE:
+            case PixelDataType::FLOAT:
+            case PixelDataType::INT:
+            case PixelDataType::UINT:
+            case PixelDataType::HALF:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static void copyImage(uint8_t* UTILS_RESTRICT dest,
+            const uint8_t* UTILS_RESTRICT src,
+            size_t srcBytesPerRow, size_t dstRowOffset, size_t dstColumnOffset,
+            size_t dstBytesPerRow, size_t width, size_t height, size_t pixelSize) {
+        size_t const rowBytes = width * pixelSize;
+        dest += (dstRowOffset * dstBytesPerRow) + (dstColumnOffset * pixelSize);
+        if (dstColumnOffset == 0 && srcBytesPerRow == dstBytesPerRow &&
+                rowBytes == srcBytesPerRow) {
+            std::memcpy(dest, src, height * rowBytes);
+            return;
+        }
+        for (size_t i = 0; i < height; ++i, src += srcBytesPerRow, dest += dstBytesPerRow) {
+            std::memcpy(dest, src, rowBytes);
+        }
+    }
+
+    // Converts a n-channel image of UBYTE, INT, UINT, HALF, or FLOAT to a different type.
     static bool reshapeImage(PixelBufferDescriptor* UTILS_RESTRICT dst, PixelDataType srcType,
             uint32_t srcChannelCount, const uint8_t* UTILS_RESTRICT srcBytes, int srcBytesPerRow,
             int width, int height, bool swizzle) {
-        size_t dstChannelCount;
-        switch (dst->format) {
-            case PixelDataFormat::R_INTEGER: dstChannelCount = 1; break;
-            case PixelDataFormat::RG_INTEGER: dstChannelCount = 2; break;
-            case PixelDataFormat::RGB_INTEGER: dstChannelCount = 3; break;
-            case PixelDataFormat::RGBA_INTEGER: dstChannelCount = 4; break;
-            case PixelDataFormat::R: dstChannelCount = 1; break;
-            case PixelDataFormat::RG: dstChannelCount = 2; break;
-            case PixelDataFormat::RGB: dstChannelCount = 3; break;
-            case PixelDataFormat::RGBA: dstChannelCount = 4; break;
-            case PixelDataFormat::DEPTH_COMPONENT: dstChannelCount = 1; break;
-            case PixelDataFormat::DEPTH_STENCIL:  dstChannelCount = 2; break;
-            default:
-                LOG(ERROR) << "DataReshaper: unsupported dst->format: " << (int) dst->format;
-                return false;
+        size_t const dstChannelCount = getChannelCount(dst->format);
+        if (dstChannelCount == 0) {
+            LOG(ERROR) << "DataReshaper: unsupported dst->format: " << (int) dst->format;
+            return false;
+        }
+        if (width < 0 || height < 0) {
+            LOG(ERROR) << "DataReshaper: negative dimensions: " << width << "x" << height;
+            return false;
+        }
+        size_t const w = static_cast<size_t>(width);
+        size_t const h = static_cast<size_t>(height);
+        if (w == 0 || h == 0) {
+            return true;
+        }
+        if (dst->buffer == nullptr) {
+            LOG(ERROR) << "DataReshaper: null destination buffer";
+            return false;
+        }
+        size_t const effectiveStride = dst->stride ? dst->stride : w;
+        if (dst->left > effectiveStride || w > effectiveStride - dst->left) {
+            LOG(ERROR) << "DataReshaper: destination sub-region exceeds row stride";
+            return false;
+        }
+        size_t const pixelSize = PixelBufferDescriptor::computePixelSize(dst->format, dst->type);
+        if (pixelSize == 0 || dst->alignment == 0) {
+            LOG(ERROR) << "DataReshaper: invalid destination pixel size or alignment";
+            return false;
+        }
+        size_t const alignMask = size_t(dst->alignment) - 1;
+        if (effectiveStride > (std::numeric_limits<size_t>::max() - alignMask) / pixelSize) {
+            LOG(ERROR) << "DataReshaper: destination row size overflows";
+            return false;
+        }
+        size_t const dstBytesPerRow = (effectiveStride * pixelSize + alignMask) & ~alignMask;
+        size_t const dstTop = dst->top;
+        if (h - 1 > std::numeric_limits<size_t>::max() - dstTop) {
+            LOG(ERROR) << "DataReshaper: destination row offset overflows";
+            return false;
+        }
+        size_t const lastRow = dstTop + (h - 1);
+        if (dstBytesPerRow > 0 && lastRow > std::numeric_limits<size_t>::max() / dstBytesPerRow) {
+            LOG(ERROR) << "DataReshaper: destination buffer offset overflows";
+            return false;
+        }
+        size_t const lastRowStart = lastRow * dstBytesPerRow;
+        size_t const lastRowEnd = (size_t(dst->left) + w) * pixelSize;
+        if (lastRowStart > dst->size || lastRowEnd > dst->size - lastRowStart) {
+            LOG(ERROR) << "DataReshaper: destination buffer too small";
+            return false;
+        }
+        uint8_t* const dstBytes = static_cast<uint8_t*>(dst->buffer);
+        if (canCopyDirectly(dst->format, dst->type, srcType, srcChannelCount, swizzle)) {
+            copyImage(dstBytes, srcBytes, srcBytesPerRow, dstTop, dst->left, dstBytesPerRow,
+                    w, h, pixelSize);
+            return true;
         }
         void (*reshaper)(uint8_t* dest, const uint8_t* src, size_t srcBytesPerRow,
                 size_t srcChannelCount, size_t srcRowOffset, size_t srcColumnOffset,
@@ -260,11 +362,10 @@ public:
             case UBYTE:
                 switch (srcType) {
                     case UBYTE:
-                        reshaper = reshapeImageImpl<uint8_t, uint8_t>;
-                        if (dst->format == PixelDataFormat::RGBA &&
-                                dstChannelCount == srcChannelCount && !swizzle && dst->top == 0 &&
-                                dst->left == 0) {
-                            reshaper = copyImage;
+                        if (swizzle && srcChannelCount == 4 && dstChannelCount == 4) {
+                            reshaper = swizzleBGRAtoRGBA;
+                        } else {
+                            reshaper = reshapeImageImpl<uint8_t, uint8_t>;
                         }
                         break;
                     case FLOAT: reshaper = reshapeImageImpl<uint8_t, float>; break;
@@ -335,8 +436,9 @@ public:
             case HALF:
                 switch (srcType) {
                     case HALF:
-                        reshaper = copyImage;
-                        break;
+                        LOG(ERROR) << "DataReshaper: HALF dst from HALF src requires matching "
+                                      "channel count and no swizzle";
+                        return false;
                     case UINT_10F_11F_11F_REV:
                         if (swizzle) reshaper = reshapeImagePacked<math::half, UnpackerR11G11B10, true>;
                         else reshaper = reshapeImagePacked<math::half, UnpackerR11G11B10, false>;
@@ -351,9 +453,6 @@ public:
                 LOG(ERROR) << "DataReshaper: unsupported dst->type: " << (int) dst->type;
                 return false;
         }
-        uint8_t* dstBytes = (uint8_t*) dst->buffer;
-        const int dstBytesPerRow = PixelBufferDescriptor::computeDataSize(dst->format, dst->type,
-                dst->stride ? dst->stride : width, 1, dst->alignment);
         reshaper(dstBytes, srcBytes, srcBytesPerRow, srcChannelCount, dst->top, dst->left,
                 dstBytesPerRow, dstChannelCount, width, height, swizzle);
 

@@ -44,6 +44,41 @@ struct VulkanContext;
 struct VulkanRenderTarget;
 struct VulkanTexture;
 
+struct ReadbackStagingMemory {
+    uint32_t memoryTypeIndex = VK_MAX_MEMORY_TYPES;
+    bool isCached = false;
+    bool isCoherent = false;
+};
+
+// Selects staging memory for readback in order of preference:
+//   1. HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
+//   2. HOST_VISIBLE | HOST_CACHED (requires vkInvalidateMappedMemoryRanges before reading)
+//   3. HOST_VISIBLE | HOST_COHERENT
+template<typename SelectMemoryTypeFn>
+ReadbackStagingMemory selectReadbackStagingMemory(SelectMemoryTypeFn&& selectMemoryType,
+        uint32_t memoryTypeBits) {
+    uint32_t memoryTypeIndex = selectMemoryType(memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (memoryTypeIndex < VK_MAX_MEMORY_TYPES) {
+        return { memoryTypeIndex, /*isCached=*/true, /*isCoherent=*/true };
+    }
+
+    memoryTypeIndex = selectMemoryType(memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (memoryTypeIndex < VK_MAX_MEMORY_TYPES) {
+        return { memoryTypeIndex, /*isCached=*/true, /*isCoherent=*/false };
+    }
+
+    memoryTypeIndex = selectMemoryType(memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (memoryTypeIndex < VK_MAX_MEMORY_TYPES) {
+        return { memoryTypeIndex, /*isCached=*/false, /*isCoherent=*/true };
+    }
+
+    return {};
+}
+
 class VulkanReadPixels {
 public:
 
