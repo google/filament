@@ -146,11 +146,9 @@ public:
     void bindVertexArray(VkVertexInputAttributeDescription const* attribDesc,
             VkVertexInputBindingDescription const* bufferDesc, uint8_t count);
 
-    // Force recording all the dynamic state on the next bindPipeline call by setting
-    // all the dynamic states as dirty.
-    void resetBoundDynamicState() noexcept;
-
-    // Set the current bindings for the pipeline and descriptor sets back to empty.
+    // Forgets the pipeline and the dynamic state recorded in the command buffer, so that the next
+    // bindPipeline() records them all again. This is needed when they become undefined within a
+    // command buffer. bindPipeline() itself detects when the command buffer changes.
     void resetBoundPipeline();
 
     // Destroys all managed Vulkan objects. This should be called before changing the VkDevice.
@@ -321,20 +319,24 @@ private:
     // Current bindings for the pipeline.
     PipelineKey mBoundPipeline = {};
 
-    // Dynamic state currently recorded in the active command buffer.
+    // Dynamic state currently recorded in the active command buffer. It carries over from one
+    // render pass to the next. rasterState.colorTargetCount is the attachment count last given to
+    // vkCmdSetColorWriteEnableEXT(), or 0 if a pipeline bound since then invalidated it.
     PipelineKey mBoundDynamicState = {};
 
-    // Dynamic vertex input hash computed in bindVertexArray.
-    uint32_t mDynamicVertexHash = 0;
-    uint32_t mBoundVertexHash = 0;
+    // Whether the stencil test is enabled in the active command buffer. This can't be deduced from
+    // mBoundDynamicState.stencilState, which isn't recorded while the test is disabled.
+    bool mBoundStencilTestEnabled = false;
+
+    // Whether mBoundDynamicState.stencilState was recorded in the active command buffer.
+    bool mBoundStencilStateValid = false;
 
     // Set to true on command buffer resets to force all dynamic states to emit on the first draw.
     bool mForceDirtyDynamicState = true;
 
-    // Age of the command buffer that mBoundPipeline, mBoundDynamicState and mBoundVertexHash were
-    // recorded into. Bound state does not carry over to another command buffer, so bindPipeline()
-    // discards it when the age changes. Age 0 is never handed out, so the initial value never
-    // matches.
+    // Age of the command buffer that mBoundPipeline and mBoundDynamicState were recorded into.
+    // Bound state does not carry over to another command buffer, so bindPipeline() discards it when
+    // the age changes. Age 0 is never handed out, so the initial value never matches.
     uint64_t mBoundAge = 0;
 
     // Thread pool that allows us to "prewarm" the pipeline cache, reducing draw-time
