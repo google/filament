@@ -26,9 +26,16 @@
 #include <utils/compiler.h>
 #include <utils/debug.h>
 #include <utils/FixedCapacityVector.h>
+#include <utils/Hash.h>
 #include <utils/Panic.h>
 
+#include <tsl/robin_map.h>
+
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -52,6 +59,8 @@ Bitmask foldBitsInHalf(Bitmask bitset) {
 using DescriptorSetLayoutArray = VulkanDescriptorSetCache::DescriptorSetLayoutArray;
 using DescriptorCount = VulkanDescriptorSetCache::DescriptorCount;
 
+} // anonymous namespace
+
 // We create a pool for each layout as defined by the number of descriptors of each type. For
 // example, a layout of
 // 'A' =>
@@ -67,15 +76,12 @@ using DescriptorCount = VulkanDescriptorSetCache::DescriptorCount;
 //
 // TODO: we might do better if we understand the types of unique layouts and can combine them in a
 // single pool without too much waste.
-class DescriptorPool {
+class VulkanDescriptorPool {
 public:
-    DescriptorPool(VkDevice device,  DescriptorCount const& count, uint16_t capacity)
+    VulkanDescriptorPool(VkDevice device, DescriptorCount const& count, uint16_t capacity)
         : mDevice(device),
-          mCount(count),
-          mCapacity(capacity),
-          mSize(0),
-          mUnusedCount(0) {
-        DescriptorCount const actual = mCount * capacity;
+          mCapacity(capacity) {
+        DescriptorCount const actual = count * capacity;
         VkDescriptorPoolSize sizes[4];
         uint8_t npools = 0;
         if (actual.ubo) {
@@ -119,39 +125,38 @@ public:
             .poolSizeCount = npools,
             .pPoolSizes = sizes,
         };
-        vkCreateDescriptorPool(mDevice, &info, VKALLOC, &mPool);
+        VkResult const result = vkCreateDescriptorPool(mDevice, &info, VKALLOC, &mPool);
+        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
+                << "Failed to create descriptor pool code=" << result << " capacity=" << mCapacity;
     }
 
-    DescriptorPool(DescriptorPool const&) = delete;
-    DescriptorPool& operator=(DescriptorPool const&) = delete;
+    VulkanDescriptorPool(VulkanDescriptorPool const&) = delete;
+    VulkanDescriptorPool& operator=(VulkanDescriptorPool const&) = delete;
 
-    ~DescriptorPool() {
+    ~VulkanDescriptorPool() {
         vkDestroyDescriptorPool(mDevice, mPool, VKALLOC);
     }
 
-    uint16_t const& capacity() {
-        return mCapacity;
-    }
+    uint16_t capacity() const noexcept { return mCapacity; }
 
-    // A convenience method for checking if this pool can allocate sets for a given layout.
-    inline bool canAllocate(DescriptorCount const& count) {
-        return count == mCount;
-    }
+    // Returns true if none of the sets allocated from this pool are in use. A set is only recycled
+    // once no command buffer can use it, so an idle pool can safely be reset or destroyed.
+    bool isIdle() const noexcept { return mUnusedCount == mSize; }
 
-    VkDescriptorSet obtainSet(VkDescriptorSetLayout vklayout) {
-        auto itr = findSets(vklayout);
-        if (itr != mUnused.end()) {
-            // If we don't have any unused, then just return an empty handle.
-            if (itr->second.empty()) {
-                return VK_NULL_HANDLE;
-            }
-            std::vector<VkDescriptorSet>& sets = itr->second;
-            auto set = sets.back();
+    // The last frame at which a set was obtained from, or recycled into, this pool.
+    uint64_t lastUsedFrame() const noexcept { return mLastUsedFrame; }
+
+    // Returns VK_NULL_HANDLE if the pool cannot provide another set for this layout.
+    VkDescriptorSet obtainSet(VkDescriptorSetLayout vklayout, uint64_t currentFrame) {
+        if (auto itr = mUnused.find(vklayout); itr != mUnused.end() && !itr->second.empty()) {
+            std::vector<VkDescriptorSet>& sets = itr.value();
+            VkDescriptorSet const set = sets.back();
             sets.pop_back();
             mUnusedCount--;
+            mLastUsedFrame = currentFrame;
             return set;
         }
-        if (mSize + 1 > mCapacity) {
+        if (mSize + 1 > mCapacity || isExhausted(vklayout)) {
             return VK_NULL_HANDLE;
         }
         // Creating a new set
@@ -163,117 +168,186 @@ public:
             .descriptorSetCount = 1,
             .pSetLayouts = layouts,
         };
-        VkDescriptorSet vkSet;
-        UTILS_UNUSED VkResult result = vkAllocateDescriptorSets(mDevice, &allocInfo, &vkSet);
+        VkDescriptorSet vkSet = VK_NULL_HANDLE;
+        VkResult const result = vkAllocateDescriptorSets(mDevice, &allocInfo, &vkSet);
+        if (UTILS_VERY_UNLIKELY(mSize > 0 && (result == VK_ERROR_OUT_OF_POOL_MEMORY ||
+                                                     result == VK_ERROR_FRAGMENTED_POOL))) {
+            // A combined image sampler with a YCbCr conversion may consume several descriptors (see
+            // combinedImageSamplerDescriptorCount), so the pool can run out of descriptors before
+            // reaching its capacity. Remember this, to not ask the driver again for each new set.
+            mExhaustedLayouts.push_back(vklayout);
+            return VK_NULL_HANDLE;
+        }
         FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
                 << "Failed to allocate descriptor set code=" << result << " size=" << mSize
-                << " capacity=" << mCapacity << " count=" << mUnusedCount;
+                << " capacity=" << mCapacity << " unused=" << mUnusedCount;
         mSize++;
+        mLastUsedFrame = currentFrame;
         return vkSet;
     }
 
-    void recycle(VkDescriptorSetLayout vklayout, VkDescriptorSet vkSet) {
+    // `vkSet` must have been obtained from this pool.
+    void recycle(VkDescriptorSetLayout vklayout, VkDescriptorSet vkSet, uint64_t currentFrame) {
+        assert_invariant(mUnusedCount < mSize);
         // We are recycling - release the set back into the pool. Note that the
         // vk handle has not changed, but we need to change the backend handle to allow
         // for proper refcounting of resources referenced in this set.
-        auto itr = findSets(vklayout);
-        if (itr != mUnused.end()) {
-            itr->second.push_back(vkSet);
-        } else {
-            mUnused.push_back(std::make_pair(vklayout, std::vector<VkDescriptorSet> {vkSet}));
-        }
+        mUnused[vklayout].push_back(vkSet);
         mUnusedCount++;
+        mLastUsedFrame = currentFrame;
+    }
+
+    // Returns all of the sets to the driver. The pool must be idle.
+    void reset() {
+        assert_invariant(isIdle());
+        if (mSize == 0) {
+            return;
+        }
+        VkResult const result = vkResetDescriptorPool(mDevice, mPool, 0);
+        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
+                << "Failed to reset descriptor pool code=" << result;
+        mUnused.clear();
+        mExhaustedLayouts.clear();
+        mUnusedCount = 0;
+        mSize = 0;
     }
 
 private:
-    using UnusedSets = std::pair<VkDescriptorSetLayout, std::vector<VkDescriptorSet>>;
-    using UnusedSetMap = std::vector<UnusedSets>;
-
-    inline UnusedSetMap::iterator findSets(VkDescriptorSetLayout vklayout) {
-        return std::find_if(mUnused.begin(), mUnused.end(), [vklayout](auto const& value) {
-            return value.first == vklayout;
-        });
+    bool isExhausted(VkDescriptorSetLayout vklayout) const noexcept {
+        return std::find(mExhaustedLayouts.begin(), mExhaustedLayouts.end(), vklayout) !=
+                mExhaustedLayouts.end();
     }
 
-    VkDevice mDevice;
-    VkDescriptorPool mPool;
-    DescriptorCount const mCount;
+    VkDevice const mDevice;
+    VkDescriptorPool mPool = VK_NULL_HANDLE;
     uint16_t const mCapacity;
 
-    // Tracks the number of allocated descriptor sets.
-    uint16_t mSize;
-    // Tracks  the number of in-use descriptor sets.
-    uint16_t mUnusedCount;
+    // Tracks the number of allocated descriptor sets, whether they are in use or not.
+    uint16_t mSize = 0;
+    // Tracks the number of allocated descriptor sets that have been recycled and are waiting to be
+    // reused, i.e. the number of sets in mUnused.
+    uint16_t mUnusedCount = 0;
 
-    // This maps a layout to a list of descriptor sets allocated for that layout.
-    UnusedSetMap mUnused;
+    uint64_t mLastUsedFrame = 0;
+
+    // This maps a layout to a list of recycled descriptor sets that were allocated for that layout.
+    tsl::robin_map<VkDescriptorSetLayout, std::vector<VkDescriptorSet>,
+            utils::hash::MurmurHashFn<VkDescriptorSetLayout>> mUnused;
+
+    // The layouts for which the driver could not allocate a set from this pool, despite it being
+    // below its capacity. Individual sets are never freed, so this stays true until reset(). This
+    // is almost always empty.
+    std::vector<VkDescriptorSetLayout> mExhaustedLayouts;
 };
 
-template<typename Key>
-struct Equal {
-    bool operator()(Key const& k1, Key const& k2) const {
-        return 0 == memcmp((const void*) &k1, (const void*) &k2, sizeof(Key));
-    }
-};
-
-} // anonymous namespace
-
-// This is an ever-expanding pool of sets where it
-//    1. Keeps a list of smaller pools of different layout-dimensions.
-//    2. Will add a pool if existing pool are not compatible with the requested layout o runs out.
+// This is a growing pool of sets where it
+//    1. Keeps a list of smaller pools for each layout-dimension.
+//    2. Will add a pool if the existing pools of the requested layout-dimension run out.
+//    3. Will reclaim the pools that have been idle for several frames.
 class VulkanDescriptorSetCache::DescriptorInfinitePool {
 private:
     static constexpr uint16_t EXPECTED_SET_COUNT = 10;
     static constexpr float SET_COUNT_GROWTH_FACTOR = 1.5;
+    static constexpr uint64_t TIME_BEFORE_EVICTION = 3;
 
 public:
+    struct PooledDescriptorSet {
+        VkDescriptorSet vkSet;
+        VulkanDescriptorPool* pool;
+    };
+
     DescriptorInfinitePool(VkDevice device)
         : mDevice(device) {}
 
-    VkDescriptorSet obtainSet(DescriptorCount const& count, VkDescriptorSetLayout vklayout) {
-        DescriptorPool* sameTypePool = nullptr;
-        for (auto& pool: mPools) {
-            if (!pool->canAllocate(count)) {
-                continue;
-            }
-            if (auto set = pool->obtainSet(vklayout); set != VK_NULL_HANDLE) {
-                return set;
-            }
-            if (!sameTypePool || sameTypePool->capacity() < pool->capacity()) {
-                sameTypePool = pool.get();
-            }
-        }
-
+    PooledDescriptorSet obtainSet(DescriptorCount const& count, VkDescriptorSetLayout vklayout) {
         uint16_t capacity = EXPECTED_SET_COUNT;
-        if (sameTypePool) {
-            // Exponentially increase the size of the pool  to ensure we don't hit this too often.
-            capacity = std::ceil(sameTypePool->capacity() * SET_COUNT_GROWTH_FACTOR);
+        if (auto const itr = mPools.find(count); itr != mPools.end()) {
+            PoolBucket const& bucket = itr->second;
+            // This favors the smaller pools, which lets the larger ones become idle.
+            for (auto const& pool: bucket) {
+                if (VkDescriptorSet const vkSet = pool->obtainSet(vklayout, mCurrentFrame);
+                        vkSet != VK_NULL_HANDLE) {
+                    return { vkSet, pool.get() };
+                }
+            }
+            // Exponentially increase the size of the pool to ensure we don't hit this too often.
+            uint32_t const grown =
+                    uint32_t(std::ceil(bucket.back()->capacity() * SET_COUNT_GROWTH_FACTOR));
+            capacity = uint16_t(
+                    std::min<uint32_t>(grown, std::numeric_limits<uint16_t>::max()));
         }
 
-        // We need to increase the set of pools by one.
-        mPools.push_back(std::make_unique<DescriptorPool>(mDevice, count, capacity));
-        auto& pool = mPools.back();
-        auto ret = pool->obtainSet(vklayout);
-        assert_invariant(ret != VK_NULL_HANDLE && "failed to obtain a set?");
-        return ret;
+        // We need to increase the set of pools by one. Only add the pool once nothing can fail
+        // anymore, since a panic may be an exception and must not leave an empty bucket behind.
+        auto newPool = std::make_unique<VulkanDescriptorPool>(mDevice, count, capacity);
+        VkDescriptorSet const vkSet = newPool->obtainSet(vklayout, mCurrentFrame);
+        assert_invariant(vkSet != VK_NULL_HANDLE && "failed to obtain a set?");
+        VulkanDescriptorPool* const pool = newPool.get();
+        mPools[count].push_back(std::move(newPool));
+        return { vkSet, pool };
     }
 
-    void recycle(DescriptorCount const& count, VkDescriptorSetLayout vklayout,
+    void recycle(VulkanDescriptorPool* pool, VkDescriptorSetLayout vklayout,
             VkDescriptorSet vkSet) {
-        for (auto& pool: mPools) {
-            if (!pool->canAllocate(count)) {
-                continue;
+        pool->recycle(vklayout, vkSet, mCurrentFrame);
+    }
+
+    // Advances the current frame and reclaims the pools that have been idle for several frames. For
+    // each layout-dimension, one pool of the initial capacity is retained even if it is idle, to
+    // avoid re-creating it when a layout is used again. Larger pools are not, since they are only
+    // needed for a spike in the number of sets.
+    void gc() {
+        mCurrentFrame++;
+        auto const isExpired = [this](std::unique_ptr<VulkanDescriptorPool> const& pool) {
+            return pool->isIdle() && mCurrentFrame - pool->lastUsedFrame() > TIME_BEFORE_EVICTION;
+        };
+        for (auto itr = mPools.begin(); itr != mPools.end();) {
+            PoolBucket& bucket = itr.value();
+            assert_invariant(!bucket.empty());
+            // If any of the pools are in use, then there is no need to retain an idle one.
+            bool const retainSmallest = bucket.front()->capacity() <= EXPECTED_SET_COUNT &&
+                    std::all_of(bucket.begin(), bucket.end(),
+                            [](auto const& pool) { return pool->isIdle(); });
+            if (retainSmallest && isExpired(bucket.front())) {
+                bucket.front()->reset();
             }
-            pool->recycle(vklayout, vkSet);
-            break;
+            auto const first = retainSmallest ? std::next(bucket.begin()) : bucket.begin();
+            bucket.erase(std::remove_if(first, bucket.end(), isExpired), bucket.end());
+            if (bucket.empty()) {
+                itr = mPools.erase(itr);
+            } else {
+                ++itr;
+            }
+        }
+    }
+
+    // Destroys all of the idle pools.
+    void evictAll() noexcept {
+        for (auto itr = mPools.begin(); itr != mPools.end();) {
+            PoolBucket& bucket = itr.value();
+            bucket.erase(std::remove_if(bucket.begin(), bucket.end(),
+                                 [](auto const& pool) { return pool->isIdle(); }),
+                    bucket.end());
+            if (bucket.empty()) {
+                itr = mPools.erase(itr);
+            } else {
+                ++itr;
+            }
         }
     }
 
 private:
-    VkDevice mDevice;
-    std::vector<std::unique_ptr<DescriptorPool>> mPools;
-};
+    // The pools for a given layout-dimension. There is always at least one, and they are sorted by
+    // increasing capacity, since a new pool is never smaller than the last one. The sets refer to
+    // the pool that they were allocated from, so the address of a pool must be stable.
+    using PoolBucket = std::vector<std::unique_ptr<VulkanDescriptorPool>>;
 
+    VkDevice const mDevice;
+    tsl::robin_map<DescriptorCount, PoolBucket, utils::hash::MurmurHashFn<DescriptorCount>> mPools;
+
+    // The number of times gc() has been called.
+    uint64_t mCurrentFrame = 0;
+};
 
 VulkanDescriptorSetCache::VulkanDescriptorSetCache(VkDevice device,
         fvkmemory::ResourceManager* resourceManager,
@@ -479,23 +553,16 @@ void VulkanDescriptorSetCache::updateInputAttachment(
 
 fvkmemory::resource_ptr<VulkanDescriptorSet> VulkanDescriptorSetCache::createSet(
         Handle<HwDescriptorSet> handle, fvkmemory::resource_ptr<VulkanDescriptorSetLayout> layout) {
-    auto const vkSet = mDescriptorPool->obtainSet(layout->count, layout->getVkLayout());
-    auto const& count = layout->count;
-    auto const vklayout = layout->getVkLayout();
-    auto set = fvkmemory::resource_ptr<VulkanDescriptorSet>::make(
-            mResourceManager, handle, layout,
-            [vkSet, count, vklayout, this](
-                    VulkanDescriptorSet*) { this->manualRecycle(count, vklayout, vkSet); },
-            vkSet);
-    return set;
+    auto const [vkSet, pool] = mDescriptorPool->obtainSet(layout->count, layout->getVkLayout());
+    return fvkmemory::resource_ptr<VulkanDescriptorSet>::make(mResourceManager, handle, layout,
+            this, pool, vkSet);
 }
 
 void VulkanDescriptorSetCache::cloneSet(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
         fvkutils::SamplerBitmask samplerMask) noexcept {
     auto const& layout = set->getLayout();
     // Build a new descriptor set from layout
-    VkDescriptorSetLayout const genLayout = set->boundLayout;
-    VkDescriptorSet const newSet = getVkSet(layout->count, genLayout);
+    auto const [newSet, pool] = mDescriptorPool->obtainSet(layout->count, set->boundLayout);
 
     // Each bitmask denotes a binding index, and separated into two stages - vertex and buffer
     // We fold the two stages into just the lower half of the bits to denote a combined set of
@@ -507,27 +574,28 @@ void VulkanDescriptorSetCache::cloneSet(fvkmemory::resource_ptr<VulkanDescriptor
 
     VkDescriptorSet const srcSet = set->getVkSet();
     copySet(srcSet, newSet, copyBindings);
-    set->addNewSet(newSet,
-            [this, layoutCount = layout->count, genLayout, newSet](
-                    VulkanDescriptorSet*) { this->manualRecycle(layoutCount, genLayout, newSet); },
-            mAgeCounter);
+    set->addNewSet(this, pool, newSet, mAgeCounter);
 }
 
-VkDescriptorSet VulkanDescriptorSetCache::getVkSet(DescriptorCount const& count,
-        VkDescriptorSetLayout vklayout) {
-    return mDescriptorPool->obtainSet(count, vklayout);
-}
-
-void VulkanDescriptorSetCache::manualRecycle(VulkanDescriptorSetLayout::Count const& count,
-        VkDescriptorSetLayout vklayout, VkDescriptorSet vkSet) {
-    // Note that mDescriptorPool could be gone due to terminate (when the backend shuts
-    // down).
+void VulkanDescriptorSetCache::recycleSet(VulkanDescriptorPool* pool,
+        VkDescriptorSetLayout vkLayout, VkDescriptorSet vkSet) noexcept {
+    // Note that mDescriptorPool (and therefore `pool`) could be gone due to terminate (when the
+    // backend shuts down).
     if (mDescriptorPool) {
-        mDescriptorPool->recycle(count, vklayout, vkSet);
+        mDescriptorPool->recycle(pool, vkLayout, vkSet);
     }
 }
 
-void VulkanDescriptorSetCache::gc() { mStashedSets = {}; }
+void VulkanDescriptorSetCache::gc() {
+    clearStashedSets();
+    mDescriptorPool->gc();
+}
+
+void VulkanDescriptorSetCache::evictAll() noexcept {
+    clearStashedSets();
+    resetCachedState();
+    mDescriptorPool->evictAll();
+}
 
 void VulkanDescriptorSetCache::copySet(VkDescriptorSet srcSet, VkDescriptorSet dstSet,
         fvkutils::SamplerBitmask bindings) const {

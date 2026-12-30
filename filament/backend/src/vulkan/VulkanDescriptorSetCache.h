@@ -84,22 +84,35 @@ public:
     void cloneSet(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
             fvkutils::SamplerBitmask samplerMask) noexcept;
 
-    // This method is meant to be used with external samplers
-    VkDescriptorSet getVkSet(DescriptorCount const& count, VkDescriptorSetLayout vklayout);
-
-    // This method is meant to be used with external samplers
-    void manualRecycle(VulkanDescriptorSetLayout::Count const& count, VkDescriptorSetLayout vklayout,
-            VkDescriptorSet vkSet);
-
     // Returns the sets stashed by bind() since the last commit(). These are not necessarily the
     // sets that are bound in the command buffer; see mLastBoundInfo for those.
     DescriptorSetArray const& getStashedSets() const { return mStashedSets; }
 
+    // Drops the sets stashed by bind(). This does not affect the descriptor pools.
+    void clearStashedSets() noexcept { mStashedSets = {}; }
+
+    // Drops the stashed sets, advances the current frame, and reclaims the descriptor pools that
+    // have been idle for several frames.
     void gc();
+
+    // Drops the stashed and bound sets, and immediately destroys every descriptor pool that has no
+    // set in use. Must not be called while recording commands that rely on the sets already bound.
+    //
+    // A set only returns to its pool once the ResourceManager has destroyed it. To also reclaim the
+    // pools of the sets that only this cache still refers to, call clearStashedSets() and
+    // resetCachedState(), and then drain the ResourceManager, before calling this.
+    void evictAll() noexcept;
 
     void resetCachedState() noexcept { mLastBoundInfo = {}; }
 
 private:
+    // For recycleSet()
+    friend struct VulkanDescriptorSet;
+
+    // Returns `vkSet`, which was allocated with `vkLayout`, to the pool it was allocated from.
+    void recycleSet(VulkanDescriptorPool* pool, VkDescriptorSetLayout vkLayout,
+            VkDescriptorSet vkSet) noexcept;
+
     void copySet(VkDescriptorSet srcSet, VkDescriptorSet destSet,
             fvkutils::SamplerBitmask copyBindings) const;
 

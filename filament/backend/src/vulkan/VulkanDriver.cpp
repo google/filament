@@ -664,25 +664,27 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
     mCommands.updateFences();
     mReadPixels.gc();
     mCommands.gc();
-    mDescriptorSetCache.gc();
+    mDescriptorSetCache.clearStashedSets();
 
     if (any(flags & SkipFrameFlags::KEEP_CACHES)) {
         mResourceManager.gc();
         mStagePool.reclaimCompleted();
     } else if (any(flags & SkipFrameFlags::EVICT_CACHES)) {
         // Evict framebuffers first, then drain ResourceManager so retired staging segments,
-        // stage images, pooled buffers, and framebuffer -> render target -> texture chains are
-        // all freed before pool eviction runs.
+        // stage images, pooled buffers, descriptor sets, and framebuffer -> render target ->
+        // texture chains are all freed before pool eviction runs.
         mFramebufferCache.evictAll();
         mResourceManager.drain();
         mStagePool.evictAll();
         mBufferCache.evictAll();
+        mDescriptorSetCache.evictAll();
     } else {
         // Free what the retired command buffers released so the stage pool sees completed
         // segments as empty, then age out ref-counted transient caches.
         mResourceManager.gc();
         mStagePool.gc();
         mBufferCache.gc();
+        mDescriptorSetCache.gc();
         mFramebufferCache.gcFramebuffers();
         mResourceManager.gc();
     }
