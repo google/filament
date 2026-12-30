@@ -28,6 +28,10 @@ class VulkanBlitter {
 public:
     VulkanBlitter(VkPhysicalDevice physicalDevice, VulkanCommands* commands) noexcept;
 
+    void copy(VulkanAttachment dst, VkOffset3D dstOffset,
+            VulkanAttachment src, VkOffset3D srcOffset,
+            VkExtent3D extent);
+
     void blit(VkFilter filter,
             VulkanAttachment dst, const VkOffset3D* dstRectPair,
             VulkanAttachment src, const VkOffset3D* srcRectPair);
