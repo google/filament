@@ -24,12 +24,17 @@
 #include "vulkan/utils/Definitions.h"
 #include "vulkan/utils/Image.h"
 
+#include <private/backend/Driver.h>
+
 #include <backend/platforms/VulkanPlatform.h>
 
 #include <utils/compiler.h> // UTILS_FALLTHROUGH
 #include <utils/CString.h>
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>    // ASSERT_POSTCONDITION
+
+#include <algorithm>
+#include <array>
 
 using namespace bluevk;
 
@@ -535,37 +540,93 @@ VulkanVertexBufferInfo::VulkanVertexBufferInfo(
     auto attribDesc = mInfo.mSoa.data<PipelineInfo::ATTRIBUTE_DESCRIPTION>();
     auto bufferDesc = mInfo.mSoa.data<PipelineInfo::BUFFER_DESCRIPTION>();
     auto offsets = mInfo.mSoa.data<PipelineInfo::OFFSETS>();
-    auto attribToBufferIndex = mInfo.mSoa.data<PipelineInfo::ATTRIBUTE_TO_BUFFER_INDEX>();
-    std::fill(mInfo.mSoa.begin<PipelineInfo::ATTRIBUTE_TO_BUFFER_INDEX>(),
-            mInfo.mSoa.end<PipelineInfo::ATTRIBUTE_TO_BUFFER_INDEX>(), -1);
+    auto bindingToBufferIndex = mInfo.mSoa.data<PipelineInfo::BINDING_TO_BUFFER_INDEX>();
 
+    // The attribute whose data the disabled attributes read, see below. This is the first one of at
+    // least 32 bits, or else the first one.
+    size_t dummyIndex = attributes.size();
+    bool isDummy32Bits = false;
+
+    // Assign a binding to each enabled attribute. Attributes that are interleaved, i.e. that fit
+    // together in one stride of the same buffer, share a binding. Requiring them to fit in the
+    // stride (at most 255 bytes) keeps their relative offsets under maxVertexInputAttributeOffset
+    // (at least 2047), and portability subset devices may not support reading past the stride. It
+    // also gives consecutive streams in one buffer a binding each, so that their distance, which
+    // depends on the vertex count, doesn't end up in the pipeline.
+    std::array<VkDeviceSize, MAX_VERTEX_ATTRIBUTE_COUNT> ends;
+    for (size_t attribIndex = 0; attribIndex < attributes.size(); attribIndex++) {
+        Attribute const& attrib = attributes[attribIndex];
+        if (attrib.buffer == Attribute::BUFFER_UNUSED) {
+            continue;
+        }
+        size_t const size = Driver::getElementTypeSize(attrib.type);
+        if (dummyIndex == attributes.size() || (!isDummy32Bits && size >= 4)) {
+            dummyIndex = attribIndex;
+            isDummy32Bits = size >= 4;
+        }
+
+        VkDeviceSize begin = attrib.offset;
+        VkDeviceSize end = begin + size;
+        uint8_t binding = 0;
+        for (; binding < mBindingCount; binding++) {
+            if (bindingToBufferIndex[binding] != attrib.buffer ||
+                    bufferDesc[binding].stride != attrib.stride) {
+                continue;
+            }
+            VkDeviceSize const sharedBegin = std::min(begin, offsets[binding]);
+            VkDeviceSize const sharedEnd = std::max(end, ends[binding]);
+            if (sharedEnd - sharedBegin <= attrib.stride) {
+                begin = sharedBegin;
+                end = sharedEnd;
+                break;
+            }
+        }
+        if (binding == mBindingCount) {
+            mBindingCount++;
+            bindingToBufferIndex[binding] = attrib.buffer;
+            bufferDesc[binding] = {
+                .binding = binding, // matches the position within vkCmdBindVertexBuffers
+                .stride = attrib.stride,
+            };
+        }
+        offsets[binding] = begin;
+        ends[binding] = end;
+        attribDesc[attribIndex].binding = binding;
+    }
+
+    FILAMENT_CHECK_PRECONDITION(dummyIndex < attributes.size())
+            << "None of the " << int(attributeCount) << " attributes has a buffer.";
+
+    // The offsets of the bindings are final now, so the attributes can be made relative to them.
     for (uint32_t attribIndex = 0; attribIndex < attributes.size(); attribIndex++) {
-        Attribute attrib = attributes[attribIndex];
+        Attribute const& attrib = attributes[attribIndex];
         bool const isInteger = attrib.flags & Attribute::FLAG_INTEGER_TARGET;
         bool const isNormalized = attrib.flags & Attribute::FLAG_NORMALIZED;
         VkFormat vkformat = fvkutils::getVkFormat(attrib.type, isNormalized, isInteger);
+        size_t sourceIndex = attribIndex;
 
         // HACK: Re-use the positions buffer as a dummy buffer for disabled attributes. Filament's
         // vertex shaders declare all attributes as either vec4 or uvec4 (the latter for bone
         // indices), and positions are always at least 32 bits per element. Therefore we can assign
         // a dummy type of either R8G8B8A8_UINT or R8G8B8A8_SNORM, depending on whether the shader
-        // expects to receive floats or ints.
+        // expects to receive floats or ints. Without positions, another attribute is used. If it is
+        // smaller than 32 bits, a dummy type of 8 bits keeps the reads inside of it. Vulkan fills in
+        // the missing components.
         if (attrib.buffer == Attribute::BUFFER_UNUSED) {
-            vkformat = isInteger ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R8G8B8A8_SNORM;
-            attrib = attributes[0];
+            if (isDummy32Bits) {
+                vkformat = isInteger ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R8G8B8A8_SNORM;
+            } else {
+                vkformat = isInteger ? VK_FORMAT_R8_UINT : VK_FORMAT_R8_SNORM;
+            }
+            sourceIndex = dummyIndex;
         }
-        offsets[attribIndex] = attrib.offset;
+        uint32_t const binding = attribDesc[sourceIndex].binding;
         attribDesc[attribIndex] = {
             .location = attribIndex,// matches the GLSL layout specifier
-            .binding = attribIndex, // matches the position within vkCmdBindVertexBuffers
+            .binding = binding,
             .format = vkformat,
+            .offset = uint32_t(attributes[sourceIndex].offset - offsets[binding]),
         };
-        bufferDesc[attribIndex] = {
-            .binding = attribIndex,
-            .stride = attrib.stride,
-        };
-        attribToBufferIndex[attribIndex] = attrib.buffer;
-        mAttributes.set(attribIndex);
     }
 }
 
@@ -573,32 +634,30 @@ VulkanVertexBuffer::VulkanVertexBuffer(VulkanContext& context, VulkanStagePool& 
         uint32_t vertexCount, fvkmemory::resource_ptr<VulkanVertexBufferInfo> vbi)
     : HwVertexBuffer(vertexCount),
       vbi(vbi),
-      // TODO: Seems a bit wasteful. can we do better here?
-      mBuffers(MAX_VERTEX_BUFFER_COUNT) {
+      // Null until setBuffer() attaches a buffer, see isValid().
+      mBuffers(vbi->getBindingCount(), VK_NULL_HANDLE) {
 }
 
 void VulkanVertexBuffer::setBuffer(fvkmemory::resource_ptr<VulkanBufferObject> bufferObject,
         uint32_t index) {
     assert_invariant(index < mResources.size());
-    size_t const count = vbi->getAttributeCount();
+    size_t const count = vbi->getBindingCount();
     VkBuffer* const vkbuffers = getVkBuffers();
-    int8_t const* const attribToBuffer = vbi->getAttributeToBuffer();
-    for (size_t attribIndex = 0; attribIndex < count; attribIndex++) {
-        if (attribToBuffer[attribIndex] == static_cast<int8_t>(index)) {
-            vkbuffers[attribIndex] = bufferObject->getVkBuffer();
-            mAttributes.set(attribIndex);
+    uint8_t const* const bindingToBuffer = vbi->getBindingToBuffer();
+    for (size_t binding = 0; binding < count; binding++) {
+        if (bindingToBuffer[binding] == index) {
+            vkbuffers[binding] = bufferObject->getVkBuffer();
         }
     }
     mResources[index] = bufferObject;
+    mAttachedBuffers.set(index);
 }
 
 void VulkanVertexBuffer::referencedBy(VulkanCommandBuffer& commands,
         fvkutils::CommandBufferAgeCounter const& ageCounter) {
-    for (auto& bo: mResources) {
-        if (bo) {
-            bo->referencedBy(commands, ageCounter);
-        }
-    }
+    mAttachedBuffers.forEachSetBit([&](size_t const index) {
+        mResources[index]->referencedBy(commands, ageCounter);
+    });
 }
 
 VulkanBufferObject::VulkanBufferObject(VulkanContext const& context, VmaAllocator allocator,

@@ -867,15 +867,19 @@ void VulkanPipelineCache::bindPrimitiveTopology(VkPrimitiveTopology topology) no
 }
 
 void VulkanPipelineCache::bindVertexArray(VkVertexInputAttributeDescription const* attribDesc,
-        VkVertexInputBindingDescription const* bufferDesc, uint8_t count) {
+        uint8_t attribCount, VkVertexInputBindingDescription const* bufferDesc,
+        uint8_t bufferCount) {
     PipelineKey& targetKey = mHasVertexInputDynamicState ?
             mDynamicPipelineKey : mStaticPipelineKey;
     for (size_t i = 0; i < VERTEX_ATTRIBUTE_COUNT; i++) {
-        if (i < count) {
+        if (i < attribCount) {
             targetKey.vertexAttributes[i] = attribDesc[i];
-            targetKey.vertexBuffers[i] = bufferDesc[i];
         } else {
             targetKey.vertexAttributes[i] = VertexInputAttributeDescription{};
+        }
+        if (i < bufferCount) {
+            targetKey.vertexBuffers[i] = bufferDesc[i];
+        } else {
             targetKey.vertexBuffers[i] = VertexInputBindingDescription{};
         }
     }

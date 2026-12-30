@@ -143,8 +143,8 @@ public:
             int subpassIndex) noexcept;
     void unbindRenderPass() noexcept;
     void bindPrimitiveTopology(VkPrimitiveTopology topology) noexcept;
-    void bindVertexArray(VkVertexInputAttributeDescription const* attribDesc,
-            VkVertexInputBindingDescription const* bufferDesc, uint8_t count);
+    void bindVertexArray(VkVertexInputAttributeDescription const* attribDesc, uint8_t attribCount,
+            VkVertexInputBindingDescription const* bufferDesc, uint8_t bufferCount);
 
     // Force recording all the dynamic state on the next bindPipeline call by setting
     // all the dynamic states as dirty.
