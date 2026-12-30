@@ -49,6 +49,7 @@ struct VulkanAttachment {
     uint8_t layer = 0;
 
     bool isDepth() const;
+    bool isDepthStencil() const;
     VkImage getImage() const;
     VkFormat getFormat() const;
     VulkanLayout getLayout() const;
