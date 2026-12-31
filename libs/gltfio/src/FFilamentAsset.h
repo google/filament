@@ -434,10 +434,7 @@ private:
     };
     struct TextureKeyHash {
         size_t operator()(const TextureKey& k) const {
-            size_t seed = 0;
-            utils::hash::combine(seed, k.gltfTextureIndex);
-            utils::hash::combine(seed, (uint64_t) k.flags);
-            return seed;
+            return utils::hash::combine(k.gltfTextureIndex, static_cast<size_t>(k.flags));
         }
     };
     // Lookup map cache mapping (gltfTextureIndex, flags) to its resolved assetTextureIndex.
