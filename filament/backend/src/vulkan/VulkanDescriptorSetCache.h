@@ -36,6 +36,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace filament::backend {
 
@@ -97,6 +98,11 @@ public:
 
     void gc();
 
+    // Flushes all queued descriptor writes in a single vkUpdateDescriptorSets() call. Must be
+    // called before any operation that reads, binds, copies, recycles, or destroys a
+    // VkDescriptorSet or referenced VkBuffer/VkImageView.
+    void flushPendingWrites() noexcept;
+
     void resetCachedState() noexcept { mLastBoundInfo = {}; }
 
 private:
@@ -113,6 +119,19 @@ private:
     std::unique_ptr<DescriptorInfinitePool> mDescriptorPool;
     std::pair<VulkanAttachment, VkDescriptorImageInfo> mInputAttachment;
     DescriptorSetArray mStashedSets = {};
+
+    struct PendingWrite {
+        VkDescriptorSet dstSet;
+        VkDescriptorType type;
+        uint8_t dstBinding;
+        union {
+            VkDescriptorBufferInfo buffer;
+            VkDescriptorImageInfo image;
+        };
+    };
+
+    std::vector<PendingWrite> mPendingWrites;
+    std::vector<VkWriteDescriptorSet> mScratchWrites;
 
     // What vkCmdBindDescriptorSets has bound in the command buffer of age `age`. Descriptor set
     // bindings persist across draws (and pipeline layout changes, see commit()) within a command

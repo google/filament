@@ -1434,6 +1434,9 @@ void VulkanDriver::createSwapChainR(Handle<HwSwapChain> sch, void* nativeWindow,
     // Running gc() to guard against an edge case where the old swapchains need to have been
     // destroyed before the new swapchain can be created. Otherwise, we would fail
     // vkCreateSwapchainKHR with VK_ERROR_NATIVE_WINDOW_IN_USE_KHR.
+    // Flush queued descriptor writes before mResourceManager.gc() can destroy a descriptor set
+    // and recycle its VkDescriptorSet.
+    mDescriptorSetCache.flushPendingWrites();
     mResourceManager.gc();
 
     // TODO: support MSAA swapchain

@@ -33,6 +33,10 @@
 
 #include <unordered_map>
 
+namespace test {
+struct DescriptorSetTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 struct VulkanTexture;
@@ -129,6 +133,10 @@ private:
     VkFormat const mVkFormat;
     VkImageViewType const mViewType;
     VkImageSubresourceRange const mFullViewRange;
+    // Incremented by clearCachedImageViews() so VulkanTexture instances sharing this state can
+    // detect when their cached mPrimaryImageView has been invalidated. Placed here to fill the
+    // 4-byte padding after mFullViewRange.
+    uint32_t mImageViewGeneration = 0;
 
     // Note that this parameter is not constant due to the fact that AHB can force a change in the
     // conversion matrix per-frame.
@@ -159,17 +167,25 @@ private:
         Platform::ExternalImageHandle ahbuffer;
     } mSoftwareYUVStaging;
 
-    VulkanLayout const mDefaultLayout;
     VkImageUsageFlags const mUsage;
+    VulkanLayout const mDefaultLayout;
     bool const mIsProtected;
 
     // Track the image layout of each subresource using a sparse range map.
     utils::RangeMap<uint32_t, VulkanLayout> mSubresourceLayouts;
     using ImageViewHash = utils::hash::MurmurHashFn<ImageViewKey>;
-    std::unordered_map<ImageViewKey, VkImageView, ImageViewHash> mCachedImageViews;
+    using CachedImageViewMap = std::unordered_map<ImageViewKey, VkImageView, ImageViewHash>;
+    CachedImageViewMap mCachedImageViews;
+    // Single-entry last-lookup cache pointing into mCachedImageViews. std::unordered_map
+    // guarantees pointer stability across emplace()/rehash(); cleared in clearCachedImageViews().
+    // Stored as a pointer (8 B) rather than an inline ImageViewKey (40 B) to keep
+    // VulkanTextureState comfortably within HandleAllocatorVK's 312 B bucket across all STLs
+    // (including MSVC debug).
+    CachedImageViewMap::value_type const* mLastImageView = nullptr;
 
 
     friend struct VulkanTexture;
+    friend struct ::test::DescriptorSetTestPeer;
 };
 
 struct VulkanTexture : public HwTexture, fvkmemory::Resource {
@@ -230,7 +246,8 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
     // target attachment.  Unlike the primary image view, this always the identity swizzle.
     VkImageView getAttachmentView(VkImageSubresourceRange const& range, VkImageViewType type);
 
-    VkImageView getView(VkImageSubresourceRange const& range);
+    // Gets or creates the cached primary VkImageView used when sampling this texture.
+    VkImageView getPrimaryImageView();
 
     VkFormat getVkFormat() const {
         return mState->mVkFormat;
@@ -321,7 +338,8 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
 
     // This is used in the case of external images and external samplers. AHB might update the
     // conversion per-frame. This implies that we need to invalidate the view cache when that
-    // happens.
+    // happens. Callers must ensure any queued descriptor writes referencing views from this
+    // texture have been flushed (VulkanDescriptorSetCache::flushPendingWrites()) beforehand.
     void setYcbcrConversion(VkSamplerYcbcrConversion conversion);
 
     VkSamplerYcbcrConversion getYcbcrConversion() const { return mState->mYcbcr.conversion; }
@@ -346,6 +364,11 @@ private:
     VkImageSubresourceRange mPrimaryViewRange;
 
     VkComponentMapping mSwizzle {};
+
+    VkImageView mPrimaryImageView = VK_NULL_HANDLE;
+    uint32_t mPrimaryImageViewGeneration = 0;
+
+    friend struct ::test::DescriptorSetTestPeer;
 };
 
 } // namespace filament::backend

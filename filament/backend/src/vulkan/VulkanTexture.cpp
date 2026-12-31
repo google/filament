@@ -330,8 +330,8 @@ VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommand
       mYcbcr{ ycbcrConversion },
       mSoftwareYUVStaging{ stagingMemory, stagingBuffer, stagingBufferSize, stagingLogicalWidth,
               stagingLogicalHeight, std::move(ahBuffer) },
-      mDefaultLayout(getDefaultLayoutImpl(usage)),
       mUsage(usage),
+      mDefaultLayout(getDefaultLayoutImpl(usage)),
       mIsProtected(isProtected) {
     assert_invariant(mTextureImageMemory == VK_NULL_HANDLE ||
                      mTextureImageAllocation == VK_NULL_HANDLE);
@@ -360,12 +360,18 @@ void VulkanTextureState::clearCachedImageViews() noexcept {
         vkDestroyImageView(mDevice, entry.second, VKALLOC);
     }
     mCachedImageViews.clear();
+    mLastImageView = nullptr;
+    ++mImageViewGeneration;
 }
 
 VkImageView VulkanTextureState::getImageView(VkImageSubresourceRange range, VkImageViewType viewType,
         VkComponentMapping swizzle) {
     ImageViewKey const key{ range, viewType, swizzle };
+    if (UTILS_LIKELY(mLastImageView != nullptr && mLastImageView->first == key)) {
+        return mLastImageView->second;
+    }
     if (auto iter = mCachedImageViews.find(key); iter != mCachedImageViews.end()) {
+        mLastImageView = &*iter;
         return iter->second;
     }
 
@@ -386,7 +392,8 @@ VkImageView VulkanTextureState::getImageView(VkImageSubresourceRange range, VkIm
     };
     VkImageView imageView;
     vkCreateImageView(mDevice, &viewInfo, VKALLOC, &imageView);
-    mCachedImageViews.emplace(key, imageView);
+    auto const [iter, inserted] = mCachedImageViews.emplace(key, imageView);
+    mLastImageView = &*iter;
     return imageView;
 }
 
@@ -843,8 +850,15 @@ VkImageView VulkanTexture::getAttachmentView(VkImageSubresourceRange const& rang
     }
 }
 
-VkImageView VulkanTexture::getView(VkImageSubresourceRange const& range) {
-    return mState->getImageView(range, mState->mViewType, mSwizzle);
+VkImageView VulkanTexture::getPrimaryImageView() {
+    uint32_t const gen = mState->mImageViewGeneration;
+    if (UTILS_LIKELY(mPrimaryImageView != VK_NULL_HANDLE &&
+            mPrimaryImageViewGeneration == gen)) {
+        return mPrimaryImageView;
+    }
+    mPrimaryImageView = mState->getImageView(mPrimaryViewRange, mState->mViewType, mSwizzle);
+    mPrimaryImageViewGeneration = gen;
+    return mPrimaryImageView;
 }
 
 VkImageAspectFlags VulkanTexture::getImageAspect() const {
