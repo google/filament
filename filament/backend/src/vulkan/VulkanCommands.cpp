@@ -51,7 +51,7 @@ inline bool isGroupMarkerEnabled(VulkanContext const& context) {
 }
 
 VkCommandBuffer createCommandBuffer(VkDevice device, VkCommandPool pool) {
-    VkCommandBuffer cmdbuffer;
+    VkCommandBuffer cmdbuffer = VK_NULL_HANDLE;
     // Create the low-level command buffer.
     VkCommandBufferAllocateInfo const allocateInfo{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -61,7 +61,9 @@ VkCommandBuffer createCommandBuffer(VkDevice device, VkCommandPool pool) {
     };
     // The buffer allocated here will be implicitly reset when vkBeginCommandBuffer is called.
     // We don't need to deallocate since destroying the pool will free all of the buffers.
-    vkAllocateCommandBuffers(device, &allocateInfo, &cmdbuffer);
+    VkResult const result = vkAllocateCommandBuffers(device, &allocateInfo, &cmdbuffer);
+    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
+            << "Unable to allocate command buffer." << " error=" << static_cast<int32_t>(result);
     return cmdbuffer;
 }
 
@@ -104,10 +106,7 @@ VulkanCommandBuffer::VulkanCommandBuffer(VulkanContext const& context,
       mQueue(queue),
       mSemaphoreManager(semaphoreManager),
       mBuffer(createCommandBuffer(device, pool)),
-      mSubmission(semaphoreManager->acquire()),
-      mAge(0) {
-    mFenceStatus = mFencePool.acquireFenceStatus();
-}
+      mAge(0) {}
 
 void VulkanCommandBuffer::reset() noexcept {
     mMarkerCount = 0;
@@ -115,14 +114,8 @@ void VulkanCommandBuffer::reset() noexcept {
     mWaitSemaphores.clear();
     mWaitSemaphoreStages.clear();
     mAge = 0; // 0 is an invalid age
-    mSubmission = mSemaphoreManager->acquire();
-
-    // Internally we use the VK_INCOMPLETE status to mean "not yet submitted". When this fence
-    // gets, gets submitted, its status changes to VK_NOT_READY. Finally, when the GPU actually
-    // finishes executing the command buffer, the status changes to VK_SUCCESS.
-    // The old fenceStatus may be held by other processes, so we simply create a new one when
-    // resetting.
-    mFenceStatus = mFencePool.acquireFenceStatus();
+    mSubmission = {};
+    mFenceStatus.reset();
 }
 
 void VulkanCommandBuffer::pushMarker(char const* marker) noexcept {
@@ -174,6 +167,13 @@ void VulkanCommandBuffer::insertEvent(char const* marker) noexcept {
 
 void VulkanCommandBuffer::begin(uint64_t age) noexcept {
     mAge = age;
+
+    // Internally we use the VK_INCOMPLETE status to mean "not yet submitted". When this fence
+    // gets submitted, its status changes to VK_NOT_READY. Finally, when the GPU actually
+    // finishes executing the command buffer, the status changes to VK_SUCCESS.
+    // The previous fence status may still be held by others, so a new one is used every time.
+    mFenceStatus = mFencePool.acquireFenceStatus();
+
     // Begin writing into the command buffer.
     VkCommandBufferBeginInfo const binfo{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -189,10 +189,11 @@ fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
 
     vkEndCommandBuffer(mBuffer);
 
+    mSubmission = mSemaphoreManager->acquire();
     VkSemaphore submissionSemaphore = mSubmission->getVkSemaphore();
     VkSubmitInfo submitInfo{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .waitSemaphoreCount = mWaitSemaphores.size(),
+        .waitSemaphoreCount = static_cast<uint32_t>(mWaitSemaphores.size()),
         .pWaitSemaphores = mWaitSemaphores.data(),
         .pWaitDstStageMask = mWaitSemaphoreStages.data(),
         .commandBufferCount = 1u,
@@ -251,9 +252,13 @@ fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
 CommandBufferPool::CommandBufferPool(VulkanContext const& context, VkDevice device, VkQueue queue,
         uint8_t queueFamilyIndex, VulkanSemaphoreManager* semaphoreManager, bool isProtected,
         fvkutils::CommandBufferAgeCounter& ageCounter, std::function<void()> drainAllPools)
-    : mDevice(device),
+    : mContext(context),
+      mDevice(device),
+      mQueue(queue),
+      mSemaphoreManager(semaphoreManager),
+      mIsProtected(isProtected),
       mRecording(INVALID),
-      mFencePool(context, device, CAPACITY),
+      mFencePool(context, device, MIN_FENCE_COUNT),
       mCounter(ageCounter),
       mDrainAllPools(std::move(drainAllPools)) {
     VkCommandPoolCreateInfo createInfo = {
@@ -264,11 +269,7 @@ CommandBufferPool::CommandBufferPool(VulkanContext const& context, VkDevice devi
         .queueFamilyIndex = queueFamilyIndex,
     };
     vkCreateCommandPool(device, &createInfo, VKALLOC, &mPool);
-
-    for (size_t i = 0; i < CAPACITY; ++i) {
-        mBuffers.emplace_back(std::make_unique<VulkanCommandBuffer>(
-                context, mFencePool, device, queue, mPool, semaphoreManager, isProtected));
-    }
+    mBuffers.reserve(CAPACITY);
 }
 
 CommandBufferPool::~CommandBufferPool() {
@@ -303,7 +304,19 @@ VulkanCommandBuffer& CommandBufferPool::getRecording() {
         mDrainAllPools();
     }
 
-    auto& recording = *mBuffers[mRecording];
+    // The lowest free index is always used, so the list only ever grows by one.
+    size_t const index = mRecording;
+    assert_invariant(index <= mBuffers.size());
+    if (index == mBuffers.size()) {
+        mBuffers.push_back(std::make_unique<VulkanCommandBuffer>(mContext, mFencePool, mDevice,
+                mQueue, mPool, mSemaphoreManager, mIsProtected));
+    }
+    mHoldsMemory.set(index);
+    if (index >= STEADY_STATE_COMMAND_BUFFERS) {
+        mBurstIdleFrames = 0;
+    }
+
+    auto& recording = *mBuffers[index];
     recording.begin(mCounter.count());
 
     if (mGroupMarkers) {
@@ -333,8 +346,43 @@ void CommandBufferPool::gc() {
         }
     });
     mSubmitted &= ~reclaimed;
-    mFencePool.gc();
+    mFencePool.removeExpiredStatuses();
     FVK_SYSTRACE_END();
+}
+
+void CommandBufferPool::trim() {
+    mFencePool.gc();
+    if (mBurstIdleFrames < FVK_MAX_SYNC_OBJECT_AGE) {
+        mBurstIdleFrames++;
+        return;
+    }
+    releaseIdleMemory(STEADY_STATE_COMMAND_BUFFERS);
+}
+
+void CommandBufferPool::evictAll() {
+    mFencePool.evictAll();
+    releaseIdleMemory(0);
+}
+
+void CommandBufferPool::releaseIdleMemory(int first) {
+    ActiveBuffers idle = mHoldsMemory;
+    idle &= ~mSubmitted;
+    if (isRecording()) {
+        idle.unset(mRecording);
+    }
+    bool released = false;
+    idle.forEachSetBit([this, first, &released](size_t index) {
+        if (index >= size_t(first)) {
+            // This only returns the memory to the pool.
+            vkResetCommandBuffer(mBuffers[index]->buffer(),
+                    VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+            mHoldsMemory.unset(index);
+            released = true;
+        }
+    });
+    if (released) {
+        vkTrimCommandPool(mDevice, mPool, 0);
+    }
 }
 
 void CommandBufferPool::update() {
@@ -357,6 +405,7 @@ fvkmemory::resource_ptr<VulkanSemaphore> CommandBufferPool::flush() {
     if (UTILS_LIKELY(submitSemaphore)) {
         mSubmitted.set(recordingIndex, true);
     } else {
+        mCounter.release(mBuffers[recordingIndex]->age());
         mBuffers[recordingIndex]->reset();
     }
     return submitSemaphore;
@@ -443,8 +492,13 @@ void VulkanCommands::drainAllPools() {
 }
 
 void VulkanCommands::terminate() {
+    if (hasInjectedDependencies()) {
+        flushWithDependencies();
+    }
     mPool.reset();
     mProtectedPool.reset();
+    mInjectedDependencies.clear();
+    mRetainedSemaphores.clear();
     mLastSubmit = {};
     mLastFenceStatus = {};
 }
@@ -466,14 +520,22 @@ VulkanCommandBuffer& VulkanCommands::getProtected() {
     return ret;
 }
 
+bool VulkanCommands::flushWithDependencies() {
+    if (mPool && hasInjectedDependencies() && !mPool->isRecording() &&
+            !(mProtectedPool && mProtectedPool->isRecording())) {
+        mPool->getRecording();
+    }
+    return flush();
+}
+
 bool VulkanCommands::flush() {
     // It's possible to call flush and wait at "terminate", in which case, we'll just return.
     if (!mPool && !mProtectedPool) {
         return false;
     }
 
-    VkSemaphore injectedDependency = mInjectedDependency;
     bool hasSubmitted = false;
+    bool hasFailed = false;
 
     std::shared_ptr<VulkanCmdFence> flushedFenceStatus;
 
@@ -484,8 +546,11 @@ bool VulkanCommands::flush() {
         if (!pool || !pool->isRecording()) {
             continue;
         }
-        if (injectedDependency != VK_NULL_HANDLE) {
-            pool->waitFor(injectedDependency, mInjectedDependencyWaitStage);
+        for (Dependency const& dependency : mInjectedDependencies) {
+            pool->waitFor(dependency.semaphore, dependency.waitStage);
+        }
+        for (auto const& semaphore : mRetainedSemaphores) {
+            pool->getRecording().acquire(semaphore);
         }
         if (mLastSubmit) {
             // Note that the stage we're waiting on is the fragment shader stage.  This assumes
@@ -501,12 +566,19 @@ bool VulkanCommands::flush() {
         flushedFenceStatus = pool->getRecording().getFenceStatus();
         auto dependency = pool->flush();
         if (UTILS_LIKELY(dependency)) {
-            injectedDependency = VK_NULL_HANDLE;
-            mInjectedDependency = VK_NULL_HANDLE;
+            mInjectedDependencies.clear();
+            mRetainedSemaphores.clear();
             mLastSubmit = dependency;
             hasSubmitted = true;
+        } else {
+            hasFailed = true;
         }
         mLastFenceStatus = flushedFenceStatus;
+    }
+
+    // Keep the previous outcome if there was nothing to submit.
+    if (hasSubmitted || hasFailed) {
+        mLastFlushFailed = hasFailed;
     }
 
     return hasSubmitted;
@@ -547,6 +619,26 @@ void VulkanCommands::gc() {
         mProtectedPool->gc();
     }
     FVK_SYSTRACE_END();
+}
+
+void VulkanCommands::trim() {
+    if (!mPool) {
+        return;
+    }
+    mPool->trim();
+    if (mProtectedPool) {
+        mProtectedPool->trim();
+    }
+}
+
+void VulkanCommands::evictAll() {
+    if (!mPool) {
+        return;
+    }
+    mPool->evictAll();
+    if (mProtectedPool) {
+        mProtectedPool->evictAll();
+    }
 }
 
 void VulkanCommands::updateFences() {

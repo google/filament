@@ -18,17 +18,20 @@
 
 #include "VulkanConstants.h"
 
+#include <utils/Panic.h>
+
 using namespace bluevk;
 
 namespace {
-constexpr size_t INITIAL_POOL_SIZE = FVK_MAX_COMMAND_BUFFERS;
 
 VkSemaphore createSemaphore(VkDevice device) {
-    VkSemaphore semaphore;
+    VkSemaphore semaphore = VK_NULL_HANDLE;
     VkSemaphoreCreateInfo semaphoreInfo = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
     };
-    vkCreateSemaphore(device, &semaphoreInfo, VKALLOC, &semaphore);
+    VkResult const result = vkCreateSemaphore(device, &semaphoreInfo, VKALLOC, &semaphore);
+    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
+            << "Unable to create semaphore." << " error=" << static_cast<int32_t>(result);
     return semaphore;
 }
 
@@ -40,14 +43,28 @@ VulkanSemaphoreManager::VulkanSemaphoreManager(VkDevice device,
         fvkmemory::ResourceManager* resourceManager)
     : mDevice(device),
       mResourceManager(resourceManager) {
-    for (size_t i= 0; i < INITIAL_POOL_SIZE; ++i) {
-        mPool.push_back(createSemaphore(mDevice));
+    for (size_t i = 0; i < MIN_POOL_SIZE; ++i) {
+        mPool.emplace_back(mCurrFrame, createSemaphore(mDevice));
     }
+    mNumSemaphores = MIN_POOL_SIZE;
 }
 
 void VulkanSemaphoreManager::terminate() {
-    for (VkSemaphore semaphore : mPool) {
-        vkDestroySemaphore(mDevice, semaphore, VKALLOC);
+    evictAll();
+}
+
+void VulkanSemaphoreManager::gc() {
+    ++mCurrFrame;
+    while (mNumSemaphores > MIN_POOL_SIZE && !mPool.empty() &&
+            mPool.front().first + FVK_MAX_SYNC_OBJECT_AGE < mCurrFrame) {
+        destroy(mPool.front().second);
+        mPool.pop_front();
+    }
+}
+
+void VulkanSemaphoreManager::evictAll() {
+    for (auto const& [frame, semaphore] : mPool) {
+        destroy(semaphore);
     }
     mPool.clear();
 }
@@ -55,16 +72,22 @@ void VulkanSemaphoreManager::terminate() {
 VulkanSemaphoreManager::Semaphore VulkanSemaphoreManager::acquire() {
     VkSemaphore semaphore;
     if (!mPool.empty()) {
-        semaphore = mPool.back();
+        semaphore = mPool.back().second;
         mPool.pop_back();
     } else {
         semaphore = createSemaphore(mDevice);
+        ++mNumSemaphores;
     }
     return Semaphore::construct(mResourceManager, this, semaphore);
 }
 
 void VulkanSemaphoreManager::recycle(VkSemaphore semaphore) {
-    mPool.push_back(semaphore);
+    mPool.emplace_back(mCurrFrame, semaphore);
+}
+
+void VulkanSemaphoreManager::destroy(VkSemaphore semaphore) {
+    vkDestroySemaphore(mDevice, semaphore, VKALLOC);
+    --mNumSemaphores;
 }
 
 } // namespace filament::backend

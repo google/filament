@@ -168,8 +168,11 @@ private:
 
 // Wrapper to enable use of shared_ptr for implementing shared ownership of low-level Vulkan fences.
 struct VulkanCmdFence {
-    explicit VulkanCmdFence(VkFence fence,
-                            std::function<void(VkFence)> recycleFn = nullptr);
+    // Takes back the fence when the VulkanCmdFence is destroyed. `submitted` is false if the fence
+    // was never used in a submission, in which case it does not need to be reset.
+    using RecycleFn = std::function<void(VkFence fence, bool submitted)>;
+
+    explicit VulkanCmdFence(VkFence fence, RecycleFn recycleFn = nullptr);
     ~VulkanCmdFence();
 
     // Creates a VulkanCmdFence with its status set to VK_SUCCESS. It holds
@@ -182,7 +185,10 @@ struct VulkanCmdFence {
     // Updates the status to reflect the fact that the underlying fence was
     // used in a submission.
     inline void markSubmitted() {
-        setStatus(VK_NOT_READY);
+        std::lock_guard const l(mLock);
+        mSubmitted = true;
+        mStatus = VK_NOT_READY;
+        mCond.notify_all();
     }
 
     // Checks the underlying fence to see if the underlying process is complete.
@@ -203,6 +209,10 @@ struct VulkanCmdFence {
 
     FenceStatus wait(VkDevice device, uint64_t timeout,
         std::chrono::steady_clock::time_point until);
+
+    // Waits until the submission has completed, even if a client canceled the fence. The fence must
+    // have been submitted. Returns false if this could not wait, e.g. if the device was lost.
+    bool waitForCompletion(VkDevice device);
 
     void cancel() {
         std::lock_guard const l(mLock);
@@ -234,18 +244,19 @@ private:
     // Used by the fence pool when it terminates, essentially
     // used to transfer ownership of the VkFence from the fence pool
     // to this VulkanCmdFence.
-    void swapRecycleFn(std::function<void(VkFence)> recycleFn);
+    void swapRecycleFn(RecycleFn recycleFn);
 
     std::shared_mutex mLock; // NOLINT(*-include-cleaner)
     std::condition_variable_any mCond;
     bool mCanceled = false;
+    bool mSubmitted = false;
     // Internally we use the VK_INCOMPLETE status to mean "not yet submitted". When this fence
     // gets submitted, its status changes to VK_NOT_READY. Finally, when the GPU actually
     // finishes executing the command buffer, the status changes to VK_SUCCESS.
     VkResult mStatus{ VK_INCOMPLETE };
     VkFence const mFence;
 
-    std::function<void(VkFence)> mRecycleFn;
+    RecycleFn mRecycleFn;
 };
 
 struct VulkanFence : public HwFence, fvkmemory::ThreadSafeResource {

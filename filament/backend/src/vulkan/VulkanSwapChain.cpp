@@ -16,6 +16,7 @@
 
 #include "VulkanSwapChain.h"
 
+#include "VulkanAsyncHandles.h"
 #include "VulkanCommands.h"
 #include "VulkanHandles.h"
 #include "VulkanTexture.h"
@@ -44,6 +45,7 @@ VulkanSwapChain::VulkanSwapChain(VulkanPlatform* platform, VulkanContext const& 
       mFlushAndWaitOnResize(platform->getCustomization().flushAndWaitOnWindowResize),
       mTransitionSwapChainImageLayoutForPresent(
               platform->getCustomization().transitionSwapChainImageLayoutForPresent),
+      mProvidesAcquireSemaphore(!mHeadless),
       mLayerCount(1),
       mCurrentSwapIndex(0),
       mAcquired(false),
@@ -56,9 +58,11 @@ VulkanSwapChain::VulkanSwapChain(VulkanPlatform* platform, VulkanContext const& 
 
 VulkanSwapChain::~VulkanSwapChain() {
     // Must wait for the inflight command buffers to finish since they might contain the images
-    // we're about to destroy.
-    mCommands->flush();
+    // we're about to destroy. This includes waiting on the semaphore of an image that was acquired
+    // but not rendered to.
+    mCommands->flushWithDependencies();
     mCommands->wait();
+    mCommands->removeDependencies(this);
 
     // Actual destruction is deferred to ResourceManager::gc(). Command buffers may still hold
     // references to mFramebuffers, so the image views in mColors and mDepth may be destroyed
@@ -67,10 +71,21 @@ VulkanSwapChain::~VulkanSwapChain() {
     mColors = {};
     mDepth = {};
     for (auto& semaphore : mFinishedDrawing) {
-        semaphore = {};
+        releaseFinishedDrawing(semaphore);
     }
     mFinishedDrawing.clear();
     mPlatform->destroy(swapChain);
+}
+
+void VulkanSwapChain::releaseFinishedDrawing(
+        fvkmemory::resource_ptr<VulkanSemaphore>& semaphore) {
+    // Vulkan does not tell when the presentation has waited on the semaphore. It has once its image
+    // is acquired again, but this is only known for certain after the wait on the semaphore passed
+    // to vkAcquireNextImageKHR() has completed. That wait is part of the next submission.
+    if (semaphore) {
+        mCommands->retainSemaphore(semaphore);
+        semaphore = {};
+    }
 }
 
 void VulkanSwapChain::update() {
@@ -88,6 +103,9 @@ void VulkanSwapChain::update() {
     mFramebuffers.reserve(swapChainCount);
     mFramebuffers.resize(swapChainCount);
 
+    for (auto& semaphore : mFinishedDrawing) {
+        releaseFinishedDrawing(semaphore);
+    }
     mFinishedDrawing.clear();
     mFinishedDrawing.reserve(swapChainCount);
     mFinishedDrawing.resize(swapChainCount);
@@ -144,7 +162,8 @@ void VulkanSwapChain::present(DriverBase& driver) {
         mColors[mCurrentSwapIndex]->transitionLayout(&commands, subresources, VulkanLayout::PRESENT);
     }
 
-    mCommands->flush();
+    // If nothing was rendered to the image, then this only waits until it is available.
+    mCommands->flushWithDependencies();
 
     // We only present if it is not headless. No-op for headless.
     if (!mHeadless) {
@@ -166,6 +185,9 @@ void VulkanSwapChain::present(DriverBase& driver) {
             return;
         }
         mFinishedDrawing[mCurrentSwapIndex] = finishedDrawing;
+        if (!mProvidesAcquireSemaphore) {
+            mPlatformSemaphoreFences.push_back(mCommands->getMostRecentFenceStatus());
+        }
         VkResult const result =
                 mPlatform->present(swapChain, mCurrentSwapIndex, finishedDrawing->getVkSemaphore());
         FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR ||
@@ -186,6 +208,44 @@ void VulkanSwapChain::present(DriverBase& driver) {
     }
 }
 
+bool VulkanSwapChain::limitPlatformSemaphoresInFlight() {
+    auto& fences = mPlatformSemaphoreFences;
+    while (!fences.empty()) {
+        if (fences.front()->getStatus() == VK_NOT_READY) {
+            if (fences.size() < MAX_PLATFORM_SEMAPHORES_IN_FLIGHT) {
+                break;
+            }
+            // The status is shared with the fences of the client, which can be canceled.
+            if (UTILS_UNLIKELY(!fences.front()->waitForCompletion(mPlatform->getDevice()))) {
+                return false;
+            }
+        }
+        fences.pop_front();
+    }
+    return true;
+}
+
+void VulkanSwapChain::waitForImage(VulkanPlatform::ImageSyncData const& imageSyncData,
+        fvkmemory::resource_ptr<VulkanSemaphore>& acquireSemaphore,
+        VkPipelineStageFlags waitStage) {
+    VkSemaphore const imageReadySemaphore = imageSyncData.imageReadySemaphore;
+    void const* owner = this;
+    if (acquireSemaphore) {
+        // If the platform returned another semaphore, then it manages its own, so stop providing
+        // them. It may still have waited on this one in a submission of its own, which completes
+        // before our next one.
+        mProvidesAcquireSemaphore = imageReadySemaphore == acquireSemaphore->getVkSemaphore();
+        if (mProvidesAcquireSemaphore) {
+            owner = nullptr;
+        }
+        mCommands->retainSemaphore(acquireSemaphore);
+        acquireSemaphore = {};
+    }
+    if (imageReadySemaphore != VK_NULL_HANDLE) {
+        mCommands->injectDependency(imageReadySemaphore, waitStage, owner);
+    }
+}
+
 std::pair<bool, bool> VulkanSwapChain::acquire() {
     // Indicates whether the backing swapchain has changed (and might invalidate state that refers
     // to the old images).
@@ -200,14 +260,19 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
         return { mAcquired, swapchainRecreated };
     }
 
+    if (UTILS_UNLIKELY(!limitPlatformSemaphoresInFlight())) {
+        return { false, swapchainRecreated };
+    }
+
     // Check if the surface has resized; if so, we need to recreate a swapchain, which is done in
     // the while loop.
-    if (mPlatform->hasResized(swapChain)) {
+    if (mPlatform->hasResized(swapChain) || mNeedsRecreate) {
         // This indicates a surface size change and a need to recreate swapchain.
         result = VK_ERROR_OUT_OF_DATE_KHR;
     }
 
     VulkanPlatform::ImageSyncData imageSyncData;
+    fvkmemory::resource_ptr<VulkanSemaphore> acquireSemaphore;
 
     // Following is written as a loop to cover a few cases:
     //   - If resize is true from hasResized() above, then result == VK_ERROR_OUT_OF_DATE_KHR.
@@ -222,12 +287,21 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
         if (result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR) {
             // Following recreates the swapchain
 
-            // Calling flush multiple times is ok, since it's no-op if not recording.
-            if (mFlushAndWaitOnResize) {
-                mCommands->flush();
+            // Calling flush multiple times is ok, since it's no-op if not recording. If an image
+            // was acquired and then abandoned, then its semaphore must be waited on before the
+            // swapchain is destroyed.
+            if (mFlushAndWaitOnResize || mCommands->hasInjectedDependencies()) {
+                mCommands->flushWithDependencies();
                 mCommands->wait();
+                if (UTILS_UNLIKELY(mCommands->hasInjectedDependencies())) {
+                    // The submission failed, so there may still be an operation pending on a
+                    // semaphore that recreate() would destroy. Try again with the next frame.
+                    mNeedsRecreate = true;
+                    break;
+                }
             }
             if (UTILS_LIKELY(mPlatform->recreate(swapChain) == VK_SUCCESS)) {
+                mNeedsRecreate = false;
                 update();
                 swapchainRecreated = true;
             } else {
@@ -241,7 +315,21 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
                 break;
             }
         }
+        imageSyncData = {};
+        if (mProvidesAcquireSemaphore) {
+            if (!acquireSemaphore) {
+                acquireSemaphore = mCommands->acquireSemaphore();
+            }
+            imageSyncData.backendSemaphore = acquireSemaphore->getVkSemaphore();
+        }
         result = mPlatform->acquire(swapChain, &imageSyncData);
+        if (result == VK_SUBOPTIMAL_KHR) {
+            // Unlike an error, this did acquire an image and signals its semaphore. The image is
+            // not used, so there is no work to hold back, but something must wait on the semaphore
+            // before it can be signaled again or destroyed.
+            waitForImage(imageSyncData, acquireSemaphore, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+            mNeedsRecreate = true;
+        }
     }
 
     if (result != VK_SUCCESS) {
@@ -254,12 +342,8 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
 
     mCurrentSwapIndex = imageSyncData.imageIndex;
     assert_invariant(mCurrentSwapIndex < mFinishedDrawing.size());
-    mFinishedDrawing[mCurrentSwapIndex] = {};
-
-    if (imageSyncData.imageReadySemaphore != VK_NULL_HANDLE) {
-        mCommands->injectDependency(imageSyncData.imageReadySemaphore,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    }
+    releaseFinishedDrawing(mFinishedDrawing[mCurrentSwapIndex]);
+    waitForImage(imageSyncData, acquireSemaphore, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     mAcquired = true;
 
     return { true, swapchainRecreated };

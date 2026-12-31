@@ -323,19 +323,23 @@ VkResult VulkanPlatformSurfaceSwapChain::create() {
            << "depth=" << mSwapChainBundle.depthFormat << ", "
            << "protected=" << mSwapChainBundle.isProtected;
 
-    VkSemaphoreCreateInfo const semaphoreCreateInfo = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-    };
+    return result;
+}
 
-    for (uint32_t i = 0; i < IMAGE_READY_SEMAPHORE_COUNT; ++i) {
-        VkResult result = vkCreateSemaphore(mDevice, &semaphoreCreateInfo, nullptr,
-                mImageReady + i);
+VkSemaphore VulkanPlatformSurfaceSwapChain::getImageReadySemaphore() {
+    if (mCurrentImageReadyIndex == mImageReady.size()) {
+        VkSemaphoreCreateInfo const semaphoreCreateInfo = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        };
+        VkSemaphore semaphore = VK_NULL_HANDLE;
+        VkResult const result =
+                vkCreateSemaphore(mDevice, &semaphoreCreateInfo, VKALLOC, &semaphore);
         FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
                 << "Failed to create semaphore."
                 << " error=" << static_cast<int32_t>(result);
+        mImageReady.push_back(semaphore);
     }
-
-    return result;
+    return mImageReady[mCurrentImageReadyIndex];
 }
 
 VkResult VulkanPlatformSurfaceSwapChain::acquire(VulkanPlatform::ImageSyncData* outImageSyncData) {
@@ -343,10 +347,16 @@ VkResult VulkanPlatformSurfaceSwapChain::acquire(VulkanPlatform::ImageSyncData* 
         return VK_ERROR_SURFACE_LOST_KHR;
     }
 
-    mCurrentImageReadyIndex = (mCurrentImageReadyIndex + 1) % IMAGE_READY_SEMAPHORE_COUNT;
-    outImageSyncData->imageReadySemaphore = mImageReady[mCurrentImageReadyIndex];
+    bool const usesBackendSemaphore = outImageSyncData->backendSemaphore != VK_NULL_HANDLE;
+    outImageSyncData->imageReadySemaphore =
+            usesBackendSemaphore ? outImageSyncData->backendSemaphore : getImageReadySemaphore();
     VkResult result = vkAcquireNextImageKHR(mDevice, mSwapchain, UINT64_MAX,
             outImageSyncData->imageReadySemaphore, VK_NULL_HANDLE, &outImageSyncData->imageIndex);
+
+    // The semaphore is left unsignaled in case of an error.
+    if (!usesBackendSemaphore && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
+        mCurrentImageReadyIndex = (mCurrentImageReadyIndex + 1) % MAX_IMAGE_READY_SEMAPHORE_COUNT;
+    }
 
     // Users should be notified of a suboptimal surface, but it should not cause a cascade of
     // log messages or a loop of re-creations.
@@ -529,12 +539,11 @@ void VulkanPlatformSurfaceSwapChain::destroy() {
 
     VulkanPlatformSwapChainBase::destroy();
 
-    for (uint32_t i = 0; i < IMAGE_READY_SEMAPHORE_COUNT; ++i) {
-        if (mImageReady[i] != VK_NULL_HANDLE) {
-            vkDestroySemaphore(mDevice, mImageReady[i], VKALLOC);
-            mImageReady[i] = VK_NULL_HANDLE;
-        }
+    for (VkSemaphore const semaphore : mImageReady) {
+        vkDestroySemaphore(mDevice, semaphore, VKALLOC);
     }
+    mImageReady.clear();
+    mCurrentImageReadyIndex = 0;
     if (mSwapchain) {
         vkDestroySwapchainKHR(mDevice, mSwapchain, VKALLOC);
         mSwapchain = VK_NULL_HANDLE;

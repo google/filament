@@ -26,7 +26,6 @@
 
 #include "vulkan/memory/ResourcePointer.h"
 #include "vulkan/utils/CommandBufferAgeCounter.h"
-#include "vulkan/utils/StaticVector.h"
 
 #include <bluevk/BlueVK.h>
 
@@ -65,6 +64,9 @@ private:
 // The submission fence has shared ownership semantics because it is potentially wrapped by a
 // DriverApi fence object and should not be destroyed until both the DriverApi object is freed and
 // we're done waiting on the most recent submission of the given command buffer.
+//
+// An idle command buffer holds neither a fence nor a semaphore: the fence is acquired in begin(),
+// the semaphore in submit(), and both are released in reset().
 struct VulkanCommandBuffer {
     VulkanCommandBuffer(VulkanContext const& context, VulkanFencePool& fencePool, VkDevice device,
             VkQueue queue, VkCommandPool pool, VulkanSemaphoreManager* semaphoreManager,
@@ -97,18 +99,22 @@ struct VulkanCommandBuffer {
     fvkmemory::resource_ptr<VulkanSemaphore> submit();
 
     inline void refreshStatus(VkDevice device) {
+        assert_invariant(mFenceStatus);
         mFenceStatus->refreshStatus(device);
     }
 
     VkResult getStatus() {
+        assert_invariant(mFenceStatus);
         return mFenceStatus->getStatus();
     }
 
     std::shared_ptr<VulkanCmdFence> getFenceStatus() const {
+        assert_invariant(mFenceStatus);
         return mFenceStatus;
     }
 
     VkFence getVkFence() const {
+        assert_invariant(mFenceStatus);
         return mFenceStatus->getVkFence();
     }
 
@@ -134,8 +140,8 @@ private:
     bool const mIsProtected;
     VkQueue mQueue;
     VulkanSemaphoreManager* mSemaphoreManager;
-    fvkutils::StaticVector<VkSemaphore, 2> mWaitSemaphores;
-    fvkutils::StaticVector<VkPipelineStageFlags, 2> mWaitSemaphoreStages;
+    std::vector<VkSemaphore> mWaitSemaphores;
+    std::vector<VkPipelineStageFlags> mWaitSemaphoreStages;
     VkCommandBuffer mBuffer;
     fvkmemory::resource_ptr<VulkanSemaphore> mSubmission;
     std::shared_ptr<VulkanCmdFence> mFenceStatus;
@@ -143,6 +149,8 @@ private:
     uint64_t mAge;
 };
 
+// Allocates command buffers on demand, up to CAPACITY of them. Bursts leave behind fences and
+// command buffer memory that trim() releases once they have been idle for long enough.
 struct CommandBufferPool {
     using ActiveBuffers = utils::bitset64;
     static constexpr int8_t INVALID = -1;
@@ -158,6 +166,8 @@ struct CommandBufferPool {
     VulkanCommandBuffer& getRecording();
 
     void gc();
+    void trim();
+    void evictAll();
     void update();
     fvkmemory::resource_ptr<VulkanSemaphore> flush();
     void wait();
@@ -180,9 +190,30 @@ private:
     static_assert(sizeof(ActiveBuffers) * 8 >= CAPACITY);
 
     using BufferList = utils::FixedCapacityVector<std::unique_ptr<VulkanCommandBuffer>>;
+
+    // Number of fences that are created up front, and that trim() does not go below.
+    static constexpr uint32_t MIN_FENCE_COUNT = 4;
+
+    // The buffers from this index on are only used by bursts, because the lowest free index is
+    // always used first. trim() never releases the memory of the buffers below it, which would
+    // otherwise be allocated again in every frame.
+    static constexpr int STEADY_STATE_COMMAND_BUFFERS = 6;
+
+    // Releases the memory of the idle buffers from index `first` on.
+    void releaseIdleMemory(int first);
+
+    VulkanContext const& mContext;
     VkDevice mDevice;
+    VkQueue mQueue;
+    VulkanSemaphoreManager* mSemaphoreManager;
+    bool const mIsProtected;
     VkCommandPool mPool;
     ActiveBuffers mSubmitted;
+    // Buffers that were recorded since their memory was last released.
+    ActiveBuffers mHoldsMemory;
+    // Number of calls to trim() since a burst buffer was last recorded.
+    uint32_t mBurstIdleFrames = 0;
+    // Grows on demand. Bits in the bitsets above are indices into this list.
     std::vector<std::unique_ptr<VulkanCommandBuffer>> mBuffers;
     int8_t mRecording;
     VulkanFencePool mFencePool;
@@ -203,7 +234,7 @@ private:
 //    - This creates a guarantee of in-order execution.
 //    - Semaphores are recycled to prevent create / destroy churn.
 //
-// - Allows 1 user to inject a "dependency" semaphore that stalls the next flush.
+// - Allows users to inject "dependency" semaphores that stall the next flush.
 //    - This is used for asynchronous acquisition of a swap chain image, since the GPU
 //      might require a valid swap chain image when it starts executing the command buffer.
 //
@@ -242,8 +273,12 @@ public:
 
     // Returns the "rendering finished" semaphore for the most recent flush and removes
     // it from the existing dependency chain. This is especially useful for setting up
-    // vkQueuePresentKHR.
+    // vkQueuePresentKHR. Returns null if the most recent flush failed, in which case the signal of
+    // an earlier flush says nothing about the commands that were lost.
     fvkmemory::resource_ptr<VulkanSemaphore> acquireFinishedSignal() {
+        if (UTILS_UNLIKELY(mLastFlushFailed)) {
+            return {};
+        }
         fvkmemory::resource_ptr<VulkanSemaphore> sem = mLastSubmit;
         mLastSubmit = {};
         return sem;
@@ -253,16 +288,53 @@ public:
         return mLastFenceStatus;
     }
 
-    // Takes a semaphore that signals when the next flush can occur. Only one injected
-    // semaphore is allowed per flush. Useful after calling vkAcquireNextImageKHR.
-    // waitStage
-    void injectDependency(VkSemaphore next, VkPipelineStageFlags waitStage) {
-        mInjectedDependency = next;
-        mInjectedDependencyWaitStage = waitStage;
+    // Submits the current command buffer like flush() does, and starts one if that is what it takes
+    // to wait on the injected dependencies. To be used before the semaphores of the dependencies,
+    // or the swapchain that signals them, are destroyed.
+    bool flushWithDependencies();
+
+    // Takes a semaphore that signals when the next flush can occur. Useful after calling
+    // vkAcquireNextImageKHR. The next successful flush waits on all of the injected semaphores.
+    // `owner` identifies who can destroy the semaphore, see removeDependencies().
+    void injectDependency(VkSemaphore next, VkPipelineStageFlags waitStage,
+            void const* owner = nullptr) {
+        mInjectedDependencies.push_back({ next, waitStage, owner });
     }
 
-    // Destroys all command buffers that are no longer in use.
+    // Must be called before `owner` destroys its semaphores. This only has an effect if
+    // flushWithDependencies() failed.
+    void removeDependencies(void const* owner) {
+        std::erase_if(mInjectedDependencies,
+                [owner](Dependency const& dependency) { return dependency.owner == owner; });
+    }
+
+    // Returns true if there are semaphores that no flush has waited on yet.
+    bool hasInjectedDependencies() const { return !mInjectedDependencies.empty(); }
+
+    // Returns an unsignaled semaphore, which is recycled when it is no longer referenced. Use
+    // retainSemaphore() if there can be a pending operation on it by then.
+    fvkmemory::resource_ptr<VulkanSemaphore> acquireSemaphore() {
+        return mSemaphoreManager->acquire();
+    }
+
+    // Prevents `semaphore` from being recycled until the command buffer that is submitted by the
+    // next successful flush has completed.
+    void retainSemaphore(fvkmemory::resource_ptr<VulkanSemaphore> semaphore) {
+        // Everything has completed if this is reached after terminate().
+        if (mPool) {
+            mRetainedSemaphores.push_back(semaphore);
+        }
+    }
+
+    // Reclaims all command buffers that are no longer in use, without destroying anything.
     void gc();
+
+    // Releases the memory and the fences that bursts of command buffers left behind, once they have
+    // been idle for more than FVK_MAX_SYNC_OBJECT_AGE frames. Must be called once per frame.
+    void trim();
+
+    // Releases the memory and the fences of all of the idle command buffers.
+    void evictAll();
 
     // Waits for all outstanding command buffers to finish.
     void wait();
@@ -293,16 +365,21 @@ private:
     std::unique_ptr<CommandBufferPool> mPool;
     std::unique_ptr<CommandBufferPool> mProtectedPool;
 
-    VkSemaphore mInjectedDependency = VK_NULL_HANDLE;
+    struct Dependency {
+        VkSemaphore semaphore;
+        VkPipelineStageFlags waitStage;
+        void const* owner;
+    };
+    std::vector<Dependency> mInjectedDependencies;
+    std::vector<fvkmemory::resource_ptr<VulkanSemaphore>> mRetainedSemaphores;
     fvkmemory::resource_ptr<VulkanSemaphore> mLastSubmit;
+    bool mLastFlushFailed = false;
 
     // Start out with a completed fence, because if no commands have
     // been queued or submited, then by definition, all pending work
     // is complete.
     std::shared_ptr<VulkanCmdFence> mLastFenceStatus =
             VulkanCmdFence::completed();
-
-    VkPipelineStageFlags mInjectedDependencyWaitStage = 0;
 };
 
 } // namespace filament::backend

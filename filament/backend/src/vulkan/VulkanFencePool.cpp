@@ -30,12 +30,6 @@ using namespace utils;
 
 namespace filament::backend {
 
-namespace {
-
-static constexpr uint32_t TIME_BEFORE_EVICTION = 3;
-
-}  // namespace
-
 VulkanFencePool::VulkanFencePool(VulkanContext const& context,
                                  VkDevice device,
                                  uint32_t minPoolSize)
@@ -54,14 +48,23 @@ VulkanFencePool::VulkanFencePool(VulkanContext const& context,
 std::shared_ptr<VulkanCmdFence> VulkanFencePool::acquireFenceStatus() noexcept {
     utils::LockGuard const lock(mMutex);
     VkFence fence = acquireFence();
-    std::function<void(VkFence)> recycleFn = [this](VkFence fence) {
-        this->releaseFence(fence);
-    };
-    const auto fenceStatus = std::make_shared<VulkanCmdFence>(fence, recycleFn);
+    const auto fenceStatus =
+            std::make_shared<VulkanCmdFence>(fence, [this](VkFence fence, bool submitted) {
+                this->releaseFence(fence, submitted);
+            });
     // Store a weak pointer to the fence status, so we can clear the fence
     // later if terminate() is called.
     mFenceStatuses.push_back(std::weak_ptr<VulkanCmdFence>(fenceStatus));
     return fenceStatus;
+}
+
+void VulkanFencePool::removeExpiredStatuses() noexcept {
+    utils::LockGuard const lock(mMutex);
+    auto expiredStatuses = std::remove_if(mFenceStatuses.begin(), mFenceStatuses.end(),
+        [](const auto& fenceStatus) {
+            return fenceStatus.expired();
+        });
+    mFenceStatuses.erase(expiredStatuses, mFenceStatuses.end());
 }
 
 void VulkanFencePool::gc() noexcept {
@@ -69,19 +72,9 @@ void VulkanFencePool::gc() noexcept {
     FVK_SYSTRACE_START("vulkanfencepool::gc");
     utils::LockGuard const lock(mMutex);
 
-    // Clear any fence statuses that no longer exist.
-    auto expiredStatuses = std::remove_if(mFenceStatuses.begin(), mFenceStatuses.end(),
-        [](const auto& fenceStatus) {
-            return fenceStatus.expired();
-        });
-    mFenceStatuses.erase(expiredStatuses, mFenceStatuses.end());
-
-    if (++mCurrFrame <= TIME_BEFORE_EVICTION) {
-        return;
-    }
-
+    ++mCurrFrame;
     while (mNumFences > mMinPoolSize && !mFences.empty() &&
-           mFences.front().first + TIME_BEFORE_EVICTION < mCurrFrame) {
+           mFences.front().first + FVK_MAX_SYNC_OBJECT_AGE < mCurrFrame) {
         destroyFence(mFences.front().second);
         mFences.pop_front();
         --mNumFences;
@@ -90,13 +83,22 @@ void VulkanFencePool::gc() noexcept {
     FVK_SYSTRACE_END();
 }
 
+void VulkanFencePool::evictAll() noexcept {
+    utils::LockGuard const lock(mMutex);
+    for (auto const& [frame, fence] : mFences) {
+        destroyFence(fence);
+    }
+    mNumFences -= mFences.size();
+    mFences.clear();
+}
+
 void VulkanFencePool::terminate() noexcept {
     utils::LockGuard const lock(mMutex);
     for (const auto& weakFenceStatus : mFenceStatuses) {
         if (const auto fenceStatus = weakFenceStatus.lock()) {
             // Swap out the recycle function for the fence status, so that
             // it doesn't try to return the fence to this pool.
-            fenceStatus->swapRecycleFn([device = mDevice](VkFence fence) {
+            fenceStatus->swapRecycleFn([device = mDevice](VkFence fence, bool) {
                 vkDestroyFence(device, fence, VKALLOC);
             });
         }
@@ -123,15 +125,17 @@ VkFence VulkanFencePool::acquireFence() noexcept {
     }
 }
 
-void VulkanFencePool::releaseFence(VkFence fence) noexcept {
+void VulkanFencePool::releaseFence(VkFence fence, bool submitted) noexcept {
     // This only happens if fence allocation failed, which is a fairly
     // major issue.
     FILAMENT_CHECK_PRECONDITION(fence != VK_NULL_HANDLE);
 
     utils::LockGuard const lock(mMutex);
     // Reset the fence before returning it to the pool of available
-    // fences.
-    vkResetFences(mDevice, 1, &fence);
+    // fences. A fence that was never submitted is still unsignaled.
+    if (submitted) {
+        vkResetFences(mDevice, 1, &fence);
+    }
     mFences.push_back(std::make_pair(mCurrFrame, fence));
 }
 

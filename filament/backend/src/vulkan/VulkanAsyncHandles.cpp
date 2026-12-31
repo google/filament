@@ -189,13 +189,13 @@ void VulkanProgram::flushPushConstants(VkPipelineLayout layout) {
     mQueuedPushConstants.clear();
 }
 
-VulkanCmdFence::VulkanCmdFence(VkFence fence, std::function<void(VkFence)> recycleFn)
+VulkanCmdFence::VulkanCmdFence(VkFence fence, RecycleFn recycleFn)
     : mFence(fence), mRecycleFn(recycleFn) {
 }
 
 VulkanCmdFence::~VulkanCmdFence() {
     if (mRecycleFn != nullptr) {
-        mRecycleFn(mFence);
+        mRecycleFn(mFence, mSubmitted);
     }
 }
 
@@ -269,7 +269,15 @@ FenceStatus VulkanCmdFence::wait(VkDevice device, uint64_t const timeout,
     return FenceStatus::ERROR; // not supported
 }
 
-void VulkanCmdFence::swapRecycleFn(std::function<void(VkFence)> recycleFn) {
+bool VulkanCmdFence::waitForCompletion(VkDevice device) {
+    if (vkWaitForFences(device, 1, &mFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        return false;
+    }
+    setStatus(VK_SUCCESS);
+    return true;
+}
+
+void VulkanCmdFence::swapRecycleFn(RecycleFn recycleFn) {
     mRecycleFn = recycleFn;
 }
 
