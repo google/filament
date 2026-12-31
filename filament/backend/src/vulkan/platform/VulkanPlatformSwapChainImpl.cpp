@@ -27,6 +27,9 @@
 
 #include <backend/DriverEnums.h>
 
+#include <algorithm>
+#include <array>
+
 #include <errno.h>
 
 
@@ -37,58 +40,95 @@ namespace filament::backend {
 
 namespace {
 
-std::tuple<VkImage, VkDeviceMemory> createImageAndMemory(VulkanContext const& context,
-        VkDevice device, VkExtent2D extent, VkFormat format, bool isProtected) {
-    bool const isDepth = fvkutils::isVkDepthFormat(format);
-    // Filament expects blit() to work with any texture, so we almost always set these usage flags
-    // (see copyFrame() and readPixels()).
-    VkImageUsageFlags const blittable =
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+struct AllocatedImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    bool isTransient = false;
+};
 
-    VkImageCreateInfo imageInfo {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .flags = isProtected ? VK_IMAGE_CREATE_PROTECTED_BIT : VkImageCreateFlags(0),
-        .imageType = VK_IMAGE_TYPE_2D,
-        .format = format,
-        .extent = {extent.width, extent.height, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = blittable | (isDepth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                                      : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+AllocatedImage createImageAndMemory(VulkanContext const& context, VkDevice device,
+        VkExtent2D extent, VkFormat format, bool isProtected, bool isReadable) {
+    bool const isDepth = fvkutils::isVkDepthFormat(format) || fvkutils::isVkStencilFormat(format);
+    bool useTransientDepth = isDepth && !isReadable && !isProtected &&
+            context.isLazilyAllocatedMemorySupported();
+
+    auto const makeImageInfo = [&](bool const transient) {
+        VkImageUsageFlags usage = 0;
+        if (isDepth) {
+            usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            if (transient) {
+                usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+            } else if (isReadable) {
+                usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            }
+        } else {
+            // Filament expects blit() and readPixels() to work with swapchain color images
+            // (see copyFrame() and readPixels()).
+            usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        }
+        return VkImageCreateInfo {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .flags = isProtected ? VK_IMAGE_CREATE_PROTECTED_BIT : VkImageCreateFlags(0),
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = format,
+            .extent = { extent.width, extent.height, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = usage,
+        };
     };
-    VkImage image;
+
+    VkImageCreateInfo imageInfo = makeImageInfo(useTransientDepth);
+    VkImage image = VK_NULL_HANDLE;
     VkResult result = vkCreateImage(device, &imageInfo, VKALLOC, &image);
     FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
             << "Unable to create image: " << static_cast<int32_t>(result);
 
     // Allocate memory for the VkImage and bind it.
-    VkDeviceMemory imageMemory;
     VkMemoryRequirements memReqs;
     vkGetImageMemoryRequirements(device, image, &memReqs);
 
-    const VkFlags requiredMemoryFlags =
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-        (isProtected ? VK_MEMORY_PROPERTY_PROTECTED_BIT : 0U);
-    uint32_t memoryTypeIndex
-            = context.selectMemoryType(memReqs.memoryTypeBits, requiredMemoryFlags);
+    VkFlags requiredMemoryFlags =
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+            (isProtected ? VK_MEMORY_PROPERTY_PROTECTED_BIT : 0U) |
+            (useTransientDepth ? VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT : 0U);
+    uint32_t memoryTypeIndex =
+            context.selectMemoryType(memReqs.memoryTypeBits, requiredMemoryFlags);
+
+    if (useTransientDepth && memoryTypeIndex >= VK_MAX_MEMORY_TYPES) {
+        // The device exposes a lazily allocated memory type, but this depth format does not
+        // support it. Fall back to a non-transient device-local depth image.
+        vkDestroyImage(device, image, VKALLOC);
+        useTransientDepth = false;
+        imageInfo = makeImageInfo(false);
+        result = vkCreateImage(device, &imageInfo, VKALLOC, &image);
+        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
+                << "Unable to create fallback depth image: " << static_cast<int32_t>(result);
+        vkGetImageMemoryRequirements(device, image, &memReqs);
+        requiredMemoryFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        memoryTypeIndex = context.selectMemoryType(memReqs.memoryTypeBits, requiredMemoryFlags);
+    }
 
     FILAMENT_CHECK_POSTCONDITION(memoryTypeIndex < VK_MAX_MEMORY_TYPES)
             << "VulkanPlatformSwapChainBase: unable to find a memory type that meets requirements.";
 
-    VkMemoryAllocateInfo allocInfo = {
+    VkDeviceMemory imageMemory = VK_NULL_HANDLE;
+    VkMemoryAllocateInfo const allocInfo = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = memReqs.size,
         .memoryTypeIndex = memoryTypeIndex,
     };
-    result = vkAllocateMemory(device, &allocInfo, nullptr, &imageMemory);
+    result = vkAllocateMemory(device, &allocInfo, VKALLOC, &imageMemory);
     FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS) << "Unable to allocate image memory."
                                                        << " error=" << static_cast<int32_t>(result);
     result = vkBindImageMemory(device, image, imageMemory, 0);
     FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS) << "Unable to bind image."
                                                        << " error=" << static_cast<int32_t>(result);
-    return std::tuple(image, imageMemory);
+    return { image, imageMemory, useTransientDepth };
 }
 
 VkFormat selectDepthFormat(fvkutils::VkFormatList const& depthFormats, bool hasStencil) {
@@ -118,16 +158,18 @@ void VulkanPlatformSwapChainBase::destroy() {
         }
     }
     mSwapChainBundle.depth = VK_NULL_HANDLE;
+    mSwapChainBundle.isDepthTransient = false;
 
     // Note: Hardware-backed swapchain images are not owned by us and should not be destroyed.
     mSwapChainBundle.colors.clear();
 }
 
-VkImage VulkanPlatformSwapChainBase::createImage(VkExtent2D extent, VkFormat format,
-        bool isProtected) {
-    auto [image, memory] = createImageAndMemory(mContext, mDevice, extent, format, isProtected);
-    mMemory.insert({image, memory});
-    return image;
+VulkanPlatformSwapChainBase::CreatedImage VulkanPlatformSwapChainBase::createImage(
+        VkExtent2D extent, VkFormat format, bool isProtected, bool isReadable) {
+    AllocatedImage const created =
+            createImageAndMemory(mContext, mDevice, extent, format, isProtected, isReadable);
+    mMemory.insert({ created.image, created.memory });
+    return { created.image, created.isTransient };
 }
 
 bool VulkanPlatformSwapChainBase::queryCompositorTiming(
@@ -151,7 +193,8 @@ int VulkanPlatformSwapChainBase::setFrameRate(float,
 
 VulkanPlatformSurfaceSwapChain::VulkanPlatformSurfaceSwapChain(VulkanContext const& context,
         VkPhysicalDevice physicalDevice, VkDevice device, VkQueue queue, VkInstance instance,
-        VkSurfaceKHR surface, VkExtent2D fallbackExtent, void* nativeWindow, uint64_t flags)
+        VkSurfaceKHR surface, VkExtent2D fallbackExtent, void* nativeWindow, uint64_t flags,
+        uint32_t desiredImageCount)
     : VulkanPlatformSwapChainBase(context, device, queue),
       mInstance(instance),
       mPhysicalDevice(physicalDevice),
@@ -160,9 +203,30 @@ VulkanPlatformSurfaceSwapChain::VulkanPlatformSurfaceSwapChain(VulkanContext con
       mUsesRGB((flags & backend::SWAP_CHAIN_CONFIG_SRGB_COLORSPACE) != 0),
       mHasStencil((flags & backend::SWAP_CHAIN_HAS_STENCIL_BUFFER) != 0),
       mIsProtected((flags & backend::SWAP_CHAIN_CONFIG_PROTECTED_CONTENT) != 0),
+      mIsReadable((flags & backend::SWAP_CHAIN_CONFIG_READABLE) != 0),
+      mDesiredImageCount(desiredImageCount),
       mNativeWindow(nativeWindow) {
     assert_invariant(surface);
     create();
+}
+
+uint32_t VulkanPlatformSurfaceSwapChain::selectSwapChainImageCount(
+        uint32_t const requestedImageCount, uint32_t const minImageCount,
+        uint32_t const maxImageCount) noexcept {
+    // Request one more than minImageCount for double-buffered surfaces (avoiding presentation
+    // stalls), but cap the default heuristic at 3 when minImageCount is already 3+ so we do not
+    // allocate an unnecessary 4th full-resolution swapchain image.
+    uint32_t desiredImageCount = requestedImageCount != 0
+            ? std::max(requestedImageCount, minImageCount)
+            : (minImageCount >= 3 ? minImageCount : minImageCount + 1);
+
+    // According to section 30.5 of VK 1.1, maxImageCount of zero means "that there is no limit on
+    // the number of images, though there may be limits related to the total amount of memory used
+    // by presentable images."
+    if (maxImageCount != 0 && desiredImageCount > maxImageCount) {
+        desiredImageCount = maxImageCount;
+    }
+    return desiredImageCount;
 }
 
 VulkanPlatformSurfaceSwapChain::~VulkanPlatformSurfaceSwapChain() {
@@ -193,21 +257,14 @@ VkResult VulkanPlatformSurfaceSwapChain::create() {
     VkSurfaceCapabilitiesKHR caps;
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(mPhysicalDevice, mSurface, &caps);
 
-    // The general advice is to require one more than the minimum swap chain length, since the
-    // absolute minimum could easily require waiting for a driver or presentation layer to release
-    // the previous frame's buffer. The only situation in which we'd ask for the minimum length is
-    // when using a MAILBOX presentation strategy for low-latency situations where tearing is
-    // acceptable.
     uint32_t const maxImageCount = caps.maxImageCount;
     uint32_t const minImageCount = caps.minImageCount;
-    uint32_t desiredImageCount = minImageCount + 1;
-
-    // According to section 30.5 of VK 1.1, maxImageCount of zero means "that there is no limit on
-    // the number of images, though there may be limits related to the total amount of memory used
-    // by presentable images."
-    if (maxImageCount != 0 && desiredImageCount > maxImageCount) {
-        FVK_LOGE << "Swap chain does not support " << desiredImageCount << " images.";
-        desiredImageCount = caps.minImageCount;
+    uint32_t const desiredImageCount =
+            selectSwapChainImageCount(mDesiredImageCount, minImageCount, maxImageCount);
+    if (mDesiredImageCount != 0 && maxImageCount != 0 && mDesiredImageCount > maxImageCount) {
+        FVK_LOGW << "Requested swap chain image count (" << mDesiredImageCount
+                 << ") exceeds maxImageCount (" << maxImageCount << "); clamping to "
+                 << desiredImageCount << ".";
     }
 
     // Find a suitable surface format.
@@ -311,9 +368,12 @@ VkResult VulkanPlatformSurfaceSwapChain::create() {
     mSwapChainBundle.colorFormat = surfaceFormat.format;
     mSwapChainBundle.depthFormat =
             selectDepthFormat(mContext.getAttachmentDepthStencilFormats(), mHasStencil);
-    mSwapChainBundle.depth = createImage(mSwapChainBundle.extent,
-            mSwapChainBundle.depthFormat, mIsProtected);
+    CreatedImage const depth = createImage(mSwapChainBundle.extent,
+            mSwapChainBundle.depthFormat, mIsProtected, mIsReadable);
+    mSwapChainBundle.depth = depth.image;
     mSwapChainBundle.isProtected = mIsProtected;
+    mSwapChainBundle.isReadable = mIsReadable;
+    mSwapChainBundle.isDepthTransient = depth.isTransient;
 
     FVK_LOGI << "vkCreateSwapchain"
            << ": " << mSwapChainBundle.extent.width << "x" << mSwapChainBundle.extent.height << ", "
@@ -321,7 +381,9 @@ VkResult VulkanPlatformSurfaceSwapChain::create() {
            << "swapchain-size=" << mSwapChainBundle.colors.size() << ", "
            << "identity-transform=" << (caps.currentTransform == 1) << ", "
            << "depth=" << mSwapChainBundle.depthFormat << ", "
-           << "protected=" << mSwapChainBundle.isProtected;
+           << "protected=" << mSwapChainBundle.isProtected << ", "
+           << "readable=" << mSwapChainBundle.isReadable << ", "
+           << "transient-depth=" << mSwapChainBundle.isDepthTransient;
 
     VkSemaphoreCreateInfo const semaphoreCreateInfo = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
@@ -545,22 +607,27 @@ VulkanPlatformHeadlessSwapChain::VulkanPlatformHeadlessSwapChain(VulkanContext c
         VkDevice device, VkQueue queue, VkExtent2D extent, uint64_t flags)
     : VulkanPlatformSwapChainBase(context, device, queue),
       mCurrentIndex(0) {
+    bool const isReadable = (flags & backend::SWAP_CHAIN_CONFIG_READABLE) != 0;
     mSwapChainBundle.extent = extent;
     mSwapChainBundle.colorFormat = (flags & backend::SWAP_CHAIN_CONFIG_SRGB_COLORSPACE) != 0
                                            ? VK_FORMAT_R8G8B8A8_SRGB
                                            : VK_FORMAT_R8G8B8A8_UNORM;
+    mSwapChainBundle.isReadable = isReadable;
 
     auto& images = mSwapChainBundle.colors;
     images.reserve(HEADLESS_SWAPCHAIN_SIZE);
     images.resize(HEADLESS_SWAPCHAIN_SIZE);
     for (size_t i = 0; i < HEADLESS_SWAPCHAIN_SIZE; ++i) {
-        images[i] = createImage(extent, mSwapChainBundle.colorFormat, false);
+        images[i] = createImage(extent, mSwapChainBundle.colorFormat, false, isReadable).image;
     }
 
     bool const hasStencil = (flags & backend::SWAP_CHAIN_HAS_STENCIL_BUFFER) != 0;
     mSwapChainBundle.depthFormat =
             selectDepthFormat(mContext.getAttachmentDepthStencilFormats(), hasStencil);
-    mSwapChainBundle.depth = createImage(extent, mSwapChainBundle.depthFormat, false);
+    CreatedImage const depth =
+            createImage(extent, mSwapChainBundle.depthFormat, false, isReadable);
+    mSwapChainBundle.depth = depth.image;
+    mSwapChainBundle.isDepthTransient = depth.isTransient;
 }
 
 VulkanPlatformHeadlessSwapChain::~VulkanPlatformHeadlessSwapChain() {

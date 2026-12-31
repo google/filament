@@ -2548,7 +2548,8 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         }
 
         VulkanAttachment& depthStencil = rt->getDepthStencil();
-        if (depthStencil.texture->isTransientAttachment()) {
+        if (depthStencil.texture->isTransientAttachment() ||
+                (swapchain && !swapchain->isReadable())) {
             discardEndVal |= TargetBufferFlags::DEPTH_AND_STENCIL;
         }
 
@@ -2572,7 +2573,67 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     mPipelineCache.bindRenderPass(renderPass, 0);
 
+    // Single-buffered headless swapchains reuse the same color image across frames without
+    // transitioning through PRESENT, and all swapchains (surface and headless) share a single
+    // depth image across frames without layout transitions. Emit explicit WAW/RAW barriers when
+    // these attachments are already in attachment layout, because VulkanCommands::flush() chains
+    // submissions at FRAGMENT_SHADER | TRANSFER (which does not cover EARLY_FRAGMENT_TESTS or
+    // same-image COLOR_ATTACHMENT_OUTPUT WAW).
+    fvkmemory::resource_ptr<VulkanTexture> headlessColor;
+    fvkmemory::resource_ptr<VulkanTexture> swapchainDepth;
+    bool needsHeadlessColorBarrier = false;
+    bool needsSwapchainDepthBarrier = false;
+    if (swapchain) {
+        if (swapchain->isHeadless()) {
+            headlessColor = swapchain->getCurrentColor();
+            needsHeadlessColorBarrier = headlessColor &&
+                    headlessColor->getLayout(0, 0) == VulkanLayout::COLOR_ATTACHMENT;
+        }
+        swapchainDepth = swapchain->getDepth();
+        needsSwapchainDepthBarrier = swapchainDepth &&
+                swapchainDepth->getLayout(0, 0) == VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
+    }
+
     rt->emitBarriersBeginRenderPass(*commandBuffer);
+
+    if (needsHeadlessColorBarrier) {
+        VkImageMemoryBarrier const barrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = headlessColor->getVkImage(),
+            .subresourceRange = headlessColor->getPrimaryViewRange(),
+        };
+        vkCmdPipelineBarrier(cmdbuffer,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                0, 0, nullptr, 0, nullptr, 1, &barrier);
+    }
+    if (needsSwapchainDepthBarrier) {
+        VkImageMemoryBarrier const barrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = swapchainDepth->getVkImage(),
+            .subresourceRange = swapchainDepth->getPrimaryViewRange(),
+        };
+        vkCmdPipelineBarrier(cmdbuffer,
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                0, 0, nullptr, 0, nullptr, 1, &barrier);
+    }
 
     // Create the VkFramebuffer or fetch it from cache.
     VulkanFboCache::FboAttachments const& fboAttachments = rt->getFboAttachments();
@@ -2847,6 +2908,13 @@ void VulkanDriver::stopCapture(int) {}
 void VulkanDriver::readPixels(Handle<HwRenderTarget> src, uint32_t x, uint32_t y, uint32_t width,
         uint32_t height, PixelBufferDescriptor&& pbd) {
     auto srcTarget = resource_ptr<VulkanRenderTarget>::cast(&mResourceManager, src);
+    bool const isDepthStencil = pbd.format == PixelDataFormat::DEPTH_COMPONENT ||
+            pbd.format == PixelDataFormat::DEPTH_STENCIL;
+    if (isDepthStencil && srcTarget->isSwapChain()) {
+        FILAMENT_CHECK_PRECONDITION(mCurrentSwapChain && mCurrentSwapChain->isReadable())
+                << "Cannot readPixels depth/stencil from a non-readable swap chain; create the "
+                   "swap chain with SWAP_CHAIN_CONFIG_READABLE.";
+    }
     endCommandRecording();
     mReadPixels.run(srcTarget, x, y, width, height, std::move(pbd));
 }

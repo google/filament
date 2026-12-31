@@ -32,6 +32,10 @@
 VK_DEFINE_HANDLE(VmaAllocator)
 VK_DEFINE_HANDLE(VmaPool)
 
+namespace test {
+struct VulkanSwapChainMemoryTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 struct VulkanCommandBuffer;
@@ -395,6 +399,7 @@ private:
 
     // For convenience so that VulkanPlatform can initialize the private fields.
     friend class VulkanPlatform;
+    friend struct ::test::VulkanSwapChainMemoryTestPeer;
 };
 
 }// namespace filament::backend
