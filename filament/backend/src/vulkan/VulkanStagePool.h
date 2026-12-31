@@ -25,6 +25,7 @@
 
 #include <backend/DriverEnums.h>
 
+#include <functional>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>

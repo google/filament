@@ -33,9 +33,10 @@
 #include <utils/Mutex.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
-#include <functional>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <utility>
 #include <vector>
@@ -168,8 +169,10 @@ private:
 
 // Wrapper to enable use of shared_ptr for implementing shared ownership of low-level Vulkan fences.
 struct VulkanCmdFence {
-    explicit VulkanCmdFence(VkFence fence,
-                            std::function<void(VkFence)> recycleFn = nullptr);
+    // Wraps a fence that is given back to `pool` on destruction. This object can be destroyed on
+    // any thread, and can outlive VulkanFencePool::terminate(). However, it must be destroyed
+    // before the VkDevice is, which also applies to the holders outside of the backend.
+    explicit VulkanCmdFence(VkFence fence, std::shared_ptr<VulkanFencePool> pool = nullptr);
     ~VulkanCmdFence();
 
     // Creates a VulkanCmdFence with its status set to VK_SUCCESS. It holds
@@ -185,8 +188,24 @@ struct VulkanCmdFence {
         setStatus(VK_NOT_READY);
     }
 
+    // Updates the status to reflect the fact that the underlying fence is known to have signaled,
+    // notifying all listeners of mCond. Does nothing unless the fence is pending, i.e. submitted
+    // and not yet known to have completed or failed.
+    void markCompleted() {
+        std::lock_guard const l(mLock);
+        if (mStatus == VK_NOT_READY) {
+            mStatus = VK_SUCCESS;
+            mCond.notify_all();
+        }
+    }
+
     // Checks the underlying fence to see if the underlying process is complete.
-    // Updates the underlying status if the fence has signaled.
+    // Updates the underlying status if the fence has signaled or if the device is lost. Does
+    // nothing unless the fence is pending, because a fence that has completed or failed never
+    // changes status again.
+    //
+    // Any other error (e.g. running out of memory) says nothing about the state of the fence. The
+    // commands that it guards might still be executing, so the fence remains pending.
     void refreshStatus(VkDevice device);
 
     inline VkFence getVkFence() {
@@ -210,19 +229,20 @@ struct VulkanCmdFence {
         mCond.notify_all();
     }
 
+    // Marks the fence as failed, because its submission failed or because the device was lost. Does
+    // nothing if the fence has already completed or failed. This lets the command buffer be
+    // reclaimed, so it must not be called while the GPU might still be executing it.
     void fail(VkResult const error) {
         std::lock_guard const l(mLock);
+        if (mStatus != VK_INCOMPLETE && mStatus != VK_NOT_READY) {
+            return;
+        }
         mStatus = error;
         mCanceled = true;
         mCond.notify_all();
     }
 
 private:
-    // The lifecycle of this object will often be managed by a
-    // VulkanFencePool. This allows it to update the recycle function
-    // when the pool is being terminated.
-    friend class VulkanFencePool;
-
     // Updates the status of the fence, notifying all listeners of
     // mCond.
     void setStatus(VkResult const value) {
@@ -230,11 +250,6 @@ private:
         mStatus = value;
         mCond.notify_all();
     }
-
-    // Used by the fence pool when it terminates, essentially
-    // used to transfer ownership of the VkFence from the fence pool
-    // to this VulkanCmdFence.
-    void swapRecycleFn(std::function<void(VkFence)> recycleFn);
 
     std::shared_mutex mLock; // NOLINT(*-include-cleaner)
     std::condition_variable_any mCond;
@@ -245,7 +260,8 @@ private:
     VkResult mStatus{ VK_INCOMPLETE };
     VkFence const mFence;
 
-    std::function<void(VkFence)> mRecycleFn;
+    // Null if there is no fence to give back (see completed()).
+    std::shared_ptr<VulkanFencePool> const mPool;
 };
 
 struct VulkanFence : public HwFence, fvkmemory::ThreadSafeResource {

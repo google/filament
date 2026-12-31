@@ -650,6 +650,7 @@ if (FILAMENT_BUILD_TESTING)
                     test/test_VulkanCommandBufferAgeCounter.cpp
                     test/test_VulkanExternalImageFallback.cpp
                     test/test_VulkanFboCache.cpp
+                    test/test_VulkanFencePool.cpp
                     test/test_VulkanSpirvUtils.cpp
                     test/test_VulkanStagingBufferBypass.cpp
                     test/test_VulkanYuvStaging.cpp

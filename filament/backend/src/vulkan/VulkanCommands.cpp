@@ -30,7 +30,11 @@
 #include <utils/Log.h>
 #include <utils/Panic.h>
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <utility>
 
 using namespace bluevk;
@@ -41,6 +45,15 @@ namespace filament::backend {
 namespace {
 
 using Timestamp = VulkanGroupMarkers::Timestamp;
+
+// The number of times that vkWaitForFences is called before falling back to vkQueueWaitIdle.
+constexpr int MAX_WAIT_ATTEMPTS = 3;
+
+// Returns true the first time it is called with a given flag. The flags are shared by all of the
+// engines of the process, which run on different threads.
+bool shouldLogOnce(std::atomic<bool>& logged) {
+    return !logged.exchange(true, std::memory_order_relaxed);
+}
 
 inline bool isGroupMarkerEnabled(VulkanContext const& context) {
 #if FVK_ENABLED(FVK_DEBUG_PRINT_GROUP_MARKERS)
@@ -235,9 +248,8 @@ fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
     mWaitSemaphores.clear();
     mWaitSemaphoreStages.clear();
     if (UTILS_UNLIKELY(result != VK_SUCCESS)) {
-        static bool sLoggedSubmitError = false;
-        if (!sLoggedSubmitError) {
-            sLoggedSubmitError = true;
+        static std::atomic<bool> sLoggedSubmitError = false;
+        if (shouldLogOnce(sLoggedSubmitError)) {
             FVK_LOGE << "vkQueueSubmit failed with error=" << static_cast<int32_t>(result)
                      << "; dropping command buffer.";
         }
@@ -252,8 +264,9 @@ CommandBufferPool::CommandBufferPool(VulkanContext const& context, VkDevice devi
         uint8_t queueFamilyIndex, VulkanSemaphoreManager* semaphoreManager, bool isProtected,
         fvkutils::CommandBufferAgeCounter& ageCounter, std::function<void()> drainAllPools)
     : mDevice(device),
+      mQueue(queue),
       mRecording(INVALID),
-      mFencePool(context, device, CAPACITY),
+      mFencePool(VulkanFencePool::create(context, device, CAPACITY)),
       mCounter(ageCounter),
       mDrainAllPools(std::move(drainAllPools)) {
     VkCommandPoolCreateInfo createInfo = {
@@ -267,15 +280,15 @@ CommandBufferPool::CommandBufferPool(VulkanContext const& context, VkDevice devi
 
     for (size_t i = 0; i < CAPACITY; ++i) {
         mBuffers.emplace_back(std::make_unique<VulkanCommandBuffer>(
-                context, mFencePool, device, queue, mPool, semaphoreManager, isProtected));
+                context, *mFencePool, device, queue, mPool, semaphoreManager, isProtected));
     }
 }
 
 CommandBufferPool::~CommandBufferPool() {
     wait();
-    gc();
+    reclaimCompleted();
     vkDestroyCommandPool(mDevice, mPool, VKALLOC);
-    mFencePool.terminate();
+    mFencePool->terminate();
 }
 
 VulkanCommandBuffer& CommandBufferPool::getRecording() {
@@ -291,9 +304,12 @@ VulkanCommandBuffer& CommandBufferPool::getRecording() {
         return INVALID;
     };
 
-    while ((mRecording = findNext()) == INVALID) {
-        wait();
-        gc();
+    // Waiting for a single command buffer keeps the GPU busy with the others. This normally frees a
+    // slot in one iteration, but finding out which command buffer completed can fail. In that case,
+    // wait for all of them, which frees every slot without having to find out.
+    for (bool waitAll = false; (mRecording = findNext()) == INVALID; waitAll = true) {
+        wait(waitAll);
+        reclaimCompleted();
     }
 
     // The age window is shared with the other pool and only advances once the oldest in-flight
@@ -320,20 +336,25 @@ VulkanCommandBuffer& CommandBufferPool::getRecording() {
 }
 
 void CommandBufferPool::gc() {
+    reclaimCompleted();
+    mFencePool->gc();
+}
+
+void CommandBufferPool::reclaimCompleted() {
     FVK_SYSTRACE_CONTEXT();
-    FVK_SYSTRACE_START("CommandBufferPool::gc");
+    FVK_SYSTRACE_START("CommandBufferPool::reclaimCompleted");
     ActiveBuffers reclaimed;
     mSubmitted.forEachSetBit([this,&reclaimed] (size_t index) {
         auto& buffer = mBuffers[index];
         VkResult const status = buffer->getStatus();
-        if (status == VK_SUCCESS || status < 0) {
+        // Without either of these, the GPU might still be using the buffer and its resources.
+        if (status == VK_SUCCESS || status == VK_ERROR_DEVICE_LOST) {
             reclaimed.set(index, true);
             mCounter.release(buffer->age());
             buffer->reset();
         }
     });
     mSubmitted &= ~reclaimed;
-    mFencePool.gc();
     FVK_SYSTRACE_END();
 }
 
@@ -362,29 +383,65 @@ fvkmemory::resource_ptr<VulkanSemaphore> CommandBufferPool::flush() {
     return submitSemaphore;
 }
 
-void CommandBufferPool::wait() {
-    uint8_t count = 0;
+void CommandBufferPool::wait(bool const waitAll) {
+    uint32_t count = 0;
     VkFence fences[CAPACITY];
-    mSubmitted.forEachSetBit([this, &count, &fences] (size_t index) {
-        fences[count++] = mBuffers[index]->getVkFence();
-    });
-    if (count) {
-        VkResult const result = vkWaitForFences(mDevice, count, fences, VK_TRUE, UINT64_MAX);
-        assert_invariant(result == VK_SUCCESS);
-        if (UTILS_UNLIKELY(result != VK_SUCCESS)) {
-            static bool sLoggedWaitError = false;
-            if (!sLoggedWaitError) {
-                sLoggedWaitError = true;
-                FVK_LOGE << "vkWaitForFences failed with error=" << static_cast<int32_t>(result);
-            }
-            VkResult const err = result < 0 ? result : VK_ERROR_UNKNOWN;
-            mSubmitted.forEachSetBit([this, err](size_t index) {
-                mBuffers[index]->getFenceStatus()->fail(err);
-            });
-            return;
+    ActiveBuffers pending;
+    mSubmitted.forEachSetBit([this, &count, &fences, &pending] (size_t index) {
+        if (mBuffers[index]->getStatus() == VK_NOT_READY) {
+            fences[count++] = mBuffers[index]->getVkFence();
+            pending.set(index, true);
         }
+    });
+    // Without waitAll, a command buffer that is already known to have completed is enough.
+    if (count == 0 || (!waitAll && pending != mSubmitted)) {
+        return;
     }
-    update();
+
+    VkResult result;
+    int attempts = 0;
+    do {
+        result = vkWaitForFences(mDevice, count, fences, waitAll ? VK_TRUE : VK_FALSE, UINT64_MAX);
+    } while (UTILS_UNLIKELY(result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) &&
+            ++attempts < MAX_WAIT_ATTEMPTS);
+
+    if (UTILS_LIKELY(result == VK_SUCCESS && !waitAll)) {
+        update();
+        return;
+    }
+
+    if (UTILS_UNLIKELY(result != VK_SUCCESS)) {
+        static std::atomic<bool> sLoggedWaitError = false;
+        if (shouldLogOnce(sLoggedWaitError)) {
+            FVK_LOGE << "vkWaitForFences failed with error=" << static_cast<int32_t>(result);
+        }
+        if (result != VK_ERROR_DEVICE_LOST) {
+            // The command buffers might still be executing. Enough of them might have completed
+            // already, otherwise wait for the whole queue instead.
+            update();
+            uint32_t stillPending = 0;
+            pending.forEachSetBit([this, &stillPending](size_t index) {
+                stillPending += mBuffers[index]->getStatus() == VK_NOT_READY ? 1 : 0;
+            });
+            if (stillPending == 0 || (!waitAll && stillPending < count)) {
+                return;
+            }
+            result = vkQueueWaitIdle(mQueue);
+            FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST)
+                    << "Unable to wait for the submitted command buffers."
+                    << " error=" << static_cast<int32_t>(result);
+        }
+        assert_invariant(result != VK_ERROR_DEVICE_LOST);
+    }
+
+    // The outcome is the same for every fence, so there is no need to query them one by one.
+    pending.forEachSetBit([this, result](size_t index) {
+        if (UTILS_LIKELY(result == VK_SUCCESS)) {
+            mBuffers[index]->markCompleted();
+        } else {
+            mBuffers[index]->getFenceStatus()->fail(result);
+        }
+    });
 }
 
 void CommandBufferPool::waitFor(VkSemaphore previousAction, VkPipelineStageFlags waitStage) {
@@ -439,7 +496,7 @@ void VulkanCommands::drainAllPools() {
     // Waiting on every submitted fence and reclaiming the buffers releases every submitted age,
     // which leaves at most one recording buffer per pool in the counter's window.
     wait();
-    gc();
+    reclaimCompleted();
 }
 
 void VulkanCommands::terminate() {
@@ -529,7 +586,6 @@ void VulkanCommands::wait() {
 }
 
 void VulkanCommands::gc() {
-    // Like flush() and wait(), this can be reached (e.g. from finish()) after terminate().
     if (!mPool) {
         return;
     }
@@ -537,14 +593,34 @@ void VulkanCommands::gc() {
     FVK_SYSTRACE_CONTEXT();
     FVK_SYSTRACE_START("commands::gc");
 
-    // Pool gc() only reclaims buffers whose cached fence status is VK_SUCCESS, which is otherwise
-    // refreshed only in tick(). Refresh it here so that ages of buffers that completed since then
-    // are released now, rather than leaving the staging buffer bypass to treat them as busy.
+    // See reclaimCompleted().
     updateFences();
 
     mPool->gc();
     if (mProtectedPool) {
         mProtectedPool->gc();
+    }
+    FVK_SYSTRACE_END();
+}
+
+void VulkanCommands::reclaimCompleted() {
+    // Like flush() and wait(), this can be reached (e.g. from finish()) after terminate().
+    if (!mPool) {
+        return;
+    }
+
+    FVK_SYSTRACE_CONTEXT();
+    FVK_SYSTRACE_START("commands::reclaimCompleted");
+
+    // The pools only reclaim buffers whose cached fence status is VK_SUCCESS, which is otherwise
+    // refreshed only in tick(). Refresh it here so that ages of buffers that completed since then
+    // are released now, rather than leaving the staging buffer bypass to treat them as busy. This
+    // only queries the fences that were still pending the last time.
+    updateFences();
+
+    mPool->reclaimCompleted();
+    if (mProtectedPool) {
+        mProtectedPool->reclaimCompleted();
     }
     FVK_SYSTRACE_END();
 }

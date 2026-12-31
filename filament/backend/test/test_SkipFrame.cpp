@@ -33,9 +33,11 @@
 
 #if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
 #include "vulkan/VulkanBufferCache.h"
+#include "vulkan/VulkanCommands.h"
 #include "vulkan/VulkanConstants.h"
 #include "vulkan/VulkanDriver.h"
 #include "vulkan/VulkanFboCache.h"
+#include "vulkan/VulkanFencePool.h"
 #include "vulkan/VulkanPipelineCache.h"
 #include "vulkan/VulkanStagePool.h"
 #include "vulkan/memory/ResourceManager.h"
@@ -132,6 +134,12 @@ struct SkipFrameTestPeer {
 
     static uint64_t pipelineCacheCurrentTime(VulkanDriver const& driver) noexcept {
         return driver.mPipelineCache.mCurrentTime;
+    }
+
+    static uint64_t fencePoolCurrentFrame(VulkanDriver const& driver) noexcept {
+        VulkanFencePool& pool = *driver.mCommands.mPool->mFencePool;
+        utils::LockGuard const lock(pool.mMutex);
+        return pool.mCurrFrame;
     }
 #endif
 
@@ -423,6 +431,48 @@ TEST_F(BackendTest, VulkanSkipFrameReclaimsAndEvictsCaches) {
     EXPECT_EQ(pixel[1], 255);
     EXPECT_EQ(pixel[2], 0);
     EXPECT_EQ(pixel[3], 255);
+}
+
+TEST_F(BackendTest, VulkanFencePoolAgesOncePerFrame) {
+    SKIP_IF_NOT(Backend::VULKAN, "Vulkan-specific fence pool aging verification");
+
+    auto& api = getDriverApi();
+    auto& vkDriver = static_cast<VulkanDriver&>(getDriver());
+    auto swapChain = addCleanup(createSwapChain());
+    api.makeCurrent(swapChain, swapChain);
+    executeCommands();
+
+    uint64_t frame = SkipFrameTestPeer::fencePoolCurrentFrame(vkDriver);
+
+    // Mimic what Renderer does.
+    constexpr int kFrames = 5;
+    for (int i = 0; i < kFrames; ++i) {
+        api.tick();
+        {
+            RenderFrame const renderFrame(api);
+        }
+        api.tick();
+        executeCommands();
+        EXPECT_EQ(SkipFrameTestPeer::fencePoolCurrentFrame(vkDriver), ++frame);
+    }
+
+    // A frame that is skipped counts as a frame, except if the caches must be preserved.
+    api.skipFrame(SkipFrameFlags::NONE);
+    executeCommands();
+    EXPECT_EQ(SkipFrameTestPeer::fencePoolCurrentFrame(vkDriver), ++frame);
+
+    api.skipFrame(SkipFrameFlags::EVICT_CACHES);
+    executeCommands();
+    EXPECT_EQ(SkipFrameTestPeer::fencePoolCurrentFrame(vkDriver), ++frame);
+
+    api.skipFrame(SkipFrameFlags::KEEP_CACHES);
+    executeCommands();
+    EXPECT_EQ(SkipFrameTestPeer::fencePoolCurrentFrame(vkDriver), frame);
+
+    // finish() can be called any number of times in a frame.
+    flushAndWait();
+    flushAndWait();
+    EXPECT_EQ(SkipFrameTestPeer::fencePoolCurrentFrame(vkDriver), frame);
 }
 
 TEST_F(BackendTest, VulkanSkipFrameDoesNotAdvancePipelineCache) {

@@ -612,7 +612,9 @@ void VulkanDriver::beginFrame(int64_t monotonic_clock_ns,
     // completed.
     //
     // This will let us check if any VulkanBuffer is currently in flight or not.
-    mCommands.gc();
+    //
+    // This does not age the idle fences, which collectGarbage() does once per frame.
+    mCommands.reclaimCompleted();
 }
 
 void VulkanDriver::setFrameScheduledCallback(Handle<HwSwapChain> sch, CallbackHandler* handler,
@@ -658,12 +660,16 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
     endCommandRecording();
 
     // Fence polling, readback cleanup, command buffer recycling, and resetting the transient
-    // descriptor-set stash do not evict reusable caches or advance frame-aging counters. Run them
-    // unconditionally so completed GPU work and explicitly destroyed handles can be reclaimed
-    // regardless of flags, and before mResourceManager.gc()/drain() below.
-    mCommands.updateFences();
+    // descriptor-set stash do not evict reusable caches. Run them unconditionally so completed GPU
+    // work and explicitly destroyed handles can be reclaimed regardless of flags, and before
+    // mResourceManager.gc()/drain() below. Only KEEP_CACHES must not advance the frame-aging
+    // counter of the idle fences, so it uses reclaimCompleted() rather than gc().
     mReadPixels.gc();
-    mCommands.gc();
+    if (any(flags & SkipFrameFlags::KEEP_CACHES)) {
+        mCommands.reclaimCompleted();
+    } else {
+        mCommands.gc();
+    }
     mDescriptorSetCache.gc();
 
     if (any(flags & SkipFrameFlags::KEEP_CACHES)) {
@@ -800,7 +806,7 @@ void VulkanDriver::finish(int dummy) {
 
     // Every command buffer has completed, so reclaim them now. This releases their ages, which
     // lets the buffer updates that follow finish() take the staging buffer bypass.
-    mCommands.gc();
+    mCommands.reclaimCompleted();
 
     mReadPixels.runUntilComplete();
 }

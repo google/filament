@@ -40,9 +40,14 @@
 #include <chrono>
 #include <functional>
 #include <list>
+#include <memory>
 #include <type_traits>
 #include <utility>
 #include <variant>
+
+namespace test {
+struct SkipFrameTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
@@ -98,6 +103,10 @@ struct VulkanCommandBuffer {
 
     inline void refreshStatus(VkDevice device) {
         mFenceStatus->refreshStatus(device);
+    }
+
+    inline void markCompleted() {
+        mFenceStatus->markCompleted();
     }
 
     VkResult getStatus() {
@@ -157,10 +166,21 @@ struct CommandBufferPool {
 
     VulkanCommandBuffer& getRecording();
 
+    // Reclaims the command buffers that are known to have completed (see update()), then ages the
+    // idle fences. This should be called once per frame.
     void gc();
+
+    // Same as gc(), but does not age the idle fences. This can be called at any time.
+    void reclaimCompleted();
+
     void update();
     fvkmemory::resource_ptr<VulkanSemaphore> flush();
-    void wait();
+
+    // Blocks until all of the submitted command buffers have completed or, if `waitAll` is false,
+    // until at least one of them has. The completed command buffers can then be reclaimed. Losing
+    // the device counts as completion. Panics if there is no way to wait for the GPU.
+    void wait(bool waitAll = true);
+
     void waitFor(VkSemaphore previousAction, VkPipelineStageFlags waitStage);
 
     utils::CString topMarker() const;
@@ -171,6 +191,8 @@ struct CommandBufferPool {
     inline bool isRecording() const { return mRecording != INVALID; }
 
 private:
+    friend struct ::test::SkipFrameTestPeer;
+
     static constexpr int CAPACITY = FVK_MAX_COMMAND_BUFFERS;
     // int8 only goes up to 127, therefore capacity must be less than that.
     static_assert(CAPACITY < 128);
@@ -181,11 +203,13 @@ private:
 
     using BufferList = utils::FixedCapacityVector<std::unique_ptr<VulkanCommandBuffer>>;
     VkDevice mDevice;
+    VkQueue const mQueue;
     VkCommandPool mPool;
     ActiveBuffers mSubmitted;
     std::vector<std::unique_ptr<VulkanCommandBuffer>> mBuffers;
     int8_t mRecording;
-    VulkanFencePool mFencePool;
+    // Shared with the fences that it hands out, which might outlive this pool.
+    std::shared_ptr<VulkanFencePool> const mFencePool;
     fvkutils::CommandBufferAgeCounter& mCounter;
     std::function<void()> mDrainAllPools;
 
@@ -261,8 +285,12 @@ public:
         mInjectedDependencyWaitStage = waitStage;
     }
 
-    // Destroys all command buffers that are no longer in use.
+    // Destroys all command buffers that are no longer in use, and ages the idle fences. This should
+    // be called once per frame.
     void gc();
+
+    // Same as gc(), but does not age the idle fences. This can be called at any time.
+    void reclaimCompleted();
 
     // Waits for all outstanding command buffers to finish.
     void wait();
@@ -276,6 +304,8 @@ public:
     utils::CString getTopGroupMarker() const;
 
 private:
+    friend struct ::test::SkipFrameTestPeer;
+
     // Waits for and reclaims the completed command buffers of both pools. Used by a pool when the
     // shared age counter has no room for a new age (see CommandBufferAgeCounter).
     void drainAllPools();

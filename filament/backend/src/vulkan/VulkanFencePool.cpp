@@ -18,12 +18,15 @@
 
 #include "VulkanConstants.h"
 
+#include <utils/compiler.h>
+#include <utils/debug.h>
 #include <utils/Mutex.h>
+#include <utils/Panic.h>
 
-#include <algorithm>
-#include <deque>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <utility>
-#include <vector>
 
 using namespace bluevk;
 using namespace utils;
@@ -36,7 +39,13 @@ static constexpr uint32_t TIME_BEFORE_EVICTION = 3;
 
 }  // namespace
 
-VulkanFencePool::VulkanFencePool(VulkanContext const& context,
+std::shared_ptr<VulkanFencePool> VulkanFencePool::create(VulkanContext const& context,
+        VkDevice device, uint32_t minPoolSize) {
+    return std::make_shared<VulkanFencePool>(Passkey{}, context, device, minPoolSize);
+}
+
+VulkanFencePool::VulkanFencePool(Passkey,
+                                 VulkanContext const& context,
                                  VkDevice device,
                                  uint32_t minPoolSize)
     : mContext(context), mDevice(device), mMinPoolSize(minPoolSize)
@@ -53,15 +62,8 @@ VulkanFencePool::VulkanFencePool(VulkanContext const& context,
 
 std::shared_ptr<VulkanCmdFence> VulkanFencePool::acquireFenceStatus() noexcept {
     utils::LockGuard const lock(mMutex);
-    VkFence fence = acquireFence();
-    std::function<void(VkFence)> recycleFn = [this](VkFence fence) {
-        this->releaseFence(fence);
-    };
-    const auto fenceStatus = std::make_shared<VulkanCmdFence>(fence, recycleFn);
-    // Store a weak pointer to the fence status, so we can clear the fence
-    // later if terminate() is called.
-    mFenceStatuses.push_back(std::weak_ptr<VulkanCmdFence>(fenceStatus));
-    return fenceStatus;
+    assert_invariant(!mTerminated);
+    return std::make_shared<VulkanCmdFence>(acquireFence(), shared_from_this());
 }
 
 void VulkanFencePool::gc() noexcept {
@@ -69,17 +71,7 @@ void VulkanFencePool::gc() noexcept {
     FVK_SYSTRACE_START("vulkanfencepool::gc");
     utils::LockGuard const lock(mMutex);
 
-    // Clear any fence statuses that no longer exist.
-    auto expiredStatuses = std::remove_if(mFenceStatuses.begin(), mFenceStatuses.end(),
-        [](const auto& fenceStatus) {
-            return fenceStatus.expired();
-        });
-    mFenceStatuses.erase(expiredStatuses, mFenceStatuses.end());
-
-    if (++mCurrFrame <= TIME_BEFORE_EVICTION) {
-        return;
-    }
-
+    ++mCurrFrame;
     while (mNumFences > mMinPoolSize && !mFences.empty() &&
            mFences.front().first + TIME_BEFORE_EVICTION < mCurrFrame) {
         destroyFence(mFences.front().second);
@@ -92,16 +84,8 @@ void VulkanFencePool::gc() noexcept {
 
 void VulkanFencePool::terminate() noexcept {
     utils::LockGuard const lock(mMutex);
-    for (const auto& weakFenceStatus : mFenceStatuses) {
-        if (const auto fenceStatus = weakFenceStatus.lock()) {
-            // Swap out the recycle function for the fence status, so that
-            // it doesn't try to return the fence to this pool.
-            fenceStatus->swapRecycleFn([device = mDevice](VkFence fence) {
-                vkDestroyFence(device, fence, VKALLOC);
-            });
-        }
-    }
-    mFenceStatuses.clear();
+    // From now on, releaseFence() destroys the fences instead of returning them to the pool.
+    mTerminated = true;
 
     for (const auto& fence : mFences) {
         destroyFence(fence.second);
@@ -129,9 +113,20 @@ void VulkanFencePool::releaseFence(VkFence fence) noexcept {
     FILAMENT_CHECK_PRECONDITION(fence != VK_NULL_HANDLE);
 
     utils::LockGuard const lock(mMutex);
+    if (UTILS_UNLIKELY(mTerminated)) {
+        destroyFence(fence);
+        return;
+    }
     // Reset the fence before returning it to the pool of available
     // fences.
-    vkResetFences(mDevice, 1, &fence);
+    if (VkResult const result = vkResetFences(mDevice, 1, &fence);
+            UTILS_UNLIKELY(result != VK_SUCCESS)) {
+        // The fence might still be signaled, in which case it cannot be submitted again.
+        FVK_LOGW << "Failed to reset fence: " << result << "; destroying it.";
+        destroyFence(fence);
+        --mNumFences;
+        return;
+    }
     mFences.push_back(std::make_pair(mCurrFrame, fence));
 }
 
