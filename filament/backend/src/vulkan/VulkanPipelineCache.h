@@ -21,6 +21,8 @@
 #include "CompilerThreadPool.h"
 #include "VulkanCommands.h"
 
+#include "vulkan/utils/CommandBufferAgeCounter.h"
+
 #include <backend/DriverEnums.h>
 #include <backend/TargetBufferInfo.h>
 
@@ -36,9 +38,11 @@
 #include <atomic>
 #include <cstdint>
 #include <type_traits>
+#include <vector>
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VulkanPipelineEvictionTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -111,9 +115,12 @@ public:
      *                 terminate().
      * @param context Information about the current instance of Vulkan, such as supported extensions,
      *                and enabled features.
+     * @param ageCounter Tells which command buffers are still in flight (see
+     *                   VulkanCommands::getAgeCounter()). It must outlive this cache.
      */
     VulkanPipelineCache(DriverBase& driver, VulkanPlatform& platform,
-            VulkanContext const& context);
+            VulkanContext const& context,
+            fvkutils::CommandBufferAgeCounter const& ageCounter);
 
     // Loads a fake pipeline into memory on a separate thread, with the intent of
     // preloading the Vulkan cache with enough information to have a cache hit when
@@ -153,12 +160,23 @@ public:
     // Set the current bindings for the pipeline and descriptor sets back to empty.
     void resetBoundPipeline();
 
+    // Removes the pipelines created with the given program, which must not be bound again. This
+    // must be called before its shader modules are destroyed: pipelines are looked up by
+    // VkShaderModule, and drivers reuse the handles of destroyed modules for new ones. The
+    // pipelines are destroyed now, or by reclaimRetired() if the GPU may still be using them.
+    void retireProgram(fvkmemory::resource_ptr<VulkanProgram> const& program) noexcept;
+
+    // Destroys the pipelines removed by retireProgram() that the GPU is done with. Unlike gc(),
+    // this does not count as a frame.
+    void reclaimRetired() noexcept;
+
     // Destroys all managed Vulkan objects. This should be called before changing the VkDevice.
     void terminate() noexcept;
     void gc() noexcept;
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VulkanPipelineEvictionTestPeer;
 
     // PIPELINE CACHE KEY
     // ------------------
@@ -243,10 +261,9 @@ private:
     #pragma clang diagnostic pop
 #endif
 
-    // The timestamp associated with a given cache entry represents time as a count of flush
-    // events since the cache was constructed. If any cache entry was most recently used over
-    // FVK_MAX_PIPELINE_AGE flushes in the past, then we can be sure that it is no longer
-    // being used by the GPU, and is therefore safe to destroy or reclaim.
+    // The timestamp associated with a given cache entry represents time as a count of calls to gc()
+    // since the cache was constructed. It only tells how recently an entry was used: frames may end
+    // without the GPU making any progress, so it does not tell whether the GPU is done with it.
     using Timestamp = uint64_t;
     Timestamp mCurrentTime = 0;
 
@@ -254,14 +271,39 @@ private:
         VkPipeline handle;
         Timestamp lastUsed;
         size_t binarySize = 0;
+        // The command buffers that use the pipeline. It can only be destroyed once they have all
+        // completed.
+        fvkutils::AgeSet ages = {};
+        // The index of this pipeline's key in the key list of its program, see mProgramKeys.
+        uint32_t programKeyIndex = 0;
     };
 
     using PipelineMap = tsl::robin_map<PipelineKey, PipelineCacheEntry,
             PipelineHashFn, PipelineEqual>;
 
-    PipelineCacheEntry* getOrCreatePipeline() noexcept;
+    // Returns the pipeline for mStaticPipelineKey, and marks it as used by the command buffer of
+    // the given age.
+    PipelineCacheEntry* getOrCreatePipeline(uint64_t age) noexcept;
 
     PipelineMap mPipelines;
+
+    // The keys in mPipelines of each program, identified by its vertex shader. This avoids visiting
+    // every pipeline when a program is destroyed.
+    using ProgramMap = tsl::robin_map<VkShaderModule, std::vector<PipelineKey>,
+            utils::hash::MurmurHashFn<VkShaderModule>>;
+    ProgramMap mProgramKeys;
+
+    // Pipelines of destroyed programs that were still in flight at the time.
+    std::vector<PipelineCacheEntry> mRetiredPipelines;
+
+    // Whether a pipeline may be evicted, see PipelineCacheEvictionPolicy.
+    bool isExpired(PipelineCacheEntry const& entry) const noexcept;
+
+    // Removes a pipeline from mPipelines and mProgramKeys, and destroys it.
+    void evict(PipelineKey const& key) noexcept;
+
+    // Removes an entry from mPipelines, but not from mProgramKeys, and returns it.
+    PipelineCacheEntry extract(PipelineKey const& key) noexcept;
 
     // Creates a pipeline, with all optional dynamic pipeline states disabled.
     // Note - because PipelineDynamicOptions is defined within VulkanPipelineCache,
@@ -285,6 +327,8 @@ private:
 
     // Immutable state.
     VkDevice mDevice = VK_NULL_HANDLE;
+
+    fvkutils::CommandBufferAgeCounter const& mAgeCounter;
 
     // Vuklan Driver pipeline cache handle. In the cases a pipeline has been  evicted by the `gc`,
     // recreating the same pipeline is cheaper, helping with frame stalling.

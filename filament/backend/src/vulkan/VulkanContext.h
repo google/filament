@@ -32,6 +32,10 @@
 VK_DEFINE_HANDLE(VmaAllocator)
 VK_DEFINE_HANDLE(VmaPool)
 
+namespace test {
+struct VulkanPipelineEvictionTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 struct VulkanCommandBuffer;
@@ -67,15 +71,18 @@ struct VulkanRenderPassContext {
     int currentSubpass = 0;
 };
 
-/** 
- * For pipeline cache eviction policy.
+/**
+ * For pipeline cache eviction policy. A pipeline is expired when it has not been used for more than
+ * FVK_MAX_PIPELINE_AGE frames and the GPU is done with it. Other pipelines are never evicted.
  */
 enum class PipelineCacheEvictionPolicy : uint8_t {
-    // Default: time to live
+    // Evict every expired pipeline
     TTL_ONLY,
-    // Evict oldest expired pipelines when count > FVK_MAX_PIPELINE_COUNT
+    // Default: evict oldest expired pipelines when count > FVK_MAX_PIPELINE_COUNT
     COUNT,
-    // Evict oldest expired pipelines when total binary size > FVK_MAX_PIPELINE_CACHE_SIZE
+    // Like COUNT, and also when total binary size > FVK_MAX_PIPELINE_CACHE_SIZE. The count still
+    // matters because a driver may fail to report sizes. Requires VK_KHR_pipeline_binary. Measuring
+    // a pipeline makes its creation slower, and prevents it from using the VkPipelineCache.
     SIZE,
 };
 
@@ -383,8 +390,7 @@ private:
     bool mStagingBufferBypassEnabled = false;
     bool mPipelineDynamicStateEnabled = false;
     bool mPipelineCachePersistenceEnabled = false;
-    PipelineCacheEvictionPolicy mPipelineCacheEvictionPolicy 
-        = PipelineCacheEvictionPolicy::TTL_ONLY;
+    PipelineCacheEvictionPolicy mPipelineCacheEvictionPolicy = PipelineCacheEvictionPolicy::COUNT;
 
     fvkutils::VkFormatList mDepthStencilFormats;
     fvkutils::VkFormatList mBlittableDepthStencilFormats;
@@ -395,6 +401,7 @@ private:
 
     // For convenience so that VulkanPlatform can initialize the private fields.
     friend class VulkanPlatform;
+    friend struct ::test::VulkanPipelineEvictionTestPeer;
 };
 
 }// namespace filament::backend

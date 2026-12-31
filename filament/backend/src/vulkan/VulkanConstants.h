@@ -204,20 +204,17 @@ constexpr static const int FVK_REQUIRED_VERSION_MINOR = 1;
 // Heuristic: Triple Buffering (3) multiplied by maximum number of renderpasses (15).
 constexpr static const int FVK_MAX_COMMAND_BUFFERS = 3 * 15;
 
-// Number of command buffer submissions that should occur before an unused pipeline is removed
-// from the cache.
+// Number of frames during which an unused pipeline is never evicted from the cache. Whether it is
+// evicted after that depends on PipelineCacheEvictionPolicy. This says nothing about the GPU being
+// done with the pipeline, which VulkanPipelineCache tracks separately.
+constexpr static const int FVK_MAX_PIPELINE_AGE = FVK_MAX_COMMAND_BUFFERS;
+
+// Number of pipelines above which the expired ones are evicted, oldest first.
 //
 // If this number is low, VkPipeline construction will occur frequently, which can
 // be extremely slow. If this number is high, the memory footprint will be large.
-constexpr static const int FVK_MAX_PIPELINE_AGE = FVK_MAX_COMMAND_BUFFERS;
-
-// VulkanPipelineCache does not track which command buffers contain references to which pipelines,
-// instead it simply waits for at least FVK_MAX_COMMAND_BUFFERS submissions to occur before
-// destroying any unused pipeline object.
-static_assert(FVK_MAX_PIPELINE_AGE >= FVK_MAX_COMMAND_BUFFERS);
-
 #ifndef FVK_MAX_PIPELINE_COUNT
-static constexpr size_t FVK_MAX_PIPELINE_COUNT = 64;
+static constexpr size_t FVK_MAX_PIPELINE_COUNT = 256;
 #endif // FVK_MAX_PIPELINE_COUNT
 
 // Maximum accumulated pipeline binary size (in bytes) before size-based threshold eviction

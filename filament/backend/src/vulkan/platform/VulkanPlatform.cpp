@@ -333,7 +333,9 @@ ExtensionSet getDeviceExtensions(VkPhysicalDevice device, bool enableDebugUtils 
 #endif
         VK_KHR_MULTIVIEW_EXTENSION_NAME,
 
-        // Required for VK_KHR_pipeline_binary
+        // Required for PipelineCacheEvictionPolicy::SIZE. VK_KHR_pipeline_binary depends on
+        // VK_KHR_maintenance5.
+        VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
         VK_KHR_PIPELINE_BINARY_EXTENSION_NAME,
 
         // Required for dynamic rendering
@@ -825,10 +827,17 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
         setErase(deviceExts, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
     }
 
+    // VK_KHR_pipeline_binary depends on VK_KHR_maintenance5, which has no other use here, so they
+    // are enabled together or not at all.
+    bool const hasPipelineBinaryFunctions = vkCreatePipelineBinariesKHR &&
+            vkGetPipelineBinaryDataKHR && vkDestroyPipelineBinaryKHR &&
+            vkReleaseCapturedPipelineDataKHR;
     if (!mImpl->mContext.isMaintenance5Supported() ||
-            !mImpl->mContext.isPipelineBinarySupported()) {
+            !mImpl->mContext.isPipelineBinarySupported() || !hasPipelineBinaryFunctions) {
         setErase(deviceExts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
         setErase(deviceExts, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+        mImpl->mContext.mMaintenance5.maintenance5 = VK_FALSE;
+        mImpl->mContext.mPipelineBinaryFeatures.pipelineBinaries = VK_FALSE;
     }
 
     mImpl->mContext.mDebugUtilsNamesEnabled =
@@ -1247,6 +1256,10 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
         chainStruct(&context.mPhysicalDeviceFeatures, &context.mHostQueryResetFeatures);
     }
 
+    if (setContains(deviceExts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+        chainStruct(&context.mPhysicalDeviceFeatures, &context.mMaintenance5);
+    }
+
     if (setContains(deviceExts, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {
         context.mPipelineBinaryFeatures = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR,
@@ -1644,19 +1657,6 @@ void VulkanPlatform::createLogicalDeviceAndQueues(
     if (setContains(deviceExtensions, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
         context.isPipelineBinarySupported()) {
         chainStruct(&deviceCreateInfo, &context.mPipelineBinaryFeatures);
-    }
-
-    // Note this part of the logic can take into account input from the frontend
-    // of from the caller of the platform API, but for now just use the logic
-    // of whether the extension is present. Right now the flag is off.
-    if (false) {
-        if (context.isPipelineBinarySupported()) {
-            context.mPipelineCacheEvictionPolicy = 
-                PipelineCacheEvictionPolicy::SIZE;
-        } else {
-            context.mPipelineCacheEvictionPolicy = 
-                PipelineCacheEvictionPolicy::COUNT;
-        }
     }
 
     VkPhysicalDeviceHostQueryResetFeaturesEXT hostQueryReset = {
