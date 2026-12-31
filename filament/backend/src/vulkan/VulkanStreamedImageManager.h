@@ -22,7 +22,13 @@
 #include <backend/DriverEnums.h>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
+
+namespace test {
+struct VulkanDescriptorRetentionTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
@@ -33,27 +39,33 @@ class VulkanSamplerCache;
 // Manages the logic of streamed images.
 class VulkanStreamedImageManager {
 public:
+    static constexpr size_t MAX_CACHED_TEXTURES_PER_STREAM = 8;
+
     VulkanStreamedImageManager(
             VulkanExternalImageManager* manager);
     ~VulkanStreamedImageManager();
     void terminate();
 
 public:
-    void bindStreamedTexture(fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t bindingPoint,
+    // Returns true if (set, bindingPoint) was already registered with the same stream.
+    bool bindStreamedTexture(fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t bindingPoint,
             fvkmemory::resource_ptr<VulkanTexture> image, SamplerParams samplerParams);
     void unbindStreamedTexture(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
             uint8_t bindingPoint);
+    void removeDescriptorSet(fvkmemory::resource_ptr<VulkanDescriptorSet> set);
     void onStreamAcquireImage(fvkmemory::resource_ptr<VulkanTexture> image,
             fvkmemory::resource_ptr<VulkanStream> stream);
 
     // The following methods are only called from the backend thread.
     fvkmemory::resource_ptr<VulkanTexture> getTexture(
-            fvkmemory::resource_ptr<VulkanStream> stream, void* ahb) const;
+            fvkmemory::resource_ptr<VulkanStream> stream, void* ahb);
     void pushImage(fvkmemory::resource_ptr<VulkanStream> stream, void* ahb,
             fvkmemory::resource_ptr<VulkanTexture> tex);
     void removeStream(fvkmemory::resource_ptr<VulkanStream> stream);
 
 private:
+    friend struct ::test::VulkanDescriptorRetentionTestPeer;
+
     struct StreamedTextureBinding {
         uint8_t binding = 0;
         fvkmemory::resource_ptr<VulkanTexture> image;
@@ -69,10 +81,12 @@ private:
         fvkmemory::HandleId stream = HandleBase::nullid;
         void* image = nullptr;
         fvkmemory::resource_ptr<VulkanTexture> texture;
+        uint64_t lastUsed = 0;
 
         bool matches(fvkmemory::HandleId s, void* i) const { return stream == s && image == i; }
     };
     std::vector<StreamTexture> mStreamTextures;
+    uint64_t mAccessCounter = 0;
 
     VulkanExternalImageManager* mExternalImageManager;
 };

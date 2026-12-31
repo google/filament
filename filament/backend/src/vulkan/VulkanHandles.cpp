@@ -219,6 +219,9 @@ void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands,
     });
     // The VkDescriptorSet cannot be recycled until this command buffer has completed.
     ageCounter.markInFlight(mSets[mCurrentSetIndex].ages, commands.age());
+    if (mSets.size() > 1) {
+        recycleCompletedRetiredSets(ageCounter);
+    }
 }
 
 
@@ -239,27 +242,77 @@ void VulkanDescriptorSet::recycleRetiredSets(
             setBundle.onRecycleFn(this);
             setBundle.vkSet = VK_NULL_HANDLE;
             setBundle.ages = {};
+            setBundle.retainedResources.clear();
             empty++;
         }
     }
 
     if (empty > DESCRIPTOR_SET_GC_LIMIT) {
         std::vector<InternalVkSet> retainedSets;
+        retainedSets.reserve(mSets.size() - empty);
         for (auto& setBundle: mSets) {
             if (setBundle.vkSet != VK_NULL_HANDLE) {
-                retainedSets.push_back({
-                    setBundle.vkSet,
-                    std::move(setBundle.onRecycleFn),
-                    setBundle.ages,
-                });
+                retainedSets.push_back(std::move(setBundle));
             }
         }
         std::swap(mSets, retainedSets);
     }
 }
 
+void VulkanDescriptorSet::recycleCompletedRetiredSets(
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
+    size_t empty = 0;
+    for (size_t i = 0; i < mSets.size(); ++i) {
+        if (i == mCurrentSetIndex) {
+            continue;
+        }
+        auto& setBundle = mSets[i];
+        assert_invariant(setBundle.onRecycleFn);
+        if (setBundle.vkSet == VK_NULL_HANDLE) {
+            empty++;
+            continue;
+        }
+        if (!ageCounter.isInFlight(setBundle.ages)) {
+            setBundle.onRecycleFn(this);
+            setBundle.vkSet = VK_NULL_HANDLE;
+            setBundle.ages = {};
+            setBundle.retainedResources.clear();
+            empty++;
+        }
+    }
+
+    if (empty > DESCRIPTOR_SET_GC_LIMIT) {
+        std::vector<InternalVkSet> retainedSets;
+        retainedSets.reserve(mSets.size() - empty);
+        size_t newCurrentIndex = 0;
+        for (size_t i = 0; i < mSets.size(); ++i) {
+            auto& setBundle = mSets[i];
+            if (setBundle.vkSet != VK_NULL_HANDLE) {
+                if (i == mCurrentSetIndex) {
+                    newCurrentIndex = retainedSets.size();
+                }
+                retainedSets.push_back(std::move(setBundle));
+            }
+        }
+        mCurrentSetIndex = newCurrentIndex;
+        std::swap(mSets, retainedSets);
+    }
+}
+
 void VulkanDescriptorSet::addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn,
         fvkutils::CommandBufferAgeCounter const& ageCounter) {
+    // Snapshot resources bound to the outgoing set if it is still in flight so they stay alive
+    // until every command buffer referencing that VkDescriptorSet completes.
+    auto& oldSet = mSets[mCurrentSetIndex];
+    if (oldSet.vkSet != VK_NULL_HANDLE && ageCounter.isInFlight(oldSet.ages)) {
+        oldSet.retainedResources.clear();
+        oldSet.retainedResources.reserve(mBoundMask.count());
+        mBoundMask.forEachSetBit([this, &oldSet](size_t index) {
+            if (mResources[index]) {
+                oldSet.retainedResources.push_back(mResources[index]);
+            }
+        });
+    }
     recycleRetiredSets(ageCounter);
     mCurrentSetIndex = mSets.size();
     mSets.push_back({ vkSet, std::move(onRecycleFn) });

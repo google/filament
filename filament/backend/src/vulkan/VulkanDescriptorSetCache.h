@@ -100,8 +100,10 @@ public:
     void resetCachedState() noexcept { mLastBoundInfo = {}; }
 
 private:
+    void cloneSetWithMask(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
+            utils::bitset64 copyBindings) noexcept;
     void copySet(VkDescriptorSet srcSet, VkDescriptorSet destSet,
-            fvkutils::SamplerBitmask copyBindings) const;
+            utils::bitset64 copyBindings) const;
 
     class DescriptorInfinitePool;
 

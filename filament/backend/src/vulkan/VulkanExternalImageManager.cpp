@@ -55,7 +55,8 @@ void VulkanExternalImageManager::terminate() {
 }
 
 void VulkanExternalImageManager::updateSetAndLayout(
-        fvkmemory::resource_ptr<VulkanDescriptorSet> set) {
+        fvkmemory::resource_ptr<VulkanDescriptorSet> set,
+        utils::bitset64 excludeBindings) {
     utils::FixedCapacityVector<
             std::tuple<uint8_t, VkSampler, fvkmemory::resource_ptr<VulkanTexture>>>
             samplerAndBindings;
@@ -98,7 +99,11 @@ void VulkanExternalImageManager::updateSetAndLayout(
 
     set->boundLayout = mDescriptorSetLayoutCache->getVkLayout(layout->bitmask, outSamplers);
 
-    mDescriptorSetCache->cloneSet(set, actualExternalSamplers);
+    fvkutils::SamplerBitmask copyExclude = actualExternalSamplers;
+    excludeBindings.forEachSetBit([&](size_t index) {
+        copyExclude.set(index + fvkutils::getVertexStageShift<fvkutils::SamplerBitmask>());
+    });
+    mDescriptorSetCache->cloneSet(set, copyExclude);
 
     // Update the external samplers in the set
     for (auto& [binding, sampler, image]: samplerAndBindings) {
@@ -174,11 +179,13 @@ void VulkanExternalImageManager::bindExternallySampledTexture(
     }
 }
 
-void VulkanExternalImageManager::clearTextureBinding(
+bool VulkanExternalImageManager::clearTextureBinding(
         fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t bindingPoint) {
+    size_t const oldSize = mSetBindings.size();
     erasep<SetBindingInfo>(mSetBindings, [set, bindingPoint](auto const& bindingInfo) {
         return (bindingInfo.set == set && bindingInfo.binding == bindingPoint);
     });
+    return mSetBindings.size() != oldSize;
 }
 
 } // namesapce filament::backend

@@ -22,6 +22,7 @@
 #include "VulkanSamplerCache.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace filament::backend {
 VulkanStreamedImageManager::VulkanStreamedImageManager(VulkanExternalImageManager* manager)
@@ -32,13 +33,27 @@ VulkanStreamedImageManager::~VulkanStreamedImageManager() = default;
 void VulkanStreamedImageManager::terminate() {
     mStreamedTexturesBindings.clear();
     mStreamTextures.clear();
+    mAccessCounter = 0;
 }
 
-void VulkanStreamedImageManager::bindStreamedTexture(
+bool VulkanStreamedImageManager::bindStreamedTexture(
         fvkmemory::resource_ptr<VulkanDescriptorSet> set,
         uint8_t bindingPoint, fvkmemory::resource_ptr<VulkanTexture> image,
         SamplerParams samplerParams) {
-    mStreamedTexturesBindings.push_back({ bindingPoint, image, set, samplerParams });
+    auto iter = std::find_if(mStreamedTexturesBindings.begin(), mStreamedTexturesBindings.end(),
+            [&set, bindingPoint](StreamedTextureBinding const& binding) {
+                return binding.set == set && binding.binding == bindingPoint;
+            });
+    if (iter != mStreamedTexturesBindings.end()) {
+        bool const sameStream =
+                iter->image && image && iter->image->getStream() == image->getStream();
+        iter->image = std::move(image);
+        iter->samplerParams = samplerParams;
+        return sameStream;
+    }
+    mStreamedTexturesBindings.push_back(
+            { bindingPoint, std::move(image), std::move(set), samplerParams });
+    return false;
 }
 
 void VulkanStreamedImageManager::unbindStreamedTexture(
@@ -47,6 +62,15 @@ void VulkanStreamedImageManager::unbindStreamedTexture(
     auto iter = std::remove_if(mStreamedTexturesBindings.begin(), mStreamedTexturesBindings.end(),
             [&](StreamedTextureBinding& binding) {
                 return ((binding.set == set) && (binding.binding == bindingPoint));
+            });
+    mStreamedTexturesBindings.erase(iter, mStreamedTexturesBindings.end());
+}
+
+void VulkanStreamedImageManager::removeDescriptorSet(
+        fvkmemory::resource_ptr<VulkanDescriptorSet> set) {
+    auto iter = std::remove_if(mStreamedTexturesBindings.begin(), mStreamedTexturesBindings.end(),
+            [&set](StreamedTextureBinding const& binding) {
+                return binding.set == set;
             });
     mStreamedTexturesBindings.erase(iter, mStreamedTexturesBindings.end());
 }
@@ -65,7 +89,7 @@ void VulkanStreamedImageManager::onStreamAcquireImage(fvkmemory::resource_ptr<Vu
 }
 
 fvkmemory::resource_ptr<VulkanTexture> VulkanStreamedImageManager::getTexture(
-        fvkmemory::resource_ptr<VulkanStream> stream, void* ahb) const {
+        fvkmemory::resource_ptr<VulkanStream> stream, void* ahb) {
     auto const id = stream.id();
     auto iter = std::find_if(mStreamTextures.begin(), mStreamTextures.end(),
             [id, ahb](StreamTexture const& entry) {
@@ -74,6 +98,7 @@ fvkmemory::resource_ptr<VulkanTexture> VulkanStreamedImageManager::getTexture(
     if (iter == mStreamTextures.end()) {
         return {};
     }
+    iter->lastUsed = ++mAccessCounter;
     return iter->texture;
 }
 
@@ -86,15 +111,25 @@ void VulkanStreamedImageManager::pushImage(fvkmemory::resource_ptr<VulkanStream>
         return;
     }
     auto const id = stream.id();
-    auto iter = std::find_if(mStreamTextures.begin(), mStreamTextures.end(),
-            [id, ahb](StreamTexture const& entry) {
-                return entry.matches(id, ahb);
-            });
-    if (iter != mStreamTextures.end()) {
-        iter->texture = tex;
-        return;
+    size_t streamCount = 0;
+    auto oldest = mStreamTextures.end();
+    for (auto it = mStreamTextures.begin(); it != mStreamTextures.end(); ++it) {
+        if (it->matches(id, ahb)) {
+            it->texture = std::move(tex);
+            it->lastUsed = ++mAccessCounter;
+            return;
+        }
+        if (it->stream == id) {
+            ++streamCount;
+            if (oldest == mStreamTextures.end() || it->lastUsed < oldest->lastUsed) {
+                oldest = it;
+            }
+        }
     }
-    mStreamTextures.push_back({ id, ahb, tex });
+    if (streamCount >= MAX_CACHED_TEXTURES_PER_STREAM && oldest != mStreamTextures.end()) {
+        mStreamTextures.erase(oldest);
+    }
+    mStreamTextures.push_back({ id, ahb, std::move(tex), ++mAccessCounter });
 }
 
 void VulkanStreamedImageManager::removeStream(fvkmemory::resource_ptr<VulkanStream> stream) {
@@ -104,6 +139,13 @@ void VulkanStreamedImageManager::removeStream(fvkmemory::resource_ptr<VulkanStre
                 return entry.stream == id;
             });
     mStreamTextures.erase(iter, mStreamTextures.end());
+
+    auto bindingIter = std::remove_if(mStreamedTexturesBindings.begin(),
+            mStreamedTexturesBindings.end(),
+            [&stream](StreamedTextureBinding const& binding) {
+                return binding.image && binding.image->getStream() == stream;
+            });
+    mStreamedTexturesBindings.erase(bindingIter, mStreamedTexturesBindings.end());
 }
 
 } // namespace filament::backend

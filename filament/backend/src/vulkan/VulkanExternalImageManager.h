@@ -21,8 +21,14 @@
 
 #include <backend/DriverEnums.h>
 
+#include <utils/bitset.h>
+
 #include <array>
 #include <vector>
+
+namespace test {
+struct VulkanDescriptorRetentionTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
@@ -59,7 +65,7 @@ public:
             uint8_t bindingPoint, fvkmemory::resource_ptr<VulkanTexture> image,
             SamplerParams samplerParams);
 
-    void clearTextureBinding(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
+    bool clearTextureBinding(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
                              uint8_t bindingPoint);
 
     VkSamplerYcbcrConversion getVkSamplerYcbcrConversion(
@@ -71,9 +77,11 @@ public:
     // - Create a new descriptor set based on the new layout and copy the old descriptor set
     // bindings that don't use external samplers.
     // - Update the bindings that use external samplers.
-    void updateSetAndLayout(fvkmemory::resource_ptr<VulkanDescriptorSet> set);
+    void updateSetAndLayout(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
+            utils::bitset64 excludeBindings = {});
 
 private:
+    friend struct ::test::VulkanDescriptorRetentionTestPeer;
 
     VulkanSamplerCache* mSamplerCache;
     VulkanYcbcrConversionCache* mYcbcrConversionCache;

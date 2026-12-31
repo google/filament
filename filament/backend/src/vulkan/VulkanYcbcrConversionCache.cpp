@@ -66,7 +66,7 @@ VkSamplerYcbcrConversion VulkanYcbcrConversionCache::getConversion(
 
     VkSamplerYcbcrConversion conversion = VK_NULL_HANDLE;
     VkResult const result =
-            vkCreateSamplerYcbcrConversion(mDevice, &conversionInfo, nullptr, &conversion);
+            vkCreateSamplerYcbcrConversion(mDevice, &conversionInfo, VKALLOC, &conversion);
     if (result != VK_SUCCESS) {
         FVK_LOGE << "Unable to create Ycbcr Conversion. error=" << static_cast<int32_t>(result);
         return VK_NULL_HANDLE;
