@@ -51,6 +51,11 @@ VulkanExternalImageManager::VulkanExternalImageManager(VulkanSamplerCache* sampl
 VulkanExternalImageManager::~VulkanExternalImageManager() = default;
 
 void VulkanExternalImageManager::terminate() {
+    if (mSamplerCache) {
+        for (auto const& bindingInfo: mSetBindings) {
+            mSamplerCache->release(bindingInfo.sampler);
+        }
+    }
     mSetBindings.clear();
 }
 
@@ -96,13 +101,15 @@ void VulkanExternalImageManager::updateSetAndLayout(
     std::for_each(samplerAndBindings.begin(), samplerAndBindings.end(),
             [&](auto const& b) { outSamplers.push_back({ static_cast<uint64_t>(std::get<0>(b)), std::get<1>(b) }); });
 
-    set->boundLayout = mDescriptorSetLayoutCache->getVkLayout(layout->bitmask, outSamplers);
+    VkDescriptorSetLayout const newLayout =
+            mDescriptorSetLayoutCache->getVkLayout(layout->bitmask, outSamplers);
+    set->setBoundLayout(newLayout);
 
     mDescriptorSetCache->cloneSet(set, actualExternalSamplers);
 
     // Update the external samplers in the set
     for (auto& [binding, sampler, image]: samplerAndBindings) {
-        mDescriptorSetCache->updateSampler(set, binding, image, sampler);
+        mDescriptorSetCache->updateSampler(set, binding, image, sampler, /*isExternal=*/true);
     }
 }
 
@@ -136,8 +143,15 @@ VkSamplerYcbcrConversion VulkanExternalImageManager::getVkSamplerYcbcrConversion
 
 void VulkanExternalImageManager::removeDescriptorSet(
         fvkmemory::resource_ptr<VulkanDescriptorSet> inSet) {
-    erasep<SetBindingInfo>(mSetBindings,
-            [&](auto const& bindingInfo) { return (bindingInfo.set == inSet); });
+    erasep<SetBindingInfo>(mSetBindings, [&](auto const& bindingInfo) {
+        if (bindingInfo.set == inSet) {
+            if (mSamplerCache) {
+                mSamplerCache->release(bindingInfo.sampler);
+            }
+            return true;
+        }
+        return false;
+    });
 }
 
 void VulkanExternalImageManager::bindExternallySampledTexture(
@@ -159,6 +173,7 @@ void VulkanExternalImageManager::bindExternallySampledTexture(
         .sampler = samplerParams,
         .conversion = image->getYcbcrConversion(),
     });
+    mSamplerCache->acquire(sampler);
 
     // Do a replace if a binding+set already exists (i.e. streaming texture)
     auto itr = std::find_if(mSetBindings.begin(), mSetBindings.end(),
@@ -167,8 +182,10 @@ void VulkanExternalImageManager::bindExternallySampledTexture(
             });
 
     if (itr != mSetBindings.end()) {
+        VkSampler const oldSampler = itr->sampler;
         itr->image = image;
         itr->sampler = sampler;
+        mSamplerCache->release(oldSampler);
     } else {
         mSetBindings.push_back({ bindingPoint, image, set, sampler });
     }
@@ -176,8 +193,14 @@ void VulkanExternalImageManager::bindExternallySampledTexture(
 
 void VulkanExternalImageManager::clearTextureBinding(
         fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t bindingPoint) {
-    erasep<SetBindingInfo>(mSetBindings, [set, bindingPoint](auto const& bindingInfo) {
-        return (bindingInfo.set == set && bindingInfo.binding == bindingPoint);
+    erasep<SetBindingInfo>(mSetBindings, [this, set, bindingPoint](auto const& bindingInfo) {
+        if (bindingInfo.set == set && bindingInfo.binding == bindingPoint) {
+            if (mSamplerCache) {
+                mSamplerCache->release(bindingInfo.sampler);
+            }
+            return true;
+        }
+        return false;
     });
 }
 

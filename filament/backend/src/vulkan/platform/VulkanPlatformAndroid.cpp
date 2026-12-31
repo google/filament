@@ -577,24 +577,6 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
     };
 
     // Software Decoded (Staging) Path Lambdas (following design pattern from buildImage)
-    auto buildStagingBuffer = [&](VkDeviceSize size) -> VkBuffer {
-        // Staging buffer used as a source for the buffer to image blit AND AHB* cpu copy
-        VkBufferCreateInfo const bufferInfo = {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = size,
-            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        };
-        VkBuffer stagingBuffer = VK_NULL_HANDLE;
-        VkResult const result = vkCreateBuffer(device, &bufferInfo, VKALLOC, &stagingBuffer);
-        if (result != VK_SUCCESS) {
-            LOG(ERROR) << "vkCreateBuffer failed YUV staging with error="
-                       << static_cast<int32_t>(result);
-            return VK_NULL_HANDLE;
-        }
-        return stagingBuffer;
-    };
-
     auto allocateStagingMem = [&](VkMemoryRequirements const& reqs, VkMemoryPropertyFlags flags,
                                       char const* label) -> VkDeviceMemory {
         VkPhysicalDeviceMemoryProperties memoryProperties;
@@ -618,25 +600,6 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
             return VK_NULL_HANDLE;
         }
         return memory;
-    };
-
-    auto allocStagingBufferMem = [&](VkBuffer stagingBuffer) -> VkDeviceMemory {
-        VkMemoryRequirements bufMemReqs;
-        vkGetBufferMemoryRequirements(device, stagingBuffer, &bufMemReqs);
-        VkDeviceMemory const stagingMemory = allocateStagingMem(bufMemReqs,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                "YUV staging buffer");
-        if (stagingMemory == VK_NULL_HANDLE) {
-            return VK_NULL_HANDLE;
-        }
-        VkResult const result = vkBindBufferMemory(device, stagingBuffer, stagingMemory, 0);
-        if (result != VK_SUCCESS) {
-            LOG(ERROR) << "vkBindBufferMemory failed YUV staging with error="
-                       << static_cast<int32_t>(result);
-            vkFreeMemory(device, stagingMemory, VKALLOC);
-            return VK_NULL_HANDLE;
-        }
-        return stagingMemory;
     };
 
     auto buildStagingImage = [&](ExternalImageMetadata const& meta) -> VkImage {
@@ -703,33 +666,14 @@ VulkanPlatform::ImageData VulkanPlatformAndroid::createVkImageFromExternal(
         metadata.width = layout.imageWidth;
         metadata.height = layout.imageHeight;
 
-        auto cleanupStaging = [&]() {
-            if (internal.image != VK_NULL_HANDLE) {
-                vkDestroyImage(device, internal.image, VKALLOC);
-            }
-            if (internal.memory != VK_NULL_HANDLE) {
-                vkFreeMemory(device, internal.memory, VKALLOC);
-            }
-            if (internal.stagingBuffer != VK_NULL_HANDLE) {
-                vkDestroyBuffer(device, internal.stagingBuffer, VKALLOC);
-            }
-            if (internal.stagingMemory != VK_NULL_HANDLE) {
-                vkFreeMemory(device, internal.stagingMemory, VKALLOC);
-            }
-        };
-
-        internal.stagingBuffer = buildStagingBuffer(layout.totalBufferSize);
-        if (internal.stagingBuffer != VK_NULL_HANDLE) {
-            internal.stagingMemory = allocStagingBufferMem(internal.stagingBuffer);
-        }
-        if (internal.stagingMemory != VK_NULL_HANDLE) {
-            internal.image = buildStagingImage(metadata);
-        }
+        internal.image = buildStagingImage(metadata);
         if (internal.image != VK_NULL_HANDLE) {
             internal.memory = allocStagingImageMem(internal.image);
         }
         if (internal.memory == VK_NULL_HANDLE) {
-            cleanupStaging();
+            if (internal.image != VK_NULL_HANDLE) {
+                vkDestroyImage(device, internal.image, VKALLOC);
+            }
             return {};
         }
 

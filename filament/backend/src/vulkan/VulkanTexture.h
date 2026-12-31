@@ -36,6 +36,7 @@
 namespace filament::backend {
 
 struct VulkanTexture;
+class VulkanYcbcrConversionCache;
 
 struct VulkanStream : public HwStream, fvkmemory::ThreadSafeResource {
 
@@ -77,9 +78,10 @@ private:
 struct VulkanTextureState : public fvkmemory::Resource {
     VulkanTextureState(VulkanStagePool& stagePool, VulkanCommands* commands, VmaAllocator allocator,
             VkDevice device, VkImage image, VkDeviceMemory deviceMemory, VmaAllocation allocation,
-            VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
-            VkFormat format, VkImageViewType viewType, uint8_t levels, uint8_t layerCount,
-            VkSamplerYcbcrConversion ycbcrConversion, VkImageUsageFlags usage, bool isProtected,
+            Platform::ExternalImageHandle ahBuffer, VkFormat format, VkImageViewType viewType,
+            uint8_t levels, uint8_t layerCount, VkSamplerYcbcrConversion ycbcrConversion,
+            VkImageUsageFlags usage, bool isProtected,
+            VulkanYcbcrConversionCache* ycbcrConversionCache = nullptr,
             VkDeviceSize stagingBufferSize = 0, uint32_t stagingLogicalWidth = 0,
             uint32_t stagingLogicalHeight = 0);
 
@@ -130,6 +132,8 @@ private:
     VkImageViewType const mViewType;
     VkImageSubresourceRange const mFullViewRange;
 
+    VulkanYcbcrConversionCache* const mYcbcrConversionCache;
+
     // Note that this parameter is not constant due to the fact that AHB can force a change in the
     // conversion matrix per-frame.
     struct Ycbcr {
@@ -145,11 +149,8 @@ private:
 
     } mYcbcr;
 
-    // Note: In the case of a software decoded YUV frame we introduced a staging buffer
-    // we need to copy the data from this source every time the data changes
-    struct SoftwareYUVStaging{
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        VkBuffer buffer = VK_NULL_HANDLE;
+    // Metadata for software-decoded YUV frames staged transiently through VulkanStagePool.
+    struct SoftwareYUVStaging {
         VkDeviceSize size = 0;
         uint32_t logicalWidth = 0;
         uint32_t logicalHeight = 0;
@@ -184,9 +185,10 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
     VulkanTexture(VulkanContext const& context, VkDevice device, VmaAllocator allocator,
             fvkmemory::ResourceManager* resourceManager, VulkanCommands* commands, VkImage image,
             VkDeviceMemory memory, VkFormat format, VkSamplerYcbcrConversion conversion,
-            VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
-            uint8_t levels, uint8_t samples, uint32_t width, uint32_t height, uint32_t depth,
-            TextureUsage tusage, VulkanStagePool& stagePool,
+            Platform::ExternalImageHandle ahBuffer, uint8_t levels, uint8_t samples,
+            uint32_t width, uint32_t height, uint32_t depth, TextureUsage tusage,
+            VulkanStagePool& stagePool,
+            VulkanYcbcrConversionCache* ycbcrConversionCache = nullptr,
             VkDeviceSize stagingBufferSize = 0, uint32_t stagingLogicalWidth = 0,
             uint32_t stagingLogicalHeight = 0);
 
@@ -269,19 +271,11 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
         return mState->mIsProtected;
     }
 
-    bool isYUVStaging() {
-        return (mState->mSoftwareYUVStaging.buffer != VK_NULL_HANDLE);
+    bool isYUVStaging() const noexcept {
+        return mState->mSoftwareYUVStaging.size > 0;
     }
 
-    VkDeviceMemory getYUVStagingMemory() {
-        return mState->mSoftwareYUVStaging.memory;
-    }
-
-    VkBuffer getYUVStagingBuffer() {
-        return mState->mSoftwareYUVStaging.buffer;
-    }
-
-    Platform::ExternalImageHandle getYUVStagingHandle() {
+    Platform::ExternalImageHandle getYUVStagingHandle() const {
         return mState->mSoftwareYUVStaging.ahbuffer;
     }
 

@@ -18,6 +18,8 @@
 #define TNT_FILAMENT_BACKEND_VULKANREADPIXELS_H
 
 
+#include "VulkanMemory.h"
+
 #include "vulkan/memory/ResourcePointer.h"
 #include "vulkan/utils/TaskHandler.h"
 
@@ -32,11 +34,14 @@
 
 #include <math/vec4.h>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
-#include <queue>
-#include <thread>
 #include <vector>
+
+namespace test {
+struct MetadataCacheTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
@@ -46,8 +51,7 @@ struct VulkanTexture;
 
 class VulkanReadPixels {
 public:
-
-
+    static constexpr uint32_t TIME_BEFORE_EVICTION = 5;
 
     using CleanUpPbdFunction = std::function<void(PixelBufferDescriptor&&)>;
 
@@ -57,8 +61,9 @@ public:
     // queue; we assume protected content is never read back (see `run()`).
     // `cleanUpPbdFunc` is called (from the handler thread) to hand the pixel buffer back to the
     // client once the readback completed - or was abandoned.
-    VulkanReadPixels(VkDevice device, VulkanContext const& context, VkQueue graphicsQueue,
-            uint32_t graphicsQueueFamilyIndex, CleanUpPbdFunction&& cleanUpPbdFunc);
+    VulkanReadPixels(VkDevice device, VmaAllocator allocator, VulkanContext const& context,
+            VkQueue graphicsQueue, uint32_t graphicsQueueFamilyIndex,
+            CleanUpPbdFunction&& cleanUpPbdFunc);
 
     // Must be called from the backend thread.
     void terminate() noexcept;
@@ -71,24 +76,57 @@ public:
     void run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, uint8_t level, uint16_t layer,
             uint32_t x, uint32_t y, uint32_t width, uint32_t height, PixelBufferDescriptor&& pbd);
 
-    // Releases the resources of the requests that the handler thread has retired: the Vulkan
-    // objects are destroyed and the reference to the source image is dropped. Must be called from
-    // the backend thread (see `Request`). This is cheap when there is nothing to collect, so it can
-    // be called every tick.
+    // Collects requests that the handler thread has retired, returning their staging buffers,
+    // command buffers, and fences to the pools and dropping references to source images. Does not
+    // advance frame-based eviction so it is safe to call every tick. Must be called from the
+    // backend thread.
     void gc();
+
+    // Advances the frame counter and evicts idle pooled staging buffers, command buffers, and
+    // fences that have exceeded TIME_BEFORE_EVICTION frames. Must be called from the backend
+    // thread (from collectGarbage() / skipFrame()).
+    void gcFrame() noexcept;
+
+    // Immediately destroys all idle pooled staging buffers, command buffers, and fences while
+    // keeping in-flight requests intact. Must be called from the backend thread.
+    void evictAll() noexcept;
 
     // This method will block until all of the in-flight requests are complete, and collects their
     // resources. Must be called from the backend thread.
     void runUntilComplete();
 
 private:
+    friend struct ::test::MetadataCacheTestPeer;
+
+    struct StagingBuffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        void* mapped = nullptr;
+        VkDeviceSize capacity = 0;
+        bool hostCached = false;
+    };
+
+    struct IdleStagingBuffer {
+        StagingBuffer buffer;
+        uint64_t lastUsedFrame = 0;
+    };
+
+    struct IdleHandle {
+        uint64_t handle = 0;
+        uint64_t lastUsedFrame = 0;
+    };
+
+    struct RetiredFence {
+        VkFence fence = VK_NULL_HANDLE;
+        bool reusable = true;
+    };
+
     // Everything a single readback owns. This is only ever touched on the backend thread: the
     // Vulkan objects are allocated there and VkCommandPool is externally synchronized, and
     // `srcTexture`'s refcount is not atomic. The handler thread therefore never holds a Request -
-    // it hands one back by fence via `retire()`, and `gc()` releases it.
+    // it hands one back by fence via `retire()`, and `gc()` recycles it.
     struct Request {
-        VkBuffer stagingBuffer = VK_NULL_HANDLE;
-        VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+        StagingBuffer staging;
         VkFence fence = VK_NULL_HANDLE;
         VkCommandBuffer cmdbuffer = VK_NULL_HANDLE;
         // Nothing else keeps the source image alive while the copy is in flight: `run()`'s argument
@@ -103,23 +141,35 @@ private:
     // the backend thread (in `run()` and `terminate()`), so this needs no lock.
     bool isActive() const noexcept { return mCommandPool != VK_NULL_HANDLE; }
 
+    StagingBuffer acquireStagingBuffer(VkDeviceSize requiredSize);
+    VkCommandBuffer acquireCommandBuffer();
+    VkFence acquireFence();
+    void destroyStagingBuffer(StagingBuffer const& staging) noexcept;
+
     // Called from the handler thread once it is done using the resources of the request that owns
     // `fence`. The request itself stays on the backend thread (see `Request`).
-    void retire(VkFence fence);
+    void retire(VkFence fence, bool reusable);
 
     VkDevice mDevice = VK_NULL_HANDLE;
+    VmaAllocator mAllocator = VK_NULL_HANDLE;
     VulkanContext const& mContext;
     VkQueue const mQueue;
     // Only used to create the command pool.
     uint32_t const mGraphicsQueueFamilyIndex;
     CleanUpPbdFunction const mCleanUpPbd;
     VkCommandPool mCommandPool = VK_NULL_HANDLE;
+    uint64_t mCurrentFrame = 0;
 
     // The readbacks that have been submitted but not collected yet. Backend thread only.
     std::vector<Request> mInFlightRequests;
 
+    // Idle pools for readback resources. Backend thread only.
+    std::vector<IdleStagingBuffer> mFreeBuffers;
+    std::vector<IdleHandle> mFreeCmdBuffers;
+    std::vector<IdleHandle> mFreeFences;
+
     utils::Mutex mRetiredFencesMutex;
-    std::vector<VkFence> mRetiredFences UTILS_GUARDED_BY(mRetiredFencesMutex);
+    std::vector<RetiredFence> mRetiredFences UTILS_GUARDED_BY(mRetiredFencesMutex);
 
     // Must be declared last. If `terminate()` was never called, ~TaskHandler() flushes the pending
     // tasks, and those call `retire()` and `mCleanUpPbd`: everything they touch must outlive the

@@ -20,6 +20,7 @@
 #include "VulkanCommands.h"
 #include "VulkanContext.h"
 #include "VulkanMemory.h"
+#include "VulkanYcbcrConversionCache.h"
 
 #include "vulkan/memory/ResourcePointer.h"
 #include "vulkan/utils/Conversion.h"
@@ -312,10 +313,10 @@ uint8_t getAlignmentForBufferToImageCopy(VkFormat format) {
 
 VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommands* commands,
         VmaAllocator allocator, VkDevice device, VkImage image, VkDeviceMemory deviceMemory,
-        VmaAllocation allocation, VkDeviceMemory stagingMemory, VkBuffer stagingBuffer,
-        Platform::ExternalImageHandle ahBuffer, VkFormat format, VkImageViewType viewType,
-        uint8_t levels, uint8_t layerCount, VkSamplerYcbcrConversion ycbcrConversion,
-        VkImageUsageFlags usage, bool isProtected, VkDeviceSize stagingBufferSize,
+        VmaAllocation allocation, Platform::ExternalImageHandle ahBuffer, VkFormat format,
+        VkImageViewType viewType, uint8_t levels, uint8_t layerCount,
+        VkSamplerYcbcrConversion ycbcrConversion, VkImageUsageFlags usage, bool isProtected,
+        VulkanYcbcrConversionCache* ycbcrConversionCache, VkDeviceSize stagingBufferSize,
         uint32_t stagingLogicalWidth, uint32_t stagingLogicalHeight)
     : mStagePool(stagePool),
       mCommands(commands),
@@ -327,18 +328,25 @@ VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommand
       mVkFormat(format),
       mViewType(viewType),
       mFullViewRange{ fvkutils::getImageAspect(format), 0, levels, 0, layerCount },
+      mYcbcrConversionCache(ycbcrConversionCache),
       mYcbcr{ ycbcrConversion },
-      mSoftwareYUVStaging{ stagingMemory, stagingBuffer, stagingBufferSize, stagingLogicalWidth,
-              stagingLogicalHeight, std::move(ahBuffer) },
+      mSoftwareYUVStaging{ stagingBufferSize, stagingLogicalWidth, stagingLogicalHeight,
+              std::move(ahBuffer) },
       mDefaultLayout(getDefaultLayoutImpl(usage)),
       mUsage(usage),
       mIsProtected(isProtected) {
     assert_invariant(mTextureImageMemory == VK_NULL_HANDLE ||
                      mTextureImageAllocation == VK_NULL_HANDLE);
+    if (mYcbcr.conversion != VK_NULL_HANDLE && mYcbcrConversionCache) {
+        mYcbcrConversionCache->acquire(mYcbcr.conversion);
+    }
 }
 
 VulkanTextureState::~VulkanTextureState() {
     clearCachedImageViews();
+    if (mYcbcr.conversion != VK_NULL_HANDLE && mYcbcrConversionCache) {
+        mYcbcrConversionCache->release(mYcbcr.conversion);
+    }
     if (mTextureImageAllocation != VK_NULL_HANDLE) {
         vkDestroyImage(mDevice, mTextureImage, VKALLOC);
         vmaFreeMemory(mAllocator, mTextureImageAllocation);
@@ -346,13 +354,7 @@ VulkanTextureState::~VulkanTextureState() {
         vkDestroyImage(mDevice, mTextureImage, VKALLOC);
         vkFreeMemory(mDevice, mTextureImageMemory, VKALLOC);
     }
-    if (mSoftwareYUVStaging.buffer != VK_NULL_HANDLE) {
-        vkDestroyBuffer(mDevice, mSoftwareYUVStaging.buffer, VKALLOC);
-        if (mSoftwareYUVStaging.memory != VK_NULL_HANDLE) {
-            vkFreeMemory(mDevice, mSoftwareYUVStaging.memory, VKALLOC);
-        }
-        mSoftwareYUVStaging.ahbuffer = Platform::ExternalImageHandle();
-    }
+    mSoftwareYUVStaging.ahbuffer = Platform::ExternalImageHandle();
 }
 
 void VulkanTextureState::clearCachedImageViews() noexcept {
@@ -394,19 +396,18 @@ VkImageView VulkanTextureState::getImageView(VkImageSubresourceRange range, VkIm
 VulkanTexture::VulkanTexture(VulkanContext const& context, VkDevice device, VmaAllocator allocator,
         fvkmemory::ResourceManager* resourceManager, VulkanCommands* commands, VkImage image,
         VkDeviceMemory memory, VkFormat format, VkSamplerYcbcrConversion conversion,
-        VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
-        uint8_t levels, uint8_t samples, uint32_t width, uint32_t height, uint32_t depth,
-        TextureUsage tusage, VulkanStagePool& stagePool, VkDeviceSize stagingBufferSize,
+        Platform::ExternalImageHandle ahBuffer, uint8_t levels, uint8_t samples, uint32_t width,
+        uint32_t height, uint32_t depth, TextureUsage tusage, VulkanStagePool& stagePool,
+        VulkanYcbcrConversionCache* ycbcrConversionCache, VkDeviceSize stagingBufferSize,
         uint32_t stagingLogicalWidth, uint32_t stagingLogicalHeight)
     : HwTexture(getSamplerTypeFromDepth(depth), levels, samples, width, height, depth,
               TextureFormat::UNUSED, tusage, false),
       mState(fvkmemory::resource_ptr<VulkanTextureState>::construct(resourceManager, stagePool,
               commands, allocator, device, image, memory, VmaAllocation{} /* allocation */,
-              stagingMemory, stagingBuffer, std::move(ahBuffer),
-              format, fvkutils::getViewType(SamplerType::SAMPLER_2D),
+              std::move(ahBuffer), format, fvkutils::getViewType(SamplerType::SAMPLER_2D),
               /*mipLevels=*/levels, getLayerCountFromDepth(depth), conversion,
               getUsage(context, samples, VK_NULL_HANDLE, format, tusage),
-              any(tusage & TextureUsage::PROTECTED),
+              any(tusage & TextureUsage::PROTECTED), ycbcrConversionCache,
               stagingBufferSize, stagingLogicalWidth, stagingLogicalHeight)) {
     mPrimaryViewRange = mState->mFullViewRange;
 }
@@ -561,7 +562,7 @@ VulkanTexture::VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice,
 
     mState = fvkmemory::resource_ptr<VulkanTextureState>::construct(resourceManager, stagePool,
             commands, allocator, device, textureImage, VK_NULL_HANDLE /* deviceMemory */,
-            textureImageAllocation, VK_NULL_HANDLE, VK_NULL_HANDLE, Platform::ExternalImageHandle(),
+            textureImageAllocation, Platform::ExternalImageHandle(),
             vkFormat, fvkutils::getViewType(target), levels, getLayerCount(target, depth),
             VK_NULL_HANDLE /* ycbcrConversion */, imageInfo.usage, isProtected);
 
@@ -1014,8 +1015,17 @@ void VulkanTexture::setYcbcrConversion(VkSamplerYcbcrConversion conversion) {
         .conversion = conversion,
     };
     if (mState->mYcbcr != ycbcr) {
-        mState->mYcbcr = ycbcr;
+        VkSamplerYcbcrConversion const oldConversion = mState->mYcbcr.conversion;
         mState->clearCachedImageViews();
+        if (mState->mYcbcrConversionCache) {
+            if (conversion != VK_NULL_HANDLE) {
+                mState->mYcbcrConversionCache->acquire(conversion);
+            }
+            if (oldConversion != VK_NULL_HANDLE) {
+                mState->mYcbcrConversionCache->release(oldConversion);
+            }
+        }
+        mState->mYcbcr = ycbcr;
     }
 }
 

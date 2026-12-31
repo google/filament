@@ -52,6 +52,7 @@
 #include <utils/compiler.h>
 
 namespace test {
+struct MetadataCacheTestPeer;
 struct SkipFrameTestPeer;
 } // namespace test
 
@@ -69,6 +70,7 @@ public:
             Platform::DriverConfig const& driverConfig);
 
 private:
+    friend struct ::test::MetadataCacheTestPeer;
     friend struct ::test::SkipFrameTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;
@@ -177,17 +179,17 @@ private:
 
     VulkanSemaphoreManager mSemaphoreManager;
     VulkanCommands mCommands;
+    VulkanYcbcrConversionCache mYcbcrConversionCache;
+    VulkanSamplerCache mSamplerCache;
+    VulkanDescriptorSetLayoutCache mDescriptorSetLayoutCache;
     VulkanPipelineLayoutCache mPipelineLayoutCache;
     VulkanPipelineCache mPipelineCache;
     VulkanStagePool mStagePool;
     VulkanBufferCache mBufferCache;
     VulkanSmallImagePool mSmallImagePool;
     VulkanFboCache mFramebufferCache;
-    VulkanYcbcrConversionCache mYcbcrConversionCache;
-    VulkanSamplerCache mSamplerCache;
     VulkanBlitter mBlitter;
     VulkanReadPixels mReadPixels;
-    VulkanDescriptorSetLayoutCache mDescriptorSetLayoutCache;
     VulkanDescriptorSetCache mDescriptorSetCache;
     VulkanQueryManager mQueryManager;
     VulkanExternalImageManager mExternalImageManager;

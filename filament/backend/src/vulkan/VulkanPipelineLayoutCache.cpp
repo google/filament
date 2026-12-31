@@ -16,6 +16,15 @@
 
 #include "VulkanPipelineLayoutCache.h"
 
+#include "VulkanDescriptorSetCache.h"
+#include "VulkanDescriptorSetLayoutCache.h"
+
+#include <utils/debug.h>
+#include <utils/Mutex.h>
+
+#include <utility>
+#include <vector>
+
 namespace filament::backend {
 
 VkPipelineLayout VulkanPipelineLayoutCache::getLayout(
@@ -53,9 +62,8 @@ VkPipelineLayout VulkanPipelineLayoutCache::getLayout(
     }
 
     if (auto iter = mPipelineLayouts.find(key); iter != mPipelineLayouts.end()) {
-        PipelineLayoutCacheEntry& entry = iter->second;
-        entry.lastUsed = mTimestamp++;
-        return entry.handle;
+        mRefs.touch(fvkutils::toHandleKey(iter->second));
+        return iter->second;
     }
 
     VkPipelineLayoutCreateInfo info{
@@ -70,17 +78,93 @@ VkPipelineLayout VulkanPipelineLayoutCache::getLayout(
     VkPipelineLayout layout;
     vkCreatePipelineLayout(mDevice, &info, VKALLOC, &layout);
 
-    mPipelineLayouts[key] = {
-        .handle = layout,
-        .lastUsed = mTimestamp++,
-    };
+    if (mDescriptorSetLayoutCache) {
+        for (uint8_t i = 0; i < descSetLayoutCount; ++i) {
+            mDescriptorSetLayoutCache->acquire(key.descSetLayouts[i]);
+        }
+    }
+
+    mPipelineLayouts[key] = layout;
+    mRefs.registerHandle(fvkutils::toHandleKey(layout));
     return layout;
 }
 
-void VulkanPipelineLayoutCache::terminate() noexcept {
-    for (auto const& [key, entry]: mPipelineLayouts) {
-        vkDestroyPipelineLayout(mDevice, entry.handle, VKALLOC);
+void VulkanPipelineLayoutCache::retainForPrewarm(VkPipelineLayout layout) noexcept {
+    acquire(layout);
+}
+
+void VulkanPipelineLayoutCache::releaseFromPrewarm(VkPipelineLayout layout) noexcept {
+    if (layout == VK_NULL_HANDLE) {
+        return;
+    }
+    utils::LockGuard const lock(mPrewarmReleaseLock);
+    mDeferredPrewarmReleases.push_back(layout);
+}
+
+void VulkanPipelineLayoutCache::drainPrewarmReleases() noexcept {
+    std::vector<VkPipelineLayout> released;
+    {
+        utils::LockGuard const lock(mPrewarmReleaseLock);
+        if (mDeferredPrewarmReleases.empty()) {
+            return;
+        }
+        std::swap(released, mDeferredPrewarmReleases);
+    }
+    for (VkPipelineLayout layout: released) {
+        release(layout);
     }
 }
 
-}// namespace filament::backend
+void VulkanPipelineLayoutCache::releaseDescriptorSetLayouts(PipelineLayoutKey const& key) noexcept {
+    if (!mDescriptorSetLayoutCache) {
+        return;
+    }
+    for (VkDescriptorSetLayout layoutHandle: key.descSetLayouts) {
+        if (layoutHandle == VK_NULL_HANDLE) {
+            break;
+        }
+        mDescriptorSetLayoutCache->release(layoutHandle);
+    }
+}
+
+void VulkanPipelineLayoutCache::evict(bool checkFrameAge,
+        VulkanDescriptorSetCache& setCache) noexcept {
+    drainPrewarmReleases();
+    std::vector<uint64_t> evicted;
+    mRefs.collectEvictable(TIME_BEFORE_EVICTION, checkFrameAge, &mAgeCounter, evicted);
+    if (UTILS_LIKELY(evicted.empty())) {
+        return;
+    }
+    for (uint64_t const handleKey: evicted) {
+        setCache.clearPipelineLayout(fvkutils::fromHandleKey<VkPipelineLayout>(handleKey));
+    }
+    for (auto iter = mPipelineLayouts.begin(); iter != mPipelineLayouts.end();) {
+        if (fvkutils::HandleRefTable::contains(evicted, fvkutils::toHandleKey(iter->second))) {
+            vkDestroyPipelineLayout(mDevice, iter->second, VKALLOC);
+            releaseDescriptorSetLayouts(iter->first);
+            iter = mPipelineLayouts.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+}
+
+void VulkanPipelineLayoutCache::gc(VulkanDescriptorSetCache& setCache) noexcept {
+    evict(/*checkFrameAge=*/true, setCache);
+}
+
+void VulkanPipelineLayoutCache::evictAll(VulkanDescriptorSetCache& setCache) noexcept {
+    evict(/*checkFrameAge=*/false, setCache);
+}
+
+void VulkanPipelineLayoutCache::terminate() noexcept {
+    drainPrewarmReleases();
+    for (auto const& [key, layout]: mPipelineLayouts) {
+        vkDestroyPipelineLayout(mDevice, layout, VKALLOC);
+        releaseDescriptorSetLayouts(key);
+    }
+    mPipelineLayouts.clear();
+    mRefs.clear();
+}
+
+} // namespace filament::backend

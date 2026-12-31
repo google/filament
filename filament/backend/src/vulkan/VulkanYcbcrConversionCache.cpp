@@ -23,6 +23,8 @@
 #include <vulkan/vulkan_android.h>  // for VkExternalFormatANDROID
 #endif
 
+#include <vector>
+
 using namespace bluevk;
 
 namespace filament::backend {
@@ -34,8 +36,8 @@ VulkanYcbcrConversionCache::VulkanYcbcrConversionCache(VkDevice device)
 
 VkSamplerYcbcrConversion VulkanYcbcrConversionCache::getConversion(
         VulkanYcbcrConversionCache::Params params) {
-    auto iter = mCache.find(params);
-    if (UTILS_LIKELY(iter != mCache.end())) {
+    if (auto iter = mCache.find(params); UTILS_LIKELY(iter != mCache.end())) {
+        mRefs.touch(toHandleKey(iter->second));
         return iter->second;
     }
 
@@ -66,21 +68,47 @@ VkSamplerYcbcrConversion VulkanYcbcrConversionCache::getConversion(
 
     VkSamplerYcbcrConversion conversion = VK_NULL_HANDLE;
     VkResult const result =
-            vkCreateSamplerYcbcrConversion(mDevice, &conversionInfo, nullptr, &conversion);
+            vkCreateSamplerYcbcrConversion(mDevice, &conversionInfo, VKALLOC, &conversion);
     if (result != VK_SUCCESS) {
         FVK_LOGE << "Unable to create Ycbcr Conversion. error=" << static_cast<int32_t>(result);
         return VK_NULL_HANDLE;
     }
 
     mCache.insert({ params, conversion });
+    mRefs.registerHandle(toHandleKey(conversion));
     return conversion;
 }
 
+void VulkanYcbcrConversionCache::evict(bool checkFrameAge) noexcept {
+    std::vector<uint64_t> evicted;
+    mRefs.collectEvictable(TIME_BEFORE_EVICTION, checkFrameAge, /*ageCounter=*/nullptr, evicted);
+    if (UTILS_LIKELY(evicted.empty())) {
+        return;
+    }
+    for (auto iter = mCache.begin(); iter != mCache.end();) {
+        if (HandleRefTable::contains(evicted, toHandleKey(iter->second))) {
+            vkDestroySamplerYcbcrConversion(mDevice, iter->second, VKALLOC);
+            iter = mCache.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+}
+
+void VulkanYcbcrConversionCache::gc() noexcept {
+    evict(/*checkFrameAge=*/true);
+}
+
+void VulkanYcbcrConversionCache::evictAll() noexcept {
+    evict(/*checkFrameAge=*/false);
+}
+
 void VulkanYcbcrConversionCache::terminate() noexcept {
-    for (auto& [param, conv]: mCache) {
-        vkDestroySamplerYcbcrConversion(mDevice, conv, VKALLOC);
+    for (auto const& [param, conversion]: mCache) {
+        vkDestroySamplerYcbcrConversion(mDevice, conversion, VKALLOC);
     }
     mCache.clear();
+    mRefs.clear();
 }
 
 } // namespace filament::backend

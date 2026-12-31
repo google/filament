@@ -38,6 +38,7 @@
 #include <type_traits>
 
 namespace test {
+struct MetadataCacheTestPeer;
 struct SkipFrameTestPeer;
 } // namespace test
 
@@ -47,6 +48,7 @@ struct VulkanProgram;
 struct VulkanBufferObject;
 struct VulkanRenderPass;
 struct VulkanTexture;
+class VulkanPipelineLayoutCache;
 class VulkanPlatform;
 
 // VulkanPipelineCache manages a cache of descriptor sets and pipelines.
@@ -113,7 +115,7 @@ public:
      *                and enabled features.
      */
     VulkanPipelineCache(DriverBase& driver, VulkanPlatform& platform,
-            VulkanContext const& context);
+            VulkanContext const& context, VulkanPipelineLayoutCache& pipelineLayoutCache);
 
     // Loads a fake pipeline into memory on a separate thread, with the intent of
     // preloading the Vulkan cache with enough information to have a cache hit when
@@ -158,6 +160,7 @@ public:
     void gc() noexcept;
 
 private:
+    friend struct ::test::MetadataCacheTestPeer;
     friend struct ::test::SkipFrameTestPeer;
 
     // PIPELINE CACHE KEY
@@ -291,6 +294,7 @@ private:
     VkPipelineCache mPipelineCache = VK_NULL_HANDLE;
 
     VulkanPlatform& mPlatform;
+    VulkanPipelineLayoutCache& mPipelineLayoutCache;
 
     // Pipelines created so far, by the driver thread or the prewarm thread.
     std::atomic<uint32_t> mPipelinesCreated = 0;
