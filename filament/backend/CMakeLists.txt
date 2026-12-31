@@ -669,6 +669,7 @@ if (FILAMENT_BUILD_TESTING)
             list(APPEND BACKEND_TEST_SRC
                 test/test_MetalAsyncJobs.mm
                 test/test_MetalBlitter.mm
+                test/test_MetalDescriptorSet.mm
                 test/test_MetalSkipFrame.mm
             )
         endif()

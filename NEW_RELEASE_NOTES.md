@@ -6,5 +6,7 @@
 appropriate header in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
 
 ## Release notes for next branch cut
+- metal: unconditionally sort descriptor set layout bindings and fix argument encoder `textureTypes`
+  filtering and cache lookup (#10406)
 - android: the Filament AARs no longer require apps to compile against API 37 (`minCompileSdk` is
   now 21 in their AAR metadata) (#10929)
