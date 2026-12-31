@@ -504,6 +504,7 @@ void VulkanDriver::terminate() {
     mDefaultRenderTarget = {};
     mFallbackExternalTexture = {};
     mPipelineState = {};
+    mLastVertexBufferInfo = {};
 
     mQueryManager.terminate();
 
@@ -836,6 +837,9 @@ void VulkanDriver::createVertexBufferInfoR(Handle<HwVertexBufferInfo> vbih, uint
     FVK_SYSTRACE_SCOPE();
     auto vbi = resource_ptr<VulkanVertexBufferInfo>::make(&mResourceManager, vbih, bufferCount,
             attributeCount, attributes);
+    uint32_t const count = static_cast<uint32_t>(vbi->getAttributeCount());
+    vbi->setVertexInputId(mPipelineCache.registerVertexInput(
+            vbi->getAttribDescriptions(), count, vbi->getBufferDescriptions(), count));
     vbi.inc();
     mResourceManager.associateHandle(vbih.getId(), std::move(tag));
 }
@@ -845,6 +849,9 @@ void VulkanDriver::destroyVertexBufferInfo(Handle<HwVertexBufferInfo> vbih) {
         return;
     }
     FVK_SYSTRACE_SCOPE();
+    if (mLastVertexBufferInfo.handle == vbih) {
+        mLastVertexBufferInfo = {};
+    }
     auto vbi = resource_ptr<VulkanVertexBufferInfo>::cast(&mResourceManager, vbih);
     vbi.dec();
 }
@@ -3069,8 +3076,16 @@ void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
     }
 
     auto commands = mCurrentRenderPass.commandBuffer;
-    auto vbi = resource_ptr<VulkanVertexBufferInfo>::cast(&mResourceManager,
-            pipelineState.vertexBufferInfo);
+    uint32_t vertexInputId;
+    if (pipelineState.vertexBufferInfo &&
+            pipelineState.vertexBufferInfo == mLastVertexBufferInfo.handle) {
+        vertexInputId = mLastVertexBufferInfo.vertexInputId;
+    } else {
+        auto vbi = resource_ptr<VulkanVertexBufferInfo>::cast(&mResourceManager,
+                pipelineState.vertexBufferInfo);
+        vertexInputId = vbi->getVertexInputId();
+        mLastVertexBufferInfo = { pipelineState.vertexBufferInfo, vertexInputId };
+    }
 
     RasterState const& rasterState = pipelineState.rasterState;
     PolygonOffset const& depthOffset = pipelineState.polygonOffset;
@@ -3107,16 +3122,12 @@ void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
     VkPrimitiveTopology const topology =
             fvkutils::getPrimitiveTopology(pipelineState.primitiveType);
 
-    // Declare fixed-size arrays that get passed to the pipeCache and to vkCmdBindVertexBuffers.
-    VkVertexInputAttributeDescription const* attribDesc = vbi->getAttribDescriptions();
-    VkVertexInputBindingDescription const* bufferDesc =  vbi->getBufferDescriptions();
-
     // Push state changes to the VulkanPipelineCache instance. This is fast and does not make VK calls.
     mPipelineCache.bindProgram(program);
     mPipelineCache.bindRasterState(vulkanRasterState);
     mPipelineCache.bindStencilState(pipelineState.stencilState);
     mPipelineCache.bindPrimitiveTopology(topology);
-    mPipelineCache.bindVertexArray(attribDesc, bufferDesc, vbi->getAttributeCount());
+    mPipelineCache.bindVertexInput(vertexInputId);
 
     // Note that we cannot reinit mPipeline because the .bindInDraw metadata that needs to carry
     // over even on bind.
