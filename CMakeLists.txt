@@ -536,6 +536,11 @@ if (ANDROID OR WASM)
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -fno-unwind-tables -fno-asynchronous-unwind-tables")
 endif()
 
+if (NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # MinSizeRel (-Os) may intentionally skip loop vectorization hints; do not fail under -Werror.
+    set(CMAKE_CXX_FLAGS_MINSIZEREL "${CMAKE_CXX_FLAGS_MINSIZEREL} -Wno-pass-failed")
+endif()
+
 if (WASM_PTHREADS)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
 endif()
