@@ -41,9 +41,45 @@ bool VulkanFboCache::RenderPassEq::operator()(const RenderPassKey& k1,
     if (k1.clear != k2.clear) return false;
     if (k1.discardStart != k2.discardStart) return false;
     if (k1.discardEnd != k2.discardEnd) return false;
-    if (k1.initialDepthStencilLayout != k2.initialDepthStencilLayout) return false;
+    if (k1.finalDepthStencilLayout != k2.finalDepthStencilLayout) return false;
     if (k1.usesLazilyAllocatedMemory != k2.usesLazilyAllocatedMemory) return false;
+    if (k1.sampleableColorMask != k2.sampleableColorMask) return false;
+    if (k1.partialCoverage != k2.partialCoverage) return false;
     return true;
+}
+
+VulkanFboCache::AttachmentLayouts VulkanFboCache::getColorLayouts(RenderPassKey const& key,
+        uint32_t const index) noexcept {
+    TargetBufferFlags const flag = getTargetBufferFlagsAt(index);
+    // Shaders sample the resolved attachment instead, if there is one.
+    bool const sampleable =
+            (key.sampleableColorMask & ~key.base.needsResolveMask & (1u << index)) != 0;
+    bool const discard = !key.partialCoverage && any((key.clear | key.discardStart) & flag);
+    VulkanLayout const layout =
+            sampleable ? VulkanLayout::FRAG_READ : VulkanLayout::COLOR_ATTACHMENT;
+    return { discard ? VulkanLayout::UNDEFINED : layout, layout };
+}
+
+VulkanFboCache::AttachmentLayouts VulkanFboCache::getResolveLayouts(RenderPassKey const& key,
+        uint32_t const index) noexcept {
+    bool const sampleable = (key.sampleableColorMask & (1u << index)) != 0;
+    VulkanLayout const layout =
+            sampleable ? VulkanLayout::FRAG_READ : VulkanLayout::COLOR_ATTACHMENT;
+    // Resolve attachments are never loaded.
+    return { key.partialCoverage ? layout : VulkanLayout::UNDEFINED, layout };
+}
+
+VulkanFboCache::AttachmentLayouts VulkanFboCache::getDepthStencilLayouts(
+        RenderPassKey const& key) noexcept {
+    bool const hasDepth = fvkutils::isVkDepthFormat(key.base.depthStencilFormat);
+    bool const hasStencil = fvkutils::isVkStencilFormat(key.base.depthStencilFormat);
+    TargetBufferFlags const discarded = key.clear | key.discardStart;
+    // Depth and stencil share the same layout, so one can only be discarded with the other.
+    bool const discard = !key.partialCoverage &&
+            (!hasDepth || any(discarded & TargetBufferFlags::DEPTH)) &&
+            (!hasStencil || any(discarded & TargetBufferFlags::STENCIL));
+    VulkanLayout const layout = key.finalDepthStencilLayout;
+    return { discard ? VulkanLayout::UNDEFINED : layout, layout };
 }
 
 bool VulkanFboCache::FboKeyEqualFn::operator()(const FboKey& k1, const FboKey& k2) const {
@@ -145,7 +181,8 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
     const VkAttachmentStoreOp kEnableStore = VK_ATTACHMENT_STORE_OP_STORE;
 
     // In Vulkan, the subpass desc specifies the layout to transition to at the start of the render
-    // pass, and the attachment description specifies the layout to transition to at the end.
+    // pass, and the attachment description specifies the layout to transition from at the start and
+    // the layout to transition to at the end.
 
     VkAttachmentReference inputAttachmentRef[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT] = {};
     VkAttachmentReference colorAttachmentRefs[2][MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT] = {};
@@ -176,16 +213,73 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
     // Note that this needs to have the same ordering as the corollary array in getFramebuffer.
     VkAttachmentDescription attachments[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT + MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT + 1] = {};
 
-    // We support 2 subpasses, which means we need to supply 1 dependency struct.
-    VkSubpassDependency dependencies[1] = {{
-        .srcSubpass = 0,
-        .dstSubpass = 1,
-        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
-    }};
+    // The external dependencies synchronize the layout transitions, and therefore replace barriers
+    // around the render pass. Dependencies are part of what makes render passes compatible, which
+    // VkFramebuffers and VkPipelines rely on, so they must be derived from `config.base` only. In
+    // particular, they can't depend on whether the attachments are sampleable.
+    VkPipelineStageFlags attachmentStages = 0;
+    VkAccessFlags attachmentWrites = 0;
+    VkAccessFlags attachmentReads = 0;
+    for (VkFormat const format: config.base.colorFormat) {
+        if (format != VK_FORMAT_UNDEFINED) {
+            attachmentStages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            attachmentWrites |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            attachmentReads |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+        }
+    }
+    if (hasDepthOrStencil) {
+        attachmentStages |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        attachmentWrites |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        attachmentReads |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    }
+
+    // Material vertex shaders can sample render targets too.
+    constexpr VkPipelineStageFlags samplingStages =
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+
+    // Waits for earlier passes that wrote to the attachments, or sampled them.
+    auto const makeIncomingDependency = [&](uint32_t subpass) -> VkSubpassDependency {
+        return {
+            .srcSubpass = VK_SUBPASS_EXTERNAL,
+            .dstSubpass = subpass,
+            .srcStageMask = attachmentStages | samplingStages,
+            .dstStageMask = attachmentStages,
+            .srcAccessMask = attachmentWrites,
+            .dstAccessMask = attachmentWrites | attachmentReads,
+        };
+    };
+
+    VkSubpassDependency dependencies[4];
+    uint32_t dependencyCount = 0;
+    if (attachmentStages != 0) {
+        dependencies[dependencyCount++] = makeIncomingDependency(0);
+        if (hasSubpasses) {
+            // Attachments that are only used by the second subpass are transitioned right before
+            // it.
+            dependencies[dependencyCount++] = makeIncomingDependency(1);
+        }
+        // Makes the attachments available to later passes that sample them.
+        dependencies[dependencyCount++] = {
+            .srcSubpass = hasSubpasses ? 1u : 0u,
+            .dstSubpass = VK_SUBPASS_EXTERNAL,
+            .srcStageMask = attachmentStages,
+            .dstStageMask = samplingStages,
+            .srcAccessMask = attachmentWrites,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        };
+    }
+    if (hasSubpasses) {
+        dependencies[dependencyCount++] = {
+            .srcSubpass = 0,
+            .dstSubpass = 1,
+            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+        };
+    }
 
     VkRenderPassCreateInfo renderPassInfo {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
@@ -193,7 +287,7 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
         .pAttachments = attachments,
         .subpassCount = hasSubpasses ? 2u : 1u,
         .pSubpasses = subpasses,
-        .dependencyCount = hasSubpasses ? 1u : 0u,
+        .dependencyCount = dependencyCount,
         .pDependencies = dependencies
     };
 
@@ -261,6 +355,7 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
         bool const clear = any(config.clear & flag);
         bool const discardStart = any(config.discardStart & flag);
         bool const discardEnd = any(config.discardEnd & flag);
+        AttachmentLayouts const layouts = getColorLayouts(config, i);
 
         attachments[attachmentIndex++] = {
             .format = config.base.colorFormat[i],
@@ -270,8 +365,8 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
                                                                                      : kEnableStore,
             .stencilLoadOp = kDontCare,
             .stencilStoreOp = kDisableStore,
-            .initialLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
-            .finalLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
+            .initialLayout = fvkutils::getVkLayout(layouts.initialLayout),
+            .finalLayout = fvkutils::getVkLayout(layouts.finalLayout),
         };
     }
 
@@ -301,6 +396,8 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
                 = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT_RESOLVE);
         ++pResolveAttachment;
 
+        AttachmentLayouts const layouts = getResolveLayouts(config, i);
+
         attachments[attachmentIndex++] = {
             .format = config.base.colorFormat[i],
             .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -308,8 +405,8 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
             .storeOp = kEnableStore,
             .stencilLoadOp = kDontCare,
             .stencilStoreOp = kDisableStore,
-            .initialLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
-            .finalLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
+            .initialLayout = fvkutils::getVkLayout(layouts.initialLayout),
+            .finalLayout = fvkutils::getVkLayout(layouts.finalLayout),
         };
     }
 
@@ -322,6 +419,8 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
         const bool discardStartStencil = any(config.discardStart & TargetBufferFlags::STENCIL);
         const bool discardEndStencil = any(config.discardEnd & TargetBufferFlags::STENCIL);
 
+        AttachmentLayouts const layouts = getDepthStencilLayouts(config);
+
         depthStencilAttachmentRef.layout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
         depthStencilAttachmentRef.attachment = attachmentIndex;
         attachments[attachmentIndex++] = {
@@ -331,8 +430,8 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
             .storeOp = hasDepth ? (discardEndDepth ? kDisableStore : kEnableStore) : kDisableStore,
             .stencilLoadOp = hasStencil ? (clearStencil ? kClear : (discardStartStencil ? kDontCare : kKeep)) : kDontCare,
             .stencilStoreOp = hasStencil ? (discardEndStencil ? kDisableStore : kEnableStore) : kDisableStore,
-            .initialLayout = fvkutils::getVkLayout(config.initialDepthStencilLayout),
-            .finalLayout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT),
+            .initialLayout = fvkutils::getVkLayout(layouts.initialLayout),
+            .finalLayout = fvkutils::getVkLayout(layouts.finalLayout),
         };
     }
     renderPassInfo.attachmentCount = attachmentIndex;
@@ -355,10 +454,12 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
     }
     FVK_LOGD << ", "
              << "depth = " << config.base.depthStencilFormat << ", "
-             << "initialDepthLayout = " << (int) config.initialDepthStencilLayout << ", "
+             << "finalDepthLayout = " << (int) config.finalDepthStencilLayout << ", "
              << "samples = " << int(config.base.samples) << ", "
              << "needsResolveMask = " << int(config.base.needsResolveMask) << ", "
              << "usesLazilyAllocatedMemory = " << int(config.usesLazilyAllocatedMemory) << ", "
+             << "sampleableColorMask = " << int(config.sampleableColorMask) << ", "
+             << "partialCoverage = " << int(config.partialCoverage) << ", "
              << "viewCount = " << int(config.base.viewCount) << ", "
              << "colorAttachmentCount[0] = " << subpasses[0].colorAttachmentCount;
 #endif

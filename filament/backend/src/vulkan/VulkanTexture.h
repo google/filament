@@ -305,11 +305,10 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
     bool transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceRange const& range,
             VulkanLayout newLayout);
 
-    void attachmentToSamplerBarrier(VulkanCommandBuffer* commands,
-            VkImageSubresourceRange const& range);
-
-    void samplerToAttachmentBarrier(VulkanCommandBuffer* commands,
-            VkImageSubresourceRange const& range);
+    // Same as transitionLayout(), but leaves it to the caller to record the barriers by flushing
+    // the batch. The caller must also make sure that the command buffer keeps this texture alive.
+    bool collectTransition(fvkutils::ImageBarrierBatch& batch, VkImageSubresourceRange const& range,
+            VulkanLayout newLayout);
 
     // Returns the preferred data plane of interest for all image views.
     // For now this always returns either DEPTH or COLOR.

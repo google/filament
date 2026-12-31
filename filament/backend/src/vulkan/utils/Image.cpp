@@ -143,31 +143,65 @@ getVkTransition(const VulkanLayoutTransition& transition) {
 
 }// anonymous namespace
 
-bool transitionLayout(VkCommandBuffer cmdbuffer,
-        VulkanLayoutTransition transition) {
+bool ImageBarrierBatch::addTransition(VulkanLayoutTransition const& transition) {
     if (transition.oldLayout == transition.newLayout) {
         return false;
     }
-    auto [srcAccessMask, dstAccessMask, srcStage, dstStage, oldLayout, newLayout]
-            = getVkTransition(transition);
+    auto const [srcAccessMask, dstAccessMask, srcStage, dstStage, oldLayout, newLayout] =
+            getVkTransition(transition);
     if (oldLayout == newLayout) {
         return false;
     }
 
     assert_invariant(transition.image != VK_NULL_HANDLE && "No image for transition");
-    VkImageMemoryBarrier barrier = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = srcAccessMask,
-            .dstAccessMask = dstAccessMask,
-            .oldLayout = oldLayout,
-            .newLayout = newLayout,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = transition.image,
-            .subresourceRange = transition.subresources,
+    assert_invariant(srcStage != 0 && dstStage != 0);
+
+    mSrcStages |= srcStage;
+    mDstStages |= dstStage;
+    VkImageMemoryBarrier const barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = srcAccessMask,
+        .dstAccessMask = dstAccessMask,
+        .oldLayout = oldLayout,
+        .newLayout = newLayout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = transition.image,
+        .subresourceRange = transition.subresources,
     };
-   vkCmdPipelineBarrier(cmdbuffer, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    if (UTILS_LIKELY(mInlineCount < INLINE_CAPACITY)) {
+        mInlineBarriers[mInlineCount++] = barrier;
+    } else {
+        mOverflowBarriers.push_back(barrier);
+    }
     return true;
+}
+
+void ImageBarrierBatch::flush(VkCommandBuffer cmdbuffer) {
+    if (mInlineCount == 0) {
+        return;
+    }
+    VkImageMemoryBarrier const* barriers = mInlineBarriers.data();
+    uint32_t count = mInlineCount;
+    if (UTILS_UNLIKELY(!mOverflowBarriers.empty())) {
+        mOverflowBarriers.insert(mOverflowBarriers.begin(), mInlineBarriers.begin(),
+                mInlineBarriers.end());
+        barriers = mOverflowBarriers.data();
+        count = uint32_t(mOverflowBarriers.size());
+    }
+    vkCmdPipelineBarrier(cmdbuffer, mSrcStages, mDstStages, 0, 0, nullptr, 0, nullptr, count,
+            barriers);
+    mSrcStages = 0;
+    mDstStages = 0;
+    mInlineCount = 0;
+    mOverflowBarriers.clear();
+}
+
+bool transitionLayout(VkCommandBuffer cmdbuffer, VulkanLayoutTransition transition) {
+    ImageBarrierBatch batch;
+    bool const hasTransition = batch.addTransition(transition);
+    batch.flush(cmdbuffer);
+    return hasTransition;
 }
 
 VkImageAspectFlags getImageAspect(VkFormat format) {

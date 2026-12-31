@@ -22,10 +22,13 @@
 
 #include <bluevk/BlueVK.h>
 
+#include <utils/debug.h>
 #include <utils/Log.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace filament::backend {
 
@@ -91,6 +94,34 @@ constexpr inline VkImageLayout getVkLayout(VulkanLayout layout) {
             return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
 }
+
+// Accumulates image barriers so that they can be recorded with a single vkCmdPipelineBarrier()
+// call.
+class ImageBarrierBatch {
+public:
+    // Enough for every attachment of a render pass (color, resolve and depth/stencil). Barriers are
+    // allocated on the heap beyond that.
+    static constexpr uint32_t INLINE_CAPACITY = 24;
+
+    ImageBarrierBatch() = default;
+    ~ImageBarrierBatch() { assert_invariant(mInlineCount == 0 && "Missing call to flush()"); }
+
+    ImageBarrierBatch(ImageBarrierBatch const&) = delete;
+    ImageBarrierBatch& operator=(ImageBarrierBatch const&) = delete;
+
+    // Returns true if the transition needs a barrier.
+    bool addTransition(VulkanLayoutTransition const& transition);
+
+    // Records the pending barriers, if any.
+    void flush(VkCommandBuffer cmdbuffer);
+
+private:
+    VkPipelineStageFlags mSrcStages = 0;
+    VkPipelineStageFlags mDstStages = 0;
+    uint32_t mInlineCount = 0;
+    std::array<VkImageMemoryBarrier, INLINE_CAPACITY> mInlineBarriers;
+    std::vector<VkImageMemoryBarrier> mOverflowBarriers;
+};
 
 // Returns true if a transition has been added to the command buffer, false otherwis (where there is
 // no transition necessary).
