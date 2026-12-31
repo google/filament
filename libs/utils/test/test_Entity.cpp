@@ -1412,5 +1412,130 @@ TEST(EntityTest, ComponentManager_CatchupCurrentGarbageHarvestsUnsealedEpoch) {
     em.destroy(e2);
 }
 
+TEST(EntityTest, EntityManager_AdvanceEpochElidesEmptyEpochsDuringStall) {
+    EntityManagerImpl em;
+    struct DummyComponent {
+        float x;
+    };
+    struct TestManager : public TestManagerBase<DummyComponent> {
+        using TestManagerBase::TestManagerBase;
+    };
+
+    TestManager cm(em);
+    Entity const blocker = em.create();
+    Entity const live = em.create();
+    cm.addComponent(blocker);
+    cm.addComponent(live);
+
+    // Destroy blocker in epoch 1; cm does not run gc(), stalling reclamation at watermark 0.
+    em.destroy(blocker);
+    em.flushNotifications();
+
+    // Advance 500 clean frames (simulating an active Engine calling endFrame() while cm is idle).
+    constexpr uint64_t FRAMES = 500;
+    for (uint64_t i = 0; i < FRAMES; ++i) {
+        em.advanceEpoch();
+    }
+
+    EXPECT_EQ(em.getLatestEpochID(), 1u + FRAMES);
+    EXPECT_EQ(cm.getWatermark(), 0u);
+
+    // Empty epochs must be elided rather than accumulating unboundedly in mTimeline.
+    std::vector<const PagedArenaBitset*> missed;
+    uint64_t const fence = em.getMissedGarbage(missed, 0);
+    EXPECT_EQ(fence, FRAMES);
+    EXPECT_EQ(missed.size(), 1u);
+
+    // Once the stalled manager finally runs gc(), the next clean advanceEpoch() must leap
+    // across all elided empty epochs and reclaim epoch 1.
+    cm.gc(&cm, &TestManager::removeComponent);
+    EXPECT_EQ(cm.getWatermark(), FRAMES);
+    em.advanceEpoch();
+
+    em.getMissedGarbage(missed, 0);
+    EXPECT_TRUE(missed.empty());
+    EXPECT_EQ(cm.getWatermark(), FRAMES + 1u);
+
+    cm.removeComponent(live);
+    em.destroy(live);
+}
+
+TEST(EntityTest, ComponentManager_AutomatedLeapForward_AcrossElidedEmptyEpochs) {
+    EntityManagerImpl em;
+    struct DummyComponent {
+        float x;
+    };
+    struct TestManager : public TestManagerBase<DummyComponent> {
+        using TestManagerBase::TestManagerBase;
+    };
+
+    TestManager cm(em);
+    Entity const blocker = em.create();
+    Entity const unrelated = em.create();
+    Entity const live = em.create();
+    cm.addComponent(blocker);
+    cm.addComponent(live);
+
+    // Epoch 1: destroy unrelated (not in cm), then seal epoch 1 and advance 4 clean epochs (2..5).
+    em.destroy(unrelated);
+    em.flushNotifications();
+    em.advanceEpoch(); // seals epoch 1 -> currentEpoch = 2
+    for (int i = 0; i < 4; ++i) {
+        em.advanceEpoch(); // elides empty epochs 2..5 -> currentEpoch = 6
+    }
+
+    // Epoch 6: destroy blocker (in cm) and seal it -> currentEpoch = 7.
+    em.destroy(blocker);
+    em.flushNotifications();
+    em.advanceEpoch();
+
+    // Leap-forward must advance past epoch 1 and the elided empty epochs (2..5) up to epoch 5,
+    // reclaiming epoch 1 while still blocking epoch 6 (which intersects cm).
+    EXPECT_EQ(cm.getWatermark(), 5u);
+    std::vector<const PagedArenaBitset*> missed;
+    em.getMissedGarbage(missed, 0);
+    EXPECT_EQ(missed.size(), 1u);
+
+    // After cm drains blocker, the next clean advanceEpoch() must leap to 7 and reclaim epoch 6.
+    cm.gc(&cm, &TestManager::removeComponent);
+    EXPECT_EQ(cm.getWatermark(), 6u);
+    em.advanceEpoch(); // currentEpoch = 8
+    EXPECT_EQ(cm.getWatermark(), 7u);
+
+    em.getMissedGarbage(missed, 0);
+    EXPECT_TRUE(missed.empty());
+
+    cm.removeComponent(live);
+    em.destroy(live);
+}
+
+TEST(EntityTest, EntityManager_BitsetPoolIsBoundedAfterStallRecovery) {
+    EntityManagerImpl em;
+    std::atomic<uint64_t> pinWatermark{ 0 };
+    em.registerWatermark(&pinWatermark, "PinWatermark");
+
+    // Accumulate 100 non-empty sealed epochs while watermark is pinned.
+    constexpr size_t STALLED_EPOCHS = 100;
+    for (size_t i = 0; i < STALLED_EPOCHS; ++i) {
+        Entity const e = em.create();
+        em.destroy(e);
+        em.advanceEpoch();
+    }
+
+    std::vector<const PagedArenaBitset*> missed;
+    em.getMissedGarbage(missed, 0);
+    EXPECT_EQ(missed.size(), STALLED_EPOCHS);
+
+    // Unblock and drain the entire backlog.
+    em.unregisterWatermark(&pinWatermark);
+    for (size_t i = 0; i < STALLED_EPOCHS; ++i) {
+        em.reclaimSafeEpochs();
+    }
+
+    em.getMissedGarbage(missed, 0);
+    EXPECT_TRUE(missed.empty());
+    EXPECT_LE(em.getBitsetPoolSize(), EntityManagerImpl::MAX_BITSET_POOL_SIZE);
+}
+
 
 
