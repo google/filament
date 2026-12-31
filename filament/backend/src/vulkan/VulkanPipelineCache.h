@@ -204,7 +204,10 @@ private:
     // The pipeline key is a POD that represents all currently bound states that form the immutable
     // VkPipeline object. The size:offset comments below are expressed in bytes.
     struct PipelineKey {                                                          // size : offset
-        VkShaderModule shaders[SHADER_MODULE_COUNT];                              //  16  : 0
+        // Non-recycled per-program serial instead of VkShaderModule handles so drivers that intern
+        // identical live modules or recycle destroyed handles cannot alias pipelines.
+        uint64_t programId;                                                       //  8   : 0
+        uint64_t reserved;                                                        //  8   : 8
         uint64_t compatibleRenderPassHash;                                        //  8   : 16
         uint16_t topology;                                                        //  2   : 24
         uint8_t subpassIndex;                                                     //  1   : 26
@@ -266,14 +269,17 @@ private:
     // Creates a pipeline, with all optional dynamic pipeline states disabled.
     // Note - because PipelineDynamicOptions is defined within VulkanPipelineCache,
     // we cannot define the function with a default arg for it explicitly.
-    inline VkPipeline createPipeline(const PipelineKey& key, VkRenderPass renderPass,
-            size_t* outBinarySize) noexcept {
-        return createPipeline(key, renderPass, {}, outBinarySize);
+    inline VkPipeline createPipeline(const PipelineKey& key,
+            VkShaderModule const shaders[SHADER_MODULE_COUNT], VkRenderPass renderPass,
+            VkSpecializationInfo const* specInfo, size_t* outBinarySize) noexcept {
+        return createPipeline(key, shaders, renderPass, specInfo, {}, outBinarySize);
     }
 
     // These helpers all return unstable pointers that should not be stored.
-    VkPipeline createPipeline(const PipelineKey& key, VkRenderPass renderPass,
-            const PipelineDynamicOptions& dynamicOptions, size_t* outBinarySize) noexcept;
+    VkPipeline createPipeline(const PipelineKey& key,
+            VkShaderModule const shaders[SHADER_MODULE_COUNT], VkRenderPass renderPass,
+            VkSpecializationInfo const* specInfo, const PipelineDynamicOptions& dynamicOptions,
+            size_t* outBinarySize) noexcept;
 
     uint16_t computeDirtyDynamicState() noexcept;
 
@@ -314,6 +320,13 @@ private:
     // passes share cached VkPipelines. Only accessed on the driver thread and passed explicitly to
     // createPipeline() on cache misses.
     VkRenderPass mBoundRenderPass = VK_NULL_HANDLE;
+
+    // Currently bound shader modules and specialization info, kept out-of-band from PipelineKey
+    // (which keys on monotonic programId) because Vulkan allows equal non-dispatchable handles
+    // for identical live modules or recycled destroyed handles without privateData. Only accessed
+    // on the driver thread and passed explicitly to createPipeline() on cache misses.
+    VkShaderModule mBoundShaders[SHADER_MODULE_COUNT] = {};
+    VkSpecializationInfo const* mBoundSpecializationInfo = nullptr;
 
     // Dynamic state populated by bind* methods.
     PipelineKey mDynamicPipelineKey = {};

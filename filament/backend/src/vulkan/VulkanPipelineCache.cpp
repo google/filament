@@ -31,6 +31,7 @@
 #include <utils/Panic.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -358,7 +359,8 @@ VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipelin
         .handle = VK_NULL_HANDLE,
         .lastUsed = mCurrentTime,
     };
-    cacheEntry.handle = createPipeline(mStaticPipelineKey, mBoundRenderPass, &cacheEntry.binarySize);
+    cacheEntry.handle = createPipeline(mStaticPipelineKey, mBoundShaders, mBoundRenderPass,
+            mBoundSpecializationInfo, &cacheEntry.binarySize);
 
     assert_invariant(cacheEntry.handle != VK_NULL_HANDLE && "Pipeline handle is VK_NULL_HANDLE");
     return &mPipelines.emplace(mStaticPipelineKey, cacheEntry).first.value();
@@ -409,11 +411,13 @@ void VulkanPipelineCache::asyncPrewarmCache(
         StereoscopicType stereoscopicType,
         uint8_t stereoscopicViewCount,
         CompilerPriorityQueue priority) {
+    std::array<VkShaderModule, SHADER_MODULE_COUNT> const shaders = {
+        vprogram->getVertexShader(),
+        vprogram->getFragmentShader(),
+    };
     PipelineKey key {
-        .shaders = {
-            vprogram->getVertexShader(),
-            vprogram->getFragmentShader(),
-        },
+        .programId = vprogram->getProgramId(),
+        .reserved = 0,
         // We're using dynamic rendering, so this should be empty.
         .compatibleRenderPassHash = 0,
         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
@@ -474,7 +478,8 @@ void VulkanPipelineCache::asyncPrewarmCache(
     // destroyed before we call createPipeline(). We can catch this in some cases, to avoid
     // compiling too many unnecessary already-destroyed-materials.
     mCompilerThreadPool.queue(
-        priority, token, [this, vprogram, key, dynamicOptions, cmh, priority]() mutable {
+        priority, token,
+        [this, vprogram, key, shaders, dynamicOptions, cmh, priority]() mutable {
             UTILS_UNUSED_WITHOUT_TRACING const CompilerPriorityQueue priorityQueue = priority;
             FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
                     "asyncPrewarmCache(Job)",
@@ -489,7 +494,8 @@ void VulkanPipelineCache::asyncPrewarmCache(
                 return;
             }
 
-            VkPipeline pipeline = createPipeline(key, VK_NULL_HANDLE, dynamicOptions, nullptr);
+            VkPipeline pipeline = createPipeline(key, shaders.data(), VK_NULL_HANDLE,
+                    vprogram->getSpecializationInfo(), dynamicOptions, nullptr);
             mCallbackManager.put(cmh);
             // We don't actually need this pipeline, we just wanted to force the
             // driver to cache the pipeline's information.
@@ -502,23 +508,28 @@ void VulkanPipelineCache::asyncPrewarmCache(
         });
 }
 
-VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderPass renderPass,
-        const PipelineDynamicOptions& dynamicOptions, size_t* outBinarySize) noexcept {
-    assert_invariant(key.shaders[0] && "Vertex shader is not bound.");
+VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key,
+        VkShaderModule const shaders[SHADER_MODULE_COUNT], VkRenderPass renderPass,
+        VkSpecializationInfo const* specInfo, const PipelineDynamicOptions& dynamicOptions,
+        size_t* outBinarySize) noexcept {
+    assert_invariant(shaders[0] && "Vertex shader is not bound.");
     assert_invariant(key.layout && "No pipeline layout specified");
     assert_invariant((dynamicOptions.useDynamicRenderPasses || renderPass != VK_NULL_HANDLE) &&
             "Render pass is required when dynamic rendering is not used.");
 
+    VkSpecializationInfo const* activeSpecInfo =
+            (specInfo != nullptr && specInfo->mapEntryCount > 0) ? specInfo : nullptr;
     VkPipelineShaderStageCreateInfo shaderStages[SHADER_MODULE_COUNT];
     shaderStages[0] = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
         .stage = VK_SHADER_STAGE_VERTEX_BIT,
-        .module = key.shaders[0],
+        .module = shaders[0],
         .pName = "main",
+        .pSpecializationInfo = activeSpecInfo,
     };
     shaderStages[1] = shaderStages[0];
     shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    shaderStages[1].module = key.shaders[1];
+    shaderStages[1].module = shaders[1];
 
     bool const hasFragmentShader = shaderStages[1].module != VK_NULL_HANDLE;
 
@@ -786,14 +797,16 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
 }
 
 void VulkanPipelineCache::bindProgram(fvkmemory::resource_ptr<VulkanProgram> program) noexcept {
-    mStaticPipelineKey.shaders[0] = program->getVertexShader();
-    mStaticPipelineKey.shaders[1] = program->getFragmentShader();
+    mStaticPipelineKey.programId = program->getProgramId();
+    mStaticPipelineKey.reserved = 0;
+    mBoundShaders[0] = program->getVertexShader();
+    mBoundShaders[1] = program->getFragmentShader();
+    mBoundSpecializationInfo = program->getSpecializationInfo();
     mBoundProgram = program->programString;
 
     // If this is a debug build, validate the current shader.
 #if FVK_ENABLED(FVK_DEBUG_SHADER_MODULE)
-    if (mStaticPipelineKey.shaders[0] == VK_NULL_HANDLE ||
-            mStaticPipelineKey.shaders[1] == VK_NULL_HANDLE) {
+    if (mBoundShaders[0] == VK_NULL_HANDLE || mBoundShaders[1] == VK_NULL_HANDLE) {
         FVK_LOGE << "Binding missing shader: " << program->name.c_str();
     }
 #endif
@@ -915,6 +928,9 @@ void VulkanPipelineCache::terminate() noexcept {
     mPipelines.clear();
     resetBoundPipeline();
     unbindRenderPass();
+    mBoundShaders[0] = VK_NULL_HANDLE;
+    mBoundShaders[1] = VK_NULL_HANDLE;
+    mBoundSpecializationInfo = nullptr;
 
     mCallbackManager.terminate();
     mCompilerThreadPool.terminate();

@@ -1196,6 +1196,41 @@ void VulkanPlatform::createInstance(ExtensionSet const& requiredExts,
     mImpl->mInstance = createVkInstance(instanceCreateInfo);
 }
 
+bool VulkanContext::shouldUseSpecConstantWorkaround(VkDriverId driverId, uint32_t vendorId,
+        uint32_t driverVersion, bool driverPropertiesSupported) noexcept {
+    // Default to keeping SPIR-V specialization constant rewriting enabled because older mobile
+    // drivers have spec-constant bugs (see Spirv.h). Only disable it on desktop/software drivers
+    // not known to be affected.
+    if (driverPropertiesSupported && driverId != 0) {
+        switch (driverId) {
+            case VK_DRIVER_ID_NVIDIA_PROPRIETARY:
+            case VK_DRIVER_ID_AMD_PROPRIETARY:
+            case VK_DRIVER_ID_AMD_OPEN_SOURCE:
+            case VK_DRIVER_ID_MESA_RADV:
+            case VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS:
+            case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:
+            case VK_DRIVER_ID_MESA_LLVMPIPE:
+            case VK_DRIVER_ID_GOOGLE_SWIFTSHADER:
+                return false;
+            case VK_DRIVER_ID_MOLTENVK:
+                // MoltenVK added macro-based specialization (used for SPIRV-Cross array lengths)
+                // in 1.3.0; driverVersion encodes MVK_VERSION as major*10000 + minor*100 + patch.
+                return driverVersion < 10300u;
+            default:
+                return true;
+        }
+    }
+    switch (vendorId) {
+        case 0x10DE:  // NVIDIA
+        case 0x1002:  // AMD
+        case 0x8086:  // Intel
+        case 0x10005: // Mesa (llvmpipe / lavapipe)
+            return false;
+        default:
+            return true;
+    }
+}
+
 void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& driverConfig,
         ExtensionSet const& instExts, ExtensionSet const& deviceExts,
         void* sharedContext) noexcept {
@@ -1366,6 +1401,17 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
             driverConfig.debugRegistry->hasProperty("d.vulkan.renderdoc_capture")) {
         driverConfig.debugRegistry->getProperty("d.vulkan.renderdoc_capture",
                 &context.mRenderDocCaptureEnabled);
+    }
+
+    context.mRequiresSpecConstantWorkaround = VulkanContext::shouldUseSpecConstantWorkaround(
+            context.mDriverProperties.driverID, context.getPhysicalDeviceVendorId(),
+            context.mPhysicalDeviceProperties.properties.driverVersion,
+            context.mDriverPropertiesSupported);
+    // Test/debug override (not registered by Engine.cpp).
+    if (driverConfig.debugRegistry &&
+            driverConfig.debugRegistry->hasProperty("d.vulkan.spec_constant_workaround")) {
+        driverConfig.debugRegistry->getProperty("d.vulkan.spec_constant_workaround",
+                &context.mRequiresSpecConstantWorkaround);
     }
 
     // Check the availability of lazily allocated memory

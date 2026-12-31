@@ -30,6 +30,7 @@
 
 #include <utils/compiler.h>
 #include <utils/CString.h>
+#include <utils/FixedCapacityVector.h>
 #include <utils/Mutex.h>
 
 #include <chrono>
@@ -101,6 +102,10 @@ struct VulkanProgram : public HwProgram, fvkmemory::ThreadSafeResource {
      */
     void flushPushConstants(VkPipelineLayout layout);
 
+    inline uint64_t getProgramId() const noexcept {
+        return mInfo->programId;
+    }
+
     inline VkShaderModule getVertexShader() const {
         return mInfo->shaders[0];
     }
@@ -113,6 +118,10 @@ struct VulkanProgram : public HwProgram, fvkmemory::ThreadSafeResource {
 
     inline VkPushConstantRange const* getPushConstantRanges() const {
         return mInfo->pushConstantDescription.getVkRanges();
+    }
+
+    inline VkSpecializationInfo const* getSpecializationInfo() const noexcept {
+        return mInfo->specInfo.mapEntryCount > 0 ? &mInfo->specInfo : nullptr;
     }
 
     /**
@@ -145,12 +154,19 @@ struct VulkanProgram : public HwProgram, fvkmemory::ThreadSafeResource {
 
 private:
     struct PipelineInfo {
-        explicit PipelineInfo(backend::Program const& program) noexcept
-            : pushConstantDescription(program)
-            {}
+        explicit PipelineInfo(backend::Program const& program, uint64_t id) noexcept
+            : pushConstantDescription(program),
+              programId(id) {}
 
         VkShaderModule shaders[MAX_SHADER_MODULES] = { VK_NULL_HANDLE };
         PushConstantDescription pushConstantDescription;
+        // Monotonic non-recycled identity used in PipelineKey so drivers that intern or reuse
+        // VkShaderModule handles cannot alias distinct specialization variants.
+        uint64_t const programId;
+        // Immutable after VulkanProgram construction so async prewarm workers can read it safely.
+        utils::FixedCapacityVector<VkSpecializationMapEntry> specEntries;
+        utils::FixedCapacityVector<uint32_t> specData;
+        VkSpecializationInfo specInfo = {};
     };
 
     struct PushConstantInfo {

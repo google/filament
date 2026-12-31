@@ -313,6 +313,13 @@ public:
         return mGoogleDisplayTimingEnabled;
     }
 
+    static bool shouldUseSpecConstantWorkaround(VkDriverId driverId, uint32_t vendorId,
+            uint32_t driverVersion, bool driverPropertiesSupported) noexcept;
+
+    inline bool requiresSpecConstantWorkaround() const noexcept {
+        return mRequiresSpecConstantWorkaround;
+    }
+
 private:
     VkPhysicalDeviceMemoryProperties mMemoryProperties = {};
     VkPhysicalDeviceProperties2 mPhysicalDeviceProperties = {
@@ -373,6 +380,7 @@ private:
     bool mPipelineProtectedAccessSupported = false;
     bool mGlobalPrioritySupported = false;
     bool mDriverPropertiesSupported = false;
+    bool mRequiresSpecConstantWorkaround = true;
 
     // VK_GOOGLE_display_timing device extension
     bool mGoogleDisplayTimingEnabled = false;

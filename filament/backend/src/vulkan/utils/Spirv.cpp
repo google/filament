@@ -21,8 +21,9 @@
 
 #include <spirv/unified1/spirv.hpp>
 
+#include <array>
 #include <cstring>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace filament::backend::fvkutils {
@@ -55,15 +56,60 @@ void getTransformedConstantInst(Program::SpecializationConstant const& value, ui
     }
 }
 
+class SpecIdMap {
+public:
+    static constexpr size_t INLINE_CAPACITY = 32;
+
+    void set(uint32_t varId, uint32_t specId) {
+        for (size_t i = 0; i < mInlineCount; ++i) {
+            if (mInlineEntries[i].first == varId) {
+                mInlineEntries[i].second = specId;
+                return;
+            }
+        }
+        for (auto& entry : mOverflowEntries) {
+            if (entry.first == varId) {
+                entry.second = specId;
+                return;
+            }
+        }
+        if (mInlineCount < INLINE_CAPACITY) {
+            mInlineEntries[mInlineCount++] = { varId, specId };
+        } else {
+            mOverflowEntries.emplace_back(varId, specId);
+        }
+    }
+
+    bool find(uint32_t varId, uint32_t& outSpecId) const noexcept {
+        for (size_t i = 0; i < mInlineCount; ++i) {
+            if (mInlineEntries[i].first == varId) {
+                outSpecId = mInlineEntries[i].second;
+                return true;
+            }
+        }
+        for (auto const& entry : mOverflowEntries) {
+            if (entry.first == varId) {
+                outSpecId = entry.second;
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    std::array<std::pair<uint32_t, uint32_t>, INLINE_CAPACITY> mInlineEntries;
+    size_t mInlineCount = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> mOverflowEntries;
+};
+
 } // anonymous namespace
 
 void workaroundSpecConstant(Program::ShaderBlob const& blob,
         utils::FixedCapacityVector<Program::SpecializationConstant> const& specConstants,
         std::vector<uint32_t>& output) {
-    using WordMap = std::unordered_map<uint32_t, uint32_t>;
     constexpr size_t HEADER_SIZE = 5;
 
-    WordMap varToIdMap;
+    SpecIdMap varToIdMap;
 
     // The follow loop will iterate through all the instructions and look for instructions of the
     // form:
@@ -106,9 +152,9 @@ void workaroundSpecConstant(Program::ShaderBlob const& blob,
                 uint32_t const minWordCount = (op == spv::Op::OpSpecConstant) ? 4 : 3;
                 if (wordCount >= minWordCount) {
                     uint32_t const targetVar = data[cursor + 2];
-                    WordMap::const_iterator const idItr = varToIdMap.find(targetVar);
-                    if (idItr != varToIdMap.end() && idItr->second < specConstants.size()) {
-                        auto const& val = specConstants[idItr->second];
+                    uint32_t specId = 0;
+                    if (varToIdMap.find(targetVar, specId) && specId < specConstants.size()) {
+                        auto const& val = specConstants[specId];
                         uint32_t const requiredWords = std::holds_alternative<bool>(val) ? 3 : 4;
                         if (wordCount >= requiredWords) {
                             getTransformedConstantInst(val, &outputData[outputCursor]);
@@ -118,11 +164,23 @@ void workaroundSpecConstant(Program::ShaderBlob const& blob,
                 outputCursor += wordCount;
                 break;
             }
+            case spv::Op::OpFunction: {
+                // Per the SPIR-V logical layout, all OpDecorate and OpSpecConstant*
+                // instructions precede the first OpFunction, so bulk-copy the remainder.
+                size_t const remaining = cursorEnd - cursor;
+                if (UTILS_LIKELY(outputCursor + remaining <= output.size())) {
+                    std::memcpy(&outputData[outputCursor], &data[cursor],
+                            remaining * sizeof(uint32_t));
+                    outputCursor += remaining;
+                }
+                cursor = cursorEnd;
+                continue;
+            }
             case spv::Op::OpDecorate: {
                 if (wordCount >= 4 && data[cursor + 2] == spv::Decoration::DecorationSpecId) {
                     uint32_t const targetVar = data[cursor + 1];
                     uint32_t const specId = data[cursor + 3];
-                    varToIdMap[targetVar] = specId;
+                    varToIdMap.set(targetVar, specId);
 
                     // Note these decorations do not need to be written to the output.
                     break;
