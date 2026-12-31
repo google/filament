@@ -1807,7 +1807,10 @@ MaterialInstance* FAssetLoader::createMaterialInstance(const cgltf_material* inp
 
     const float* emissive = &inputMat->emissive_factor[0];
     float3 emissiveFactor(emissive[0], emissive[1], emissive[2]);
-    if (inputMat->has_emissive_strength) {
+    // Materials that have an emissiveStrength parameter apply the strength in the shader (it is
+    // set further below), so only fold it into emissiveFactor for materials that lack it.
+    if (inputMat->has_emissive_strength &&
+            !mi->getMaterial()->hasParameter("emissiveStrength")) {
         emissiveFactor *= inputMat->emissive_strength.emissive_strength;
     }
     mi->setParameter("emissiveFactor", emissiveFactor);
