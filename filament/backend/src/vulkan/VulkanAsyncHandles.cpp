@@ -180,11 +180,23 @@ VulkanProgram::~VulkanProgram() {
     delete mInfo;
 }
 
-void VulkanProgram::flushPushConstants(VkPipelineLayout layout) {
+void VulkanProgram::queuePushConstant(backend::ShaderStage stage, uint8_t index,
+        backend::PushConstantVariant const& value) {
+    // Only the last value matters. This also bounds the size of the queue.
+    for (auto& c : mQueuedPushConstants) {
+        if (c.stage == stage && c.index == index) {
+            c.value = value;
+            return;
+        }
+    }
+    mQueuedPushConstants.push_back({stage, index, value});
+}
+
+void VulkanProgram::writeQueuedPushConstants(VkCommandBuffer cmdbuf, VkPipelineLayout layout) {
     // At this point, we really ought to have a VkPipelineLayout.
     assert_invariant(layout != VK_NULL_HANDLE);
     for (const auto& c : mQueuedPushConstants) {
-        mInfo->pushConstantDescription.write(c.cmdbuf, layout, c.stage, c.index, c.value);
+        mInfo->pushConstantDescription.write(cmdbuf, layout, c.stage, c.index, c.value);
     }
     mQueuedPushConstants.clear();
 }

@@ -136,7 +136,7 @@ public:
 
     // Each of the following methods are fast and do not make Vulkan calls.
     void bindLayout(VkPipelineLayout layout) noexcept;
-    void bindProgram(fvkmemory::resource_ptr<VulkanProgram> program) noexcept;
+    void bindProgram(VulkanProgram const& program) noexcept;
     void bindRasterState(RasterState const& rasterState) noexcept;
     void bindStencilState(StencilState const& stencilState) noexcept;
     void bindRenderPass(fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,

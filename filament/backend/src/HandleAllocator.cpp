@@ -117,36 +117,49 @@ void* HandleAllocator<P0, P1, P2>::handleToPointerSlow(HandleBase::HandleId id) 
     return nullptr;
 }
 
+// This is not inlined because it has hundreds of call sites.
 template<size_t P0, size_t P1, size_t P2>
 UTILS_NOINLINE
 void* HandleAllocator<P0, P1, P2>::handleCast(HandleBase::HandleId id) const {
-    auto [p, tag] = handleToPointer(id);
-    if (isPoolHandle(id)) {
-        // check for pool handle use-after-free
-        if (UTILS_UNLIKELY(!mUseAfterFreeCheckDisabled)) {
-            uint8_t const age = (tag & HANDLE_AGE_MASK) >> HANDLE_AGE_SHIFT;
-            auto const pNode = static_cast<typename Allocator::Node*>(p);
-            uint8_t const expectedAge = pNode[-1].age;
-            // getHandleTag() is only called if the check fails.
-            FILAMENT_CHECK_POSTCONDITION(expectedAge == age)
-                    << "use-after-free of Handle with id=" << id
-                    << ", tag=" << getHandleTag(id).c_str_safe();
+    if (UTILS_UNLIKELY(!isPoolHandle(id))) {
+        return handleCastHeap(id);
+    }
+    auto const [p, tag] = handleToPointer(id);
+    // check for pool handle use-after-free
+    if (UTILS_LIKELY(!mUseAfterFreeCheckDisabled)) {
+        uint8_t const age = (tag & HANDLE_AGE_MASK) >> HANDLE_AGE_SHIFT;
+        auto const pNode = static_cast<typename Allocator::Node const*>(p);
+        if (UTILS_UNLIKELY(pNode[-1].age != age)) {
+            return handleCastPoolError(id);
         }
-    } else {
-        // check for heap handle use-after-free
-        if (UTILS_UNLIKELY(!mUseAfterFreeCheckDisabled)) {
-            HandleBase::HandleId const index = (id & HANDLE_INDEX_MASK);
-            // if we've already handed out this handle index before, it's definitely a
-            // use-after-free, otherwise it's probably just a corrupted handle
-            if (index < mId.load(std::memory_order_relaxed)) {
-                FILAMENT_CHECK_POSTCONDITION(p != nullptr)
-                        << "use-after-free of heap Handle with id=" << id
-                        << ", tag=" << getHandleTag(id).c_str_safe();
-            } else {
-                FILAMENT_CHECK_POSTCONDITION(p != nullptr)
-                        << "corrupted heap Handle with id=" << id
-                        << ", tag=" << getHandleTag(id).c_str_safe();
-            }
+    }
+    return p;
+}
+
+template<size_t P0, size_t P1, size_t P2>
+void* HandleAllocator<P0, P1, P2>::handleCastPoolError(HandleBase::HandleId id) const {
+    FILAMENT_CHECK_POSTCONDITION(false)
+            << "use-after-free of Handle with id=" << id
+            << ", tag=" << getHandleTag(id).c_str_safe();
+    return nullptr;
+}
+
+template<size_t P0, size_t P1, size_t P2>
+void* HandleAllocator<P0, P1, P2>::handleCastHeap(HandleBase::HandleId id) const {
+    void* const p = handleToPointerSlow(id);
+    // check for heap handle use-after-free
+    if (UTILS_LIKELY(!mUseAfterFreeCheckDisabled)) {
+        HandleBase::HandleId const index = (id & HANDLE_INDEX_MASK);
+        // if we've already handed out this handle index before, it's definitely a
+        // use-after-free, otherwise it's probably just a corrupted handle
+        if (index < mId.load(std::memory_order_relaxed)) {
+            FILAMENT_CHECK_POSTCONDITION(p != nullptr)
+                    << "use-after-free of heap Handle with id=" << id
+                    << ", tag=" << getHandleTag(id).c_str_safe();
+        } else {
+            FILAMENT_CHECK_POSTCONDITION(p != nullptr)
+                    << "corrupted heap Handle with id=" << id
+                    << ", tag=" << getHandleTag(id).c_str_safe();
         }
     }
     return p;

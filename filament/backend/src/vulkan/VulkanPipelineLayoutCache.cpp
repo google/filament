@@ -20,7 +20,7 @@ namespace filament::backend {
 
 VkPipelineLayout VulkanPipelineLayoutCache::getLayout(
         DescriptorSetLayoutArray const& descriptorSetLayouts,
-        fvkmemory::resource_ptr<VulkanProgram> program) {
+        VulkanProgram const& program) {
     PipelineLayoutKey key = {};
     uint8_t descSetLayoutCount = 0;
     key.descSetLayouts = descriptorSetLayouts;
@@ -32,8 +32,8 @@ VkPipelineLayout VulkanPipelineLayoutCache::getLayout(
     }
 
     // build the push constant layout key
-    uint32_t const pushConstantRangeCount = program->getPushConstantRangeCount();
-    auto pushConstantRanges = program->getPushConstantRanges();
+    uint32_t const pushConstantRangeCount = program.getPushConstantRangeCount();
+    auto pushConstantRanges = program.getPushConstantRanges();
     if (pushConstantRangeCount > 0) {
         assert_invariant(pushConstantRangeCount <= Program::SHADER_TYPE_COUNT);
         for (uint32_t i = 0; i < pushConstantRangeCount; ++i) {
@@ -53,9 +53,7 @@ VkPipelineLayout VulkanPipelineLayoutCache::getLayout(
     }
 
     if (auto iter = mPipelineLayouts.find(key); iter != mPipelineLayouts.end()) {
-        PipelineLayoutCacheEntry& entry = iter->second;
-        entry.lastUsed = mTimestamp++;
-        return entry.handle;
+        return iter->second;
     }
 
     VkPipelineLayoutCreateInfo info{
@@ -70,16 +68,13 @@ VkPipelineLayout VulkanPipelineLayoutCache::getLayout(
     VkPipelineLayout layout;
     vkCreatePipelineLayout(mDevice, &info, VKALLOC, &layout);
 
-    mPipelineLayouts[key] = {
-        .handle = layout,
-        .lastUsed = mTimestamp++,
-    };
+    mPipelineLayouts.emplace(key, layout);
     return layout;
 }
 
 void VulkanPipelineLayoutCache::terminate() noexcept {
-    for (auto const& [key, entry]: mPipelineLayouts) {
-        vkDestroyPipelineLayout(mDevice, entry.handle, VKALLOC);
+    for (auto const& [key, layout]: mPipelineLayouts) {
+        vkDestroyPipelineLayout(mDevice, layout, VKALLOC);
     }
 }
 

@@ -504,6 +504,7 @@ void VulkanDriver::terminate() {
     mDefaultRenderTarget = {};
     mFallbackExternalTexture = {};
     mPipelineState = {};
+    mLastPipelineLayout = {};
 
     mQueryManager.terminate();
 
@@ -1241,7 +1242,7 @@ void VulkanDriver::createProgramR(Handle<HwProgram> ph, Program&& program, utils
     // Base case - build the pipeline without any external samplers.
     mPipelineCache.asyncPrewarmCache(
         vprogram,
-        mPipelineLayoutCache.getLayout(vkLayouts, vprogram),
+        mPipelineLayoutCache.getLayout(vkLayouts, *vprogram.get()),
         stereoscopicType,
         mStereoscopicEyeCount,
         program.getPriorityQueue());
@@ -1282,7 +1283,7 @@ void VulkanDriver::createProgramR(Handle<HwProgram> ph, Program&& program, utils
 
         mPipelineCache.asyncPrewarmCache(
             vprogram,
-            mPipelineLayoutCache.getLayout(vkLayouts, vprogram),
+            mPipelineLayoutCache.getLayout(vkLayouts, *vprogram.get()),
             stereoscopicType,
             mStereoscopicEyeCount,
             program.getPriorityQueue());
@@ -1296,6 +1297,7 @@ void VulkanDriver::destroyProgram(Handle<HwProgram> ph) {
     auto vprogram = resource_ptr<VulkanProgram>::cast(&mResourceManager, ph);
     vprogram->cancelParallelCompilation();
     vprogram.dec();
+    mLastPipelineLayout = {};
 }
 
 void VulkanDriver::createDefaultRenderTargetR(Handle<HwRenderTarget> rth, utils::ImmutableCString&& tag) {
@@ -1740,6 +1742,7 @@ void VulkanDriver::destroyTimerQuery(Handle<HwTimerQuery> tqh) {
 void VulkanDriver::destroyDescriptorSetLayout(Handle<HwDescriptorSetLayout> dslh) {
     auto layout = resource_ptr<VulkanDescriptorSetLayout>::cast(&mResourceManager, dslh);
     layout.dec();
+    mLastPipelineLayout = {};
 }
 
 void VulkanDriver::destroyDescriptorSet(Handle<HwDescriptorSet> dsh) {
@@ -2719,6 +2722,11 @@ void VulkanDriver::endRenderPass(int) {
     mCurrentRenderPass.renderPass = {};
     mCurrentRenderPass.commandBuffer = nullptr;
 
+    // The push constants that are still queued were for a draw that didn't happen.
+    if (mPipelineState.program) {
+        mPipelineState.program->clearQueuedPushConstants();
+    }
+
     mPipelineCache.resetBoundDynamicState();
     mPipelineCache.unbindRenderPass();
 }
@@ -3009,56 +3017,64 @@ void VulkanDriver::blitDEPRECATED(TargetBufferFlags buffers,
 }
 
 void VulkanDriver::bindPipeline(PipelineState const& pipelineState) {
-    // This resets all of the pipeline states; the most relevant (needing reset) is .bindInDraw.
-    mPipelineState = {};
+    // This resets all of the pipeline states but the program, which is often the same as the
+    // previous one. bindDescriptorSet() relies on .bindInDraw's mask being empty when there is no
+    // deferred bind.
+    mPipelineState.pipelineLayout = VK_NULL_HANDLE;
+    mPipelineState.descriptorSetMask = {};
+    mPipelineState.bindInDraw.first = false;
+    mPipelineState.bindInDraw.second.descriptorSetMask = {};
 
-    auto& setLayouts = pipelineState.pipelineLayout.setLayout;
-    DescriptorSetLayoutHandleList layoutHandles;
-    uint8_t layoutCount = 0;
-    std::transform(setLayouts.begin(), setLayouts.end(), layoutHandles.begin(),
-            [&](auto const& handle) -> resource_ptr<VulkanDescriptorSetLayout> {
-                if (!handle) {
-                    return {};
-                }
-                layoutCount++;
-                return resource_ptr<VulkanDescriptorSetLayout>::cast(&mResourceManager, handle);
-            });
+    // This must be done even when the bind is deferred, for setPushConstant(). The constants still
+    // queued on the previous program were for a draw that didn't happen.
+    auto& program = mPipelineState.program;
+    if (program && program.id() != pipelineState.program.getId()) {
+        program->clearQueuedPushConstants();
+    }
+    program.rebind(&mResourceManager, pipelineState.program);
 
-    constexpr uint8_t descriptorSetMaskTable[5] = {0x0, 0x1, 0x3, 0x7, 0xF};
-    static_assert(MAX_DESCRIPTOR_SET_COUNT + 1 == sizeof(descriptorSetMaskTable));
-    fvkutils::DescriptorSetMask const descriptorSetMask =
-            fvkutils::DescriptorSetMask(descriptorSetMaskTable[layoutCount]);
+    auto& last = mLastPipelineLayout;
+    if (last.setLayouts != pipelineState.pipelineLayout.setLayout) {
+        resolveSetLayouts(pipelineState.pipelineLayout.setLayout);
+    }
 
-    if (mAppState.hasExternalSamplers()) {
-        auto const haveExternalSamplers = [&](auto layoutHandle) {
-            if (!layoutHandle) {
-                return false;
-            }
-            return layoutHandle->hasExternalSamplers();
+    if (last.hasExternalSamplers && mAppState.hasExternalSamplers()) {
+        mPipelineState.bindInDraw.first = true;
+        mPipelineState.bindInDraw.second = {
+            .pipelineState = pipelineState,
+            .descriptorSetMask = last.descriptorSetMask,
         };
-        if (std::any_of(layoutHandles.begin(), layoutHandles.end(), haveExternalSamplers)) {
-            BindInDrawBundle bundle = {
-                .pipelineState = pipelineState,
-                .descriptorSetMask = descriptorSetMask,
-            };
-            mPipelineState.bindInDraw = { true, bundle };
-            return;
-        }
+        return;
     }
 
     // The normal, non-external sampler path
-    using VkDescriptorSetLayoutArray = VulkanPipelineLayoutCache::DescriptorSetLayoutArray;
-    VkDescriptorSetLayoutArray vkLayouts;
-    std::transform(layoutHandles.begin(), layoutHandles.end(), vkLayouts.begin(),
-            [](auto const& layout) -> VkDescriptorSetLayout {
-                if (!layout) {
-                    return VK_NULL_HANDLE;
-                }
-                return layout->getVkLayout();
-            });
-    auto program = resource_ptr<VulkanProgram>::cast(&mResourceManager, pipelineState.program);
-    auto pipelineLayout = mPipelineLayoutCache.getLayout(vkLayouts, program);
-    bindPipelineImpl(pipelineState, pipelineLayout, descriptorSetMask);
+    if (last.program != pipelineState.program) {
+        last.pipelineLayout =
+                mPipelineLayoutCache.getLayout(last.vkLayouts, *program.get());
+        last.program = pipelineState.program;
+    }
+    bindPipelineImpl(pipelineState, last.pipelineLayout, last.descriptorSetMask);
+}
+
+void VulkanDriver::resolveSetLayouts(PipelineLayout::SetLayout const& setLayouts) {
+    auto& last = mLastPipelineLayout;
+    last = {};
+    uint8_t layoutCount = 0;
+    for (size_t i = 0; i < setLayouts.size(); i++) {
+        if (!setLayouts[i]) {
+            continue;
+        }
+        auto const* layout =
+                resource_ptr<VulkanDescriptorSetLayout>::peek(&mResourceManager, setLayouts[i]);
+        last.vkLayouts[i] = layout->getVkLayout();
+        last.hasExternalSamplers |= layout->hasExternalSamplers();
+        layoutCount++;
+    }
+
+    constexpr uint8_t descriptorSetMaskTable[5] = {0x0, 0x1, 0x3, 0x7, 0xF};
+    static_assert(MAX_DESCRIPTOR_SET_COUNT + 1 == sizeof(descriptorSetMaskTable));
+    last.descriptorSetMask = fvkutils::DescriptorSetMask(descriptorSetMaskTable[layoutCount]);
+    last.setLayouts = setLayouts;
 }
 
 void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
@@ -3069,13 +3085,14 @@ void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
     }
 
     auto commands = mCurrentRenderPass.commandBuffer;
-    auto vbi = resource_ptr<VulkanVertexBufferInfo>::cast(&mResourceManager,
+    auto const* vbi = resource_ptr<VulkanVertexBufferInfo>::peek(&mResourceManager,
             pipelineState.vertexBufferInfo);
 
     RasterState const& rasterState = pipelineState.rasterState;
     PolygonOffset const& depthOffset = pipelineState.polygonOffset;
 
-    auto program = resource_ptr<VulkanProgram>::cast(&mResourceManager, pipelineState.program);
+    auto& program = mPipelineState.program;
+    assert_invariant(program.id() == pipelineState.program.getId());
     commands->acquire(program);
 
     // Update the VK raster state.
@@ -3112,7 +3129,7 @@ void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
     VkVertexInputBindingDescription const* bufferDesc =  vbi->getBufferDescriptions();
 
     // Push state changes to the VulkanPipelineCache instance. This is fast and does not make VK calls.
-    mPipelineCache.bindProgram(program);
+    mPipelineCache.bindProgram(*program.get());
     mPipelineCache.bindRasterState(vulkanRasterState);
     mPipelineCache.bindStencilState(pipelineState.stencilState);
     mPipelineCache.bindPrimitiveTopology(topology);
@@ -3120,12 +3137,17 @@ void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
 
     // Note that we cannot reinit mPipeline because the .bindInDraw metadata that needs to carry
     // over even on bind.
-    mPipelineState.program = program;
     mPipelineState.pipelineLayout = pipelineLayout;
     mPipelineState.descriptorSetMask = descriptorSetMask;
 
     mPipelineCache.bindLayout(pipelineLayout);
-    mPipelineCache.bindPipeline(mCurrentRenderPass.commandBuffer);
+    mPipelineCache.bindPipeline(commands);
+
+    // Any push constants received while the layout was null (see bindPipeline()) were not written
+    // out. They were added to a list of pending constants, so we'll flush them now.
+    // Further push constant updates will immediately set the constants because the layout is
+    // non-null (see VulkanProgram::writePushConstant).
+    program->flushPushConstants(commands->buffer(), pipelineLayout);
 }
 
 void VulkanDriver::bindRenderPrimitive(Handle<HwRenderPrimitive> rph) {
@@ -3234,16 +3256,13 @@ void VulkanDriver::prepareDraw() {
 
             vklayouts[i] = stashedSets[i]->boundLayout;
         }
-        auto program =
-                resource_ptr<VulkanProgram>::cast(&mResourceManager, bundle.pipelineState.program);
-        VkPipelineLayout const pipelineLayout = mPipelineLayoutCache.getLayout(vklayouts, program);
+        // The program was bound by bindPipeline(), this checks that it's still alive.
+        auto& program = mPipelineState.program;
+        program.rebind(&mResourceManager, bundle.pipelineState.program);
+        VkPipelineLayout const pipelineLayout =
+                mPipelineLayoutCache.getLayout(vklayouts, *program.get());
         if (pipelineLayout != mPipelineState.pipelineLayout) {
             bindPipelineImpl(bundle.pipelineState, pipelineLayout, bundle.descriptorSetMask);
-            // Any push constants received while the layout was null were not written out. They were
-            // added to a list of pending constants, so we'll flush them now.
-            // Further push constant updates after the pipeline is bound will immediately set
-            // the constants because the layout is non-null (see VulkanProgram::writePushConstant).
-            program->flushPushConstants(pipelineLayout);
         }
         mPipelineState.bindInDraw.first = false;
     }

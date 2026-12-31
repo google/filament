@@ -785,16 +785,16 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
     return pipeline;
 }
 
-void VulkanPipelineCache::bindProgram(fvkmemory::resource_ptr<VulkanProgram> program) noexcept {
-    mStaticPipelineKey.shaders[0] = program->getVertexShader();
-    mStaticPipelineKey.shaders[1] = program->getFragmentShader();
-    mBoundProgram = program->programString;
+void VulkanPipelineCache::bindProgram(VulkanProgram const& program) noexcept {
+    mStaticPipelineKey.shaders[0] = program.getVertexShader();
+    mStaticPipelineKey.shaders[1] = program.getFragmentShader();
+    mBoundProgram = program.programString;
 
     // If this is a debug build, validate the current shader.
 #if FVK_ENABLED(FVK_DEBUG_SHADER_MODULE)
     if (mStaticPipelineKey.shaders[0] == VK_NULL_HANDLE ||
             mStaticPipelineKey.shaders[1] == VK_NULL_HANDLE) {
-        FVK_LOGE << "Binding missing shader: " << program->name.c_str();
+        FVK_LOGE << "Binding missing shader: " << program.name.c_str();
     }
 #endif
 }

@@ -429,6 +429,13 @@ private:
     void* handleToPointerSlow(HandleBase::HandleId id) const noexcept;
     void* handleCast(HandleBase::HandleId id) const;
 
+    // These are kept out of handleCast() and are tail-called, so that the common case doesn't need
+    // a stack frame.
+    UTILS_NOINLINE UTILS_COLD
+    void* handleCastPoolError(HandleBase::HandleId id) const;
+    UTILS_NOINLINE UTILS_COLD
+    void* handleCastHeap(HandleBase::HandleId id) const;
+
     // We inline this because it's just 3 instructions
    HandleBase::HandleId arenaPointerToHandle(void* p, uint32_t tag) const noexcept {
         char* const base = (char*)mHandleArena.getArea().begin();
