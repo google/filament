@@ -82,9 +82,10 @@ class Ktx2Reader {
          * If none of the requested formats can be extracted from the data, this returns null.
          *
          * This method iterates through the requested format list, checking each one against the
-         * platform's capabilities and its availability from the transcoder. When a suitable format
-         * is determined, it then performs lossless decompression (zstd) before transcoding the data
-         * into the final format.
+         * platform's capabilities, its availability from the transcoder, and (for block-compressed
+         * formats) whether the texture's base dimensions are multiples of the format's block size.
+         * When a suitable format is determined, it then performs lossless decompression (zstd)
+         * before transcoding the data into the final format.
          *
          * The transfer function specified here is used in two ways:
          *   1) It is checked against the transfer function that was specified as metadata
@@ -164,9 +165,10 @@ class Ktx2Reader {
          * - Returns null if none of the requested formats can be extracted from the data.
          *
          * This method iterates through the requested format list, checking each one against the
-         * platform's capabilities and its availability from the transcoder. When a suitable format
-         * is determined, it then performs lossless decompression (zstd) before transcoding the data
-         * into the final format.
+         * platform's capabilities, its availability from the transcoder, and (for block-compressed
+         * formats) whether the texture's base dimensions are multiples of the format's block size.
+         * When a suitable format is determined, it then performs lossless decompression (zstd)
+         * before transcoding the data into the final format.
          *
          * The transfer function specified here is used in two ways:
          *   1) It is checked against the transfer function that was specified as metadata

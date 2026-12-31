@@ -49,6 +49,13 @@ static vector<uint8_t> readFile(const Path& inputPath) {
     return vector<uint8_t>((istreambuf_iterator<char>(file)), {});
 }
 
+static void patchKtx2Dimension(vector<uint8_t>& data, size_t offset, uint32_t value) {
+    data[offset + 0] = static_cast<uint8_t>(value & 0xffu);
+    data[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xffu);
+    data[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xffu);
+    data[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xffu);
+}
+
 TEST_F(KtxReaderTest, Ktx1) {
     const utils::Path parent = Path::getCurrentExecutable().getParent();
     const auto contents = readFile(parent + "lightroom_ibl.ktx");
@@ -88,6 +95,67 @@ TEST_F(KtxReaderTest, Ktx2) {
     ASSERT_EQ(tex->getWidth(), 1024);
 
     engine->destroy(tex);
+}
+
+TEST_F(KtxReaderTest, Ktx2OffGridFallback) {
+    const utils::Path parent = Path::getCurrentExecutable().getParent();
+    const auto aligned = readFile(parent + "color_grid_uastc_zstd.ktx2");
+    ASSERT_EQ(aligned.size(), 170512);
+
+    // KTX2 header offsets: pixelWidth at byte 20, pixelHeight at byte 24 (little-endian uint32).
+    // Off-grid width (1023 is not divisible by 4) should skip DXT5_SRGBA and fall back to SRGB8_A8.
+    {
+        auto offGridWidth = aligned;
+        patchKtx2Dimension(offGridWidth, 20, 1023);
+
+        ktxreader::Ktx2Reader reader(*engine);
+        reader.requestFormat(Texture::InternalFormat::DXT5_SRGBA);
+        reader.requestFormat(Texture::InternalFormat::SRGB8_A8);
+
+        Texture* tex = reader.load(offGridWidth.data(), offGridWidth.size(),
+                ktxreader::Ktx2Reader::TransferFunction::sRGB);
+
+        ASSERT_NE(tex, nullptr);
+        ASSERT_EQ(tex->getFormat(), Texture::InternalFormat::SRGB8_A8);
+        ASSERT_EQ(tex->getWidth(), 1023);
+        ASSERT_EQ(tex->getHeight(), 1024);
+
+        engine->destroy(tex);
+    }
+
+    // Off-grid height (1022 is not divisible by 4) should skip DXT5_SRGBA and fall back to SRGB8_A8.
+    {
+        auto offGridHeight = aligned;
+        patchKtx2Dimension(offGridHeight, 24, 1022);
+
+        ktxreader::Ktx2Reader reader(*engine);
+        reader.requestFormat(Texture::InternalFormat::DXT5_SRGBA);
+        reader.requestFormat(Texture::InternalFormat::SRGB8_A8);
+
+        Texture* tex = reader.load(offGridHeight.data(), offGridHeight.size(),
+                ktxreader::Ktx2Reader::TransferFunction::sRGB);
+
+        ASSERT_NE(tex, nullptr);
+        ASSERT_EQ(tex->getFormat(), Texture::InternalFormat::SRGB8_A8);
+        ASSERT_EQ(tex->getWidth(), 1024);
+        ASSERT_EQ(tex->getHeight(), 1022);
+
+        engine->destroy(tex);
+    }
+
+    // Off-grid dimensions with only compressed formats requested should fail cleanly.
+    {
+        auto offGridWidth = aligned;
+        patchKtx2Dimension(offGridWidth, 20, 1023);
+
+        ktxreader::Ktx2Reader reader(*engine, /* quiet = */ true);
+        reader.requestFormat(Texture::InternalFormat::DXT5_SRGBA);
+
+        Texture* tex = reader.load(offGridWidth.data(), offGridWidth.size(),
+                ktxreader::Ktx2Reader::TransferFunction::sRGB);
+
+        ASSERT_EQ(tex, nullptr);
+    }
 }
 
 int main(int argc, char** argv) {

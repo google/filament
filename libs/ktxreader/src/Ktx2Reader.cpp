@@ -392,6 +392,8 @@ Texture* Ktx2Reader::createTexture(ktx2_transcoder* transcoder, const void* data
     bool found = false;
     Texture::InternalFormat resolvedFormat;
     FinalFormatInfo info;
+    const uint32_t width = transcoder->get_width();
+    const uint32_t height = transcoder->get_height();
     for (Texture::InternalFormat requestedFormat : mRequestedFormats) {
         if (!Texture::isTextureFormatSupported(mEngine, requestedFormat)) {
             continue;
@@ -402,6 +404,13 @@ Texture* Ktx2Reader::createTexture(ktx2_transcoder* transcoder, const void* data
         }
         if (!basis_is_format_supported(info.basisFormat, transcoder->get_basis_tex_format())) {
             continue;
+        }
+        if (info.isCompressed) {
+            const uint32_t blockWidth = basis_get_block_width(info.basisFormat);
+            const uint32_t blockHeight = basis_get_block_height(info.basisFormat);
+            if ((width % blockWidth) != 0 || (height % blockHeight) != 0) {
+                continue;
+            }
         }
         const uint32_t layerIndex = 0;
         const uint32_t faceIndex = 0;
