@@ -78,7 +78,7 @@ struct VulkanTextureState : public fvkmemory::Resource {
     VulkanTextureState(VulkanStagePool& stagePool, VulkanCommands* commands, VmaAllocator allocator,
             VkDevice device, VkImage image, VkDeviceMemory deviceMemory, VmaAllocation allocation,
             VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
-            VkFormat format, VkImageViewType viewType, uint8_t levels, uint8_t layerCount,
+            VkFormat format, VkImageViewType viewType, uint8_t levels, uint32_t layerCount,
             VkSamplerYcbcrConversion ycbcrConversion, VkImageUsageFlags usage, bool isProtected,
             VkDeviceSize stagingBufferSize = 0, uint32_t stagingLogicalWidth = 0,
             uint32_t stagingLogicalHeight = 0);

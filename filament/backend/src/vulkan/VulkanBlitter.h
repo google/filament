@@ -20,8 +20,6 @@
 #include "VulkanCommands.h"
 #include "VulkanContext.h"
 
-#include <utils/compiler.h>
-
 namespace filament::backend {
 
 class VulkanBlitter {
@@ -34,10 +32,12 @@ public:
 
     void resolve(VulkanAttachment dst, VulkanAttachment src);
 
+    void generateMipmaps(fvkmemory::resource_ptr<VulkanTexture> texture);
+
     void terminate() noexcept;
 
 private:
-    UTILS_UNUSED VkPhysicalDevice mPhysicalDevice;
+    VkPhysicalDevice mPhysicalDevice;
     VulkanCommands* mCommands;
 };
 

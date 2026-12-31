@@ -43,10 +43,13 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace filament::backend {
 
 using namespace fvkmemory;
+
+struct VulkanTexture;
 
 class VulkanGroupMarkers {
 public:
@@ -94,6 +97,20 @@ struct VulkanCommandBuffer {
 
     void begin(uint64_t age) noexcept;
 
+    // Transitions `range` into TRANSFER_DST (or emits a transfer-only WAW barrier if an
+    // overlapping write is already pending on the same subresource) and defers the post-upload
+    // transition back to the subresource's target layout until flushPendingTextureUploads().
+    // Caller must have already acquired `texture` on this command buffer.
+    void prepareTextureUpload(VulkanTexture* texture, VkImageSubresourceRange const& range,
+            VkOffset3D minOffset, VkOffset3D maxOffset);
+
+    // Flushes all deferred post-upload texture layout transitions in a single batched barrier.
+    void flushPendingTextureUploads();
+
+    // Discards pending post-upload transition records overlapping `range` for `image` without
+    // emitting a layout transition (used when generateMipmaps() immediately consumes TRANSFER_DST).
+    void consumePendingTextureUploads(VkImage image, VkImageSubresourceRange const& range);
+
     fvkmemory::resource_ptr<VulkanSemaphore> submit();
 
     inline void refreshStatus(VkDevice device) {
@@ -128,6 +145,25 @@ private:
     using HeldResource = std::variant<fvkmemory::resource_ptr<Resource>,
                                       fvkmemory::resource_ptr<ThreadSafeResource>>;
 
+    struct PendingTextureUpload {
+        VulkanTexture* texture = nullptr;
+        VkImage image = VK_NULL_HANDLE;
+        VkImageAspectFlags aspectMask = 0;
+        uint32_t baseMipLevel = 0;
+        uint32_t levelCount = 1;
+        uint32_t baseArrayLayer = 0;
+        uint32_t layerCount = 1;
+        VulkanLayout targetLayout = VulkanLayout::UNDEFINED;
+    };
+
+    struct PendingUploadBox {
+        VkImage image = VK_NULL_HANDLE;
+        uint32_t mipLevel = 0;
+        uint32_t layer = 0;
+        VkOffset3D min = {};
+        VkOffset3D max = {};
+    };
+
     VulkanContext const& mContext;
     VulkanFencePool& mFencePool;
     uint8_t mMarkerCount;
@@ -140,6 +176,8 @@ private:
     fvkmemory::resource_ptr<VulkanSemaphore> mSubmission;
     std::shared_ptr<VulkanCmdFence> mFenceStatus;
     std::vector<HeldResource> mResources;
+    std::vector<PendingTextureUpload> mPendingTextureUploads;
+    std::vector<PendingUploadBox> mPendingUploadBoxes;
     uint64_t mAge;
 };
 
@@ -169,6 +207,8 @@ struct CommandBufferPool {
     void insertEvent(char const* marker);
 
     inline bool isRecording() const { return mRecording != INVALID; }
+
+    void flushPendingTextureUploads();
 
 private:
     static constexpr int CAPACITY = FVK_MAX_COMMAND_BUFFERS;
@@ -239,6 +279,10 @@ public:
     // Submits the current command buffer if it exists, then sets "current" to null.
     // If there are no outstanding commands then nothing happens and this returns false.
     bool flush();
+
+    // Flushes any deferred post-upload texture transitions on active recording command buffers
+    // without starting a new command buffer.
+    void flushPendingTextureUploads();
 
     // Returns the "rendering finished" semaphore for the most recent flush and removes
     // it from the existing dependency chain. This is especially useful for setting up

@@ -30,6 +30,7 @@
 #include <utils/debug.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <tuple>
@@ -62,7 +63,7 @@ getVkTransition(const VulkanLayoutTransition& transition) {
             break;
         case VulkanLayout::FRAG_READ:
             srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            srcStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            srcStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             break;
         case VulkanLayout::VERT_READ:
             srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -82,7 +83,7 @@ getVkTransition(const VulkanLayoutTransition& transition) {
             break;
         case VulkanLayout::DEPTH_SAMPLER:
             srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            srcStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            srcStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             break;
         case VulkanLayout::COLOR_ATTACHMENT_RESOLVE:
             srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -106,7 +107,7 @@ getVkTransition(const VulkanLayoutTransition& transition) {
             break;
         case VulkanLayout::FRAG_READ:
             dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            dstStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            dstStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             break;
         case VulkanLayout::VERT_READ:
             dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -127,7 +128,7 @@ getVkTransition(const VulkanLayoutTransition& transition) {
             break;
         case VulkanLayout::DEPTH_SAMPLER:
             dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            dstStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            dstStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             break;
         case VulkanLayout::PRESENT:
         case VulkanLayout::COLOR_ATTACHMENT_RESOLVE:
@@ -141,7 +142,105 @@ getVkTransition(const VulkanLayoutTransition& transition) {
             getVkLayout(transition.oldLayout), getVkLayout(transition.newLayout));
 }
 
+inline VkPipelineStageFlags combinePipelineStages(VkPipelineStageFlags current,
+        VkPipelineStageFlags added) noexcept {
+    if (current == 0) {
+        return added;
+    }
+    if (current == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT &&
+            added != VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) {
+        return added;
+    }
+    if (added == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) {
+        return current;
+    }
+    return current | added;
+}
+
 }// anonymous namespace
+
+void getDestinationBarrierInfo(VulkanLayout newLayout, VkPipelineStageFlags& dstStage,
+        VkAccessFlags& dstAccess, VkImageLayout& dstVkLayout) noexcept {
+    std::tie(std::ignore, dstAccess, std::ignore, dstStage, std::ignore, dstVkLayout) =
+            getVkTransition({
+                .image = VK_NULL_HANDLE,
+                .oldLayout = VulkanLayout::UNDEFINED,
+                .newLayout = newLayout,
+                .subresources = {},
+            });
+}
+
+ImageBarrierBatch::~ImageBarrierBatch() noexcept {
+    std::free(mHeapBarriers);
+}
+
+bool ImageBarrierBatch::addTransition(VulkanLayoutTransition const& transition) {
+    if (transition.oldLayout == transition.newLayout) {
+        return false;
+    }
+    auto const [srcAccessMask, dstAccessMask, srcStage, dstStage, oldLayout, newLayout] =
+            getVkTransition(transition);
+    if (oldLayout == newLayout) {
+        return false;
+    }
+
+    assert_invariant(transition.image != VK_NULL_HANDLE && "No image for transition");
+    addBarrier(srcStage, dstStage, {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = srcAccessMask,
+        .dstAccessMask = dstAccessMask,
+        .oldLayout = oldLayout,
+        .newLayout = newLayout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = transition.image,
+        .subresourceRange = transition.subresources,
+    });
+    return true;
+}
+
+void ImageBarrierBatch::addBarrier(VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage,
+        VkImageMemoryBarrier const& barrier) {
+    assert_invariant(srcStage != 0 && dstStage != 0);
+    mSrcStages = combinePipelineStages(mSrcStages, srcStage);
+    mDstStages = combinePipelineStages(mDstStages, dstStage);
+    if (!mHeapBarriers) {
+        if (mCount < INLINE_CAPACITY) {
+            mInlineBarriers[mCount++] = barrier;
+            return;
+        }
+        uint32_t const newCap = INLINE_CAPACITY * 2;
+        mHeapBarriers = static_cast<VkImageMemoryBarrier*>(
+                std::malloc(sizeof(VkImageMemoryBarrier) * newCap));
+        FILAMENT_CHECK_POSTCONDITION(mHeapBarriers != nullptr) << "Out of memory";
+        std::memcpy(mHeapBarriers, mInlineBarriers.data(),
+                sizeof(VkImageMemoryBarrier) * mCount);
+        mHeapCapacity = newCap;
+    } else if (mCount == mHeapCapacity) {
+        uint32_t const newCap = mHeapCapacity * 2;
+        auto* const grown = static_cast<VkImageMemoryBarrier*>(
+                std::realloc(mHeapBarriers, sizeof(VkImageMemoryBarrier) * newCap));
+        FILAMENT_CHECK_POSTCONDITION(grown != nullptr) << "Out of memory";
+        mHeapBarriers = grown;
+        mHeapCapacity = newCap;
+    }
+    mHeapBarriers[mCount++] = barrier;
+}
+
+bool ImageBarrierBatch::flush(VkCommandBuffer cmdbuffer) {
+    if (mCount == 0) {
+        return false;
+    }
+    assert_invariant(mSrcStages != 0 && mDstStages != 0);
+    VkImageMemoryBarrier const* const barriers =
+            mHeapBarriers ? mHeapBarriers : mInlineBarriers.data();
+    vkCmdPipelineBarrier(cmdbuffer, mSrcStages, mDstStages, 0, 0, nullptr, 0, nullptr,
+            mCount, barriers);
+    mCount = 0;
+    mSrcStages = 0;
+    mDstStages = 0;
+    return true;
+}
 
 bool transitionLayout(VkCommandBuffer cmdbuffer,
         VulkanLayoutTransition transition) {

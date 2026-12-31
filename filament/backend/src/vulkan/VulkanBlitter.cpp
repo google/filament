@@ -27,6 +27,8 @@
 
 #include <smolv.h>
 
+#include <algorithm>
+
 using namespace bluevk;
 using namespace utils;
 
@@ -156,6 +158,8 @@ void VulkanBlitter::resolve(VulkanAttachment dst, VulkanAttachment src) {
     }
 #endif
 
+    mCommands->flushPendingTextureUploads();
+
     VulkanCommandBuffer& commands = dst.texture->getIsProtected() ?
             mCommands->getProtected() : mCommands->get();
     commands.acquire(src.texture);
@@ -180,6 +184,8 @@ void VulkanBlitter::blit(VkFilter filter,
         return;
     }
 #endif
+    mCommands->flushPendingTextureUploads();
+
     // src and dst should have the same aspect here
     VkImageAspectFlags const aspect = src.texture->getImageAspect();
     VulkanCommandBuffer& commands = dst.texture->getIsProtected() ?
@@ -187,6 +193,215 @@ void VulkanBlitter::blit(VkFilter filter,
     commands.acquire(src.texture);
     commands.acquire(dst.texture);
     blitFast(&commands, aspect, filter, src, dst, srcRectPair, dstRectPair);
+}
+
+void VulkanBlitter::generateMipmaps(fvkmemory::resource_ptr<VulkanTexture> texture) {
+    assert_invariant(texture);
+    VkImageSubresourceRange const viewRange = texture->getPrimaryViewRange();
+    if (texture->levels <= 1 || viewRange.levelCount <= 1) {
+        return;
+    }
+
+    VkFormatProperties formatInfo;
+    vkGetPhysicalDeviceFormatProperties(mPhysicalDevice, texture->getVkFormat(), &formatInfo);
+#if FVK_ENABLED(FVK_DEBUG_BLIT_FORMAT)
+    if (!ASSERT_POSTCONDITION_NON_FATAL(
+                (formatInfo.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                (formatInfo.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT),
+                "Texture format is not blittable %d", texture->getVkFormat())) {
+        return;
+    }
+#endif
+    VkFilter const filter =
+            (formatInfo.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+                    ? VK_FILTER_LINEAR
+                    : VK_FILTER_NEAREST;
+
+    VulkanCommandBuffer& commands = texture->getIsProtected() ?
+            mCommands->getProtected() : mCommands->get();
+    VkCommandBuffer const cmdbuf = commands.buffer();
+    commands.acquire(texture);
+
+    // Consume any pending deferred uploads on this texture's viewRange so mip `baseLevel`
+    // transitions directly from TRANSFER_DST to TRANSFER_SRC without bouncing through FRAG_READ.
+    VkImage const vkImage = texture->getVkImage();
+    commands.consumePendingTextureUploads(vkImage, viewRange);
+
+    VkImageAspectFlags const aspect = viewRange.aspectMask;
+    uint32_t const baseLevel = viewRange.baseMipLevel;
+    uint32_t const levelCount = viewRange.levelCount;
+    uint32_t const baseLayer = viewRange.baseArrayLayer;
+    uint32_t const layerCount = viewRange.layerCount;
+    bool const is3D = texture->target == SamplerType::SAMPLER_3D;
+    assert_invariant(!is3D || (baseLayer == 0 && layerCount == 1));
+    assert_invariant(baseLevel < 32);
+
+    // Phase 1: Transition mip `baseLevel` from its current layout(s) to TRANSFER_SRC and
+    // destination mips [baseLevel + 1, baseLevel + levelCount) from UNDEFINED to TRANSFER_DST.
+    fvkutils::ImageBarrierBatch barriers;
+
+    uint32_t runStart = baseLayer;
+    VulkanLayout runLayout = texture->getLayout(baseLayer, baseLevel);
+    for (uint32_t layer = baseLayer + 1; layer <= baseLayer + layerCount; ++layer) {
+        VulkanLayout const curLayout = (layer < baseLayer + layerCount)
+                ? texture->getLayout(layer, baseLevel)
+                : VulkanLayout::UNDEFINED;
+        if (layer == baseLayer + layerCount || curLayout != runLayout) {
+            if (runLayout != VulkanLayout::TRANSFER_SRC) {
+                barriers.addTransition({
+                    .image = vkImage,
+                    .oldLayout = runLayout,
+                    .newLayout = VulkanLayout::TRANSFER_SRC,
+                    .subresources = {
+                        .aspectMask = aspect,
+                        .baseMipLevel = baseLevel,
+                        .levelCount = 1,
+                        .baseArrayLayer = runStart,
+                        .layerCount = layer - runStart,
+                    },
+                });
+            }
+            runStart = layer;
+            runLayout = curLayout;
+        }
+    }
+
+    VkPipelineStageFlags dstMipSrcStages = 0;
+    VkAccessFlags dstMipSrcAccess = 0;
+    for (uint32_t layer = baseLayer; layer < baseLayer + layerCount; ++layer) {
+        for (uint32_t level = baseLevel + 1; level < baseLevel + levelCount; ++level) {
+            switch (texture->getLayout(layer, level)) {
+                case VulkanLayout::UNDEFINED:
+                    break;
+                case VulkanLayout::FRAG_READ:
+                case VulkanLayout::DEPTH_SAMPLER:
+                    dstMipSrcStages |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                    break;
+                case VulkanLayout::VERT_READ:
+                    dstMipSrcStages |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+                    break;
+                case VulkanLayout::STAGING:
+                    dstMipSrcStages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                    dstMipSrcAccess |= VK_ACCESS_SHADER_WRITE_BIT;
+                    break;
+                case VulkanLayout::TRANSFER_SRC:
+                    dstMipSrcStages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    break;
+                case VulkanLayout::TRANSFER_DST:
+                    dstMipSrcStages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    dstMipSrcAccess |= VK_ACCESS_TRANSFER_WRITE_BIT;
+                    break;
+                case VulkanLayout::COLOR_ATTACHMENT:
+                    dstMipSrcStages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    dstMipSrcAccess |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                    break;
+                case VulkanLayout::COLOR_ATTACHMENT_RESOLVE:
+                case VulkanLayout::PRESENT:
+                    dstMipSrcStages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    break;
+                case VulkanLayout::DEPTH_STENCIL_ATTACHMENT:
+                    dstMipSrcStages |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+                    dstMipSrcAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    break;
+            }
+        }
+    }
+    if (dstMipSrcStages == 0) {
+        dstMipSrcStages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    }
+    barriers.addBarrier(dstMipSrcStages, VK_PIPELINE_STAGE_TRANSFER_BIT, {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = dstMipSrcAccess,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = vkImage,
+        .subresourceRange = {
+            .aspectMask = aspect,
+            .baseMipLevel = baseLevel + 1,
+            .levelCount = levelCount - 1,
+            .baseArrayLayer = baseLayer,
+            .layerCount = layerCount,
+        },
+    });
+    barriers.flush(cmdbuf);
+
+    // Phase 2: Multi-layer / 3D mip chain blits with transfer-only intermediate barriers.
+    int32_t srcw = std::max(int32_t(texture->width >> baseLevel), 1);
+    int32_t srch = std::max(int32_t(texture->height >> baseLevel), 1);
+    int32_t srcd = is3D ? std::max(int32_t(texture->depth >> baseLevel), 1) : 1;
+
+    for (uint32_t i = 1; i < levelCount; ++i) {
+        int32_t const dstw = std::max(srcw >> 1, 1);
+        int32_t const dsth = std::max(srch >> 1, 1);
+        int32_t const dstd = is3D ? std::max(srcd >> 1, 1) : 1;
+        VkImageBlit const region = {
+            .srcSubresource = { aspect, baseLevel + i - 1, baseLayer, layerCount },
+            .srcOffsets = { { 0, 0, 0 }, { srcw, srch, srcd } },
+            .dstSubresource = { aspect, baseLevel + i, baseLayer, layerCount },
+            .dstOffsets = { { 0, 0, 0 }, { dstw, dsth, dstd } },
+        };
+        vkCmdBlitImage(cmdbuf,
+                vkImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                vkImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1, &region, filter);
+
+        if (i + 1 < levelCount) {
+            VkImageMemoryBarrier const step = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = vkImage,
+                .subresourceRange = { aspect, baseLevel + i, 1, baseLayer, layerCount },
+            };
+            vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &step);
+        }
+
+        srcw = dstw;
+        srch = dsth;
+        srcd = dstd;
+    }
+
+    // Phase 3: Transition the full mip chain to the texture's default layout in one barrier.
+    VulkanLayout const defaultLayout = texture->getDefaultLayout();
+
+    if (defaultLayout != VulkanLayout::TRANSFER_SRC) {
+        VkPipelineStageFlags dstStage = 0;
+        VkAccessFlags dstAccess = 0;
+        VkImageLayout dstVkLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        fvkutils::getDestinationBarrierInfo(defaultLayout, dstStage, dstAccess, dstVkLayout);
+        barriers.addBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage, {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = dstAccess,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .newLayout = dstVkLayout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = vkImage,
+            .subresourceRange = { aspect, baseLevel, levelCount - 1, baseLayer, layerCount },
+        });
+    }
+
+    if (defaultLayout != VulkanLayout::TRANSFER_DST) {
+        barriers.addTransition({
+            .image = vkImage,
+            .oldLayout = VulkanLayout::TRANSFER_DST,
+            .newLayout = defaultLayout,
+            .subresources = { aspect, baseLevel + levelCount - 1, 1, baseLayer, layerCount },
+        });
+    }
+
+    barriers.flush(cmdbuf);
+    texture->setLayout(viewRange, defaultLayout);
 }
 
 void VulkanBlitter::terminate() noexcept {

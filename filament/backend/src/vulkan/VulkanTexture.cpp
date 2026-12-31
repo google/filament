@@ -44,7 +44,7 @@ namespace {
 // 1-2 MiB gave the lowest steady-state GPU memory in a sweep from 256 KiB to 32 MiB.
 constexpr VkDeviceSize DEDICATED_ALLOCATION_THRESHOLD = 2u * 1024u * 1024u;
 
-inline uint8_t getLayerCount(SamplerType const target, uint32_t const depth) {
+inline uint32_t getLayerCount(SamplerType const target, uint32_t const depth) {
     switch (target) {
         case SamplerType::SAMPLER_2D:
         case SamplerType::SAMPLER_3D:
@@ -160,7 +160,7 @@ SamplerType getSamplerTypeFromDepth(uint32_t const depth) {
                                   : SamplerType::SAMPLER_2D;
 }
 
-uint8_t getLayerCountFromDepth(uint32_t const depth) {
+uint32_t getLayerCountFromDepth(uint32_t const depth) {
     return getLayerCount(getSamplerTypeFromDepth(depth), depth);
 }
 
@@ -314,7 +314,7 @@ VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommand
         VmaAllocator allocator, VkDevice device, VkImage image, VkDeviceMemory deviceMemory,
         VmaAllocation allocation, VkDeviceMemory stagingMemory, VkBuffer stagingBuffer,
         Platform::ExternalImageHandle ahBuffer, VkFormat format, VkImageViewType viewType,
-        uint8_t levels, uint8_t layerCount, VkSamplerYcbcrConversion ycbcrConversion,
+        uint8_t levels, uint32_t layerCount, VkSamplerYcbcrConversion ycbcrConversion,
         VkImageUsageFlags usage, bool isProtected, VkDeviceSize stagingBufferSize,
         uint32_t stagingLogicalWidth, uint32_t stagingLogicalHeight)
     : mStagePool(stagePool),
@@ -638,8 +638,9 @@ void VulkanTexture::updateImage(const PixelBufferDescriptor& data, uint32_t widt
 
     VulkanCommandBuffer& commands = mState->mCommands->get();
     VkCommandBuffer const cmdbuf = commands.buffer();
+    auto self = fvkmemory::resource_ptr<VulkanTexture>::cast(this);
     commands.acquire(stageSegment);
-    commands.acquire(fvkmemory::resource_ptr<VulkanTexture>::cast(this));
+    commands.acquire(self);
 
     bool const isDepth = getImageAspect() & VK_IMAGE_ASPECT_DEPTH_BIT;
 
@@ -666,6 +667,13 @@ void VulkanTexture::updateImage(const PixelBufferDescriptor& data, uint32_t widt
         .layerCount = 1,
     };
 
+    VkOffset3D minOffset = { int32_t(xoffset), int32_t(yoffset), int32_t(zoffset) };
+    VkOffset3D maxOffset = {
+        int32_t(xoffset + width),
+        int32_t(yoffset + height),
+        int32_t(zoffset + depth),
+    };
+
     // Vulkan specifies subregions for 3D textures differently than from 2D arrays.
     if (    target == SamplerType::SAMPLER_2D_ARRAY ||
             target == SamplerType::SAMPLER_CUBEMAP ||
@@ -676,22 +684,14 @@ void VulkanTexture::updateImage(const PixelBufferDescriptor& data, uint32_t widt
         copyRegion.imageSubresource.layerCount = depth;
         transitionRange.baseArrayLayer = zoffset;
         transitionRange.layerCount = depth;
+        minOffset.z = 0;
+        maxOffset.z = 1;
     }
 
-    VulkanLayout const newLayout = VulkanLayout::TRANSFER_DST;
-    VulkanLayout nextLayout = getLayout(transitionRange.baseArrayLayer, miplevel);
-    VkImageLayout const newVkLayout = fvkutils::getVkLayout(newLayout);
+    commands.prepareTextureUpload(this, transitionRange, minOffset, maxOffset);
 
-    if (nextLayout == VulkanLayout::UNDEFINED) {
-        nextLayout = getDefaultLayout();
-    }
-
-    transitionLayout(&commands, transitionRange, newLayout);
-
-    vkCmdCopyBufferToImage(cmdbuf, stageSegment->buffer(), mState->mTextureImage, newVkLayout, 1,
-            &copyRegion);
-
-    transitionLayout(&commands, transitionRange, nextLayout);
+    vkCmdCopyBufferToImage(cmdbuf, stageSegment->buffer(), mState->mTextureImage,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
 }
 
 void VulkanTexture::updateImageWithBlit(const PixelBufferDescriptor& data, uint32_t width,
@@ -736,8 +736,9 @@ void VulkanTexture::updateImageWithBlit(const PixelBufferDescriptor& data, uint3
 
     VulkanCommandBuffer& commands = mState->mCommands->get();
     VkCommandBuffer const cmdbuf = commands.buffer();
+    auto self = fvkmemory::resource_ptr<VulkanTexture>::cast(this);
     commands.acquire(stage);
-    commands.acquire(fvkmemory::resource_ptr<VulkanTexture>::cast(this));
+    commands.acquire(self);
 
     if (stage->tiling() == VK_IMAGE_TILING_LINEAR) {
         // The staging image is host-visible, so write directly into it.
@@ -791,10 +792,14 @@ void VulkanTexture::updateImageWithBlit(const PixelBufferDescriptor& data, uint3
 
     VkImageAspectFlags const aspect = getImageAspect();
     VkImageSubresourceRange const range = { aspect, miplevel, 1, layer, layerCount };
+    VkOffset3D const minOffset = { int32_t(xoffset), int32_t(yoffset), int32_t(dstZOffset) };
+    VkOffset3D const maxOffset = {
+        int32_t(xoffset + width),
+        int32_t(yoffset + height),
+        int32_t(dstZOffset + dstDepth),
+    };
 
-    VulkanLayout const newLayout = VulkanLayout::TRANSFER_DST;
-    VulkanLayout const oldLayout = getLayout(layer, miplevel);
-    transitionLayout(&commands, range, newLayout);
+    commands.prepareTextureUpload(this, range, minOffset, maxOffset);
 
     utils::FixedCapacityVector<VkImageBlit> blitRegions(numSlices);
     for (uint32_t i = 0; i < numSlices; i++) {
@@ -819,10 +824,8 @@ void VulkanTexture::updateImageWithBlit(const PixelBufferDescriptor& data, uint3
     }
 
     vkCmdBlitImage(cmdbuf, stage->image(), fvkutils::getVkLayout(VulkanLayout::TRANSFER_SRC),
-            mState->mTextureImage, fvkutils::getVkLayout(newLayout), numSlices, blitRegions.data(),
-            VK_FILTER_NEAREST);
-
-    transitionLayout(&commands, range, oldLayout);
+            mState->mTextureImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, numSlices,
+            blitRegions.data(), VK_FILTER_NEAREST);
 }
 
 VulkanLayout VulkanTexture::getDefaultLayout() const {

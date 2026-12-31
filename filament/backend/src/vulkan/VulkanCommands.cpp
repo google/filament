@@ -23,6 +23,9 @@
 
 #include "VulkanConstants.h"
 #include "VulkanContext.h"
+#include "VulkanTexture.h"
+
+#include "vulkan/utils/Image.h"
 
 #include <utils/compiler.h>
 #include <utils/CString.h>
@@ -30,6 +33,8 @@
 #include <utils/Log.h>
 #include <utils/Panic.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <utility>
 
@@ -63,6 +68,39 @@ VkCommandBuffer createCommandBuffer(VkDevice device, VkCommandPool pool) {
     // We don't need to deallocate since destroying the pool will free all of the buffers.
     vkAllocateCommandBuffers(device, &allocateInfo, &cmdbuffer);
     return cmdbuffer;
+}
+
+constexpr size_t MAX_UPLOAD_BOXES_PER_SUBRESOURCE = 64;
+
+inline bool boxesOverlap(VkOffset3D const& aMin, VkOffset3D const& aMax,
+        VkOffset3D const& bMin, VkOffset3D const& bMax) noexcept {
+    return aMin.x < bMax.x && bMin.x < aMax.x &&
+           aMin.y < bMax.y && bMin.y < aMax.y &&
+           aMin.z < bMax.z && bMin.z < aMax.z;
+}
+
+inline void expandBox(VkOffset3D& minA, VkOffset3D& maxA,
+        VkOffset3D const& minB, VkOffset3D const& maxB) noexcept {
+    minA.x = std::min(minA.x, minB.x);
+    minA.y = std::min(minA.y, minB.y);
+    minA.z = std::min(minA.z, minB.z);
+    maxA.x = std::max(maxA.x, maxB.x);
+    maxA.y = std::max(maxA.y, maxB.y);
+    maxA.z = std::max(maxA.z, maxB.z);
+}
+
+inline bool tryExactMergeBox(VkOffset3D& aMin, VkOffset3D& aMax,
+        VkOffset3D const& bMin, VkOffset3D const& bMax) noexcept {
+    bool const sameX = aMin.x == bMin.x && aMax.x == bMax.x;
+    bool const sameY = aMin.y == bMin.y && aMax.y == bMax.y;
+    bool const sameZ = aMin.z == bMin.z && aMax.z == bMax.z;
+    if ((sameY && sameZ && (aMax.x == bMin.x || bMax.x == aMin.x)) ||
+            (sameX && sameZ && (aMax.y == bMin.y || bMax.y == aMin.y)) ||
+            (sameX && sameY && (aMax.z == bMin.z || bMax.z == aMin.z))) {
+        expandBox(aMin, aMax, bMin, bMax);
+        return true;
+    }
+    return false;
 }
 
 } // anonymous namespace
@@ -111,6 +149,8 @@ VulkanCommandBuffer::VulkanCommandBuffer(VulkanContext const& context,
 
 void VulkanCommandBuffer::reset() noexcept {
     mMarkerCount = 0;
+    mPendingTextureUploads.clear();
+    mPendingUploadBoxes.clear();
     mResources.clear();
     mWaitSemaphores.clear();
     mWaitSemaphoreStages.clear();
@@ -182,7 +222,334 @@ void VulkanCommandBuffer::begin(uint64_t age) noexcept {
     vkBeginCommandBuffer(mBuffer, &binfo);
 }
 
+void VulkanCommandBuffer::prepareTextureUpload(VulkanTexture* texture,
+        VkImageSubresourceRange const& range, VkOffset3D minOffset, VkOffset3D maxOffset) {
+    assert_invariant(texture);
+    assert_invariant(range.levelCount == 1);
+    assert_invariant(range.layerCount > 0);
+
+    VkImage const vkImage = texture->getVkImage();
+    uint32_t const mipLevel = range.baseMipLevel;
+    uint32_t const firstLayer = range.baseArrayLayer;
+    uint32_t const lastLayer = firstLayer + range.layerCount;
+
+    enum class LayerBarrierKind : uint8_t {
+        NONE,
+        TRANSITION,
+        WAW,
+    };
+
+    fvkutils::ImageBarrierBatch barriers;
+    LayerBarrierKind runKind = LayerBarrierKind::NONE;
+    VulkanLayout runOldLayout = VulkanLayout::UNDEFINED;
+    uint32_t runStart = firstLayer;
+
+    auto flushRun = [&](uint32_t endLayer) {
+        if (runKind == LayerBarrierKind::NONE || endLayer <= runStart) {
+            return;
+        }
+        VkImageSubresourceRange const subRange = {
+            .aspectMask = range.aspectMask,
+            .baseMipLevel = mipLevel,
+            .levelCount = 1,
+            .baseArrayLayer = runStart,
+            .layerCount = endLayer - runStart,
+        };
+        if (runKind == LayerBarrierKind::TRANSITION) {
+            barriers.addTransition({
+                .image = vkImage,
+                .oldLayout = runOldLayout,
+                .newLayout = VulkanLayout::TRANSFER_DST,
+                .subresources = subRange,
+            });
+        } else {
+            barriers.addBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = vkImage,
+                .subresourceRange = subRange,
+            });
+        }
+    };
+
+    for (uint32_t layer = firstLayer; layer < lastLayer; ++layer) {
+        VulkanLayout const curLayout = texture->getLayout(layer, mipLevel);
+        LayerBarrierKind kind = LayerBarrierKind::NONE;
+
+        if (curLayout != VulkanLayout::TRANSFER_DST) {
+            VulkanLayout const targetLayout =
+                    (curLayout == VulkanLayout::UNDEFINED) ? texture->getDefaultLayout() : curLayout;
+            mPendingTextureUploads.push_back({
+                .texture = texture,
+                .image = vkImage,
+                .aspectMask = range.aspectMask,
+                .baseMipLevel = mipLevel,
+                .levelCount = 1,
+                .baseArrayLayer = layer,
+                .layerCount = 1,
+                .targetLayout = targetLayout,
+            });
+            mPendingUploadBoxes.push_back({ vkImage, mipLevel, layer, minOffset, maxOffset });
+            kind = LayerBarrierKind::TRANSITION;
+        } else {
+            bool foundExisting = false;
+            for (auto const& e : mPendingTextureUploads) {
+                if (e.image == vkImage && e.baseMipLevel == mipLevel &&
+                        e.baseArrayLayer == layer) {
+                    foundExisting = true;
+                    break;
+                }
+            }
+            if (UTILS_UNLIKELY(!foundExisting)) {
+                mPendingTextureUploads.push_back({
+                    .texture = texture,
+                    .image = vkImage,
+                    .aspectMask = range.aspectMask,
+                    .baseMipLevel = mipLevel,
+                    .levelCount = 1,
+                    .baseArrayLayer = layer,
+                    .layerCount = 1,
+                    .targetLayout = texture->getDefaultLayout(),
+                });
+                mPendingUploadBoxes.push_back({ vkImage, mipLevel, layer, minOffset, maxOffset });
+                kind = LayerBarrierKind::WAW;
+            } else {
+                bool overlaps = false;
+                for (auto const& b : mPendingUploadBoxes) {
+                    if (b.image == vkImage && b.mipLevel == mipLevel && b.layer == layer &&
+                            boxesOverlap(b.min, b.max, minOffset, maxOffset)) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (overlaps) {
+                    // The WAW barrier synchronizes all prior transfer writes to this subresource,
+                    // so only the new write box needs to be retained afterwards.
+                    size_t write = 0;
+                    for (size_t i = 0; i < mPendingUploadBoxes.size(); ++i) {
+                        auto const& b = mPendingUploadBoxes[i];
+                        if (b.image != vkImage || b.mipLevel != mipLevel || b.layer != layer) {
+                            mPendingUploadBoxes[write++] = b;
+                        }
+                    }
+                    mPendingUploadBoxes.erase(
+                            mPendingUploadBoxes.begin() + ptrdiff_t(write),
+                            mPendingUploadBoxes.end());
+                    mPendingUploadBoxes.push_back({ vkImage, mipLevel, layer, minOffset, maxOffset });
+                    kind = LayerBarrierKind::WAW;
+                } else {
+                    VkOffset3D curMin = minOffset;
+                    VkOffset3D curMax = maxOffset;
+                    for (size_t i = 0; i < mPendingUploadBoxes.size();) {
+                        auto const& b = mPendingUploadBoxes[i];
+                        if (b.image == vkImage && b.mipLevel == mipLevel && b.layer == layer &&
+                                tryExactMergeBox(curMin, curMax, b.min, b.max)) {
+                            mPendingUploadBoxes[i] = mPendingUploadBoxes.back();
+                            mPendingUploadBoxes.pop_back();
+                            i = 0;
+                        } else {
+                            ++i;
+                        }
+                    }
+
+                    size_t subresourceBoxes = 0;
+                    size_t firstBoxIdx = 0;
+                    for (size_t i = 0; i < mPendingUploadBoxes.size(); ++i) {
+                        auto const& b = mPendingUploadBoxes[i];
+                        if (b.image == vkImage && b.mipLevel == mipLevel && b.layer == layer) {
+                            if (subresourceBoxes == 0) {
+                                firstBoxIdx = i;
+                            }
+                            ++subresourceBoxes;
+                        }
+                    }
+                    if (UTILS_UNLIKELY(subresourceBoxes >= MAX_UPLOAD_BOXES_PER_SUBRESOURCE)) {
+                        // Conservatively collapse into a single union bounding box to keep
+                        // overlap checks bounded.
+                        auto& dstBox = mPendingUploadBoxes[firstBoxIdx];
+                        expandBox(dstBox.min, dstBox.max, curMin, curMax);
+                        size_t write = firstBoxIdx + 1;
+                        for (size_t i = firstBoxIdx + 1; i < mPendingUploadBoxes.size(); ++i) {
+                            auto const& b = mPendingUploadBoxes[i];
+                            if (b.image == vkImage && b.mipLevel == mipLevel && b.layer == layer) {
+                                expandBox(dstBox.min, dstBox.max, b.min, b.max);
+                            } else {
+                                mPendingUploadBoxes[write++] = b;
+                            }
+                        }
+                        mPendingUploadBoxes.erase(
+                                mPendingUploadBoxes.begin() + ptrdiff_t(write),
+                                mPendingUploadBoxes.end());
+                    } else {
+                        mPendingUploadBoxes.push_back({ vkImage, mipLevel, layer, curMin, curMax });
+                    }
+                }
+            }
+        }
+
+        if (kind != runKind || (kind == LayerBarrierKind::TRANSITION && curLayout != runOldLayout)) {
+            flushRun(layer);
+            runStart = layer;
+            runKind = kind;
+            runOldLayout = curLayout;
+        }
+    }
+    flushRun(lastLayer);
+
+    barriers.flush(mBuffer);
+    texture->setLayout(range, VulkanLayout::TRANSFER_DST);
+}
+
+void VulkanCommandBuffer::flushPendingTextureUploads() {
+    if (UTILS_LIKELY(mPendingTextureUploads.empty())) {
+        return;
+    }
+
+    auto const compareCommon = [](PendingTextureUpload const& a,
+                                       PendingTextureUpload const& b) -> int {
+        if (a.image != b.image) return a.image < b.image ? -1 : 1;
+        if (a.targetLayout != b.targetLayout) return a.targetLayout < b.targetLayout ? -1 : 1;
+        if (a.aspectMask != b.aspectMask) return a.aspectMask < b.aspectMask ? -1 : 1;
+        return 0;
+    };
+
+    // Phase 1: Sort by (common, mip, layer) and coalesce contiguous layers in-place.
+    if (mPendingTextureUploads.size() > 1) {
+        std::qsort(mPendingTextureUploads.data(), mPendingTextureUploads.size(),
+                sizeof(PendingTextureUpload),
+                [](void const* lhs, void const* rhs) -> int {
+                    auto const& a = *static_cast<PendingTextureUpload const*>(lhs);
+                    auto const& b = *static_cast<PendingTextureUpload const*>(rhs);
+                    if (a.image != b.image) return a.image < b.image ? -1 : 1;
+                    if (a.targetLayout != b.targetLayout) {
+                        return a.targetLayout < b.targetLayout ? -1 : 1;
+                    }
+                    if (a.aspectMask != b.aspectMask) return a.aspectMask < b.aspectMask ? -1 : 1;
+                    if (a.baseMipLevel != b.baseMipLevel) {
+                        return a.baseMipLevel < b.baseMipLevel ? -1 : 1;
+                    }
+                    return (a.baseArrayLayer > b.baseArrayLayer) -
+                           (a.baseArrayLayer < b.baseArrayLayer);
+                });
+    }
+
+    size_t count = 0;
+    for (size_t i = 0; i < mPendingTextureUploads.size(); ++i) {
+        auto const& cur = mPendingTextureUploads[i];
+        if (count > 0) {
+            auto& prev = mPendingTextureUploads[count - 1];
+            if (compareCommon(prev, cur) == 0 &&
+                    prev.baseMipLevel == cur.baseMipLevel &&
+                    prev.baseArrayLayer + prev.layerCount == cur.baseArrayLayer) {
+                prev.layerCount += cur.layerCount;
+                continue;
+            }
+        }
+        mPendingTextureUploads[count++] = cur;
+    }
+
+    // Phase 2: Sort by (common, layerRange, mip) and coalesce contiguous mips in-place.
+    if (count > 1) {
+        std::qsort(mPendingTextureUploads.data(), count, sizeof(PendingTextureUpload),
+                [](void const* lhs, void const* rhs) -> int {
+                    auto const& a = *static_cast<PendingTextureUpload const*>(lhs);
+                    auto const& b = *static_cast<PendingTextureUpload const*>(rhs);
+                    if (a.image != b.image) return a.image < b.image ? -1 : 1;
+                    if (a.targetLayout != b.targetLayout) {
+                        return a.targetLayout < b.targetLayout ? -1 : 1;
+                    }
+                    if (a.aspectMask != b.aspectMask) return a.aspectMask < b.aspectMask ? -1 : 1;
+                    if (a.baseArrayLayer != b.baseArrayLayer) {
+                        return a.baseArrayLayer < b.baseArrayLayer ? -1 : 1;
+                    }
+                    if (a.layerCount != b.layerCount) return a.layerCount < b.layerCount ? -1 : 1;
+                    return (a.baseMipLevel > b.baseMipLevel) - (a.baseMipLevel < b.baseMipLevel);
+                });
+    }
+
+    size_t write = 0;
+    for (size_t i = 0; i < count; ++i) {
+        auto const& cur = mPendingTextureUploads[i];
+        if (write > 0) {
+            auto& prev = mPendingTextureUploads[write - 1];
+            if (compareCommon(prev, cur) == 0 &&
+                    prev.baseArrayLayer == cur.baseArrayLayer &&
+                    prev.layerCount == cur.layerCount &&
+                    prev.baseMipLevel + prev.levelCount == cur.baseMipLevel) {
+                prev.levelCount += cur.levelCount;
+                continue;
+            }
+        }
+        mPendingTextureUploads[write++] = cur;
+    }
+
+    fvkutils::ImageBarrierBatch batch;
+    for (size_t i = 0; i < write; ++i) {
+        auto const& item = mPendingTextureUploads[i];
+        VkImageSubresourceRange const subRange = {
+            .aspectMask = item.aspectMask,
+            .baseMipLevel = item.baseMipLevel,
+            .levelCount = item.levelCount,
+            .baseArrayLayer = item.baseArrayLayer,
+            .layerCount = item.layerCount,
+        };
+        batch.addTransition({
+            .image = item.image,
+            .oldLayout = VulkanLayout::TRANSFER_DST,
+            .newLayout = item.targetLayout,
+            .subresources = subRange,
+        });
+        item.texture->setLayout(subRange, item.targetLayout);
+    }
+
+    batch.flush(mBuffer);
+    mPendingTextureUploads.clear();
+    mPendingUploadBoxes.clear();
+}
+
+void VulkanCommandBuffer::consumePendingTextureUploads(VkImage image,
+        VkImageSubresourceRange const& range) {
+    if (mPendingTextureUploads.empty()) {
+        return;
+    }
+    uint32_t const firstLevel = range.baseMipLevel;
+    uint32_t const lastLevel = firstLevel + range.levelCount;
+    uint32_t const firstLayer = range.baseArrayLayer;
+    uint32_t const lastLayer = firstLayer + range.layerCount;
+
+    size_t writeUploads = 0;
+    for (size_t i = 0; i < mPendingTextureUploads.size(); ++i) {
+        auto const& e = mPendingTextureUploads[i];
+        if (e.image != image || e.baseMipLevel < firstLevel || e.baseMipLevel >= lastLevel ||
+                e.baseArrayLayer < firstLayer || e.baseArrayLayer >= lastLayer) {
+            mPendingTextureUploads[writeUploads++] = e;
+        }
+    }
+    mPendingTextureUploads.erase(
+            mPendingTextureUploads.begin() + ptrdiff_t(writeUploads),
+            mPendingTextureUploads.end());
+
+    size_t writeBoxes = 0;
+    for (size_t i = 0; i < mPendingUploadBoxes.size(); ++i) {
+        auto const& b = mPendingUploadBoxes[i];
+        if (b.image != image || b.mipLevel < firstLevel || b.mipLevel >= lastLevel ||
+                b.layer < firstLayer || b.layer >= lastLayer) {
+            mPendingUploadBoxes[writeBoxes++] = b;
+        }
+    }
+    mPendingUploadBoxes.erase(
+            mPendingUploadBoxes.begin() + ptrdiff_t(writeBoxes),
+            mPendingUploadBoxes.end());
+}
+
 fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
+    flushPendingTextureUploads();
+
     while (mMarkerCount > 0) {
         popMarker();
     }
@@ -424,6 +791,12 @@ std::pair<CString, VulkanGroupMarkers::Timestamp> CommandBufferPool::popMarker()
 
 void CommandBufferPool::insertEvent(char const* marker) { getRecording().insertEvent(marker); }
 
+void CommandBufferPool::flushPendingTextureUploads() {
+    if (isRecording()) {
+        mBuffers[mRecording]->flushPendingTextureUploads();
+    }
+}
+
 VulkanCommands::VulkanCommands(VkDevice device, VkQueue queue, uint32_t queueFamilyIndex,
         VkQueue protectedQueue, uint32_t protectedQueueFamilyIndex, VulkanContext const& context,
         VulkanSemaphoreManager* semaphoreManager)
@@ -464,6 +837,15 @@ VulkanCommandBuffer& VulkanCommands::getProtected() {
     }
     auto& ret = mProtectedPool->getRecording();
     return ret;
+}
+
+void VulkanCommands::flushPendingTextureUploads() {
+    if (mPool) {
+        mPool->flushPendingTextureUploads();
+    }
+    if (mProtectedPool) {
+        mProtectedPool->flushPendingTextureUploads();
+    }
 }
 
 bool VulkanCommands::flush() {

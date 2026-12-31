@@ -24,6 +24,7 @@
 
 #include <utils/Log.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -92,9 +93,45 @@ constexpr inline VkImageLayout getVkLayout(VulkanLayout layout) {
     }
 }
 
-// Returns true if a transition has been added to the command buffer, false otherwis (where there is
+// Returns true if a transition has been added to the command buffer, false otherwise (where there is
 // no transition necessary).
 bool transitionLayout(VkCommandBuffer cmdbuffer, VulkanLayoutTransition transition);
+
+// Populates the Vulkan destination stage, access mask, and layout corresponding to `newLayout`.
+void getDestinationBarrierInfo(VulkanLayout newLayout, VkPipelineStageFlags& dstStage,
+        VkAccessFlags& dstAccess, VkImageLayout& dstVkLayout) noexcept;
+
+// Collects multiple VkImageMemoryBarrier entries and emits them in a single vkCmdPipelineBarrier.
+// Stores up to INLINE_CAPACITY barriers on the stack and spills to heap storage only if exceeded.
+class ImageBarrierBatch {
+public:
+    static constexpr size_t INLINE_CAPACITY = 16;
+
+    ImageBarrierBatch() noexcept = default;
+    ~ImageBarrierBatch() noexcept;
+
+    ImageBarrierBatch(ImageBarrierBatch const&) = delete;
+    ImageBarrierBatch& operator=(ImageBarrierBatch const&) = delete;
+
+    bool addTransition(VulkanLayoutTransition const& transition);
+
+    void addBarrier(VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage,
+            VkImageMemoryBarrier const& barrier);
+
+    bool flush(VkCommandBuffer cmdbuffer);
+
+    bool empty() const noexcept { return mCount == 0; }
+
+    size_t size() const noexcept { return mCount; }
+
+private:
+    std::array<VkImageMemoryBarrier, INLINE_CAPACITY> mInlineBarriers;
+    VkImageMemoryBarrier* mHeapBarriers = nullptr;
+    uint32_t mCount = 0;
+    uint32_t mHeapCapacity = 0;
+    VkPipelineStageFlags mSrcStages = 0;
+    VkPipelineStageFlags mDstStages = 0;
+};
 
 bool isVkDepthFormat(VkFormat format);
 
