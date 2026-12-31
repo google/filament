@@ -16,10 +16,12 @@
 
 #include "VulkanPipelineCache.h"
 
+#include "DriverBase.h"
 #include "VulkanConstants.h"
 #include "VulkanHandles.h"
 
 #include "vulkan/utils/Conversion.h"
+#include "vulkan/utils/Image.h"
 
 #include <backend/platforms/VulkanPlatform.h>
 
@@ -34,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #if defined(__clang__)
@@ -264,9 +267,9 @@ static size_t queryPipelineBinarySize(VkDevice device, VkPipeline pipeline) noex
 
 VulkanPipelineCache::VulkanPipelineCache(DriverBase& driver, VulkanPlatform& platform,
         VulkanContext const& context)
-        : mDevice(platform.getDevice()),
+        : mDriver(driver),
+          mDevice(platform.getDevice()),
           mPlatform(platform),
-          mCallbackManager(driver),
           mHasVertexInputDynamicState(context.isVertexInputDynamicStateSupported() && context.isPipelineDynamicStateEnabled()),
           mHasDynamicState(context.isExtendedDynamicStateSupported() && context.isPipelineDynamicStateEnabled()),
           mHasDynamicState2(context.isExtendedDynamicState2Supported() && context.isPipelineDynamicStateEnabled()),
@@ -308,13 +311,47 @@ VulkanPipelineCache::VulkanPipelineCache(DriverBase& driver, VulkanPlatform& pla
         mPipelineCache = cache;
     }
 
+    if (mContext.shouldUsePipelineCachePrewarming()) {
+        if (mPlatform.getPhysicalDevice() != VK_NULL_HANDLE) {
+            VkFormatProperties colorProps = {};
+            vkGetPhysicalDeviceFormatProperties(mPlatform.getPhysicalDevice(),
+                    VK_FORMAT_R16G16B16A16_SFLOAT, &colorProps);
+            if (colorProps.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+                mPrewarmColorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+            }
+        }
+        fvkutils::VkFormatList const& depthStencilFormats =
+                mContext.getAttachmentDepthStencilFormats();
+        if (!depthStencilFormats.empty()) {
+            VkFormat chosenDepth = VK_FORMAT_UNDEFINED;
+            for (VkFormat const format : depthStencilFormats) {
+                if (!fvkutils::isVkStencilFormat(format)) {
+                    chosenDepth = format;
+                    break;
+                }
+            }
+            if (chosenDepth == VK_FORMAT_UNDEFINED) {
+                chosenDepth = depthStencilFormats.front();
+            }
+            mPrewarmDepthFormat = chosenDepth;
+            mPrewarmStencilFormat =
+                    fvkutils::isVkStencilFormat(chosenDepth) ? chosenDepth : VK_FORMAT_UNDEFINED;
+        }
+    }
+
     if (mContext.shouldUsePipelineCachePrewarming() ||
             mContext.isPipelineCachePersistenceEnabled()) {
+        uint32_t compilerThreadCount = 1;
+        if (mContext.shouldUsePipelineCachePrewarming()) {
+            uint32_t const hw = std::thread::hardware_concurrency();
+            compilerThreadCount = std::clamp(hw / 2u, 2u, 4u);
+        }
         mCompilerThreadPool.init(
-            /*threadCount=*/1,
+            compilerThreadCount,
             []() {
                 JobSystem::setThreadName("CompilerThreadPool");
-                // This thread should be lower priority than the main thread.
+                // Note: on Android Priority::DISPLAY maps above default priority so shader
+                // prewarming finishes promptly; tune on-device if contending with frame threads.
                 JobSystem::setThreadPriority(JobSystem::Priority::DISPLAY);
             }, []() {
                 // No cleanup required.
@@ -420,28 +457,29 @@ void VulkanPipelineCache::asyncPrewarmCache(
         .subpassIndex = 0,
         // Prewarming targets unprotected rendering.
         .protectedAccess = 0,
-        // We're using vertex input dynamic state, so these should be empty.
+        // Populated only when dynamic vertex input state is disabled (see below).
         .vertexAttributes = {},
         .vertexBuffers = {},
-        // Create a reasonable default raster state; we're assuming this is not cached.
+        // Match Filament's standard opaque pass raster and blend defaults so driver cache keys
+        // align with draw-time pipelines.
         .rasterState = {
-            .cullMode = VK_CULL_MODE_NONE,
+            .cullMode = VK_CULL_MODE_BACK_BIT,
             .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
             .depthBiasEnable = VK_FALSE,
             .blendEnable = VK_FALSE,
-            .depthWriteEnable = VK_FALSE,
+            .depthWriteEnable = VK_TRUE,
             .alphaToCoverageEnable = VK_FALSE,
             .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
-            .dstColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
             .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
-            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
-            .colorWriteMask = 0,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorWriteMask = 0xf,
             .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
             .depthClamp = VK_FALSE,
             .colorTargetCount = 1,
-            .colorBlendOp = BlendEquation::SUBTRACT,
-            .alphaBlendOp = BlendEquation::SUBTRACT,
-            .depthCompareOp = SamplerCompareFunc::L,
+            .colorBlendOp = BlendEquation::ADD,
+            .alphaBlendOp = BlendEquation::ADD,
+            .depthCompareOp = SamplerCompareFunc::GE,
             .depthBiasConstantFactor = 0.f,
             .depthBiasSlopeFactor = 0.f,
         },
@@ -449,32 +487,42 @@ void VulkanPipelineCache::asyncPrewarmCache(
         .layout = layout,
     };
 
-    // On some platforms, vertex attributes + bindings are required in order
-    // for pipelines to be linked. Create those proactively here.
-    for (uint32_t i = 0; i < VERTEX_ATTRIBUTE_COUNT; ++i) {
-        key.vertexAttributes[i].location = i;
-        key.vertexAttributes[i].binding  = i;
-        key.vertexAttributes[i].format   = VK_FORMAT_R8G8B8A8_UNORM; // sensible default, just needs 4 channels.
-        key.vertexAttributes[i].offset   = 0;
-        key.vertexBuffers[i].binding     = i;
-        key.vertexBuffers[i].stride      = sizeof(float) * 4; // vec4
-        key.vertexBuffers[i].inputRate   = VK_VERTEX_INPUT_RATE_VERTEX;
+    // When dynamic vertex input state is disabled on draw pipelines, populate synthetic vertex
+    // attributes and bindings so drivers that require non-empty vertex state can link.
+    if (!mHasVertexInputDynamicState) {
+        for (uint32_t i = 0; i < VERTEX_ATTRIBUTE_COUNT; ++i) {
+            key.vertexAttributes[i].location = i;
+            key.vertexAttributes[i].binding  = i;
+            key.vertexAttributes[i].format   = VK_FORMAT_R8G8B8A8_UNORM;
+            key.vertexAttributes[i].offset   = 0;
+            key.vertexBuffers[i].binding     = i;
+            key.vertexBuffers[i].stride      = sizeof(float) * 4; // vec4
+            key.vertexBuffers[i].inputRate   = VK_VERTEX_INPUT_RATE_VERTEX;
+        }
     }
 
     PipelineDynamicOptions dynamicOptions {
-        .useDynamicVertexInputState = false,
+        .useDynamicVertexInputState = mHasVertexInputDynamicState,
         .useDynamicRenderPasses = true,
         .stereoscopicType = stereoscopicType,
         .stereoscopicViewCount = stereoscopicViewCount,
     };
 
-    CallbackManager::Handle cmh = mCallbackManager.get();
+    uint64_t jobId = 0;
+    size_t const priorityIdx = static_cast<size_t>(priority);
+    assert_invariant(priorityIdx < PRIORITY_COUNT);
+    {
+        utils::LockGuard const lock(mPrewarmCallbackLock);
+        auto& tracker = mPrewarmTrackers[priorityIdx];
+        jobId = tracker.submitted++;
+        tracker.completed.push_back(false);
+    }
     auto token = std::make_shared<ProgramToken>();
     // Note: we keep a ref to vprogram in this lambda so that the shader modules don't get
     // destroyed before we call createPipeline(). We can catch this in some cases, to avoid
     // compiling too many unnecessary already-destroyed-materials.
     mCompilerThreadPool.queue(
-        priority, token, [this, vprogram, key, dynamicOptions, cmh, priority]() mutable {
+        priority, token, [this, vprogram, key, dynamicOptions, jobId, priority]() mutable {
             UTILS_UNUSED_WITHOUT_TRACING const CompilerPriorityQueue priorityQueue = priority;
             FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
                     "asyncPrewarmCache(Job)",
@@ -482,15 +530,14 @@ void VulkanPipelineCache::asyncPrewarmCache(
                     "priority", static_cast<uint32_t>(priorityQueue));
             if (vprogram->isParallelCompilationCanceled()) {
                 FVK_LOGD << "Skipping prewarm for a program that has been destroyed already.";
-                // The condition must still be met on this path, otherwise the
-                // notifyWhenAllProgramsAreReady callback never fires. Nothing else submits this
-                // handle. It is captured by value and ProgramToken has no destructor hook.
-                mCallbackManager.put(cmh);
+                // Mark the job retired even when canceled so ready callbacks waiting on this
+                // watermark still fire.
+                onPrewarmJobComplete(priority, jobId);
                 return;
             }
 
             VkPipeline pipeline = createPipeline(key, VK_NULL_HANDLE, dynamicOptions, nullptr);
-            mCallbackManager.put(cmh);
+            onPrewarmJobComplete(priority, jobId);
             // We don't actually need this pipeline, we just wanted to force the
             // driver to cache the pipeline's information.
             if (pipeline != VK_NULL_HANDLE) {
@@ -714,13 +761,12 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
     }
 
     VkPipelineRenderingCreateInfoKHR renderingInfo {};
-    VkFormat pipelineRenderingColorFormats[] = {VK_FORMAT_UNDEFINED};
+    VkFormat pipelineRenderingColorFormats[] = { mPrewarmColorFormat };
     if (dynamicOptions.useDynamicRenderPasses) {
         renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
         renderingInfo.pNext = pipelineCreateInfo.pNext;
-        // Fill values in with empty values where we do not already have values.
-        renderingInfo.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
-        renderingInfo.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+        renderingInfo.depthAttachmentFormat = mPrewarmDepthFormat;
+        renderingInfo.stencilAttachmentFormat = mPrewarmStencilFormat;
         // If multiview, create a bitmask with bits representing each enabled view set to 1;
         // otherwise, set the view mask to 0.
         renderingInfo.viewMask = dynamicOptions.stereoscopicType == StereoscopicType::MULTIVIEW ?
@@ -729,6 +775,9 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
         if (hasFragmentShader) {
             renderingInfo.colorAttachmentCount = 1;
             renderingInfo.pColorAttachmentFormats = pipelineRenderingColorFormats;
+        } else {
+            renderingInfo.colorAttachmentCount = 0;
+            renderingInfo.pColorAttachmentFormats = nullptr;
         }
 
         pipelineCreateInfo.pNext = &renderingInfo;
@@ -889,11 +938,80 @@ void VulkanPipelineCache::bindVertexArray(VkVertexInputAttributeDescription cons
     }
 }
 
-void VulkanPipelineCache::addCachePrewarmCallback(CallbackHandler* handler,
+void VulkanPipelineCache::onPrewarmJobComplete(
+        CompilerPriorityQueue priority, uint64_t jobId) noexcept {
+    size_t const p = static_cast<size_t>(priority);
+    assert_invariant(p < PRIORITY_COUNT);
+    std::vector<PendingPrewarmCallback> ready;
+    {
+        utils::LockGuard const lock(mPrewarmCallbackLock);
+        auto& tracker = mPrewarmTrackers[p];
+        assert_invariant(jobId >= tracker.retired);
+        size_t const idx = static_cast<size_t>(jobId - tracker.retired);
+        assert_invariant(idx < tracker.completed.size());
+        tracker.completed[idx] = true;
+        while (!tracker.completed.empty() && tracker.completed.front()) {
+            tracker.completed.pop_front();
+            ++tracker.retired;
+        }
+        // Only callbacks with priority cp >= p wait on queue p.
+        for (size_t cp = p; cp < PRIORITY_COUNT; ++cp) {
+            auto& pending = mPendingPrewarmCallbacks[cp];
+            while (!pending.empty()) {
+                PendingPrewarmCallback const& cb = pending.front();
+                bool satisfied = true;
+                for (size_t q = 0; q <= cp; ++q) {
+                    if (cb.targets[q] > mPrewarmTrackers[q].retired) {
+                        satisfied = false;
+                        break;
+                    }
+                }
+                if (!satisfied) {
+                    break;
+                }
+                ready.push_back(cb);
+                pending.pop_front();
+            }
+        }
+    }
+    // Schedule outside mPrewarmCallbackLock so DriverBase locks never nest inside it.
+    for (PendingPrewarmCallback const& cb : ready) {
+        mDriver.scheduleCallback(cb.handler, cb.user, cb.callback);
+    }
+}
+
+void VulkanPipelineCache::addCachePrewarmCallback(CompilerPriorityQueue priority,
+                                                  CallbackHandler* handler,
                                                   const CallbackHandler::Callback callback,
                                                   void* user) {
-    if (callback) {
-        mCallbackManager.setCallback(handler, callback, user);
+    if (!callback) {
+        return;
+    }
+    size_t const cp = static_cast<size_t>(priority);
+    assert_invariant(cp < PRIORITY_COUNT);
+    bool scheduleNow = false;
+    {
+        utils::LockGuard const lock(mPrewarmCallbackLock);
+        PendingPrewarmCallback entry {
+            .handler = handler,
+            .callback = callback,
+            .user = user,
+        };
+        bool satisfied = true;
+        for (size_t q = 0; q <= cp; ++q) {
+            entry.targets[q] = mPrewarmTrackers[q].submitted;
+            if (entry.targets[q] > mPrewarmTrackers[q].retired) {
+                satisfied = false;
+            }
+        }
+        if (satisfied) {
+            scheduleNow = true;
+        } else {
+            mPendingPrewarmCallbacks[cp].push_back(entry);
+        }
+    }
+    if (scheduleNow) {
+        mDriver.scheduleCallback(handler, user, callback);
     }
 }
 
@@ -916,7 +1034,18 @@ void VulkanPipelineCache::terminate() noexcept {
     resetBoundPipeline();
     unbindRenderPass();
 
-    mCallbackManager.terminate();
+    std::array<std::deque<PendingPrewarmCallback>, PRIORITY_COUNT> pendingCallbacks;
+    {
+        utils::LockGuard const lock(mPrewarmCallbackLock);
+        for (size_t p = 0; p < PRIORITY_COUNT; ++p) {
+            std::swap(pendingCallbacks[p], mPendingPrewarmCallbacks[p]);
+        }
+    }
+    for (auto const& queue : pendingCallbacks) {
+        for (PendingPrewarmCallback const& cb : queue) {
+            mDriver.scheduleCallback(cb.handler, cb.user, cb.callback);
+        }
+    }
     mCompilerThreadPool.terminate();
 
     // The pool dropped any queued save, so one is made here whenever this run created a pipeline
@@ -962,18 +1091,21 @@ void VulkanPipelineCache::gc() noexcept {
         if (created != mPipelinesSeen) {
             mPipelinesSeen = created;
             mPipelinesSeenAt = mCurrentTime;
-            mPipelinesUnsaved.store(true, std::memory_order_relaxed);
+            mPipelinesUnsaved.store(true, std::memory_order_release);
         }
-        if (mPipelinesUnsaved.load(std::memory_order_relaxed) &&
-                mCurrentTime - mPipelinesSeenAt > PIPELINE_CACHE_SAVE_QUIET) {
+        if (mPipelinesUnsaved.load(std::memory_order_acquire) &&
+                mCurrentTime - mPipelinesSeenAt > PIPELINE_CACHE_SAVE_QUIET &&
+                !mSaveInFlight.exchange(true, std::memory_order_acquire)) {
             // A failed save is retried after another quiet period, not on every flush.
             mPipelinesUnsaved.store(false, std::memory_order_relaxed);
             mPipelinesSeenAt = mCurrentTime;
             mCompilerThreadPool.queue(CompilerPriorityQueue::LOW, std::make_shared<ProgramToken>(),
                     [this]() {
-                        if (!savePipelineCache()) {
-                            mPipelinesUnsaved.store(true, std::memory_order_relaxed);
+                        bool const ok = savePipelineCache();
+                        if (!ok) {
+                            mPipelinesUnsaved.store(true, std::memory_order_release);
                         }
+                        mSaveInFlight.store(false, std::memory_order_release);
                     });
         }
     }

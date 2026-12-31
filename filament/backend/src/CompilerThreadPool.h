@@ -52,6 +52,7 @@ public:
     void terminate() noexcept;
     void queue(CompilerPriorityQueue priorityQueue, program_token_t const& token, Job&& job);
     Job dequeue(program_token_t const& token);
+    size_t getThreadCount() const noexcept { return mCompilerThreads.size(); }
 
 private:
     using Queue = std::deque<std::pair<program_token_t, Job>>;

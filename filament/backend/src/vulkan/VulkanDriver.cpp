@@ -2469,7 +2469,7 @@ void VulkanDriver::compilePrograms(CompilerPriorityQueue priority,
         CallbackHandler* handler, CallbackHandler::Callback callback, void* user) {
     if (callback) {
         if (mContext.shouldUsePipelineCachePrewarming()) {
-            mPipelineCache.addCachePrewarmCallback(handler, callback, user);
+            mPipelineCache.addCachePrewarmCallback(priority, handler, callback, user);
         } else {
             scheduleCallback(handler, user, callback);
         }
