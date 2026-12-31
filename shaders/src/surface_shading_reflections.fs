@@ -12,6 +12,17 @@ vec4 evaluateMaterial(const MaterialInputs material) {
         float kernelRoughness = 0.0;
 #endif
         PixelParams pixel;
+#if defined(MATERIAL_HAS_CLEAR_COAT) && defined(MATERIAL_HAS_CLEAR_COAT_ROUGHNESS)
+        // Read by getRoughnessPixelParams(). Must match getClearCoatPixelParams().
+        float clearCoatPerceptualRoughness = material.clearCoatRoughness;
+#if defined(GEOMETRIC_SPECULAR_AA)
+        clearCoatPerceptualRoughness =
+                normalFiltering(kernelRoughness, clearCoatPerceptualRoughness);
+#endif
+        pixel.clearCoat = material.clearCoat;
+        pixel.clearCoatPerceptualRoughness =
+                clamp(clearCoatPerceptualRoughness, MIN_PERCEPTUAL_ROUGHNESS, 1.0);
+#endif
         getRoughnessPixelParams(material, pixel, kernelRoughness);
         getAnisotropyPixelParams(material, pixel);
         vec3 r = getReflectedVector(pixel, shading_view, shading_normal);
