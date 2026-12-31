@@ -333,6 +333,11 @@ ExtensionSet getDeviceExtensions(VkPhysicalDevice device, bool enableDebugUtils 
 #endif
         VK_KHR_MULTIVIEW_EXTENSION_NAME,
 
+        // Allows querying image memory requirements from VkImageCreateInfo before creating a
+        // VkImage, enabling vmaCreateImage() while preserving dedicated-allocation and pool
+        // selection heuristics.
+        VK_KHR_MAINTENANCE_4_EXTENSION_NAME,
+
         // Required for VK_KHR_pipeline_binary
         VK_KHR_PIPELINE_BINARY_EXTENSION_NAME,
 
@@ -825,6 +830,10 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
         setErase(deviceExts, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
     }
 
+    if (!mImpl->mContext.isMaintenance4Supported()) {
+        setErase(deviceExts, VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
+    }
+
     if (!mImpl->mContext.isMaintenance5Supported() ||
             !mImpl->mContext.isPipelineBinarySupported()) {
         setErase(deviceExts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
@@ -1247,6 +1256,11 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
         chainStruct(&context.mPhysicalDeviceFeatures, &context.mHostQueryResetFeatures);
     }
 
+    if (setContains(deviceExts, VK_KHR_MAINTENANCE_4_EXTENSION_NAME) &&
+            vkGetDeviceImageMemoryRequirementsKHR != nullptr) {
+        chainStruct(&context.mPhysicalDeviceFeatures, &context.mMaintenance4Features);
+    }
+
     if (setContains(deviceExts, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {
         context.mPipelineBinaryFeatures = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR,
@@ -1638,6 +1652,15 @@ void VulkanPlatform::createLogicalDeviceAndQueues(
 
     if (setContains(deviceExtensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
         chainStruct(&deviceCreateInfo, &context.mMaintenance5);
+    }
+
+    VkPhysicalDeviceMaintenance4Features maintenance4 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES,
+        .maintenance4 = VK_TRUE,
+    };
+    if (setContains(deviceExtensions, VK_KHR_MAINTENANCE_4_EXTENSION_NAME)) {
+        assert_invariant(context.isMaintenance4Supported());
+        chainStruct(&deviceCreateInfo, &maintenance4);
     }
 
     // Enable pipeline binaries if supported by the device extensions

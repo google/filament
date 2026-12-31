@@ -34,6 +34,7 @@
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VmaStagingTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -158,6 +159,10 @@ class VulkanStageImage {
         inline VmaAllocation memory() const { return mImage->memory(); }
         inline VkImage image() const { return mImage->image(); }
         inline VkImageTiling tiling() const { return mImage->tiling(); }
+        inline void* mapping() const { return mImage->mapping(); }
+        inline VkDeviceSize rowPitch() const { return mImage->rowPitch(); }
+        inline VkImageLayout layout() const { return mImage->layout(); }
+        inline void setLayout(VkImageLayout layout) { mImage->setLayout(layout); }
 
     private:
         Resource() = delete;
@@ -171,13 +176,17 @@ class VulkanStageImage {
     };
 
     VulkanStageImage(VkFormat format, uint32_t width, uint32_t height, VkImageTiling tiling,
-            VmaAllocation memory, VkImage image, uint64_t lastAccessed)
+            VmaAllocation memory, VkImage image, void* mapping, VkDeviceSize rowPitch,
+            VkImageLayout layout, uint64_t lastAccessed)
             : mFormat(format),
               mWidth(width),
               mHeight(height),
               mTiling(tiling),
               mMemory(memory),
               mImage(image),
+              mMapping(mapping),
+              mRowPitch(rowPitch),
+              mLayout(layout),
               mLastAccessed(lastAccessed) {}
 
     VulkanStageImage(const VulkanStageImage& other) = delete;
@@ -190,6 +199,10 @@ class VulkanStageImage {
     inline uint32_t height() const { return mHeight; }
     inline VmaAllocation memory() const { return mMemory; }
     inline VkImage image() const { return mImage; }
+    inline void* mapping() const { return mMapping; }
+    inline VkDeviceSize rowPitch() const { return mRowPitch; }
+    inline VkImageLayout layout() const { return mLayout; }
+    inline void setLayout(VkImageLayout layout) { mLayout = layout; }
 
     // VK_IMAGE_TILING_LINEAR images are host-mapped and can be written to directly.
     // VK_IMAGE_TILING_OPTIMAL images are device-local and must be filled with a buffer-to-image
@@ -204,6 +217,9 @@ private:
     const VkImageTiling mTiling;
     const VmaAllocation mMemory;
     const VkImage mImage;
+    void* const mMapping;
+    const VkDeviceSize mRowPitch;
+    VkImageLayout mLayout;
 
     uint64_t mLastAccessed;
     // Denote as a friend so that it can update mLastAccessed.
@@ -214,9 +230,9 @@ private:
 // This class manages two types of host-mappable staging areas: buffer stages and image stages.
 class VulkanStagePool {
 public:
-    VulkanStagePool(VmaAllocator allocator, fvkmemory::ResourceManager* resManager,
-            VulkanCommands* commands, VkPhysicalDevice physicalDevice,
-            const VkPhysicalDeviceLimits* deviceLimits);
+    VulkanStagePool(VkDevice device, VmaAllocator allocator,
+            fvkmemory::ResourceManager* resManager, VulkanCommands* commands,
+            VkPhysicalDevice physicalDevice, const VkPhysicalDeviceLimits* deviceLimits);
 
     // Finds or creates a stage block whose capacity is at least the given
     // number of bytes. Internally, creates and manages and subdivides large
@@ -229,11 +245,13 @@ public:
     fvkmemory::resource_ptr<VulkanStage::Segment> acquireStage(size_t requestedBytes,
             uint32_t alignment = 0);
 
-    // Returns an image that can be used as the source of vkCmdBlitImage. The image is in the
-    // TRANSFER_SRC layout when returned, and callers must leave it in that layout once done.
+    // Returns an image that can be used as the source of vkCmdBlitImage.
     // If the device supports VK_FORMAT_FEATURE_BLIT_SRC_BIT for the format with linear tiling,
-    // the image is linear and host-mappable. Otherwise, the image uses optimal tiling and must
-    // be filled with a buffer-to-image copy (see VulkanStageImage::tiling()).
+    // the image is linear and persistently host-mapped: new images start in
+    // VK_IMAGE_LAYOUT_PREINITIALIZED and reused images stay in VK_IMAGE_LAYOUT_GENERAL, so callers
+    // write from the host and transition to VK_IMAGE_LAYOUT_GENERAL before blitting. Otherwise,
+    // the image uses optimal tiling in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL and must be filled
+    // with a buffer-to-image copy (leaving it in TRANSFER_SRC_OPTIMAL when done).
     fvkmemory::resource_ptr<VulkanStageImage::Resource> acquireImage(PixelDataFormat format, PixelDataType type,
             uint32_t width, uint32_t height);
 
@@ -255,6 +273,8 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VmaStagingTestPeer;
+    VkDevice mDevice;
     VmaAllocator mAllocator;
     fvkmemory::ResourceManager* mResManager;
     VulkanCommands* mCommands;
@@ -281,9 +301,8 @@ private:
     fvkmemory::resource_ptr<VulkanStage::Segment> acquireLargeStage(uint32_t numBytes);
 
     // Performs any bookkeeping required to delete a VulkanStage object; namely,
-    // unmapping memory, freeing the allocation, and deleting the VulkanStage
-    // object. Note: takes an r-value because after this call, `stage` won't
-    // exist.
+    // destroying the buffer, freeing the allocation, and deleting the VulkanStage
+    // object.
     void destroyStage(VulkanStage const* stage);
 
     // Use an ordered multimap for quick (capacity => stage) lookups using lower_bound().

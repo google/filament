@@ -32,6 +32,9 @@
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>
 
+#include <algorithm>
+#include <limits>
+
 using namespace bluevk;
 
 namespace filament::backend {
@@ -43,6 +46,73 @@ namespace {
 // Drivers may not request dedicated memory for such images (Mali does not). On a Pixel 6 Pro,
 // 1-2 MiB gave the lowest steady-state GPU memory in a sweep from 256 KiB to 32 MiB.
 constexpr VkDeviceSize DEDICATED_ALLOCATION_THRESHOLD = 2u * 1024u * 1024u;
+
+uint64_t mulSaturating(uint64_t a, uint64_t b) noexcept {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    if (a > std::numeric_limits<uint64_t>::max() / b) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return a * b;
+}
+
+VkDeviceSize estimateImageBytes(VkImageCreateInfo const& imageInfo,
+        TextureFormat tformat) noexcept {
+    uint64_t const blockWidth = std::max<uint64_t>(1u, getBlockWidth(tformat));
+    uint64_t const blockHeight = std::max<uint64_t>(1u, getBlockHeight(tformat));
+    uint64_t const blockBytes = fvkutils::getTexelBlockSize(imageInfo.format);
+    uint64_t const layers = std::max<uint32_t>(1u, imageInfo.arrayLayers);
+    uint64_t const samples = std::max<uint32_t>(1u, uint32_t(imageInfo.samples));
+    uint64_t const perBlockScale = mulSaturating(mulSaturating(blockBytes, layers), samples);
+
+    uint64_t totalBytes = 0;
+    uint32_t mipW = std::max<uint32_t>(1u, imageInfo.extent.width);
+    uint32_t mipH = std::max<uint32_t>(1u, imageInfo.extent.height);
+    uint32_t mipD = std::max<uint32_t>(1u, imageInfo.extent.depth);
+    for (uint32_t level = 0; level < imageInfo.mipLevels; ++level) {
+        uint64_t const blocksX = (uint64_t(mipW) + blockWidth - 1u) / blockWidth;
+        uint64_t const blocksY = (uint64_t(mipH) + blockHeight - 1u) / blockHeight;
+        uint64_t const blocks = mulSaturating(mulSaturating(blocksX, blocksY), mipD);
+        uint64_t const levelBytes = mulSaturating(blocks, perBlockScale);
+        if (totalBytes > std::numeric_limits<uint64_t>::max() - levelBytes) {
+            return std::numeric_limits<VkDeviceSize>::max();
+        }
+        totalBytes += levelBytes;
+        mipW = std::max<uint32_t>(1u, mipW >> 1);
+        mipH = std::max<uint32_t>(1u, mipH >> 1);
+        mipD = std::max<uint32_t>(1u, mipD >> 1);
+    }
+    return VkDeviceSize(totalBytes);
+}
+
+VmaAllocationCreateInfo makeImageAllocationCreateInfo(VkMemoryRequirements const& memReqs,
+        VkMemoryDedicatedRequirements const& dedicatedReqs, bool useTransientAttachment,
+        bool isProtected, VkMemoryPropertyFlags requiredMemoryFlags,
+        VulkanSmallImagePool const& smallImagePool) noexcept {
+    // Intentionally ignore prefersDedicatedAllocation so < 2 MiB images continue suballocating.
+    bool const requiresDedicatedAllocation =
+            dedicatedReqs.requiresDedicatedAllocation != VK_FALSE;
+    bool const useDedicatedMemory = memReqs.size >= DEDICATED_ALLOCATION_THRESHOLD ||
+            (!useTransientAttachment && requiresDedicatedAllocation);
+
+    // Small, suballocated, non-transient, non-protected images may go to a pool with smaller
+    // blocks than VMA's default pool.
+    bool const canUseSmallImagePool = !requiresDedicatedAllocation && !useDedicatedMemory &&
+            !useTransientAttachment && !isProtected;
+    VmaPool const pool = canUseSmallImagePool ? smallImagePool.getPool(memReqs.memoryTypeBits)
+                                              : VK_NULL_HANDLE;
+
+    return {
+        .flags = useDedicatedMemory ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT
+                                    : VmaAllocationCreateFlags(0),
+        // VMA always gives lazily allocated memory its own VkDeviceMemory.
+        .usage = useTransientAttachment ? VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED
+                                        : VMA_MEMORY_USAGE_UNKNOWN,
+        .requiredFlags = requiredMemoryFlags,
+        .pool = pool,
+    };
+}
 
 inline uint8_t getLayerCount(SamplerType const target, uint32_t const depth) {
     switch (target) {
@@ -239,7 +309,7 @@ VkImageUsageFlags getUsage(VulkanContext const& context, uint8_t samples,
 }
 
 void adjustedMemcpy(void* mapped, PixelBufferDescriptor const& p, size_t width, size_t height,
-        size_t depth) {
+        size_t depth, size_t dstRowPitch = 0) {
     // This method copies a sub-region from the source PixelBufferDescriptor (p)
     // into the destination mapped memory.
     //
@@ -257,32 +327,35 @@ void adjustedMemcpy(void* mapped, PixelBufferDescriptor const& p, size_t width, 
     // |                                                |
     // +------------------------------------------------+
     //
-    uint8_t* buf = (uint8_t*) p.buffer;
+    uint8_t const* buf = static_cast<uint8_t const*>(p.buffer);
     size_t const pixelSize = PixelBufferDescriptor::computeDataSize(p.format, p.type, 1, 1, 1);
     size_t const pbdStride = p.stride ? p.stride : width;
+    size_t const rowSize = width * pixelSize;
+    size_t const effectiveDstRowPitch = dstRowPitch > 0 ? dstRowPitch : rowSize;
+    size_t const pbdRowSize = pixelSize > 0
+            ? PixelBufferDescriptor::computeDataSize(p.format, p.type, pbdStride, 1, p.alignment)
+            : 0;
 
     // Slow path of copying row by row
     assert_invariant(pbdStride >= width);
-    if (UTILS_UNLIKELY(pixelSize > 0 && (p.left > 0 || p.top > 0 || pbdStride > width))) {
-        size_t const pbdRowSize =
-                PixelBufferDescriptor::computeDataSize(p.format, p.type, pbdStride, 1, p.alignment);
-        size_t const pbdHeight = p.size / pbdRowSize / depth;
+    assert_invariant(pixelSize == 0 || effectiveDstRowPitch >= rowSize);
+    bool const isSubrect = p.left > 0 || p.top > 0 || pbdStride > width;
+    if (UTILS_UNLIKELY(pixelSize > 0 &&
+            (isSubrect || pbdRowSize != rowSize || effectiveDstRowPitch != rowSize))) {
+        size_t const pbdHeight = isSubrect ? (p.size / pbdRowSize / depth) : height;
         size_t const pbdLayerSize = pbdRowSize * pbdHeight;
 
-        size_t const rowSize = width * pixelSize;
-        size_t const layerSize = width * height * pixelSize;
+        size_t const dstLayerSize = effectiveDstRowPitch * height;
 
         assert_invariant(pbdStride >= p.left + width);
-        // Size of a row to write
-        size_t const writeSize = width * pixelSize;
-
         assert_invariant(pbdHeight - p.top >= height);
         for (size_t z = 0; z < depth; z++) {
             for (size_t y = 0; y < height; y++) {
-                uint8_t* buf = (uint8_t*) p.buffer +
-                               ((p.left * pixelSize) + ((y + p.top) * pbdRowSize) + (z * pbdLayerSize));
-                uint8_t* curMapped = (uint8_t*) mapped + (y * rowSize + z * layerSize);
-                memcpy(curMapped, buf, writeSize);
+                uint8_t const* srcRow = buf +
+                        ((p.left * pixelSize) + ((y + p.top) * pbdRowSize) + (z * pbdLayerSize));
+                uint8_t* dstRow = static_cast<uint8_t*>(mapped) +
+                        (y * effectiveDstRowPitch + z * dstLayerSize);
+                memcpy(dstRow, srcRow, rowSize);
             }
         }
     } else {
@@ -340,8 +413,7 @@ VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommand
 VulkanTextureState::~VulkanTextureState() {
     clearCachedImageViews();
     if (mTextureImageAllocation != VK_NULL_HANDLE) {
-        vkDestroyImage(mDevice, mTextureImage, VKALLOC);
-        vmaFreeMemory(mAllocator, mTextureImageAllocation);
+        vmaDestroyImage(mAllocator, mTextureImage, mTextureImageAllocation);
     } else if (mTextureImageMemory != VK_NULL_HANDLE) {
         vkDestroyImage(mDevice, mTextureImage, VKALLOC);
         vkFreeMemory(mDevice, mTextureImageMemory, VKALLOC);
@@ -485,28 +557,10 @@ VulkanTexture::VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice,
     this->samples = samples;
     imageInfo.samples = (VkSampleCountFlagBits) samples;
 
-    VkImage textureImage;
-    VkResult result = vkCreateImage(device, &imageInfo, VKALLOC, &textureImage);
-    if (result != VK_SUCCESS || FVK_ENABLED(FVK_DEBUG_TEXTURE)) {
-        FVK_LOGD << "vkCreateImage: "
-            << "image = " << textureImage << ", "
-            << "result = " << result << ", "
-            << "handle = " << utils::io::hex << textureImage << utils::io::dec << ", "
-            << "extent = " << w << "x" << h << "x"<< depth << ", "
-            << "mipLevels = " << int(levels) << ", "
-            << "TextureUsage = " << static_cast<int>(tusage) << ", "
-            << "usage = " << imageInfo.usage << ", "
-            << "samples = " << imageInfo.samples << ", "
-            << "type = " << imageInfo.imageType << ", "
-            << "flags = " << imageInfo.flags << ", "
-            << "target = " << static_cast<int>(target) <<", "
-            << "format = " << vkFormat;
-    }
-    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS) << "Unable to create image."
-                                                       << " error=" << static_cast<int32_t>(result);
-
     // Allocate through VMA. Small images share VkDeviceMemory blocks, which avoids a driver
-    // allocation per texture.
+    // allocation per texture. Using vmaCreateImage() lets VMA record
+    // VMA_SUBALLOCATION_TYPE_IMAGE_OPTIMAL instead of IMAGE_UNKNOWN, avoiding
+    // bufferImageGranularity padding between adjacent optimal images in shared UMA blocks.
     bool const useTransientAttachment = imageInfo.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 
     VkMemoryPropertyFlags const requiredMemoryFlags =
@@ -515,49 +569,108 @@ VulkanTexture::VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice,
         (isProtected ? VK_MEMORY_PROPERTY_PROTECTED_BIT : 0U);
     assert_invariant(!isProtected || context.isProtectedMemorySupported());
 
-    VkMemoryDedicatedRequirements dedicatedReqs = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+    auto logImageCreation = [&](char const* fnName, VkImage image, VkResult res) {
+        if (res != VK_SUCCESS || FVK_ENABLED(FVK_DEBUG_TEXTURE)) {
+            FVK_LOGD << fnName << ": "
+                << "image = " << image << ", "
+                << "result = " << res << ", "
+                << "handle = " << utils::io::hex << image << utils::io::dec << ", "
+                << "extent = " << w << "x" << h << "x" << depth << ", "
+                << "mipLevels = " << int(levels) << ", "
+                << "TextureUsage = " << static_cast<int>(tusage) << ", "
+                << "usage = " << imageInfo.usage << ", "
+                << "samples = " << imageInfo.samples << ", "
+                << "type = " << imageInfo.imageType << ", "
+                << "flags = " << imageInfo.flags << ", "
+                << "target = " << static_cast<int>(target) << ", "
+                << "format = " << vkFormat;
+        }
     };
-    VkMemoryRequirements2 memReqs2 = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
-        .pNext = &dedicatedReqs,
-    };
-    VkImageMemoryRequirementsInfo2 const imageReqsInfo = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
-        .image = textureImage,
-    };
-    vkGetImageMemoryRequirements2(device, &imageReqsInfo, &memReqs2);
-    VkMemoryRequirements const& memReqs = memReqs2.memoryRequirements;
 
-    // Intentionally ignore prefersDedicatedAllocation so < 2 MiB images continue suballocating.
-    bool const requiresDedicatedAllocation = dedicatedReqs.requiresDedicatedAllocation != VK_FALSE;
-    bool const useDedicatedMemory = memReqs.size >= DEDICATED_ALLOCATION_THRESHOLD ||
-            (!useTransientAttachment && requiresDedicatedAllocation);
-
-    // Small, suballocated, non-transient, non-protected images may go to a pool with smaller
-    // blocks than VMA's default pool.
-    bool const canUseSmallImagePool = !requiresDedicatedAllocation && !useDedicatedMemory &&
-            !useTransientAttachment && !isProtected;
-    VmaPool const pool = canUseSmallImagePool ? smallImagePool.getPool(memReqs.memoryTypeBits)
-                                              : VK_NULL_HANDLE;
-
-    VmaAllocationCreateInfo const allocCreateInfo = {
-        .flags = useDedicatedMemory ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT
-                                    : VmaAllocationCreateFlags(0),
-        // VMA always gives lazily allocated memory its own VkDeviceMemory.
-        .usage = useTransientAttachment ? VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED
-                                        : VMA_MEMORY_USAGE_UNKNOWN,
-        .requiredFlags = requiredMemoryFlags,
-        .pool = pool,
-    };
+    VkImage textureImage = VK_NULL_HANDLE;
     VmaAllocation textureImageAllocation = VK_NULL_HANDLE;
-    result = vmaAllocateMemoryForImage(allocator, textureImage, &allocCreateInfo,
-            &textureImageAllocation, nullptr);
-    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS) << "Unable to allocate image memory."
-                                                       << " error=" << static_cast<int32_t>(result);
-    result = vmaBindImageMemory(allocator, textureImageAllocation, textureImage);
-    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS) << "Unable to bind image."
-                                                       << " error=" << static_cast<int32_t>(result);
+
+    if (context.isMaintenance4Supported()) {
+        VkMemoryDedicatedRequirements dedicatedReqs = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+        };
+        VkMemoryRequirements2 memReqs2 = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            .pNext = &dedicatedReqs,
+        };
+        VkDeviceImageMemoryRequirements const devReqsInfo = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+            .pCreateInfo = &imageInfo,
+        };
+        vkGetDeviceImageMemoryRequirementsKHR(device, &devReqsInfo, &memReqs2);
+
+        VmaAllocationCreateInfo const allocCreateInfo = makeImageAllocationCreateInfo(
+                memReqs2.memoryRequirements, dedicatedReqs, useTransientAttachment, isProtected,
+                requiredMemoryFlags, smallImagePool);
+        VkResult const result = vmaCreateImage(allocator, &imageInfo, &allocCreateInfo,
+                &textureImage, &textureImageAllocation, nullptr);
+        logImageCreation("vmaCreateImage", textureImage, result);
+        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
+                << "Unable to create image."
+                << " error=" << static_cast<int32_t>(result);
+    } else if (!smallImagePool.hasPool()) {
+        // Without VK_KHR_maintenance4 on UMA (no custom small-image pool), approximate the image
+        // byte size to preserve the dedicated-allocation threshold while still calling
+        // vmaCreateImage() so optimal images avoid bufferImageGranularity padding. On ARM, VMA
+        // runs with Vulkan 1.0 and does not query requiresDedicatedAllocation; Mali only flags
+        // transient attachments, which are already dedicated via VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED.
+        bool const useDedicatedMemory = !useTransientAttachment &&
+                estimateImageBytes(imageInfo, tformat) >= DEDICATED_ALLOCATION_THRESHOLD;
+        VmaAllocationCreateInfo const allocCreateInfo = {
+            .flags = useDedicatedMemory ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT
+                                        : VmaAllocationCreateFlags(0),
+            // VMA always gives lazily allocated memory its own VkDeviceMemory.
+            .usage = useTransientAttachment ? VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED
+                                            : VMA_MEMORY_USAGE_UNKNOWN,
+            .requiredFlags = requiredMemoryFlags,
+        };
+        VkResult const result = vmaCreateImage(allocator, &imageInfo, &allocCreateInfo,
+                &textureImage, &textureImageAllocation, nullptr);
+        logImageCreation("vmaCreateImage", textureImage, result);
+        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
+                << "Unable to create image."
+                << " error=" << static_cast<int32_t>(result);
+    } else {
+        // Non-UMA without VK_KHR_maintenance4: VulkanSmallImagePool already sets
+        // VMA_POOL_CREATE_IGNORE_BUFFER_IMAGE_GRANULARITY_BIT, so retain the pre-query path for
+        // exact memoryTypeBits and dedicated-allocation validation.
+        VkResult result = vkCreateImage(device, &imageInfo, VKALLOC, &textureImage);
+        logImageCreation("vkCreateImage", textureImage, result);
+        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
+                << "Unable to create image."
+                << " error=" << static_cast<int32_t>(result);
+
+        VkMemoryDedicatedRequirements dedicatedReqs = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+        };
+        VkMemoryRequirements2 memReqs2 = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            .pNext = &dedicatedReqs,
+        };
+        VkImageMemoryRequirementsInfo2 const imageReqsInfo = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+            .image = textureImage,
+        };
+        vkGetImageMemoryRequirements2(device, &imageReqsInfo, &memReqs2);
+
+        VmaAllocationCreateInfo const allocCreateInfo = makeImageAllocationCreateInfo(
+                memReqs2.memoryRequirements, dedicatedReqs, useTransientAttachment, isProtected,
+                requiredMemoryFlags, smallImagePool);
+        result = vmaAllocateMemoryForImage(allocator, textureImage, &allocCreateInfo,
+                &textureImageAllocation, nullptr);
+        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
+                << "Unable to allocate image memory."
+                << " error=" << static_cast<int32_t>(result);
+        result = vmaBindImageMemory(allocator, textureImageAllocation, textureImage);
+        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
+                << "Unable to bind image."
+                << " error=" << static_cast<int32_t>(result);
+    }
 
     mState = fvkmemory::resource_ptr<VulkanTextureState>::construct(resourceManager, stagePool,
             commands, allocator, device, textureImage, VK_NULL_HANDLE /* deviceMemory */,
@@ -605,6 +718,10 @@ void VulkanTexture::updateImage(const PixelBufferDescriptor& data, uint32_t widt
     // set to 1 (one exception is when type = HALF). In practice, alpha is just a dummy channel.
     // Note that the reshaped data is freed at the end of this method due to the callback.
     if (reshape(data, reshapedData)) {
+        // reshape() outputs a tightly packed 4-component buffer while preserving the caller's
+        // alignment field; reset alignment to 1 so adjustedMemcpy() does not advance by padded
+        // rows past the end of the reshaped allocation.
+        reshapedData.alignment = 1;
         hostData = &reshapedData;
     }
 
@@ -739,13 +856,31 @@ void VulkanTexture::updateImageWithBlit(const PixelBufferDescriptor& data, uint3
     commands.acquire(stage);
     commands.acquire(fvkmemory::resource_ptr<VulkanTexture>::cast(this));
 
+    VkImageLayout stageBlitLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     if (stage->tiling() == VK_IMAGE_TILING_LINEAR) {
-        // The staging image is host-visible, so write directly into it.
-        void* mapped = nullptr;
-        vmaMapMemory(mState->mAllocator, stage->memory(), &mapped);
-        adjustedMemcpy(mapped, data, width, height, depth);
-        vmaUnmapMemory(mState->mAllocator, stage->memory());
-        vmaFlushAllocation(mState->mAllocator, stage->memory(), 0, writeSize);
+        // The staging image is persistently host-mapped in PREINITIALIZED (first use) or GENERAL
+        // (reuse). Write using its linear row pitch, flush the allocation, and transition to
+        // GENERAL with a HOST_WRITE -> TRANSFER_READ barrier before blitting.
+        assert_invariant(stage->mapping() != nullptr);
+        adjustedMemcpy(stage->mapping(), data, width, height, depth, stage->rowPitch());
+        vmaFlushAllocation(mState->mAllocator, stage->memory(), 0, VK_WHOLE_SIZE);
+
+        VkImageAspectFlags const stageAspect = fvkutils::getImageAspect(stage->format());
+        VkImageMemoryBarrier const barrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = stage->layout(),
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = stage->image(),
+            .subresourceRange = { stageAspect, 0, 1, 0, 1 },
+        };
+        vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                0, nullptr, 0, nullptr, 1, &barrier);
+        stage->setLayout(VK_IMAGE_LAYOUT_GENERAL);
+        stageBlitLayout = VK_IMAGE_LAYOUT_GENERAL;
     } else {
         // The device does not support blitting from a linear image of this format, so the
         // staging image uses optimal tiling. Fill it with a buffer-to-image copy instead.
@@ -818,7 +953,7 @@ void VulkanTexture::updateImageWithBlit(const PixelBufferDescriptor& data, uint3
         };
     }
 
-    vkCmdBlitImage(cmdbuf, stage->image(), fvkutils::getVkLayout(VulkanLayout::TRANSFER_SRC),
+    vkCmdBlitImage(cmdbuf, stage->image(), stageBlitLayout,
             mState->mTextureImage, fvkutils::getVkLayout(newLayout), numSlices, blitRegions.data(),
             VK_FILTER_NEAREST);
 

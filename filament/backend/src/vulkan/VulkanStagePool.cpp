@@ -62,10 +62,11 @@ fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStage::acquireSegment(
     return segment;
 }
 
-VulkanStagePool::VulkanStagePool(VmaAllocator allocator, fvkmemory::ResourceManager* resManager,
-        VulkanCommands* commands, VkPhysicalDevice physicalDevice,
-        const VkPhysicalDeviceLimits* deviceLimits)
-        : mAllocator(allocator),
+VulkanStagePool::VulkanStagePool(VkDevice device, VmaAllocator allocator,
+        fvkmemory::ResourceManager* resManager, VulkanCommands* commands,
+        VkPhysicalDevice physicalDevice, const VkPhysicalDeviceLimits* deviceLimits)
+        : mDevice(device),
+          mAllocator(allocator),
           mResManager(resManager),
           mCommands(commands),
           mPhysicalDevice(physicalDevice),
@@ -182,7 +183,7 @@ VkDeviceSize VulkanStagePool::alignToNonCoherentAtomSize(VkDeviceSize bytes) {
 }
 
 VulkanStage* VulkanStagePool::allocateNewStage(uint32_t capacity) {
-    VkBufferCreateInfo bufferInfo{
+    VkBufferCreateInfo const bufferInfo{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = alignToNonCoherentAtomSize(capacity),
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -190,20 +191,24 @@ VulkanStage* VulkanStagePool::allocateNewStage(uint32_t capacity) {
     // Give large stages a dedicated VkDeviceMemory so that vmaDestroyBuffer() returns the memory
     // directly to the driver on eviction instead of leaving a large empty VMA block retained in
     // the pool.
+    VmaAllocationCreateFlags const baseFlags =
+            VMA_ALLOCATION_CREATE_MAPPED_BIT |
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
     VmaAllocationCreateInfo allocInfo{
-        .flags = capacity > STAGE_SIZE
+        .flags = baseFlags | (capacity > STAGE_SIZE
                 ? VmaAllocationCreateFlags(VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)
-                : 0,
-        .usage = VMA_MEMORY_USAGE_CPU_ONLY,
+                : 0),
+        .usage = VMA_MEMORY_USAGE_AUTO,
     };
     VkBuffer buffer = VK_NULL_HANDLE;
     VmaAllocation memory = nullptr;
+    VmaAllocationInfo allocOut{};
     VkResult result =
-            vmaCreateBuffer(mAllocator, &bufferInfo, &allocInfo, &buffer, &memory, nullptr);
+            vmaCreateBuffer(mAllocator, &bufferInfo, &allocInfo, &buffer, &memory, &allocOut);
     // Fall back to a standard VMA allocation if dedicated allocation fails.
-    if (result != VK_SUCCESS && allocInfo.flags != 0) {
-        allocInfo.flags = 0;
-        result = vmaCreateBuffer(mAllocator, &bufferInfo, &allocInfo, &buffer, &memory, nullptr);
+    if (result != VK_SUCCESS && (allocInfo.flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)) {
+        allocInfo.flags = baseFlags;
+        result = vmaCreateBuffer(mAllocator, &bufferInfo, &allocInfo, &buffer, &memory, &allocOut);
     }
 
 #if FVK_ENABLED(FVK_DEBUG_STAGING_ALLOCATION)
@@ -213,25 +218,15 @@ VulkanStage* VulkanStagePool::allocateNewStage(uint32_t capacity) {
         FVK_LOGD << "Allocated stage with hndl " << buffer;
     }
 #endif
+    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS && buffer != VK_NULL_HANDLE &&
+            memory != VK_NULL_HANDLE && allocOut.pMappedData != nullptr)
+            << "Unable to allocate staging buffer. error=" << static_cast<int32_t>(result);
 
-    void* pMapping = nullptr;
-    if (result == VK_SUCCESS) {
-        result = vmaMapMemory(mAllocator, memory, &pMapping);
-
-#if FVK_ENABLED(FVK_DEBUG_STAGING_ALLOCATION)
-        if (result != VK_SUCCESS) {
-            FVK_LOGE << "Memory mapping erryr: " << result << utils::io::endl;
-        }
-#endif
-    }
-    (void) result;
-
-    return new VulkanStage(memory, buffer, capacity, pMapping);
+    return new VulkanStage(memory, buffer, capacity, allocOut.pMappedData);
 }
 
 void VulkanStagePool::destroyStage(VulkanStage const* stage) {
     assert(stage->isSafeToReset());  // Ensure all segments have been reset already.
-    vmaUnmapMemory(mAllocator, stage->memory());
     vmaDestroyBuffer(mAllocator, stage->buffer(), stage->memory());
     delete stage;
 }
@@ -275,18 +270,43 @@ fvkmemory::resource_ptr<VulkanStageImage::Resource> VulkanStagePool::acquireImag
     };
 
     const VkFormat vkformat = fvkutils::getVkFormat(format, type);
-    for (auto stageImage : mFreeImages) {
-        if (stageImage->format() == vkformat && stageImage->width() == width && stageImage->height() == height) {
-            mFreeImages.erase(stageImage);
-            stageImage->mLastAccessed = mCurrentFrame;
-            return wrapAsResource(stageImage);
+    uint64_t const requestedArea = uint64_t(width) * height;
+    uint64_t const maxArea = requestedArea <= std::numeric_limits<uint64_t>::max() / 2
+            ? requestedArea * 2
+            : std::numeric_limits<uint64_t>::max();
+
+    // Reuse a free staging image of matching format that is large enough, capping area slack at
+    // 2x so a one-off large upload is not pinned by smaller recurring uploads. Prefer the most
+    // recently used candidate so surplus images stay idle for gc(), breaking ties by smallest area.
+    VulkanStageImage* bestImage = nullptr;
+    uint64_t bestArea = 0;
+    for (VulkanStageImage* stageImage : mFreeImages) {
+        if (stageImage->format() != vkformat ||
+                stageImage->width() < width || stageImage->height() < height) {
+            continue;
         }
+        uint64_t const area = uint64_t(stageImage->width()) * stageImage->height();
+        if (area > maxArea) {
+            continue;
+        }
+        if (bestImage == nullptr ||
+                stageImage->mLastAccessed > bestImage->mLastAccessed ||
+                (stageImage->mLastAccessed == bestImage->mLastAccessed && area < bestArea)) {
+            bestImage = stageImage;
+            bestArea = area;
+        }
+    }
+    if (bestImage != nullptr) {
+        mFreeImages.erase(bestImage);
+        bestImage->mLastAccessed = mCurrentFrame;
+        return wrapAsResource(bestImage);
     }
 
     VkImageTiling const tiling = getStageImageTiling(vkformat);
     bool const isLinear = tiling == VK_IMAGE_TILING_LINEAR;
 
-    VkImageCreateInfo const imageInfo = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+    VkImageCreateInfo const imageInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
         .format = vkformat,
         .extent = { width, height, 1 },
@@ -294,35 +314,71 @@ fvkmemory::resource_ptr<VulkanStageImage::Resource> VulkanStagePool::acquireImag
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = tiling,
-        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
-
-    // Linear images are written to directly by the host. Optimal images are filled on the GPU
-    // from a staging buffer, so they can live in device-local memory.
-    const VmaAllocationCreateInfo allocInfo{
-        .flags = isLinear ? VmaAllocationCreateFlags(VMA_ALLOCATION_CREATE_MAPPED_BIT) : 0,
-        .usage = isLinear ? VMA_MEMORY_USAGE_CPU_TO_GPU : VMA_MEMORY_USAGE_GPU_ONLY,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .initialLayout = isLinear ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED,
     };
 
-    VkImage image;
-    VmaAllocation memory;
-    UTILS_UNUSED const VkResult result = vmaCreateImage(mAllocator, &imageInfo, &allocInfo,
-            &image, &memory, nullptr);
+    uint64_t const estimatedBytes =
+            requestedArea * uint64_t(fvkutils::getTexelBlockSize(vkformat));
+    bool const isLarge = estimatedBytes > STAGE_SIZE;
 
-    assert_invariant(result == VK_SUCCESS);
+    // Linear images are written to directly by the host via persistent VMA mapping. Optimal
+    // images are filled on the GPU from a staging buffer, so they prefer device-local memory.
+    VmaAllocationCreateFlags const baseFlags = isLinear
+            ? VmaAllocationCreateFlags(VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                      VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT)
+            : VmaAllocationCreateFlags(0);
+    VmaAllocationCreateInfo allocInfo{
+        .flags = baseFlags | (isLarge
+                ? VmaAllocationCreateFlags(VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)
+                : 0),
+        .usage = isLinear ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+    };
+
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation memory = VK_NULL_HANDLE;
+    VmaAllocationInfo allocOut{};
+    VkResult result =
+            vmaCreateImage(mAllocator, &imageInfo, &allocInfo, &image, &memory, &allocOut);
+    if (result != VK_SUCCESS && (allocInfo.flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)) {
+        allocInfo.flags = baseFlags;
+        result = vmaCreateImage(mAllocator, &imageInfo, &allocInfo, &image, &memory, &allocOut);
+    }
+
+    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS && image != VK_NULL_HANDLE &&
+            memory != VK_NULL_HANDLE && (!isLinear || allocOut.pMappedData != nullptr))
+            << "Unable to allocate staging image. error=" << static_cast<int32_t>(result);
 
     VkImageAspectFlags const aspectFlags = fvkutils::getImageAspect(vkformat);
-    VkCommandBuffer const cmdbuffer = mCommands->get().buffer();
+    void* mapping = nullptr;
+    VkDeviceSize rowPitch = 0;
+    VkImageLayout initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    if (isLinear) {
+        VkImageSubresource const subresource = {
+            .aspectMask = aspectFlags,
+            .mipLevel = 0,
+            .arrayLayer = 0,
+        };
+        VkSubresourceLayout layout = {};
+        vkGetImageSubresourceLayout(mDevice, image, &subresource, &layout);
+        mapping = static_cast<uint8_t*>(allocOut.pMappedData) + layout.offset;
+        rowPitch = layout.rowPitch;
+        // Leave new linear staging images in PREINITIALIZED until the caller writes host data
+        // and transitions them to GENERAL before blitting.
+        initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    } else {
+        VkCommandBuffer const cmdbuffer = mCommands->get().buffer();
+        fvkutils::transitionLayout(cmdbuffer, {
+                .image = image,
+                .oldLayout = VulkanLayout::UNDEFINED,
+                // Optimal staging images stay in TRANSFER_SRC between uses.
+                .newLayout = VulkanLayout::TRANSFER_SRC,
+                .subresources = { aspectFlags, 0, 1, 0, 1 },
+            });
+    }
 
-    VulkanStageImage* stageImage =
-            new VulkanStageImage(vkformat, width, height, tiling, memory, image, mCurrentFrame);
-
-    fvkutils::transitionLayout(cmdbuffer, {
-            .image = stageImage->image(),
-            .oldLayout = VulkanLayout::UNDEFINED,
-            // TRANSFER_SRC because we're about to blit this to the actual texture.
-            .newLayout = VulkanLayout::TRANSFER_SRC,
-            .subresources = { aspectFlags, 0, 1, 0, 1 },
-        });
+    VulkanStageImage* stageImage = new VulkanStageImage(vkformat, width, height, tiling, memory,
+            image, mapping, rowPitch, initialLayout, mCurrentFrame);
 
     return wrapAsResource(stageImage);
 }
