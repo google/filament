@@ -308,7 +308,19 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
     void attachmentToSamplerBarrier(VulkanCommandBuffer* commands,
             VkImageSubresourceRange const& range);
 
+    void attachmentToSamplerBarrier(VkCommandBuffer cmdbuf,
+            VkImageSubresourceRange const& range);
+
     void samplerToAttachmentBarrier(VulkanCommandBuffer* commands,
+            VkImageSubresourceRange const& range);
+
+    void samplerToAttachmentBarrier(VkCommandBuffer cmdbuf,
+            VkImageSubresourceRange const& range);
+
+    void depthAttachmentBarrier(VulkanCommandBuffer* commands,
+            VkImageSubresourceRange const& range);
+
+    void depthAttachmentBarrier(VkCommandBuffer cmdbuf,
             VkImageSubresourceRange const& range);
 
     // Returns the preferred data plane of interest for all image views.

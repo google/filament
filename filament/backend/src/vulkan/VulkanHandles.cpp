@@ -317,6 +317,7 @@ void VulkanRenderTarget::bindSwapChain(fvkmemory::resource_ptr<VulkanSwapChain> 
 void VulkanRenderTarget::releaseSwapchain() {
     mInfo->colors = {};
     mInfo->attachments.clear();
+    mInfo->depthStencilIndex = Auxiliary::UNDEFINED_INDEX;
 }
 
 VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physicalDevice,
@@ -468,8 +469,15 @@ void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& comman
     auto barrier = [&commands](VulkanAttachment& attachment, VulkanLayout const layout) {
         auto tex = attachment.texture;
         auto const& range = attachment.getSubresourceRange();
-        if (tex->getLayout(range.baseMipLevel, range.baseArrayLayer) != layout &&
-                !tex->transitionLayout(&commands, range, layout)) {
+        bool needsTransition = false;
+        for (uint32_t layer = range.baseArrayLayer, end = layer + range.layerCount;
+                layer < end; ++layer) {
+            if (tex->getLayout(layer, range.baseMipLevel) != layout) {
+                needsTransition = true;
+                break;
+            }
+        }
+        if (needsTransition && !tex->transitionLayout(&commands, range, layout)) {
             // If the layout transition did not emit a barrier, we do it manually here.
             tex->samplerToAttachmentBarrier(&commands, range);
         }
@@ -488,11 +496,55 @@ void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& comman
             barrier(attachments[i], VulkanLayout::COLOR_ATTACHMENT);
         }
     }
-    if (mInfo->depthStencilIndex != Auxiliary::UNDEFINED_INDEX) {
-        barrier(attachments[mInfo->depthStencilIndex], VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
-    }
-    if (mInfo->msaaDepthStencilIndex != Auxiliary::UNDEFINED_INDEX) {
-        barrier(attachments[mInfo->msaaDepthStencilIndex], VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
+    if (hasDepthStencil()) {
+        auto& attachment = getDepthStencil();
+        auto tex = attachment.texture;
+        auto const& range = attachment.getSubresourceRange();
+        constexpr VulkanLayout layout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
+
+        bool needsTransition = false;
+        bool hasAlreadyAttached = false;
+        uint32_t const firstLayer = range.baseArrayLayer;
+        uint32_t const endLayer = firstLayer + range.layerCount;
+        for (uint32_t layer = firstLayer; layer < endLayer; ++layer) {
+            if (tex->getLayout(layer, range.baseMipLevel) == layout) {
+                hasAlreadyAttached = true;
+            } else {
+                needsTransition = true;
+            }
+        }
+
+        if (hasAlreadyAttached && !needsTransition) {
+            // All layers are already in DEPTH_STENCIL_ATTACHMENT; emit a same-layout barrier to
+            // synchronize prior depth/stencil writes before this pass's load/clear/writes
+            // (VulkanFboCache does not emit an external subpass dependency).
+            tex->depthAttachmentBarrier(&commands, range);
+        } else {
+            if (hasAlreadyAttached) {
+                // Emit attachment-to-attachment barriers for contiguous runs of already-attached
+                // layers before transitionLayout() updates the whole range's tracked layout.
+                uint32_t layer = firstLayer;
+                while (layer < endLayer) {
+                    if (tex->getLayout(layer, range.baseMipLevel) != layout) {
+                        ++layer;
+                        continue;
+                    }
+                    uint32_t runEnd = layer + 1;
+                    while (runEnd < endLayer &&
+                            tex->getLayout(runEnd, range.baseMipLevel) == layout) {
+                        ++runEnd;
+                    }
+                    VkImageSubresourceRange runRange = range;
+                    runRange.baseArrayLayer = layer;
+                    runRange.layerCount = runEnd - layer;
+                    tex->depthAttachmentBarrier(&commands, runRange);
+                    layer = runEnd;
+                }
+            }
+            if (needsTransition && !tex->transitionLayout(&commands, range, layout)) {
+                tex->samplerToAttachmentBarrier(&commands, range);
+            }
+        }
     }
 }
 
@@ -501,19 +553,38 @@ void VulkanRenderTarget::emitBarriersEndRenderPass(VulkanCommandBuffer& commands
         return;
     }
 
-    for (auto& attachment: mInfo->attachments) {
-        auto const& range = attachment.getSubresourceRange();
-        bool const isDepth = attachment.isDepth();
+    auto const transitionColorEnd = [&commands](VulkanAttachment& attachment) {
         auto texture = attachment.texture;
-        if (isDepth) {
-            texture->setLayout(range, VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
+        auto const& range = attachment.getSubresourceRange();
+        texture->setLayout(range, VulkanLayout::COLOR_ATTACHMENT);
+        if (texture->isSampleable() &&
+                !texture->transitionLayout(&commands, range, VulkanLayout::FRAG_READ)) {
+            texture->attachmentToSamplerBarrier(&commands, range);
+        }
+    };
+
+    uint8_t const samples = mInfo->baseRpKey.samples;
+    for (uint8_t i = 0, count = uint8_t(mInfo->colors.count()); i < count; ++i) {
+        auto& attachment = mInfo->attachments[i];
+        if (samples == 1 || attachment.texture->samples == 1) {
+            transitionColorEnd(attachment);
+        }
+    }
+    if (mInfo->msaaIndex != Auxiliary::UNDEFINED_INDEX) {
+        for (size_t i = mInfo->msaaIndex, count = mInfo->msaaIndex + mInfo->colors.count();
+                i < count; ++i) {
+            transitionColorEnd(mInfo->attachments[i]);
+        }
+    }
+
+    if (hasDepthStencil()) {
+        auto& attachment = getDepthStencil();
+        assert_invariant(attachment.isDepthStencil());
+        auto texture = attachment.texture;
+        auto const& range = attachment.getSubresourceRange();
+        texture->setLayout(range, VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
+        if (texture->isSampleable() && !texture->isTransientAttachment()) {
             if (!texture->transitionLayout(&commands, range, VulkanLayout::DEPTH_SAMPLER)) {
-                texture->attachmentToSamplerBarrier(&commands, range);
-            }
-        } else {
-            texture->setLayout(range, VulkanLayout::COLOR_ATTACHMENT);
-            if (texture->isSampleable() &&
-                    !texture->transitionLayout(&commands, range, VulkanLayout::FRAG_READ)) {
                 texture->attachmentToSamplerBarrier(&commands, range);
             }
         }
