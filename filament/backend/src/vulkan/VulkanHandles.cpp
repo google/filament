@@ -31,6 +31,10 @@
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>    // ASSERT_POSTCONDITION
 
+#include <algorithm>
+#include <iterator>
+#include <utility>
+
 using namespace bluevk;
 
 namespace filament::backend {
@@ -208,17 +212,80 @@ VulkanDescriptorSet::VulkanDescriptorSet(fvkmemory::resource_ptr<VulkanDescripto
     mSets.push_back({ vkSet, std::move(onRecycleFn) });
 }
 
+size_t VulkanDescriptorSet::getResourceIndex(uint8_t binding) {
+    auto const itr = std::find_if(mResources.begin(), mResources.end(),
+            [binding](BoundResource const& res) { return res.binding == binding; });
+    if (itr != mResources.end()) {
+        return size_t(std::distance(mResources.begin(), itr));
+    }
+    mResources.push_back({ .binding = binding });
+    return mResources.size() - 1;
+}
+
+void VulkanDescriptorSet::retainRetiredResource(
+        fvkmemory::resource_ptr<fvkmemory::Resource> const& previous,
+        fvkmemory::Resource const* next) {
+    if (!previous || previous.get() == next) {
+        return;
+    }
+    for (size_t i = 0; i < mSets.size(); i++) {
+        if (i != mCurrentSetIndex && mSets[i].vkSet != VK_NULL_HANDLE) {
+            mSets[i].retiredResources.push_back(previous);
+        }
+    }
+}
+
+void VulkanDescriptorSet::acquire(uint8_t binding,
+        fvkmemory::resource_ptr<VulkanTexture> texture) {
+    // mUboMask is indexed by the position in mResources, so it must be updated with the index of
+    // the entry that was actually written.
+    size_t const index = getResourceIndex(binding);
+    retainRetiredResource(mResources[index].resource, texture ? texture.get() : nullptr);
+    mResources[index] = { .resource = texture, .binding = binding };
+    mUboMask.unset(index);
+    mWrittenBindings.set(binding);
+}
+
+void VulkanDescriptorSet::acquire(uint8_t binding, fvkmemory::resource_ptr<VulkanBufferObject> bo,
+        VkDeviceSize offset, VkDeviceSize size) {
+    size_t const index = getResourceIndex(binding);
+    retainRetiredResource(mResources[index].resource, bo ? bo.get() : nullptr);
+    uint64_t const generation = bo->getGeneration();
+    mResources[index] = {
+        .resource = bo,
+        .generation = generation,
+        .offset = offset,
+        .size = size,
+        .binding = binding,
+    };
+    mUboMask.set(index);
+    mWrittenBindings.set(binding);
+}
+
 void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands,
         fvkutils::CommandBufferAgeCounter const& ageCounter) {
     // This will store an age associated with this command buffer into the VulkanBuffer, which
     // will allow us to determine whether a barrier is necessary or not.
     mUboMask.forEachSetBit([this, &commands, &ageCounter](size_t index) {
         // delibrately not ref-counted to save some cycles.
-        auto* bo = static_cast<VulkanBufferObject*>(mResources[index].get());
+        auto* bo = static_cast<VulkanBufferObject*>(mResources[index].resource.get());
         bo->referencedBy(commands, ageCounter);
     });
     // The VkDescriptorSet cannot be recycled until this command buffer has completed.
     ageCounter.markInFlight(mSets[mCurrentSetIndex].ages, commands.age());
+}
+
+fvkutils::UniformBufferBitmask VulkanDescriptorSet::getStaleUbos() const noexcept {
+    // This is called for every bound set on every draw, so it must not allocate or touch refcounts.
+    fvkutils::UniformBufferBitmask stale;
+    mUboMask.forEachSetBit([this, &stale](size_t index) {
+        BoundResource const& entry = mResources[index];
+        auto const* bo = static_cast<VulkanBufferObject const*>(entry.resource.get());
+        if (bo->getGeneration() != entry.generation) {
+            stale.set(index);
+        }
+    });
+    return stale;
 }
 
 
@@ -232,13 +299,15 @@ void VulkanDescriptorSet::recycleRetiredSets(
             continue;
         }
         // The GPU may still be using the set if any command buffer that bound it is recording or
-        // executing. A set that was never bound has no ages, so it is recycled right away. This is
-        // only safe because the caller (addNewSet()) is about to replace the current set, see the
-        // declaration.
+        // executing. A set that was never bound has no ages, so it is recycled right away. This
+        // happens when a set is cloned again before it is bound (e.g. the external sampler clone
+        // followed by a stale-UBO refresh). This is only safe because the caller (addNewSet()) is
+        // about to replace the current set, see the declaration.
         if (!ageCounter.isInFlight(setBundle.ages)) {
             setBundle.onRecycleFn(this);
             setBundle.vkSet = VK_NULL_HANDLE;
             setBundle.ages = {};
+            setBundle.retiredResources.clear();
             empty++;
         }
     }
@@ -247,11 +316,7 @@ void VulkanDescriptorSet::recycleRetiredSets(
         std::vector<InternalVkSet> retainedSets;
         for (auto& setBundle: mSets) {
             if (setBundle.vkSet != VK_NULL_HANDLE) {
-                retainedSets.push_back({
-                    setBundle.vkSet,
-                    std::move(setBundle.onRecycleFn),
-                    setBundle.ages,
-                });
+                retainedSets.push_back(std::move(setBundle));
             }
         }
         std::swap(mSets, retainedSets);

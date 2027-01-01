@@ -57,8 +57,25 @@ public:
     void referencedBy(VulkanCommandBuffer& commands,
             fvkutils::CommandBufferAgeCounter const& ageCounter);
 
+    // Incremented every time the backing VkBuffer is swapped out. Descriptor sets record the
+    // generation when they write this buffer into a descriptor, and compare it later to detect a
+    // stale VkBuffer.
+    uint64_t getGeneration() const noexcept { return mGeneration; }
+
+    // Declares the current contents dead (see DriverAPI's resetBufferObject()). If the GPU may
+    // still be reading the buffer, and it can be orphaned, this swaps in a fresh one, so that the
+    // next update can write it directly even if it does not cover the whole buffer.
+    void reset(fvkutils::CommandBufferAgeCounter const& ageCounter);
+
 private:
     VulkanBufferBinding getBinding() const noexcept;
+
+    // Returns true if mBuffer may be swapped out for a fresh VkBuffer (see orphan()).
+    bool canOrphan() const noexcept;
+
+    // Swaps out mBuffer for a fresh VkBuffer. Command buffers that use the old one keep it alive
+    // until they complete, after which it is recycled.
+    void orphan();
 
     bool const mStagingBufferBypassEnabled;
     VmaAllocator mAllocator;
@@ -68,6 +85,9 @@ private:
     fvkmemory::resource_ptr<VulkanBuffer> mBuffer;
 
     BufferUsage const mUsage;
+    VulkanBufferBinding const mBinding;
+    uint32_t const mNumBytes;
+    uint64_t mGeneration = 0;
 };
 
 } // namespace filament::backend

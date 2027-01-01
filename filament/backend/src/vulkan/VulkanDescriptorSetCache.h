@@ -80,7 +80,9 @@ public:
             fvkmemory::resource_ptr<VulkanDescriptorSetLayout> layout);
 
     // Create and set as current a new VkDescriptorSet using the `set` currently bound layout and
-    // copy all the bindings and ignoring the samplers bindings in the `samplerMask`.
+    // copy all the written bindings except for the samplers bindings in the `samplerMask`.
+    // Uniform buffers whose VkBuffer has been swapped out since they were written (see
+    // VulkanDescriptorSet::getStaleUbos()) are not copied, but rewritten with the current VkBuffer.
     void cloneSet(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
             fvkutils::SamplerBitmask samplerMask) noexcept;
 
@@ -126,7 +128,8 @@ private:
         // with an earlier layout may have been disturbed (in the Vulkan sense) since, so a newly
         // stashed set is only skipped if its index is in this mask.
         fvkutils::DescriptorSetMask boundWithLayout;
-        // The set that was last bound at each index.
+        // The set that was last bound at each index. It is kept to check for stale UBOs when the
+        // frontend relies on a binding from an earlier draw.
         DescriptorSetArray boundSets = {};
         // The VkDescriptorSet that was last bound at each index. This is compared rather than the
         // wrapper in boundSets, because cloning a set (cloneSet()) changes its VkDescriptorSet in
