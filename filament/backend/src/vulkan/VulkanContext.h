@@ -32,6 +32,10 @@
 VK_DEFINE_HANDLE(VmaAllocator)
 VK_DEFINE_HANDLE(VmaPool)
 
+namespace test {
+struct VmaStagingTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 struct VulkanCommandBuffer;
@@ -249,6 +253,10 @@ public:
         return mHostQueryResetFeatures.hostQueryReset == VK_TRUE;
     }
 
+    inline bool isMaintenance4Supported() const noexcept {
+        return mMaintenance4Features.maintenance4 == VK_TRUE;
+    }
+
     inline bool isPipelineBinarySupported() const noexcept {
         return mPipelineBinaryFeatures.pipelineBinaries == VK_TRUE;
     }
@@ -352,6 +360,9 @@ private:
     VkPhysicalDeviceHostQueryResetFeaturesEXT mHostQueryResetFeatures = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT,
     };
+    VkPhysicalDeviceMaintenance4Features mMaintenance4Features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES,
+    };
     VkPhysicalDevicePipelineBinaryFeaturesKHR mPipelineBinaryFeatures = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR,
     };
@@ -395,6 +406,7 @@ private:
 
     // For convenience so that VulkanPlatform can initialize the private fields.
     friend class VulkanPlatform;
+    friend struct ::test::VmaStagingTestPeer;
 };
 
 }// namespace filament::backend

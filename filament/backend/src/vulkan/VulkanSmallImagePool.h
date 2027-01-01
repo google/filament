@@ -27,10 +27,10 @@ struct VulkanContext;
 
 // Owns a VmaPool with small blocks for suballocating small device-local texture images.
 //
-// VMA's default pool starts at 32 MiB per block on large heaps (256 MiB / 8), which wastes tens of
-// megabytes when an app only allocates a few MiB of small textures on GPUs that do not request
-// dedicated image allocations (e.g. PowerVR). Using 4 MiB blocks keeps slack small while still
-// suballocating multiple small textures per VkDeviceMemory.
+// VMA's default pool grows up to 32 MiB per block on large heaps, which can retain tens of
+// megabytes of slack on GPUs that do not request dedicated image allocations (e.g. PowerVR).
+// Using fixed 4 MiB blocks keeps slack bounded while still suballocating multiple small optimal
+// images per VkDeviceMemory without bufferImageGranularity padding.
 //
 // The pool is only created when the image memory type differs from the memory type used by
 // VulkanBufferCache. When they match (e.g. UMA GPUs whose DEVICE_LOCAL type is also
@@ -47,6 +47,9 @@ public:
 
     VulkanSmallImagePool(VulkanSmallImagePool const&) = delete;
     VulkanSmallImagePool& operator=(VulkanSmallImagePool const&) = delete;
+
+    // Returns true if a dedicated small-image VmaPool was created.
+    bool hasPool() const noexcept { return mPool != VK_NULL_HANDLE; }
 
     // Returns the pool that an image should be suballocated from, or VK_NULL_HANDLE if the image
     // should go through VMA's default pools. `memoryTypeBits` comes from the image's

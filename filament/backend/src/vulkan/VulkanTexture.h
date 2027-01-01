@@ -33,6 +33,10 @@
 
 #include <unordered_map>
 
+namespace test {
+struct VmaStagingTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 struct VulkanTexture;
@@ -170,6 +174,7 @@ private:
 
 
     friend struct VulkanTexture;
+    friend struct ::test::VmaStagingTestPeer;
 };
 
 struct VulkanTexture : public HwTexture, fvkmemory::Resource {
@@ -346,6 +351,8 @@ private:
     VkImageSubresourceRange mPrimaryViewRange;
 
     VkComponentMapping mSwizzle {};
+
+    friend struct ::test::VmaStagingTestPeer;
 };
 
 } // namespace filament::backend

@@ -56,20 +56,24 @@ uint32_t findSmallImageMemoryTypeIndex(VmaAllocator allocator, VulkanContext con
     // HOST_VISIBLE | HOST_COHERENT), VMA's default pool lets small images suballocate into spare
     // space inside existing buffer blocks; creating a separate pool would force an extra
     // VkDeviceMemory block. When they differ (e.g., GPUs with separate DEVICE_LOCAL-only vs.
-    // HOST_VISIBLE types), a dedicated small-block pool avoids opening a 32 MiB default block just
-    // for small images.
+    // HOST_VISIBLE types), a dedicated 4 MiB block pool caps block growth and ignores
+    // bufferImageGranularity for optimal-only small images.
     VkBufferCreateInfo const sampleBufferInfo = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = 1024,
         .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     };
+    VkMemoryPropertyFlags const bufferReqFlags =
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+            (context.isUnifiedMemoryArchitecture()
+                    ? VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : 0u);
     VmaAllocationCreateInfo const sampleBufferAllocInfo = {
         .flags = context.isUnifiedMemoryArchitecture()
                 ? (VMA_ALLOCATION_CREATE_MAPPED_BIT |
                         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT)
                 : VmaAllocationCreateFlags(0),
         .usage = VMA_MEMORY_USAGE_AUTO,
-        .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        .requiredFlags = bufferReqFlags,
     };
     uint32_t bufferMemoryTypeIndex = VK_MAX_MEMORY_TYPES;
     result = vmaFindMemoryTypeIndexForBufferInfo(allocator, &sampleBufferInfo,
