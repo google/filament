@@ -189,6 +189,7 @@ static size_t queryPipelineBinarySize(VkDevice device, VkPipeline pipeline) noex
             !vkCreatePipelineBinariesKHR ||
             !vkGetPipelineBinaryDataKHR ||
             !vkDestroyPipelineBinaryKHR) {
+        releaseCapturedPipelineData(device, pipeline);
         return 0;
     }
 
@@ -263,8 +264,9 @@ static size_t queryPipelineBinarySize(VkDevice device, VkPipeline pipeline) noex
 } // namespace
 
 VulkanPipelineCache::VulkanPipelineCache(DriverBase& driver, VulkanPlatform& platform,
-        VulkanContext const& context)
+        VulkanContext const& context, fvkutils::CommandBufferAgeCounter const& ageCounter)
         : mDevice(platform.getDevice()),
+          mAgeCounter(ageCounter),
           mPlatform(platform),
           mCallbackManager(driver),
           mHasVertexInputDynamicState(context.isVertexInputDynamicStateSupported() && context.isPipelineDynamicStateEnabled()),
@@ -334,22 +336,16 @@ void VulkanPipelineCache::bindLayout(VkPipelineLayout layout) noexcept {
     mStaticPipelineKey.layout = layout;
 }
 
-VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipeline() noexcept {
+VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipeline(
+        uint64_t age) noexcept {
     // If a cached object exists, re-use it, otherwise create a new one.
     if (PipelineMap::iterator pipelineIter = mPipelines.find(mStaticPipelineKey);
             pipelineIter != mPipelines.end()) {
         auto& pipeline = pipelineIter.value();
         pipeline.lastUsed = mCurrentTime;
+        mAgeCounter.markInFlight(pipeline.ages, age);
         FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
                 "Pipeline(Hit)", "program", mBoundProgram.c_str_safe());
-
-        // if on, store the binary size. Note outBinarySize is allowed to be null
-        // for the prewarm use case where we don't cache the info about the pipeline
-        if ((pipeline.binarySize == 0) &&
-            mContext.getPipelineCacheEvictionPolicy() == PipelineCacheEvictionPolicy::SIZE) {
-            pipeline.binarySize = queryPipelineBinarySize(mDevice, pipeline.handle);
-            mTotalPipelineBinarySize += pipeline.binarySize;
-        }
         return &pipeline;
     }
     FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
@@ -361,6 +357,10 @@ VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipelin
     cacheEntry.handle = createPipeline(mStaticPipelineKey, mBoundRenderPass, &cacheEntry.binarySize);
 
     assert_invariant(cacheEntry.handle != VK_NULL_HANDLE && "Pipeline handle is VK_NULL_HANDLE");
+    mAgeCounter.markInFlight(cacheEntry.ages, age);
+    std::vector<PipelineKey>& programKeys = mProgramKeys[mStaticPipelineKey.shaders[0]];
+    cacheEntry.programKeyIndex = uint32_t(programKeys.size());
+    programKeys.push_back(mStaticPipelineKey);
     return &mPipelines.emplace(mStaticPipelineKey, cacheEntry).first.value();
 }
 
@@ -387,9 +387,11 @@ void VulkanPipelineCache::bindPipeline(VulkanCommandBuffer* commands) {
     // dynamic extensions are enabled, mStaticPipelineKey remains unchanged across these calls.
     // By checking if mBoundPipeline matches mStaticPipelineKey first, we avoid expensive
     // MurmurHash calculations and hash map lookups on consecutive draws sharing the same static pipeline.
+    // This also skips marking the pipeline as used by this command buffer, which was done when it
+    // was bound: mBoundPipeline is reset above for every new command buffer.
     static PipelineEqual equal;
     if (UTILS_UNLIKELY(!equal(mBoundPipeline, mStaticPipelineKey))) {
-        PipelineCacheEntry* cacheEntry = getOrCreatePipeline();
+        PipelineCacheEntry* cacheEntry = getOrCreatePipeline(commands->age());
         assert_invariant(cacheEntry != nullptr && "Failed to create/find pipeline");
         mBoundPipeline = mStaticPipelineKey;
         vkCmdBindPipeline(cmdbuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, cacheEntry->handle);
@@ -734,6 +736,26 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
         pipelineCreateInfo.pNext = &renderingInfo;
     }
 
+    // The binary size can only be queried if the pipeline is created with the capture bit, which
+    // only exists in VkPipelineCreateFlags2CreateInfoKHR. outBinarySize is null when prewarming,
+    // where the pipeline is destroyed immediately.
+    bool const captureBinary = outBinarySize != nullptr &&
+            mContext.getPipelineCacheEvictionPolicy() == PipelineCacheEvictionPolicy::SIZE;
+    VkPipelineCreateFlags2CreateInfoKHR flags2Info = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+    };
+    if (captureBinary) {
+        // This struct replaces VkGraphicsPipelineCreateInfo::flags, so the flags set above must be
+        // carried over. Their values are the same in both.
+        flags2Info.pNext = pipelineCreateInfo.pNext;
+        flags2Info.flags = VkPipelineCreateFlags2KHR(pipelineCreateInfo.flags) |
+                VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;
+        pipelineCreateInfo.flags = 0;
+        pipelineCreateInfo.pNext = &flags2Info;
+    }
+    // The spec does not allow a VkPipelineCache together with the capture bit.
+    VkPipelineCache const pipelineCache = captureBinary ? VK_NULL_HANDLE : mPipelineCache;
+
 #if FVK_ENABLED(FVK_DEBUG_SHADER_MODULE)
     FVK_LOGD << "vkCreateGraphicsPipelines with shaders = (" << shaderStages[0].module << ", "
              << shaderStages[1].module << ")";
@@ -754,7 +776,7 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
     }
 #endif
     VkPipeline pipeline;
-    VkResult error = vkCreateGraphicsPipelines(mDevice, mPipelineCache, 1, &pipelineCreateInfo,
+    VkResult error = vkCreateGraphicsPipelines(mDevice, pipelineCache, 1, &pipelineCreateInfo,
             VKALLOC, &pipeline);
 
 #if FVK_ENABLED(FVK_DEBUG_SHADER_MODULE)
@@ -772,11 +794,7 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
         return VK_NULL_HANDLE;
     }
 
-    // If outBinarySize is passed down, store the binary size. Note outBinarySize
-    // is allowed to be null for the prewarm use case where we don't cache
-    // the info about the pipeline.
-    if ((outBinarySize != nullptr) &&
-        mContext.getPipelineCacheEvictionPolicy() == PipelineCacheEvictionPolicy::SIZE) {
+    if (captureBinary) {
         *outBinarySize = queryPipelineBinarySize(mDevice, pipeline);
         mTotalPipelineBinarySize += *outBinarySize;
     }
@@ -908,11 +926,48 @@ void VulkanPipelineCache::resetBoundPipeline() {
     mBoundVertexHash = 0;
 }
 
+void VulkanPipelineCache::retireProgram(
+        fvkmemory::resource_ptr<VulkanProgram> const& program) noexcept {
+    // The vertex shader is enough to identify the program: it is never null in a key, and each
+    // program creates its own modules.
+    ProgramMap::iterator const iter = mProgramKeys.find(program->getVertexShader());
+    if (iter == mProgramKeys.end()) {
+        return;
+    }
+    for (PipelineKey const& key : iter->second) {
+        PipelineCacheEntry const entry = extract(key);
+        if (mAgeCounter.isInFlight(entry.ages)) {
+            mRetiredPipelines.push_back(entry);
+        } else {
+            vkDestroyPipeline(mDevice, entry.handle, VKALLOC);
+        }
+    }
+    mProgramKeys.erase(iter);
+}
+
+void VulkanPipelineCache::reclaimRetired() noexcept {
+    for (size_t i = 0; i < mRetiredPipelines.size();) {
+        if (mAgeCounter.isInFlight(mRetiredPipelines[i].ages)) {
+            ++i;
+            continue;
+        }
+        vkDestroyPipeline(mDevice, mRetiredPipelines[i].handle, VKALLOC);
+        mRetiredPipelines[i] = mRetiredPipelines.back();
+        mRetiredPipelines.pop_back();
+    }
+}
+
 void VulkanPipelineCache::terminate() noexcept {
     for (auto& iter : mPipelines) {
         vkDestroyPipeline(mDevice, iter.second.handle, VKALLOC);
     }
     mPipelines.clear();
+    mProgramKeys.clear();
+    mTotalPipelineBinarySize = 0;
+    for (PipelineCacheEntry const& entry : mRetiredPipelines) {
+        vkDestroyPipeline(mDevice, entry.handle, VKALLOC);
+    }
+    mRetiredPipelines.clear();
     resetBoundPipeline();
     unbindRenderPass();
 
@@ -950,11 +1005,47 @@ bool VulkanPipelineCache::savePipelineCache() noexcept {
     return true;
 }
 
+bool VulkanPipelineCache::isExpired(PipelineCacheEntry const& entry) const noexcept {
+    return entry.lastUsed + FVK_MAX_PIPELINE_AGE < mCurrentTime &&
+            !mAgeCounter.isInFlight(entry.ages);
+}
+
+VulkanPipelineCache::PipelineCacheEntry VulkanPipelineCache::extract(
+        PipelineKey const& key) noexcept {
+    PipelineMap::iterator const iter = mPipelines.find(key);
+    assert_invariant(iter != mPipelines.end());
+    PipelineCacheEntry const entry = iter.value();
+    assert_invariant(mTotalPipelineBinarySize >= entry.binarySize);
+    mTotalPipelineBinarySize -= entry.binarySize;
+    mPipelines.erase(iter);
+    return entry;
+}
+
+void VulkanPipelineCache::evict(PipelineKey const& key) noexcept {
+    PipelineCacheEntry const entry = extract(key);
+
+    ProgramMap::iterator const program = mProgramKeys.find(key.shaders[0]);
+    assert_invariant(program != mProgramKeys.end());
+    std::vector<PipelineKey>& keys = program.value();
+    uint32_t const index = entry.programKeyIndex;
+    assert_invariant(index < keys.size() && PipelineEqual{}(keys[index], key));
+    if (index + 1 < keys.size()) {
+        // Fill the hole with the last key.
+        keys[index] = keys.back();
+        PipelineMap::iterator const moved = mPipelines.find(keys[index]);
+        assert_invariant(moved != mPipelines.end());
+        assert_invariant(moved.value().programKeyIndex == keys.size() - 1);
+        moved.value().programKeyIndex = index;
+    }
+    keys.pop_back();
+    if (keys.empty()) {
+        mProgramKeys.erase(program);
+    }
+
+    vkDestroyPipeline(mDevice, entry.handle, VKALLOC);
+}
+
 void VulkanPipelineCache::gc() noexcept {
-    // The timestamp associated with a given cache entry represents "time" as a count of flush
-    // events since the cache was constructed. If any cache entry was most recently used over
-    // FVK_MAX_PIPELINE_AGE flush events in the past, then we can be sure that it is no longer
-    // being used by the GPU, and is therefore safe to destroy or reclaim.
     ++mCurrentTime;
 
     if (mContext.isPipelineCachePersistenceEnabled()) {
@@ -982,119 +1073,53 @@ void VulkanPipelineCache::gc() noexcept {
     // buffer is undefined." Therefore, we need to clear all bindings at this time.
     resetBoundPipeline();
 
-    auto policy = mContext.getPipelineCacheEvictionPolicy();
+    reclaimRetired();
 
-    if (policy != PipelineCacheEvictionPolicy::TTL_ONLY) {
-        // Capacity based eviction (SIZE or COUNT)
-        if (policy == PipelineCacheEvictionPolicy::SIZE) {
-            if (mTotalPipelineBinarySize <= FVK_MAX_PIPELINE_CACHE_SIZE) {
-                return;
-            }
-        } else {
-            if (mPipelines.size() <= FVK_MAX_PIPELINE_COUNT) {
-                return;
-            }
-        }
-
-        // Figure out which pipelines have exceeded their time to live. Their keys are stored rather
-        // than iterators because tsl::robin_map::erase() invalidates every iterator.
-        struct ExpiredCandidate {
-            Timestamp lastUsed;
-            size_t binarySize;
-            PipelineKey key;
-        };
-        using PipeIterator = decltype(mPipelines)::iterator;
-        std::vector<ExpiredCandidate> expiredCandidates;
-        expiredCandidates.reserve(mPipelines.size());
-
-        for (PipeIterator iter = mPipelines.begin(); iter != mPipelines.end(); ++iter) {
-            const PipelineCacheEntry& cacheEntry = iter.value();
-            if (cacheEntry.lastUsed + FVK_MAX_PIPELINE_AGE < mCurrentTime) {
-                expiredCandidates.push_back({
-                    cacheEntry.lastUsed,
-                    cacheEntry.binarySize,
-                    iter->first,
-                });
-            }
-        }
-
-        // If all pipelines are still within the TTL window, do not evict anything.
-        if (expiredCandidates.empty()) {
-            return;
-        }
-
-        auto const oldestFirst = [](const ExpiredCandidate& a, const ExpiredCandidate& b) {
-            return a.lastUsed < b.lastUsed;
-        };
-
-        if (policy == PipelineCacheEvictionPolicy::SIZE) {
-            // Sort expired candidates oldest-first and evict enough to get back to
-            // below FVK_MAX_PIPELINE_CACHE_SIZE
-            std::sort(expiredCandidates.begin(), expiredCandidates.end(), oldestFirst);
-
-            const size_t excessSize = mTotalPipelineBinarySize - FVK_MAX_PIPELINE_CACHE_SIZE;
-            size_t reclaimedSize = 0;
-            size_t evictCount = 0;
-            for (const ExpiredCandidate& candidate : expiredCandidates) {
-                reclaimedSize += candidate.binarySize;
-                ++evictCount;
-                if (reclaimedSize >= excessSize) {
-                    break;
-                }
-            }
-            expiredCandidates.erase(expiredCandidates.begin() + evictCount, expiredCandidates.end());
-        } else {
-            // Compute how many expired pipelines to evict to meet count capacity requirements.
-            const size_t excessCount = mPipelines.size() - FVK_MAX_PIPELINE_COUNT;
-            const size_t evictCount = std::min(excessCount, expiredCandidates.size());
-
-            // Keep only the evictCount oldest candidates.
-            std::partial_sort(expiredCandidates.begin(), expiredCandidates.begin() + evictCount,
-                    expiredCandidates.end(), oldestFirst);
-            expiredCandidates.erase(expiredCandidates.begin() + evictCount, expiredCandidates.end());
-        }
-
-        // Erase in place: the iterator returned by erase() is the only one that stays valid. It
-        // refers to the entry that was shifted back into the erased bucket, so nothing is skipped.
-        PipelineEqual const equal;
-        for (PipeIterator iter = mPipelines.begin();
-                iter != mPipelines.end() && !expiredCandidates.empty();) {
-            auto const candidate = std::find_if(expiredCandidates.begin(), expiredCandidates.end(),
-                    [&](const ExpiredCandidate& c) { return equal(c.key, iter->first); });
-            if (candidate == expiredCandidates.end()) {
-                ++iter;
-                continue;
-            }
-            *candidate = expiredCandidates.back();
-            expiredCandidates.pop_back();
-
-            const size_t evictedSize = iter.value().binarySize;
-            mTotalPipelineBinarySize = (mTotalPipelineBinarySize >= evictedSize)
-                    ? (mTotalPipelineBinarySize - evictedSize)
-                    : 0;
-
-            vkDestroyPipeline(mDevice, iter.value().handle, VKALLOC);
-            iter = mPipelines.erase(iter);
-        }
-    } else {
-        // Revert back to the previous behavior (TTL_ONLY)
-        using ConstPipeIterator = decltype(mPipelines)::const_iterator;
-        for (ConstPipeIterator iter = mPipelines.begin(); iter != mPipelines.end();) {
-            const PipelineCacheEntry& cacheEntry = iter.value();
-            if (cacheEntry.lastUsed + FVK_MAX_PIPELINE_AGE < mCurrentTime) {
-                const size_t evictedSize = cacheEntry.binarySize;
-                mTotalPipelineBinarySize = (mTotalPipelineBinarySize >= evictedSize)
-                        ? (mTotalPipelineBinarySize - evictedSize)
-                        : 0;
-
-                vkDestroyPipeline(mDevice, iter->second.handle, VKALLOC);
-                iter = mPipelines.erase(iter);
-            } else {
-                ++iter;
-            }
-        }
+    // The total size is always zero unless the policy is SIZE.
+    auto const isOverCapacity = [](size_t count, size_t size) {
+        return count > FVK_MAX_PIPELINE_COUNT || size > FVK_MAX_PIPELINE_CACHE_SIZE;
+    };
+    bool const evictAllExpired =
+            mContext.getPipelineCacheEvictionPolicy() == PipelineCacheEvictionPolicy::TTL_ONLY;
+    size_t count = mPipelines.size();
+    size_t size = mTotalPipelineBinarySize;
+    if (!evictAllExpired && !isOverCapacity(count, size)) {
+        return;
     }
 
+    struct ExpiredCandidate {
+        Timestamp lastUsed;
+        size_t binarySize;
+        PipelineMap::const_iterator iter;
+    };
+    std::vector<ExpiredCandidate> expiredCandidates;
+    for (auto iter = mPipelines.cbegin(); iter != mPipelines.cend(); ++iter) {
+        PipelineCacheEntry const& entry = iter->second;
+        if (isExpired(entry)) {
+            expiredCandidates.push_back({ entry.lastUsed, entry.binarySize, iter });
+        }
+    }
+    if (!evictAllExpired) {
+        std::sort(expiredCandidates.begin(), expiredCandidates.end(),
+                [](ExpiredCandidate const& a, ExpiredCandidate const& b) {
+                    return a.lastUsed < b.lastUsed;
+                });
+    }
+
+    // Copy the keys to evict before evicting any: tsl::robin_map::erase() moves other entries and
+    // invalidates every iterator.
+    std::vector<PipelineKey> evictedKeys;
+    for (ExpiredCandidate const& candidate : expiredCandidates) {
+        if (!evictAllExpired && !isOverCapacity(count, size)) {
+            break;
+        }
+        evictedKeys.push_back(candidate.iter->first);
+        count--;
+        size -= candidate.binarySize;
+    }
+    for (PipelineKey const& key : evictedKeys) {
+        evict(key);
+    }
 }
 
 bool VulkanPipelineCache::PipelineEqual::operator()(const PipelineKey& k1,

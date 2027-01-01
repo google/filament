@@ -367,7 +367,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
                   mPlatform->getGraphicsQueueFamilyIndex(), mPlatform->getProtectedGraphicsQueue(),
                   mPlatform->getProtectedGraphicsQueueFamilyIndex(), mContext, &mSemaphoreManager),
           mPipelineLayoutCache(mPlatform->getDevice()),
-          mPipelineCache(*this, *mPlatform, mContext),
+          mPipelineCache(*this, *mPlatform, mContext, mCommands.getAgeCounter()),
           mStagePool(mAllocator, &mResourceManager, &mCommands, mPlatform->getPhysicalDevice(),
                   &mContext.getPhysicalDeviceLimits()),
           mBufferCache(mContext, mResourceManager, mAllocator),
@@ -665,6 +665,7 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
     mReadPixels.gc();
     mCommands.gc();
     mDescriptorSetCache.gc();
+    mPipelineCache.reclaimRetired();
 
     if (any(flags & SkipFrameFlags::KEEP_CACHES)) {
         mResourceManager.gc();
@@ -687,14 +688,9 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
         mResourceManager.gc();
     }
 
-    // Do not advance mPipelineCache (or render passes in mFramebufferCache, which mPipelineCache
-    // keys on by raw VkRenderPass handle) during skipFrame(): unlike ref-counted resources
-    // retained by VulkanCommandBuffer, VkPipeline objects rely on FVK_MAX_PIPELINE_AGE command
-    // buffer submissions to know they are no longer in flight, so unthrottled skips without GPU
-    // progress would destroy pipelines still referenced by in-flight command buffers.
-    // TODO: Make VkPipeline ref-counted (like VulkanFramebuffer and VulkanRenderPass) and
-    // acquired by VulkanCommandBuffer so pipeline eviction can be gated on command buffer
-    // completion.
+    // Do not advance mPipelineCache or the render passes in mFramebufferCache during skipFrame():
+    // both count the frames for which something is unused, so unthrottled skips would evict what
+    // the next rendered frame needs.
 
 #if FVK_ENABLED(FVK_DEBUG_RESOURCE_LEAK)
     mResourceManager.print();
@@ -1295,6 +1291,7 @@ void VulkanDriver::destroyProgram(Handle<HwProgram> ph) {
     }
     auto vprogram = resource_ptr<VulkanProgram>::cast(&mResourceManager, ph);
     vprogram->cancelParallelCompilation();
+    mPipelineCache.retireProgram(vprogram);
     vprogram.dec();
 }
 
