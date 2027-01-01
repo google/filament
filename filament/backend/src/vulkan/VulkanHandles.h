@@ -315,10 +315,21 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return mInfo->attachments[mInfo->msaaDepthStencilIndex];
     }
 
+    inline VulkanAttachment& getUserDepthStencil() const {
+        assert_invariant(hasDepthStencil());
+        return mInfo->attachments[mInfo->depthStencilIndex];
+    }
+
+    inline bool hasDepthStencilSidecar() const noexcept {
+        return mInfo->msaaDepthStencilIndex != Auxiliary::UNDEFINED_INDEX &&
+                mInfo->msaaDepthStencilIndex != mInfo->depthStencilIndex;
+    }
+
     inline VulkanFboCache::CompatibleRenderPassKey getBaseRenderPassKey(
-            uint16_t subpassMask) const noexcept {
+            uint16_t subpassMask, uint8_t needsDepthStencilResolve = 0) const noexcept {
         VulkanFboCache::CompatibleRenderPassKey key = mInfo->baseRpKey;
         key.subpassMask = uint8_t(subpassMask);
+        key.needsDepthStencilResolve = needsDepthStencilResolve;
         return key;
     }
 
@@ -326,8 +337,17 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return mInfo->usesLazilyAllocatedMemory;
     }
 
-    inline VulkanFboCache::FboAttachments const& getFboAttachments() const noexcept {
-        return mInfo->fboAttachments;
+    inline uint8_t getDepthStencilUsesLazilyAllocatedMemory() const noexcept {
+        return mInfo->depthStencilUsesLazilyAllocatedMemory;
+    }
+
+    inline VulkanFboCache::FboAttachments getFboAttachments(
+            bool includeDepthStencilResolve = true) const noexcept {
+        VulkanFboCache::FboAttachments attachments = mInfo->fboAttachments;
+        if (!includeDepthStencilResolve) {
+            attachments.depthStencilResolve = VK_NULL_HANDLE;
+        }
+        return attachments;
     }
 
     inline uint8_t getSamples() const {
@@ -349,9 +369,10 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return isSwapChain() && mInfo->colors[0];
     }
 
-    void emitBarriersBeginRenderPass(VulkanCommandBuffer& commands);
+    void emitBarriersBeginRenderPass(VulkanCommandBuffer& commands,
+            bool needsDepthStencilResolve);
 
-    void emitBarriersEndRenderPass(VulkanCommandBuffer& commands);
+    void emitBarriersEndRenderPass(VulkanCommandBuffer& commands, bool hadDepthStencilResolve);
 
 private:
     void swap(VulkanRenderTarget&& target) {
@@ -374,6 +395,7 @@ private:
         std::array<ColorClearKind, MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT> colorClearKinds = {};
         utils::bitset32 colors;
         uint8_t usesLazilyAllocatedMemory = 0;
+        uint8_t depthStencilUsesLazilyAllocatedMemory = 0;
         int8_t depthStencilIndex = UNDEFINED_INDEX;
         int8_t msaaDepthStencilIndex = UNDEFINED_INDEX;
         int8_t msaaIndex = UNDEFINED_INDEX;

@@ -1266,6 +1266,15 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
         context.mDriverPropertiesSupported = true;
     }
 
+    bool const hasDepthStencilResolveExts =
+            vkGetPhysicalDeviceProperties2 != nullptr &&
+            vkCreateRenderPass2KHR != nullptr &&
+            setContains(deviceExts, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) &&
+            setContains(deviceExts, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+    if (hasDepthStencilResolveExts) {
+        chainStruct(&context.mPhysicalDeviceProperties, &context.mDepthStencilResolveProperties);
+    }
+
     // Initialize the following fields: physicalDeviceProperties, memoryProperties,
     // physicalDeviceFeatures.
     if (vkGetPhysicalDeviceProperties2) {
@@ -1273,6 +1282,15 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
     } else {
         vkGetPhysicalDeviceProperties(mImpl->mPhysicalDevice,
                 &context.mPhysicalDeviceProperties.properties);
+    }
+
+    if (hasDepthStencilResolveExts) {
+        context.mDepthStencilResolveSupported =
+                (context.mDepthStencilResolveProperties.supportedDepthResolveModes &
+                        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) != 0;
+        context.mStencilResolveSupported =
+                (context.mDepthStencilResolveProperties.supportedStencilResolveModes &
+                        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) != 0;
     }
 
     if (vkGetPhysicalDeviceFeatures2) {

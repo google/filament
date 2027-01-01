@@ -27,10 +27,15 @@
 #include <utils/Mutex.h>
 #include <utils/Slice.h>
 
+#include <utility>
 #include <vector>
 
 VK_DEFINE_HANDLE(VmaAllocator)
 VK_DEFINE_HANDLE(VmaPool)
+
+namespace test {
+struct DepthStencilResolveTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
@@ -65,6 +70,7 @@ struct VulkanRenderPassContext {
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass {};
     RenderPassParams params = {};
     int currentSubpass = 0;
+    bool needsDepthStencilResolve = false;
 };
 
 /** 
@@ -313,6 +319,29 @@ public:
         return mGoogleDisplayTimingEnabled;
     }
 
+    inline bool isDepthStencilResolveSupported() const noexcept {
+        return mDepthStencilResolveSupported;
+    }
+
+    inline bool isStencilResolveSupported() const noexcept {
+        return mStencilResolveSupported;
+    }
+
+    inline bool isDepthStencilResolveIndependentNoneSupported() const noexcept {
+        return mDepthStencilResolveProperties.independentResolveNone == VK_TRUE;
+    }
+
+    inline VkPhysicalDeviceDepthStencilResolveProperties const&
+    getDepthStencilResolveProperties() const noexcept {
+        return mDepthStencilResolveProperties;
+    }
+
+    // Computes valid depth and stencil resolve modes for the given format and preserved aspects,
+    // respecting device capabilities and independentResolveNone. Returns {NONE, NONE} if no
+    // aspect can be resolved.
+    std::pair<VkResolveModeFlagBits, VkResolveModeFlagBits> getDepthStencilResolveModes(
+            VkFormat format, bool preserveDepth, bool preserveStencil) const noexcept;
+
 private:
     VkPhysicalDeviceMemoryProperties mMemoryProperties = {};
     VkPhysicalDeviceProperties2 mPhysicalDeviceProperties = {
@@ -320,6 +349,9 @@ private:
     };
     VkPhysicalDeviceDriverProperties mDriverProperties = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+    };
+    VkPhysicalDeviceDepthStencilResolveProperties mDepthStencilResolveProperties = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES,
     };
     VkPhysicalDeviceVulkan11Features mPhysicalDeviceVk11Features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -373,6 +405,8 @@ private:
     bool mPipelineProtectedAccessSupported = false;
     bool mGlobalPrioritySupported = false;
     bool mDriverPropertiesSupported = false;
+    bool mDepthStencilResolveSupported = false;
+    bool mStencilResolveSupported = false;
 
     // VK_GOOGLE_display_timing device extension
     bool mGoogleDisplayTimingEnabled = false;
@@ -395,6 +429,7 @@ private:
 
     // For convenience so that VulkanPlatform can initialize the private fields.
     friend class VulkanPlatform;
+    friend struct ::test::DepthStencilResolveTestPeer;
 };
 
 }// namespace filament::backend

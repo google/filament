@@ -112,7 +112,8 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanRenderTarget> srcTarget
         PixelBufferDescriptor&& pbd) {
     bool const isDepthStencil = pbd.format == PixelDataFormat::DEPTH_COMPONENT ||
                          pbd.format == PixelDataFormat::DEPTH_STENCIL;
-    VulkanAttachment const srcAttachment = isDepthStencil ? srcTarget->getDepthStencil() : srcTarget->getColor(0);
+    VulkanAttachment const srcAttachment =
+            isDepthStencil ? srcTarget->getUserDepthStencil() : srcTarget->getColor(0);
     run(srcAttachment.texture, srcAttachment.level, srcAttachment.layer, x, y, width, height,
             std::move(pbd));
 }
@@ -235,7 +236,7 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
 #if FVK_ENABLED(FVK_DEBUG_READ_PIXELS)
     FVK_LOGD << "readPixels created staging area buffer"
              << " to copy from image=" << srcTexture->getVkImage()
-             << " src-layout=" << srcTexture->getLayout(level, layer);
+             << " src-layout=" << srcTexture->getLayout(layer, level);
 #endif
 
     VkDeviceMemory stagingMemory;
@@ -297,7 +298,7 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
     // needed: those are for ordering across queues.
     //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-pipeline-barriers
     //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-submission-order
-    VulkanLayout const srcLayout = srcTexture->getLayout(level, layer);
+    VulkanLayout const srcLayout = srcTexture->getLayout(layer, level);
     if (!srcTexture->transitionLayout(cmdbuffer, srcRange, VulkanLayout::TRANSFER_SRC)) {
         // transitionLayout() emits nothing when the image is already in TRANSFER_SRC, which would
         // leave this command buffer with no barrier at all, and therefore nothing tying the copy to
@@ -340,7 +341,9 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
             fvkutils::getVkLayout(VulkanLayout::TRANSFER_SRC), stagingBuffer, 1, &region);
 
     // Restore the source image layout.
-    srcTexture->transitionLayout(cmdbuffer, srcRange, srcLayout);
+    VulkanLayout const restoreLayout =
+            srcLayout == VulkanLayout::UNDEFINED ? srcTexture->getDefaultLayout() : srcLayout;
+    srcTexture->transitionLayout(cmdbuffer, srcRange, restoreLayout);
 
     // Make the copy's writes visible to the host mapping read by the handler thread. Signaling a
     // fence and waiting on the host does not guarantee host visibility, because "the access scope

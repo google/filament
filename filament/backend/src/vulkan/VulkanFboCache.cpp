@@ -25,6 +25,7 @@
 #include <utils/debug.h>
 #include <utils/Panic.h>
 
+#include <algorithm>
 #include <cstring>
 
 // If any VkRenderPass or VkFramebuffer is unused for more than TIME_BEFORE_EVICTION frames, it
@@ -43,6 +44,9 @@ bool VulkanFboCache::RenderPassEq::operator()(const RenderPassKey& k1,
     if (k1.discardEnd != k2.discardEnd) return false;
     if (k1.initialDepthStencilLayout != k2.initialDepthStencilLayout) return false;
     if (k1.usesLazilyAllocatedMemory != k2.usesLazilyAllocatedMemory) return false;
+    if (k1.depthStencilUsesLazilyAllocatedMemory != k2.depthStencilUsesLazilyAllocatedMemory) {
+        return false;
+    }
     return true;
 }
 
@@ -50,8 +54,10 @@ bool VulkanFboCache::FboKeyEqualFn::operator()(const FboKey& k1, const FboKey& k
     return std::memcmp(&k1, &k2, sizeof(k1)) == 0;
 }
 
-VulkanFboCache::VulkanFboCache(VkDevice device, uint32_t timeBeforeEvictionFbo)
+VulkanFboCache::VulkanFboCache(VkDevice device, VulkanContext const& context,
+        uint32_t timeBeforeEvictionFbo)
         : mDevice(device),
+          mContext(context),
           mTimeBeforeEvictionFbo(timeBeforeEvictionFbo) {}
 
 VulkanFboCache::~VulkanFboCache() {
@@ -61,9 +67,9 @@ VulkanFboCache::~VulkanFboCache() {
 
 fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::getFramebuffer(
         fvkmemory::resource_ptr<VulkanRenderTarget> const& renderTarget,
+        FboAttachments const& attachments,
         fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,
         fvkmemory::ResourceManager* resManager) noexcept {
-    FboAttachments const& attachments = renderTarget->getFboAttachments();
     FboKey const key{
         .compatibleRenderPassHash = renderPass->getCompatibleHash(),
         .attachments = attachments,
@@ -85,10 +91,11 @@ fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::createFramebuffer(
         fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,
         fvkmemory::ResourceManager* resManager,
         fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget) const {
-    // The attachment list contains: Color Attachments, Resolve Attachments, and Depth Attachment.
+    // The attachment list contains: Color Attachments, Resolve Attachments, Depth/Stencil
+    // Attachment, and optional Depth/Stencil Resolve Attachment.
     // For simplicity, create an array that can hold the maximum possible number of attachments.
     // Note that this needs to have the same ordering as the corollary array in getRenderPass.
-    VkImageView attachments[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT + MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT + 1];
+    VkImageView attachments[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT * 2 + 2];
     uint32_t attachmentCount = 0;
     for (VkImageView attachment : fboAttachments.color) {
         if (attachment) {
@@ -102,6 +109,9 @@ fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::createFramebuffer(
     }
     if (fboAttachments.depthStencil) {
         attachments[attachmentCount++] = fboAttachments.depthStencil;
+    }
+    if (fboAttachments.depthStencilResolve) {
+        attachments[attachmentCount++] = fboAttachments.depthStencilResolve;
     }
 
     #if FVK_ENABLED(FVK_DEBUG_FBO_CACHE)
@@ -314,13 +324,24 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
     }
 
     // Populate the Depth/Stencil Attachment.
+    bool discardEndDepth = false;
+    bool discardEndStencil = false;
     if (hasDepthOrStencil) {
         const bool clearDepth = any(config.clear & TargetBufferFlags::DEPTH);
         const bool discardStartDepth = any(config.discardStart & TargetBufferFlags::DEPTH);
-        const bool discardEndDepth = any(config.discardEnd & TargetBufferFlags::DEPTH);
+        discardEndDepth = any(config.discardEnd & TargetBufferFlags::DEPTH);
         const bool clearStencil = any(config.clear & TargetBufferFlags::STENCIL);
         const bool discardStartStencil = any(config.discardStart & TargetBufferFlags::STENCIL);
-        const bool discardEndStencil = any(config.discardEnd & TargetBufferFlags::STENCIL);
+        discardEndStencil = any(config.discardEnd & TargetBufferFlags::STENCIL);
+
+        // When resolving MSAA depth/stencil into a 1x target or backed by lazily allocated memory,
+        // the MSAA depth/stencil attachment itself does not need to be stored.
+        bool const discardDepth = discardEndDepth ||
+                config.base.needsDepthStencilResolve != 0 ||
+                config.depthStencilUsesLazilyAllocatedMemory != 0;
+        bool const discardStencil = discardEndStencil ||
+                config.base.needsDepthStencilResolve != 0 ||
+                config.depthStencilUsesLazilyAllocatedMemory != 0;
 
         depthStencilAttachmentRef.layout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
         depthStencilAttachmentRef.attachment = attachmentIndex;
@@ -328,9 +349,9 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
             .format = config.base.depthStencilFormat,
             .samples = (VkSampleCountFlagBits) config.base.samples,
             .loadOp = hasDepth ? (clearDepth ? kClear : (discardStartDepth ? kDontCare : kKeep)) : kDontCare,
-            .storeOp = hasDepth ? (discardEndDepth ? kDisableStore : kEnableStore) : kDisableStore,
+            .storeOp = hasDepth ? (discardDepth ? kDisableStore : kEnableStore) : kDisableStore,
             .stencilLoadOp = hasStencil ? (clearStencil ? kClear : (discardStartStencil ? kDontCare : kKeep)) : kDontCare,
-            .stencilStoreOp = hasStencil ? (discardEndStencil ? kDisableStore : kEnableStore) : kDisableStore,
+            .stencilStoreOp = hasStencil ? (discardStencil ? kDisableStore : kEnableStore) : kDisableStore,
             .initialLayout = fvkutils::getVkLayout(config.initialDepthStencilLayout),
             .finalLayout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT),
         };
@@ -339,7 +360,166 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
 
     // Finally, create the VkRenderPass.
     VkRenderPass renderPass;
-    VkResult error = vkCreateRenderPass(mDevice, &renderPassInfo, VKALLOC, &renderPass);
+    VkResult error;
+    if (config.base.needsDepthStencilResolve) {
+        assert_invariant(hasDepthOrStencil && config.base.samples > 1);
+        assert_invariant(vkCreateRenderPass2KHR != nullptr);
+
+        VkResolveModeFlagBits const depthResolveMode =
+                (config.base.needsDepthStencilResolve & DEPTH_RESOLVE_BIT)
+                        ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
+        VkResolveModeFlagBits const stencilResolveMode =
+                (config.base.needsDepthStencilResolve & STENCIL_RESOLVE_BIT)
+                        ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
+        assert_invariant(depthResolveMode != VK_RESOLVE_MODE_NONE ||
+                stencilResolveMode != VK_RESOLVE_MODE_NONE);
+        assert_invariant(depthResolveMode == VK_RESOLVE_MODE_NONE ||
+                (hasDepth && mContext.isDepthStencilResolveSupported()));
+        assert_invariant(stencilResolveMode == VK_RESOLVE_MODE_NONE ||
+                (hasStencil && mContext.isStencilResolveSupported()));
+        assert_invariant(!(hasDepth && hasStencil && depthResolveMode != stencilResolveMode) ||
+                mContext.isDepthStencilResolveIndependentNoneSupported());
+
+        constexpr size_t kMaxAttachments = MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT * 2 + 2;
+        VkAttachmentDescription2 attachments2[kMaxAttachments] = {};
+        for (int i = 0; i < attachmentIndex; ++i) {
+            attachments2[i] = {
+                .sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+                .flags = attachments[i].flags,
+                .format = attachments[i].format,
+                .samples = attachments[i].samples,
+                .loadOp = attachments[i].loadOp,
+                .storeOp = attachments[i].storeOp,
+                .stencilLoadOp = attachments[i].stencilLoadOp,
+                .stencilStoreOp = attachments[i].stencilStoreOp,
+                .initialLayout = attachments[i].initialLayout,
+                .finalLayout = attachments[i].finalLayout,
+            };
+        }
+
+        VkImageAspectFlags const dsAspect = fvkutils::getImageAspect(config.base.depthStencilFormat);
+        VkAttachmentReference2 depthStencilResolveRef2 = {
+            .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+            .attachment = static_cast<uint32_t>(attachmentIndex),
+            .layout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT),
+            .aspectMask = dsAspect,
+        };
+        // When one aspect of a combined depth-stencil resolve target is preserved without being
+        // resolved (e.g. READONLY_DEPTH while resolving stencil), LOAD and STORE it so its existing
+        // 1x contents are retained rather than overwritten with undefined values.
+        bool const preserveUnresolvedDepth =
+                hasDepth && !discardEndDepth && depthResolveMode == VK_RESOLVE_MODE_NONE;
+        bool const preserveUnresolvedStencil =
+                hasStencil && !discardEndStencil && stencilResolveMode == VK_RESOLVE_MODE_NONE;
+        attachments2[attachmentIndex++] = {
+            .sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+            .format = config.base.depthStencilFormat,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = preserveUnresolvedDepth ? kKeep : kDontCare,
+            .storeOp = (hasDepth && !discardEndDepth) ? kEnableStore : kDisableStore,
+            .stencilLoadOp = preserveUnresolvedStencil ? kKeep : kDontCare,
+            .stencilStoreOp = (hasStencil && !discardEndStencil) ? kEnableStore : kDisableStore,
+            .initialLayout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT),
+            .finalLayout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT),
+        };
+
+        VkAttachmentReference2 inputAttachmentRef2[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT] = {};
+        for (uint32_t j = 0; j < subpasses[1].inputAttachmentCount; ++j) {
+            inputAttachmentRef2[j] = {
+                .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+                .attachment = inputAttachmentRef[j].attachment,
+                .layout = inputAttachmentRef[j].layout,
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            };
+        }
+
+        VkAttachmentReference2 colorAttachmentRefs2[2][MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT] = {};
+        uint32_t const subpassCount = hasSubpasses ? 2u : 1u;
+        for (uint32_t s = 0; s < subpassCount; ++s) {
+            for (uint32_t j = 0; j < subpasses[s].colorAttachmentCount; ++j) {
+                colorAttachmentRefs2[s][j] = {
+                    .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+                    .attachment = colorAttachmentRefs[s][j].attachment,
+                    .layout = colorAttachmentRefs[s][j].layout,
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                };
+            }
+        }
+
+        VkAttachmentReference2 resolveAttachmentRef2[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT] = {};
+        uint32_t const resolveCount = hasSubpasses
+                ? std::max(subpasses[0].colorAttachmentCount, subpasses[1].colorAttachmentCount)
+                : subpasses[0].colorAttachmentCount;
+        for (uint32_t j = 0; j < resolveCount; ++j) {
+            resolveAttachmentRef2[j] = {
+                .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+                .attachment = resolveAttachmentRef[j].attachment,
+                .layout = resolveAttachmentRef[j].layout,
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            };
+        }
+
+        VkAttachmentReference2 depthStencilAttachmentRef2 = {
+            .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+            .attachment = depthStencilAttachmentRef.attachment,
+            .layout = depthStencilAttachmentRef.layout,
+            .aspectMask = dsAspect,
+        };
+
+        uint32_t const multiviewMask = config.base.viewCount > 1
+                ? ((1u << config.base.viewCount) - 1u) : 0u;
+        VkSubpassDescription2 subpasses2[2] = {};
+        for (uint32_t s = 0; s < subpassCount; ++s) {
+            subpasses2[s] = {
+                .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+                .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                .viewMask = multiviewMask,
+                .inputAttachmentCount = subpasses[s].inputAttachmentCount,
+                .pInputAttachments = subpasses[s].pInputAttachments ? inputAttachmentRef2 : nullptr,
+                .colorAttachmentCount = subpasses[s].colorAttachmentCount,
+                .pColorAttachments = subpasses[s].pColorAttachments
+                        ? colorAttachmentRefs2[s] : nullptr,
+                .pResolveAttachments = subpasses[s].pResolveAttachments
+                        ? resolveAttachmentRef2 : nullptr,
+                .pDepthStencilAttachment = &depthStencilAttachmentRef2,
+            };
+        }
+
+        VkSubpassDescriptionDepthStencilResolve dsResolve = {
+            .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE,
+            .depthResolveMode = depthResolveMode,
+            .stencilResolveMode = stencilResolveMode,
+            .pDepthStencilResolveAttachment = &depthStencilResolveRef2,
+        };
+        subpasses2[hasSubpasses ? 1 : 0].pNext = &dsResolve;
+
+        VkSubpassDependency2 dependencies2[1] = {{
+            .sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
+            .srcSubpass = dependencies[0].srcSubpass,
+            .dstSubpass = dependencies[0].dstSubpass,
+            .srcStageMask = dependencies[0].srcStageMask,
+            .dstStageMask = dependencies[0].dstStageMask,
+            .srcAccessMask = dependencies[0].srcAccessMask,
+            .dstAccessMask = dependencies[0].dstAccessMask,
+            .dependencyFlags = dependencies[0].dependencyFlags,
+            .viewOffset = 0,
+        }};
+
+        VkRenderPassCreateInfo2 renderPassInfo2 = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+            .attachmentCount = static_cast<uint32_t>(attachmentIndex),
+            .pAttachments = attachments2,
+            .subpassCount = subpassCount,
+            .pSubpasses = subpasses2,
+            .dependencyCount = hasSubpasses ? 1u : 0u,
+            .pDependencies = hasSubpasses ? dependencies2 : nullptr,
+            .correlatedViewMaskCount = config.base.viewCount > 1 ? 1u : 0u,
+            .pCorrelatedViewMasks = config.base.viewCount > 1 ? &multiviewMask : nullptr,
+        };
+        error = vkCreateRenderPass2KHR(mDevice, &renderPassInfo2, VKALLOC, &renderPass);
+    } else {
+        error = vkCreateRenderPass(mDevice, &renderPassInfo, VKALLOC, &renderPass);
+    }
     FILAMENT_CHECK_POSTCONDITION(error == VK_SUCCESS) << "Unable to create render pass."
                                                       << " error=" << error;
     uint64_t const compatibleHash = hashCompatibleRenderPass(config.base);

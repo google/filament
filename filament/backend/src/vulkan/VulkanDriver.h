@@ -52,6 +52,7 @@
 #include <utils/compiler.h>
 
 namespace test {
+struct DepthStencilResolveTestPeer;
 struct SkipFrameTestPeer;
 } // namespace test
 
@@ -59,9 +60,9 @@ namespace filament::backend {
 
 class VulkanPlatform;
 
-// The maximum number of attachments for any renderpass (color + resolve + depth)
-constexpr uint8_t MAX_RENDERTARGET_ATTACHMENT_TEXTURES =
-        MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT * 2 + 1;
+// The maximum number of attachments for any renderpass (color + resolve + depth + depth resolve)
+inline constexpr uint8_t MAX_RENDERTARGET_ATTACHMENT_TEXTURES =
+        MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT * 2 + 2;
 
 class VulkanDriver final : public DriverBase {
 public:
@@ -69,6 +70,7 @@ public:
             Platform::DriverConfig const& driverConfig);
 
 private:
+    friend struct ::test::DepthStencilResolveTestPeer;
     friend struct ::test::SkipFrameTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;

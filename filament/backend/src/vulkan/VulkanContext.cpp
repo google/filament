@@ -105,6 +105,42 @@ void VulkanContext::DebugUtils::setName(VkObjectType type, uint64_t handle,
     vkSetDebugUtilsObjectNameEXT(mDevice, &info);
 }
 
+std::pair<VkResolveModeFlagBits, VkResolveModeFlagBits>
+VulkanContext::getDepthStencilResolveModes(VkFormat format, bool preserveDepth,
+        bool preserveStencil) const noexcept {
+    bool const hasDepth = fvkutils::isVkDepthFormat(format);
+    bool const hasStencil = fvkutils::isVkStencilFormat(format);
+    bool const wantDepth = hasDepth && preserveDepth && isDepthStencilResolveSupported();
+    bool const wantStencil = hasStencil && preserveStencil && isStencilResolveSupported();
+
+    if (!wantDepth && !wantStencil) {
+        return { VK_RESOLVE_MODE_NONE, VK_RESOLVE_MODE_NONE };
+    }
+
+    if (hasDepth && hasStencil) {
+        VkResolveModeFlagBits depthMode =
+                wantDepth ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
+        VkResolveModeFlagBits stencilMode =
+                wantStencil ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
+        if (depthMode != stencilMode && !isDepthStencilResolveIndependentNoneSupported()) {
+            // Vulkan requires depthResolveMode == stencilResolveMode on combined depth-stencil
+            // formats when independentResolveNone is VK_FALSE.
+            if (isDepthStencilResolveSupported() && isStencilResolveSupported()) {
+                depthMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                stencilMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            } else {
+                return { VK_RESOLVE_MODE_NONE, VK_RESOLVE_MODE_NONE };
+            }
+        }
+        return { depthMode, stencilMode };
+    }
+
+    return {
+        wantDepth ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE,
+        wantStencil ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE,
+    };
+}
+
 VkImage VulkanAttachment::getImage() const {
     return texture ? texture->getVkImage() : VK_NULL_HANDLE;
 }
@@ -142,7 +178,7 @@ VkImageSubresourceRange VulkanAttachment::getSubresourceRange() const {
         .baseMipLevel = uint32_t(level),
         .levelCount = 1,
         .baseArrayLayer = uint32_t(layer),
-        .layerCount = layerCount,
+        .layerCount = std::max<uint32_t>(1u, layerCount),
     };
 }
 
