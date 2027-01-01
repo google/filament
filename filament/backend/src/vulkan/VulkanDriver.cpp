@@ -372,7 +372,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
                   &mContext.getPhysicalDeviceLimits()),
           mBufferCache(mContext, mResourceManager, mAllocator),
           mSmallImagePool(mAllocator, mContext),
-          mFramebufferCache(mPlatform->getDevice(),
+          mFramebufferCache(mPlatform->getDevice(), mContext,
                   mPlatform->getCustomization().timeBeforeEvictionFbo),
           mYcbcrConversionCache(mPlatform->getDevice()),
           mSamplerCache(mPlatform->getDevice()),
@@ -1315,6 +1315,12 @@ void VulkanDriver::createRenderTargetR(Handle<HwRenderTarget> rth,
 
     FVK_SYSTRACE_SCOPE();
 
+    // Single-view callers may pass layerCount == 0; normalize to 1 so attachment subresource
+    // ranges and multiview viewCount are always valid.
+    if (layerCount == 0) {
+        layerCount = 1;
+    }
+
     UTILS_UNUSED_IN_RELEASE math::vec2<uint32_t> tmin = {std::numeric_limits<uint32_t>::max()};
     UTILS_UNUSED_IN_RELEASE math::vec2<uint32_t> tmax = {0};
     UTILS_UNUSED_IN_RELEASE size_t attachmentCount = 0;
@@ -2044,8 +2050,9 @@ bool VulkanDriver::isFrameTimeSupported() {
 }
 
 bool VulkanDriver::isAutoDepthResolveSupported() {
-    // TODO: this could be supported with vk 1.2 or VK_KHR_depth_stencil_resolve
-    return false;
+    return mContext.isDepthStencilResolveSupported() &&
+            (mContext.isStencilResolveSupported() ||
+                    mContext.isDepthStencilResolveIndependentNoneSupported());
 }
 
 bool VulkanDriver::isSRGBSwapChainSupported() {
@@ -2537,34 +2544,73 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
     VulkanLayout currentDepthStencilLayout = VulkanLayout::UNDEFINED;
     TargetBufferFlags clearVal = params.flags.clear;
     TargetBufferFlags discardEndVal = params.flags.discardEnd;
+    uint8_t depthStencilResolveMask = 0;
     if (rt->hasDepthStencil()) {
-        if (params.readOnlyDepthStencil & RenderPassParams::READONLY_DEPTH) {
+        bool const readOnlyDepth =
+                (params.readOnlyDepthStencil & RenderPassParams::READONLY_DEPTH) != 0;
+        bool const readOnlyStencil =
+                (params.readOnlyDepthStencil & RenderPassParams::READONLY_STENCIL) != 0;
+        if (readOnlyDepth) {
             discardEndVal &= ~TargetBufferFlags::DEPTH;
             clearVal &= ~TargetBufferFlags::DEPTH;
         }
-        if (params.readOnlyDepthStencil & RenderPassParams::READONLY_STENCIL) {
+        if (readOnlyStencil) {
             discardEndVal &= ~TargetBufferFlags::STENCIL;
             clearVal &= ~TargetBufferFlags::STENCIL;
         }
 
-        VulkanAttachment& depthStencil = rt->getDepthStencil();
-        if (depthStencil.texture->isTransientAttachment()) {
+        // Only force discardEnd on the swapchain's transient depth/stencil attachment. Offscreen
+        // user depth/stencil attachments honor the caller's discardEnd even if lazily allocated.
+        VulkanAttachment& userDepthStencil = rt->getUserDepthStencil();
+        if (rt->isSwapChain() && userDepthStencil.texture->isTransientAttachment()) {
             discardEndVal |= TargetBufferFlags::DEPTH_AND_STENCIL;
+        }
+
+        VkFormat const dsFormat = userDepthStencil.getFormat();
+        bool const resolveDepth = fvkutils::isVkDepthFormat(dsFormat) &&
+                !any(discardEndVal & TargetBufferFlags::DEPTH) && !readOnlyDepth;
+        bool const resolveStencil = fvkutils::isVkStencilFormat(dsFormat) &&
+                !any(discardEndVal & TargetBufferFlags::STENCIL) && !readOnlyStencil;
+
+        if (rt->hasDepthStencilSidecar()) {
+            // Sidecar contents are never preserved across passes (STORE_OP_DONT_CARE when resolved
+            // or lazily allocated), so never LOAD_OP_LOAD undefined data into the sidecar.
+            discardStart |= TargetBufferFlags::DEPTH_AND_STENCIL;
+
+            auto const [depthMode, stencilMode] = mContext.getDepthStencilResolveModes(
+                    dsFormat, resolveDepth, resolveStencil);
+            // When one aspect of a combined depth-stencil attachment is read-only and the other is
+            // writable and preserved, Vulkan requires independentResolveNone to leave the read-only
+            // aspect unresolved while resolving the writable aspect. Reject explicitly rather than
+            // silently dropping the writable resolve or overwriting the read-only aspect.
+            FILAMENT_CHECK_PRECONDITION(
+                    !(readOnlyDepth && depthMode != VK_RESOLVE_MODE_NONE) &&
+                    !(readOnlyStencil && stencilMode != VK_RESOLVE_MODE_NONE))
+                    << "Mixed read-only depth/stencil MSAA auto-resolve requires "
+                       "VkPhysicalDeviceDepthStencilResolveProperties::independentResolveNone.";
+            if (depthMode != VK_RESOLVE_MODE_NONE) {
+                depthStencilResolveMask |= VulkanFboCache::DEPTH_RESOLVE_BIT;
+            }
+            if (stencilMode != VK_RESOLVE_MODE_NONE) {
+                depthStencilResolveMask |= VulkanFboCache::STENCIL_RESOLVE_BIT;
+            }
         }
 
         currentDepthStencilLayout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
     }
 
+    bool const needsDepthStencilResolve = depthStencilResolveMask != 0;
 
     // Create the VkRenderPass or fetch it from cache.
 
     VulkanFboCache::RenderPassKey const rpkey {
-        .base = rt->getBaseRenderPassKey(params.subpassMask),
+        .base = rt->getBaseRenderPassKey(params.subpassMask, depthStencilResolveMask),
         .clear = clearVal,
         .discardStart = discardStart,
         .discardEnd = discardEndVal,
         .initialDepthStencilLayout = currentDepthStencilLayout,
         .usesLazilyAllocatedMemory = rt->getUsesLazilyAllocatedMemory(),
+        .depthStencilUsesLazilyAllocatedMemory = rt->getDepthStencilUsesLazilyAllocatedMemory(),
     };
 
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass =
@@ -2572,10 +2618,11 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     mPipelineCache.bindRenderPass(renderPass, 0);
 
-    rt->emitBarriersBeginRenderPass(*commandBuffer);
+    rt->emitBarriersBeginRenderPass(*commandBuffer, needsDepthStencilResolve);
 
     // Create the VkFramebuffer or fetch it from cache.
-    VulkanFboCache::FboAttachments const& fboAttachments = rt->getFboAttachments();
+    VulkanFboCache::FboAttachments const fboAttachments =
+            rt->getFboAttachments(needsDepthStencilResolve);
     fvkmemory::resource_ptr<VulkanFramebuffer> vkfb;
     if (swapchain) {
         // Swapchain framebuffers are owned by the swapchain so that they are never evicted. One is
@@ -2590,7 +2637,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
             swapchain->setCurrentFramebuffer(vkfb);
         }
     } else {
-        vkfb = mFramebufferCache.getFramebuffer(rt, renderPass, &mResourceManager);
+        vkfb = mFramebufferCache.getFramebuffer(rt, fboAttachments, renderPass, &mResourceManager);
     }
 
     // Assign a label to the framebuffer for debugging purposes.
@@ -2624,9 +2671,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     rt->transformClientRectToPlatform(&renderPassInfo.renderArea);
 
-    VkClearValue clearValues[
-            MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT + MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT +
-            1] = {};
+    VkClearValue clearValues[MAX_RENDERTARGET_ATTACHMENT_TEXTURES] = {};
     if (clearVal != TargetBufferFlags::NONE) {
         // NOTE: clearValues must be populated in the same order as the attachments array in
         // VulkanFboCache::getFramebuffer. Values must be provided regardless of whether Vulkan is
@@ -2696,6 +2741,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         .renderPass = renderPass,
         .params = params,
         .currentSubpass = 0,
+        .needsDepthStencilResolve = needsDepthStencilResolve,
     };
 }
 
@@ -2713,11 +2759,13 @@ void VulkanDriver::endRenderPass(int) {
 
     // Since we might soon be sampling from the render target that we just wrote to, we need a
     // pipeline barrier between framebuffer writes and shader reads.
-    rt->emitBarriersEndRenderPass(*mCurrentRenderPass.commandBuffer);
+    rt->emitBarriersEndRenderPass(*mCurrentRenderPass.commandBuffer,
+            mCurrentRenderPass.needsDepthStencilResolve);
 
     mCurrentRenderPass.renderTarget = {};
     mCurrentRenderPass.renderPass = {};
     mCurrentRenderPass.commandBuffer = nullptr;
+    mCurrentRenderPass.needsDepthStencilResolve = false;
 
     mPipelineCache.resetBoundDynamicState();
     mPipelineCache.unbindRenderPass();

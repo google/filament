@@ -165,7 +165,8 @@ uint8_t getLayerCountFromDepth(uint32_t const depth) {
 }
 
 VkImageUsageFlags getUsage(VulkanContext const& context, uint8_t samples,
-        VkPhysicalDevice physicalDevice, VkFormat vkFormat, TextureUsage tusage) {
+        VkPhysicalDevice physicalDevice, VkFormat vkFormat, TextureUsage tusage,
+        bool isMsaaSidecar = false) {
     VkImageUsageFlags usage = {};
     if (any(tusage & TextureUsage::BLIT_SRC)) {
         usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -181,6 +182,14 @@ VkImageUsageFlags getUsage(VulkanContext const& context, uint8_t samples,
     constexpr TextureUsage DEPTH_STENCIL_USAGE =
             TextureUsage::DEPTH_ATTACHMENT | TextureUsage::STENCIL_ATTACHMENT;
 
+    bool const hasDepth = fvkutils::isVkDepthFormat(vkFormat);
+    bool const hasStencil = fvkutils::isVkStencilFormat(vkFormat);
+    bool const canHardwareResolveSidecar = isMsaaSidecar &&
+            (!hasDepth || context.isDepthStencilResolveSupported()) &&
+            (!hasStencil || context.isStencilResolveSupported() ||
+                    (hasDepth && context.isDepthStencilResolveSupported() &&
+                            context.isDepthStencilResolveIndependentNoneSupported()));
+
     // Determine if we can use the transient usage flag combined with lazily allocated memory.
     const bool useTransientAttachment =
             // Lazily allocated memory is available.
@@ -189,12 +198,10 @@ VkImageUsageFlags getUsage(VulkanContext const& context, uint8_t samples,
             none(tusage & ~TextureUsage::ALL_ATTACHMENTS) &&
             // Usage contains at least one attachment flag.
             any(tusage & TextureUsage::ALL_ATTACHMENTS) &&
-            // Depth resolve cannot use transient attachment because it uses a custom shader.
-            // TODO: see VulkanDriver::isDepthStencilResolveSupported() to know when to remove this
-            // restriction.
-            // Note that the custom shader does not resolve stencil. We do need to move to vk 1.2
-            // and above to be able to support stencil resolve (along with depth).
-            (!any(tusage & DEPTH_STENCIL_USAGE) || samples == 1);
+            // Multisampled depth/stencil textures only use transient allocation when they are
+            // internal MSAA sidecars backed by hardware depth/stencil resolve; user-facing MSAA
+            // depth/stencil attachments may be preserved across multiple render passes.
+            (!any(tusage & DEPTH_STENCIL_USAGE) || samples == 1 || canHardwareResolveSidecar);
 
     const VkImageUsageFlags transientFlag =
        useTransientAttachment ? VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT : 0U;
@@ -230,8 +237,10 @@ VkImageUsageFlags getUsage(VulkanContext const& context, uint8_t samples,
     if (any(tusage & TextureUsage::DEPTH_ATTACHMENT)) {
         usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | transientFlag;
 
-        // Depth resolves uses a custom shader and therefore needs to be sampleable.
-        if (samples > 1) {
+        // Without hardware depth/stencil resolve, multisampled depth resolves use a custom shader
+        // and therefore need to be sampleable. Never force SAMPLED_BIT on internal MSAA sidecars
+        // (which are never sampled and may be transient) or when hardware resolve is supported.
+        if (samples > 1 && !isMsaaSidecar && !context.isDepthStencilResolveSupported()) {
             usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         }
     }
@@ -417,7 +426,7 @@ VulkanTexture::VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice,
         fvkmemory::ResourceManager* resourceManager, VulkanCommands* commands, SamplerType target,
         uint8_t levels, TextureFormat tformat, uint8_t samples, uint32_t w, uint32_t h,
         uint32_t depth, TextureUsage tusage, VulkanStagePool& stagePool,
-        VulkanSmallImagePool const& smallImagePool)
+        VulkanSmallImagePool const& smallImagePool, bool isMsaaSidecar)
      : HwTexture(target, levels, samples, w, h, depth, tformat, tusage, false) {
     // Create an appropriately-sized device-only VkImage, but do not fill it yet.
     VkFormat const vkFormat = fvkutils::getVkFormat(tformat);
@@ -431,7 +440,7 @@ VulkanTexture::VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice,
         .mipLevels = levels,
         .arrayLayers = 1,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = getUsage(context, samples, physicalDevice, vkFormat, tusage),
+        .usage = getUsage(context, samples, physicalDevice, vkFormat, tusage, isMsaaSidecar),
     };
     if (target == SamplerType::SAMPLER_3D && any(tusage & TextureUsage::ALL_ATTACHMENTS)) {
         if (context.isImageView2DOn3DImageSupported()) {
@@ -480,7 +489,18 @@ VulkanTexture::VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice,
     }
 
     if (imageInfo.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
-        samples = fvkutils::reduceSampleCount(samples, limits.sampledImageDepthSampleCounts);
+        VkSampleCountFlags dsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        bool const hasDepth = fvkutils::isVkDepthFormat(vkFormat);
+        bool const hasStencil = fvkutils::isVkStencilFormat(vkFormat);
+        if (hasDepth && hasStencil) {
+            dsSampleCounts = limits.framebufferDepthSampleCounts &
+                    limits.framebufferStencilSampleCounts;
+        } else if (hasDepth) {
+            dsSampleCounts = limits.framebufferDepthSampleCounts;
+        } else if (hasStencil) {
+            dsSampleCounts = limits.framebufferStencilSampleCounts;
+        }
+        samples = fvkutils::reduceSampleCount(samples, dsSampleCounts);
     }
     this->samples = samples;
     imageInfo.samples = (VkSampleCountFlagBits) samples;
@@ -875,7 +895,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
     // trigger the validation layer saying that the `oldLayout` provided is incorrect.
     // TODO: transition by multiple slices with more sophisticated range finding.
     bool transitionSliceBySlice = false;
-    for (uint32_t i = firstLayer; i < lastLayer; ++i) {
+    for (uint32_t i = firstLayer; i < lastLayer && !transitionSliceBySlice; ++i) {
         for (uint32_t j = firstLevel; j < lastLevel; ++j) {
             if (oldLayout != getLayout(i, j)) {
                 transitionSliceBySlice = true;
@@ -892,7 +912,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
                 if (layout == newLayout) {
                     continue;
                 }
-                hasTransitions = hasTransitions || fvkutils::transitionLayout(cmdbuf, {
+                bool const transitioned = fvkutils::transitionLayout(cmdbuf, {
                     .image = mState->mTextureImage,
                     .oldLayout = layout,
                     .newLayout = newLayout,
@@ -904,6 +924,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
                         .layerCount = 1,
                     },
                 });
+                hasTransitions = hasTransitions || transitioned;
             }
         }
     } else if (newLayout != oldLayout) {
@@ -980,6 +1001,61 @@ void VulkanTexture::attachmentToSamplerBarrier(VulkanCommandBuffer* commands,
     };
     vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+}
+
+void VulkanTexture::depthStencilAttachmentBarrier(VulkanCommandBuffer* commands,
+        VkImageSubresourceRange const& range, bool includeResolveStages,
+        bool includeTransferRead) {
+    VkCommandBuffer const cmdbuf = commands->buffer();
+    // Depth/stencil resolves execute in COLOR_ATTACHMENT_OUTPUT with COLOR_ATTACHMENT_READ/WRITE
+    // access, so include that scope when synchronizing sidecars or resolved depth/stencil targets.
+    VkPipelineStageFlags const srcStage = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+            (includeResolveStages ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : 0u);
+    VkAccessFlags const srcAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+            (includeResolveStages
+                    ? (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+                    : 0u);
+    VkPipelineStageFlags const dstStage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            (includeTransferRead ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u);
+    VkAccessFlags const dstAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+            (includeTransferRead ? VK_ACCESS_TRANSFER_READ_BIT : 0u);
+    VkImageMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = srcAccess,
+        .dstAccessMask = dstAccess,
+        .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = mState->mTextureImage,
+        .subresourceRange = range,
+    };
+    vkCmdPipelineBarrier(cmdbuf, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    commands->acquire(fvkmemory::resource_ptr<VulkanTexture>::cast(this));
+}
+
+void VulkanTexture::resolvedDepthToSamplerBarrier(VulkanCommandBuffer* commands,
+        VkImageSubresourceRange const& range) {
+    VkCommandBuffer const cmdbuf = commands->buffer();
+    VkImageMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .newLayout = fvkutils::getVkLayout(VulkanLayout::DEPTH_SAMPLER),
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = mState->mTextureImage,
+        .subresourceRange = range,
+    };
+    vkCmdPipelineBarrier(cmdbuf,
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    setLayout(range, VulkanLayout::DEPTH_SAMPLER);
+    commands->acquire(fvkmemory::resource_ptr<VulkanTexture>::cast(this));
 }
 
 void VulkanTexture::setLayout(VkImageSubresourceRange const& range, VulkanLayout newLayout) {

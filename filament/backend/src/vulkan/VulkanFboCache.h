@@ -54,10 +54,13 @@ public:
     #pragma clang diagnostic warning "-Wpadded"
 #endif
 
+    static constexpr uint8_t DEPTH_RESOLVE_BIT = 1u << 0;
+    static constexpr uint8_t STENCIL_RESOLVE_BIT = 1u << 1;
+
     // CompatibleRenderPassKey is the subset of RenderPassKey containing only the immutable state
     // that affects Vulkan render pass compatibility (attachment formats, sample count, resolve
-    // presence, subpass structure, and multiview view count). Load/store ops and image layouts
-    // do not affect compatibility.
+    // presence/modes, subpass structure, and multiview view count). Load/store ops and image
+    // layouts do not affect compatibility.
     struct alignas(4) CompatibleRenderPassKey {
         VkFormat colorFormat[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT]; // 32 bytes
         VkFormat depthStencilFormat; // 4 bytes
@@ -65,8 +68,11 @@ public:
         uint8_t needsResolveMask; // 1 byte
         uint8_t subpassMask; // 1 byte
         uint8_t viewCount; // 1 byte
+        // Bitmask of DEPTH_RESOLVE_BIT / STENCIL_RESOLVE_BIT (0 = no depth/stencil resolve).
+        uint8_t needsDepthStencilResolve; // 1 byte
+        uint8_t padding[3]; // 3 bytes
     };
-    static_assert(sizeof(CompatibleRenderPassKey) == 40,
+    static_assert(sizeof(CompatibleRenderPassKey) == 44,
             "CompatibleRenderPassKey has unexpected size.");
     static_assert(std::is_trivially_copyable_v<CompatibleRenderPassKey>,
             "CompatibleRenderPassKey must be trivially copyable for hashing.");
@@ -84,18 +90,19 @@ public:
     // RenderPassKey is a small POD representing the immutable state that is used to construct
     // a VkRenderPass. It is hashed and used as a lookup key.
     struct alignas(8) RenderPassKey {
-        CompatibleRenderPassKey base; // 40 bytes
+        CompatibleRenderPassKey base; // 44 bytes
         TargetBufferFlags clear; // 4 bytes
         TargetBufferFlags discardStart; // 4 bytes
         TargetBufferFlags discardEnd; // 4 bytes
         VulkanLayout initialDepthStencilLayout; // 1 byte
         uint8_t usesLazilyAllocatedMemory; // 1 byte
-        uint8_t padding[2];
+        uint8_t depthStencilUsesLazilyAllocatedMemory; // 1 byte
+        uint8_t padding[5]; // 5 bytes
     };
     static_assert(0 == MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT % 8);
     static_assert(sizeof(TargetBufferFlags) == 4, "TargetBufferFlags has unexpected size.");
     static_assert(sizeof(VkFormat) == 4, "VkFormat has unexpected size.");
-    static_assert(sizeof(RenderPassKey) == 56, "RenderPassKey has unexpected size.");
+    static_assert(sizeof(RenderPassKey) == 64, "RenderPassKey has unexpected size.");
     static_assert(std::is_trivially_copyable_v<RenderPassKey>,
             "RenderPassKey must be trivially copyable for hashing.");
     using RenderPassHash = utils::hash::MurmurHashFn<RenderPassKey>;
@@ -113,9 +120,10 @@ public:
         VkImageView color[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT]; // 64 bytes
         VkImageView resolve[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT]; // 64 bytes
         VkImageView depthStencil; // 8 bytes
+        VkImageView depthStencilResolve; // 8 bytes
     };
     static_assert(sizeof(VkImageView) == 8, "VkImageView has unexpected size.");
-    static_assert(sizeof(FboAttachments) == 144, "FboAttachments has unexpected size.");
+    static_assert(sizeof(FboAttachments) == 152, "FboAttachments has unexpected size.");
     static_assert(std::is_trivially_copyable_v<FboAttachments>,
             "FboAttachments must be trivially copyable for hashing.");
 
@@ -124,9 +132,9 @@ public:
     // rather than storing a count, we simply zero out the unused slots.
     struct alignas(8) FboKey {
         uint64_t compatibleRenderPassHash; // 8 bytes
-        FboAttachments attachments; // 144 bytes
+        FboAttachments attachments; // 152 bytes
     };
-    static_assert(sizeof(FboKey) == 152, "FboKey has unexpected size.");
+    static_assert(sizeof(FboKey) == 160, "FboKey has unexpected size.");
     static_assert(std::is_trivially_copyable_v<FboKey>,
             "FboKey must be trivially copyable for hashing.");
     using FboKeyHashFn = utils::hash::MurmurHashFn<FboKey>;
@@ -148,7 +156,8 @@ public:
         uint32_t timestamp;
     };
 
-    explicit VulkanFboCache(VkDevice device, uint32_t timeBeforeEvictionFbo);
+    explicit VulkanFboCache(VkDevice device, VulkanContext const& context,
+            uint32_t timeBeforeEvictionFbo);
     ~VulkanFboCache();
 
     // Retrieves or creates a VkFramebuffer handle. Note that renderPass only needs to be valid for
@@ -156,6 +165,7 @@ public:
     // pass.
     fvkmemory::resource_ptr<VulkanFramebuffer> getFramebuffer(
             fvkmemory::resource_ptr<VulkanRenderTarget> const& renderTarget,
+            FboAttachments const& attachments,
             fvkmemory::resource_ptr<VulkanRenderPass> const& renderPass,
             fvkmemory::ResourceManager* resManager) noexcept;
 
@@ -189,6 +199,7 @@ public:
 private:
     friend struct ::test::SkipFrameTestPeer;
     VkDevice mDevice;
+    VulkanContext const& mContext;
     using FboMap = tsl::robin_map<FboKey, FboVal, FboKeyHashFn, FboKeyEqualFn>;
     FboMap mFramebufferCache;
 

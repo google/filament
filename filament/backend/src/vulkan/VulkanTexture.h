@@ -178,7 +178,8 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
             VmaAllocator allocator, fvkmemory::ResourceManager* resourceManager,
             VulkanCommands* commands, SamplerType target, uint8_t levels, TextureFormat tformat,
             uint8_t samples, uint32_t w, uint32_t h, uint32_t depth, TextureUsage tusage,
-            VulkanStagePool& stagePool, VulkanSmallImagePool const& smallImagePool);
+            VulkanStagePool& stagePool, VulkanSmallImagePool const& smallImagePool,
+            bool isMsaaSidecar = false);
 
     // Specialized constructor for internally created textures (e.g. from a swap chain)
     VulkanTexture(VulkanContext const& context, VkDevice device, VmaAllocator allocator,
@@ -309,6 +310,13 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
             VkImageSubresourceRange const& range);
 
     void samplerToAttachmentBarrier(VulkanCommandBuffer* commands,
+            VkImageSubresourceRange const& range);
+
+    void depthStencilAttachmentBarrier(VulkanCommandBuffer* commands,
+            VkImageSubresourceRange const& range, bool includeResolveStages = false,
+            bool includeTransferRead = false);
+
+    void resolvedDepthToSamplerBarrier(VulkanCommandBuffer* commands,
             VkImageSubresourceRange const& range);
 
     // Returns the preferred data plane of interest for all image views.
