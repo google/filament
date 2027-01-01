@@ -172,6 +172,12 @@ public:
          * Default is 3.
          */
         uint32_t timeBeforeEvictionFbo = 3;
+
+        /**
+         * The time, in milliseconds, before an idle fence is evicted from the pool. If 0, idle
+         * fences are evicted after a few frames instead. Default is 0.
+         */
+        uint32_t timeBeforeEvictionFenceMs = 0;
     };
 
     /**
