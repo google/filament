@@ -16,6 +16,7 @@
 
 #include "VulkanDescriptorSetCache.h"
 
+#include "VulkanBufferCache.h"
 #include "VulkanCommands.h"
 #include "VulkanConstants.h"
 #include "VulkanHandles.h"
@@ -47,6 +48,24 @@ Bitmask foldBitsInHalf(Bitmask bitset) {
         outBitset.set(index % BITMASK_LOWER_BITS_LEN);
     });
     return outBitset;
+}
+
+void writeUniformBuffer(VulkanDescriptorSet::UniformBuffer const& ubo, VkDescriptorSet vkSet,
+        VkDescriptorBufferInfo& outInfo, VkWriteDescriptorSet& outWrite) noexcept {
+    outInfo = {
+        .buffer = ubo.bufferObject->getVkBuffer(),
+        .offset = ubo.offset,
+        .range = ubo.size,
+    };
+    outWrite = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = vkSet,
+        .dstBinding = ubo.binding,
+        .descriptorCount = 1,
+        .descriptorType = ubo.isDynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                                        : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &outInfo,
+    };
 }
 
 using DescriptorSetLayoutArray = VulkanDescriptorSetCache::DescriptorSetLayoutArray;
@@ -139,12 +158,7 @@ public:
     }
 
     VkDescriptorSet obtainSet(VkDescriptorSetLayout vklayout) {
-        auto itr = findSets(vklayout);
-        if (itr != mUnused.end()) {
-            // If we don't have any unused, then just return an empty handle.
-            if (itr->second.empty()) {
-                return VK_NULL_HANDLE;
-            }
+        if (auto itr = findSets(vklayout); itr != mUnused.end() && !itr->second.empty()) {
             std::vector<VkDescriptorSet>& sets = itr->second;
             auto set = sets.back();
             sets.pop_back();
@@ -277,10 +291,12 @@ private:
 
 VulkanDescriptorSetCache::VulkanDescriptorSetCache(VkDevice device,
         fvkmemory::ResourceManager* resourceManager,
-        fvkutils::CommandBufferAgeCounter const& ageCounter)
+        fvkutils::CommandBufferAgeCounter const& ageCounter,
+        VulkanBufferCache const& bufferCache)
     : mDevice(device),
       mResourceManager(resourceManager),
       mAgeCounter(ageCounter),
+      mBufferCache(bufferCache),
       mDescriptorPool(std::make_unique<DescriptorInfinitePool>(device)) {}
 
 VulkanDescriptorSetCache::~VulkanDescriptorSetCache() = default;
@@ -296,7 +312,11 @@ void VulkanDescriptorSetCache::terminate() noexcept{
 void VulkanDescriptorSetCache::bind(uint8_t setIndex,
         fvkmemory::resource_ptr<VulkanDescriptorSet> set,
         backend::DescriptorSetOffsetArray&& offsets) {
-    set->setOffsets(std::move(offsets));
+    // The offsets live in the command stream, so they are gone once this command has executed. Copy
+    // them, since the set may be bound much later, or bound again (see commit()).
+    if (!offsets.empty()) {
+        std::copy_n(offsets.data(), set->uniqueDynamicUboCount, mStashedOffsets[setIndex].begin());
+    }
     mStashedSets[setIndex] = set;
 }
 
@@ -351,8 +371,12 @@ void VulkanDescriptorSetCache::commit(VulkanCommandBuffer* commands,
         if (!set) {
             return;
         }
-        // Compare the VkDescriptorSet rather than the wrapper, since cloneSet() (for external
-        // samplers) changes the VkDescriptorSet of a wrapper in place.
+        // This may change the VkDescriptorSet, in which case the set is bound again below.
+        if (UTILS_UNLIKELY(set->mBufferGeneration != mBufferCache.getGeneration())) {
+            refreshUniformBuffers(set);
+        }
+        // Compare the VkDescriptorSet rather than the wrapper, since cloneSet() changes the
+        // VkDescriptorSet of a wrapper in place.
         bool const sameVkSet = set->getVkSet() == last.boundVkSets[index];
         bool needsBind;
         if (mStashedSets[index]) {
@@ -380,9 +404,12 @@ void VulkanDescriptorSetCache::commit(VulkanCommandBuffer* commands,
             // overwritten below.
             fvkmemory::resource_ptr<VulkanDescriptorSet> set = getSet(index);
             VkDescriptorSet const vkset = set->getVkSet();
+            if (mStashedSets[index]) {
+                last.boundOffsets[index] = mStashedOffsets[index];
+            }
             commands->acquire(set);
             vkCmdBindDescriptorSets(cmdbuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
-                    index, 1, &vkset, set->uniqueDynamicUboCount, set->getOffsets()->data());
+                    index, 1, &vkset, set->uniqueDynamicUboCount, last.boundOffsets[index].data());
             set->referencedBy(*commands, mAgeCounter);
             last.boundSets[index] = set;
             last.boundVkSets[index] = vkset;
@@ -410,7 +437,7 @@ void VulkanDescriptorSetCache::commit(VulkanCommandBuffer* commands,
 
 void VulkanDescriptorSetCache::updateBuffer(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
         uint8_t binding, fvkmemory::resource_ptr<VulkanBufferObject> bufferObject,
-        VkDeviceSize offset, VkDeviceSize size) noexcept {
+        uint32_t offset, uint32_t size) noexcept {
     auto const& bitmask = set->getLayout()->bitmask;
     size_t const vbit = binding + fvkutils::getVertexStageShift<fvkutils::UniformBufferBitmask>();
     size_t const fbit = binding + fvkutils::getFragmentStageShift<fvkutils::UniformBufferBitmask>();
@@ -420,24 +447,12 @@ void VulkanDescriptorSetCache::updateBuffer(fvkmemory::resource_ptr<VulkanDescri
         return;
     }
 
-    VkDescriptorBufferInfo const info = {
-        .buffer = bufferObject->getVkBuffer(),
-        .offset = offset,
-        .range = size,
-    };
-    VkDescriptorType const type = isDynamic
-            ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
-            : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    VkWriteDescriptorSet descriptorWrite = {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = set->getVkSet(),
-        .dstBinding = binding,
-        .descriptorCount = 1,
-        .descriptorType = type,
-        .pBufferInfo = &info,
-    };
+    VulkanDescriptorSet::UniformBuffer const& ubo =
+            set->setUniformBuffer({ bufferObject, offset, size, 0, binding, isDynamic });
+    VkDescriptorBufferInfo info;
+    VkWriteDescriptorSet descriptorWrite;
+    writeUniformBuffer(ubo, set->getVkSet(), info, descriptorWrite);
     vkUpdateDescriptorSets(mDevice, 1, &descriptorWrite, 0, nullptr);
-    set->acquire(bufferObject);
 }
 
 void VulkanDescriptorSetCache::updateSampler(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
@@ -500,13 +515,33 @@ void VulkanDescriptorSetCache::cloneSet(fvkmemory::resource_ptr<VulkanDescriptor
     // Each bitmask denotes a binding index, and separated into two stages - vertex and buffer
     // We fold the two stages into just the lower half of the bits to denote a combined set of
     // bindings.
-    Bitmask const ubo = layout->bitmask.ubo | layout->bitmask.dynamicUbo;
     // Don't copy the samplers in the mask
-    Bitmask samplers = layout->bitmask.sampler ^ samplerMask;
-    Bitmask const copyBindings = foldBitsInHalf(ubo | samplers);
+    Bitmask const samplers = foldBitsInHalf(layout->bitmask.sampler ^ samplerMask);
+    uint32_t copyCount = 0;
+    VkCopyDescriptorSet copies[VulkanDescriptorSetLayout::MAX_BINDINGS];
+    samplers.forEachSetBit([&copies, &copyCount, newSet, srcSet = set->getVkSet()](size_t index) {
+        copies[copyCount++] = {
+            .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+            .srcSet = srcSet,
+            .srcBinding = uint32_t(index),
+            .dstSet = newSet,
+            .dstBinding = uint32_t(index),
+            .descriptorCount = 1,
+        };
+    });
 
-    VkDescriptorSet const srcSet = set->getVkSet();
-    copySet(srcSet, newSet, copyBindings);
+    // The uniform buffers are written rather than copied, because some of them may have been
+    // replaced since the set was last written.
+    uint32_t writeCount = 0;
+    VkDescriptorBufferInfo infos[VulkanDescriptorSetLayout::MAX_BINDINGS];
+    VkWriteDescriptorSet writes[VulkanDescriptorSetLayout::MAX_BINDINGS];
+    for (auto& ubo: set->mUniformBuffers) {
+        ubo.generation = ubo.bufferObject->getGeneration();
+        writeUniformBuffer(ubo, newSet, infos[writeCount], writes[writeCount]);
+        writeCount++;
+    }
+
+    vkUpdateDescriptorSets(mDevice, writeCount, writes, copyCount, copies);
     set->addNewSet(newSet,
             [this, layoutCount = layout->count, genLayout, newSet](
                     VulkanDescriptorSet*) { this->manualRecycle(layoutCount, genLayout, newSet); },
@@ -529,22 +564,16 @@ void VulkanDescriptorSetCache::manualRecycle(VulkanDescriptorSetLayout::Count co
 
 void VulkanDescriptorSetCache::gc() { mStashedSets = {}; }
 
-void VulkanDescriptorSetCache::copySet(VkDescriptorSet srcSet, VkDescriptorSet dstSet,
-        fvkutils::SamplerBitmask bindings) const {
-    // TODO: fix the size for better memory management
-    std::vector<VkCopyDescriptorSet> copies;
-    bindings.forEachSetBit([&](size_t index) {
-        copies.push_back({
-            .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
-            .srcSet = srcSet,
-            .srcBinding = (uint32_t) index,
-            .dstSet = dstSet,
-            .dstBinding = (uint32_t) index,
-            .descriptorCount = 1,
-        });
-    });
-    vkUpdateDescriptorSets(mDevice, 0, nullptr, copies.size(), copies.data());
+void VulkanDescriptorSetCache::refreshUniformBuffers(
+        fvkmemory::resource_ptr<VulkanDescriptorSet> set) noexcept {
+    set->mBufferGeneration = mBufferCache.getGeneration();
+    for (auto const& ubo: set->mUniformBuffers) {
+        if (ubo.generation != ubo.bufferObject->getGeneration()) {
+            // The current VkDescriptorSet may be in flight, so it cannot be updated in place.
+            cloneSet(set, {});
+            return;
+        }
+    }
 }
-
 
 } // namespace filament::backend

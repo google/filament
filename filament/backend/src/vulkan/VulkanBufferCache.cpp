@@ -23,6 +23,8 @@
 #include "memory/Resource.h"
 #include "memory/ResourceManager.h"
 
+#include <backend/DriverEnums.h>
+
 #include <utility>
 
 namespace filament::backend {
@@ -55,10 +57,11 @@ VulkanBufferCache::VulkanBufferCache(VulkanContext const& context,
       mAllocator(allocator) {}
 
 fvkmemory::resource_ptr<VulkanBuffer> VulkanBufferCache::acquire(VulkanBufferBinding binding,
-        uint32_t numBytes) noexcept {
+        BufferUsage usage, uint32_t numBytes) noexcept {
     assert_invariant(binding != VulkanBufferBinding::UNKNOWN);
 
-    BufferPool& bufferPool = getPool(binding);
+    bool const hostMappable = isHostMappable(usage);
+    BufferPool& bufferPool = getPool(binding, hostMappable);
 
     // First check if an allocation exists whose capacity is greater than or equal to the requested
     // size.
@@ -72,7 +75,7 @@ fvkmemory::resource_ptr<VulkanBuffer> VulkanBufferCache::acquire(VulkanBufferBin
 
     // We were not able to find a sufficiently large allocation, so create a new one that is
     // recycled after being yielded.
-    VulkanGpuBuffer const* gpuBuffer = allocate(binding, numBytes);
+    VulkanGpuBuffer const* gpuBuffer = allocate(binding, hostMappable, numBytes);
     return fvkmemory::resource_ptr<VulkanBuffer>::construct(&mResourceManager, gpuBuffer,
             [this](VulkanGpuBuffer const* gpuBuffer) { this->release(gpuBuffer); });
 }
@@ -131,14 +134,27 @@ void VulkanBufferCache::terminate() noexcept {
 void VulkanBufferCache::release(VulkanGpuBuffer const* gpuBuffer) noexcept {
     assert_invariant(gpuBuffer != nullptr);
 
-    BufferPool& bufferPool = getPool(gpuBuffer->binding);
+    BufferPool& bufferPool = getPool(gpuBuffer->binding, gpuBuffer->hostMappable);
     bufferPool.insert(std::make_pair(gpuBuffer->numBytes, UnusedGpuBuffer{
                                                               .lastAccessed = mCurrentFrame,
                                                               .gpuBuffer = gpuBuffer,
                                                           }));
 }
 
-VulkanGpuBuffer const* VulkanBufferCache::allocate(VulkanBufferBinding binding,
+bool VulkanBufferCache::isHostMappable(BufferUsage usage) const noexcept {
+    // This matches when VulkanBufferProxy::loadFromCpu() may write straight into the buffer.
+    if (any(usage & BufferUsage::SHARED_WRITE_BIT)) {
+        return true;
+    }
+    if (!mContext.stagingBufferBypassEnabled()) {
+        return false;
+    }
+    // On a discrete GPU, the memory that is both host visible and device local can be scarce (e.g.
+    // 256 MiB without resizable BAR), so leave it to the buffers that are updated frequently.
+    return mContext.isUnifiedMemoryArchitecture() || any(usage & BufferUsage::DYNAMIC);
+}
+
+VulkanGpuBuffer const* VulkanBufferCache::allocate(VulkanBufferBinding binding, bool hostMappable,
         uint32_t numBytes) noexcept {
     VkBufferCreateInfo const bufferInfo{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -149,27 +165,46 @@ VulkanGpuBuffer const* VulkanBufferCache::allocate(VulkanBufferBinding binding,
     };
 
     VmaAllocationCreateFlags vmaFlags = 0;
-    VkMemoryPropertyFlags vkFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    // In the case of UMA, the buffers will always be mappable.
-    // On some devices, neglecting the VK_MEMORY_PROPERTY_HOST_COHERENT_BIT causes the cache-flush
-    // on every update.
-    if (mContext.isUnifiedMemoryArchitecture()) {
+    VkMemoryPropertyFlags requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VkMemoryPropertyFlags preferredFlags = 0;
+    if (hostMappable) {
         vmaFlags |= VMA_ALLOCATION_CREATE_MAPPED_BIT |
                 VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
-        vkFlags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        // On some devices, neglecting the VK_MEMORY_PROPERTY_HOST_COHERENT_BIT causes the
+        // cache-flush on every update.
+        if (mContext.isUnifiedMemoryArchitecture()) {
+            requiredFlags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        } else {
+            // Fall back to memory that is not host visible, rather than to system memory. The
+            // updates then go through a staging buffer.
+            vmaFlags |= VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT;
+            preferredFlags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        }
     }
 
     VulkanGpuBuffer* gpuBuffer = new VulkanGpuBuffer{
         .numBytes = numBytes,
         .binding = binding,
+        .hostMappable = hostMappable,
     };
     VmaAllocationCreateInfo const allocInfo{
         .flags = vmaFlags,
         .usage = VMA_MEMORY_USAGE_AUTO,
-        .requiredFlags = vkFlags,
+        .requiredFlags = requiredFlags,
+        .preferredFlags = preferredFlags,
     };
     UTILS_UNUSED_IN_RELEASE VkResult result = vmaCreateBuffer(mAllocator, &bufferInfo, &allocInfo,
             &gpuBuffer->vkbuffer, &gpuBuffer->vmaAllocation, &gpuBuffer->allocationInfo);
+
+    if (gpuBuffer->allocationInfo.pMappedData) {
+        // Without coherent memory, a write also flushes the bytes around it, which the GPU may be
+        // reading when only a part of the buffer is updated. Use a staging buffer in that case.
+        VkMemoryPropertyFlags memoryFlags = 0;
+        vmaGetMemoryTypeProperties(mAllocator, gpuBuffer->allocationInfo.memoryType, &memoryFlags);
+        if (!(memoryFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            gpuBuffer->allocationInfo.pMappedData = nullptr;
+        }
+    }
 
 #if FVK_ENABLED(FVK_DEBUG_VULKAN_BUFFER_CACHE)
     if (result != VK_SUCCESS) {
@@ -192,7 +227,8 @@ void VulkanBufferCache::destroy(VulkanGpuBuffer const* gpuBuffer) noexcept {
     gpuBuffer = nullptr;
 }
 
-VulkanBufferCache::BufferPool& VulkanBufferCache::getPool(VulkanBufferBinding binding) noexcept {
+VulkanBufferCache::BufferPool& VulkanBufferCache::getPool(VulkanBufferBinding binding,
+        bool hostMappable) noexcept {
 
     int poolIndex = -1;
     switch (binding) {
@@ -213,8 +249,8 @@ VulkanBufferCache::BufferPool& VulkanBufferCache::getPool(VulkanBufferBinding bi
             break;
     }
 
-    assert_invariant(poolIndex >= 0 && poolIndex < MAX_POOL_COUNT);
-    return mGpuBufferPools[poolIndex];
+    assert_invariant(poolIndex >= 0 && poolIndex < BINDING_COUNT);
+    return mGpuBufferPools[poolIndex + (hostMappable ? BINDING_COUNT : 0)];
 }
 
 } // namespace filament::backend

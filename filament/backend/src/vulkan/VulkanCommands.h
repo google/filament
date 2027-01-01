@@ -96,6 +96,19 @@ struct VulkanCommandBuffer {
 
     fvkmemory::resource_ptr<VulkanSemaphore> submit();
 
+    // Records that a buffer that was just copied into will be accessed by `dstStages`. The barrier
+    // is not issued until flushPendingTransferBarriers(), so that a series of copies shares a
+    // single one and can execute in parallel.
+    void addPendingTransferBarrier(VkPipelineStageFlags dstStages,
+            VkAccessFlags dstAccess) noexcept {
+        mPendingTransferDstStages |= dstStages;
+        mPendingTransferDstAccess |= dstAccess;
+    }
+
+    // Makes the copies recorded so far visible to the commands that follow. This must be called
+    // before any command that reads the buffers, and outside of a render pass.
+    void flushPendingTransferBarriers() noexcept;
+
     inline void refreshStatus(VkDevice device) {
         mFenceStatus->refreshStatus(device);
     }
@@ -141,6 +154,8 @@ private:
     std::shared_ptr<VulkanCmdFence> mFenceStatus;
     std::vector<HeldResource> mResources;
     uint64_t mAge;
+    VkPipelineStageFlags mPendingTransferDstStages = 0;
+    VkAccessFlags mPendingTransferDstAccess = 0;
 };
 
 struct CommandBufferPool {

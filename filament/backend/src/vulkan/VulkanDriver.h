@@ -53,6 +53,7 @@
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VulkanStagingBufferTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -70,6 +71,7 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VulkanStagingBufferTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;
 
@@ -116,7 +118,8 @@ private:
     void createVertexBufferCommon(Handle<HwVertexBuffer> vbh, uint32_t vertexCount,
             Handle<HwVertexBufferInfo> vbih, bool asynchronous, utils::ImmutableCString&& tag);
     void createIndexBufferCommon(Handle<HwIndexBuffer> ibh, ElementType elementType,
-            uint32_t indexCount, bool asynchronous, utils::ImmutableCString&& tag);
+            uint32_t indexCount, BufferUsage usage, bool asynchronous,
+            utils::ImmutableCString&& tag);
     void createBufferObjectCommon(Handle<HwBufferObject> boh, uint32_t byteCount,
             BufferObjectBinding bindingType, BufferUsage usage, bool asynchronous,
             utils::ImmutableCString&& tag);
@@ -134,7 +137,7 @@ private:
     void updateIndexBufferCommon(resource_ptr<VulkanIndexBuffer> ib, BufferDescriptor&& p,
             uint32_t byteOffset);
     void updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo, BufferDescriptor&& bd,
-            uint32_t byteOffset);
+            uint32_t byteOffset, bool unsynchronized = false);
     void update3DImageCommon(resource_ptr<VulkanTexture> texture, uint32_t level, uint32_t xoffset,
             uint32_t yoffset, uint32_t zoffset, uint32_t width, uint32_t height, uint32_t depth,
             PixelBufferDescriptor&& data);
@@ -150,6 +153,7 @@ private:
     // Invalidates all the states whose scope is at the command buffer level
     // (pipeline, descriptor sets, etc..).
     void invalidateBoundState();
+    void bindVertexAndIndexBuffers(resource_ptr<VulkanRenderPrimitive> prim);
 
     // Returns whether the acquire was successful
     bool acquireNextSwapchainImage();
@@ -236,6 +240,10 @@ private:
     struct {
         // Indicates whether a render primitive has been bound for draw.
         bool bound = false;
+        // The primitive whose buffers are bound in the command buffer.
+        resource_ptr<VulkanRenderPrimitive> primitive;
+        // The value of VulkanBufferCache::getGeneration() when they were bound.
+        uint64_t bufferGeneration = 0;
     } mRenderPrimitiveState {};
 
     bool const mIsSRGBSwapChainSupported;

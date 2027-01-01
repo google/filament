@@ -24,6 +24,9 @@
 #include "memory/Resource.h"
 #include "memory/ResourceManager.h"
 
+#include <backend/DriverEnums.h>
+
+#include <cstdint>
 #include <map>
 
 namespace test {
@@ -41,10 +44,16 @@ public:
     VulkanBufferCache(const VulkanBufferCache&) = delete;
     VulkanBufferCache& operator=(const VulkanBufferCache&) = delete;
 
-    // Allocates or reuse a new VkBuffer that is device local.
-    // In the case of Unified memory architecture, uniform buffers are also host visible.
-    fvkmemory::resource_ptr<VulkanBuffer> acquire(VulkanBufferBinding binding,
+    // Allocates or reuses a VkBuffer that is device local. It is also host visible, if possible,
+    // when `usage` and the staging buffer bypass allow for writing straight into it.
+    fvkmemory::resource_ptr<VulkanBuffer> acquire(VulkanBufferBinding binding, BufferUsage usage,
             uint32_t numBytes) noexcept;
+
+    // A VulkanBufferProxy takes a new generation each time it replaces its VulkanBuffer, which
+    // makes any copy of its VkBuffer handle stale (e.g. in a VkDescriptorSet). If getGeneration()
+    // hasn't changed, then no VulkanBufferProxy has replaced its buffer.
+    uint64_t nextGeneration() noexcept { return ++mGeneration; }
+    uint64_t getGeneration() const noexcept { return mGeneration; }
 
     // Evicts old unused `VulkanGpuBuffer` and bumps the current frame number
     void gc() noexcept;
@@ -68,24 +77,32 @@ private:
     // Return a `VulkanGpuBuffer` back to its corresponding pool
     void release(VulkanGpuBuffer const* gpuBuffer) noexcept;
 
-    // Allocate a new VkBuffer from the VMA pool of the corresponding `numBytes` and `usage`.
-    VulkanGpuBuffer const* allocate(VulkanBufferBinding binding, uint32_t numBytes) noexcept;
+    // Returns whether a buffer should be allocated in host-visible memory.
+    bool isHostMappable(BufferUsage usage) const noexcept;
+
+    // Allocate a new VkBuffer from the VMA pool.
+    VulkanGpuBuffer const* allocate(VulkanBufferBinding binding, bool hostMappable,
+            uint32_t numBytes) noexcept;
 
     // Destroy the corresponding VkBuffer and return the VkDeviceMemory to the VMA pool.
     void destroy(VulkanGpuBuffer const* gpuBuffer) noexcept;
 
-    BufferPool& getPool(VulkanBufferBinding binding) noexcept;
+    BufferPool& getPool(VulkanBufferBinding binding, bool hostMappable) noexcept;
 
     VulkanContext const& mContext;
     fvkmemory::ResourceManager& mResourceManager;
     VmaAllocator mAllocator;
 
-    // Buffers can be recycled, after they are released. Each type of buffer have its own pool
-    static constexpr int MAX_POOL_COUNT = 4;
+    // Buffers can be recycled, after they are released. Each type of buffer has one pool for
+    // host-mappable buffers and another for the rest.
+    static constexpr int BINDING_COUNT = 4;
+    static constexpr int MAX_POOL_COUNT = BINDING_COUNT * 2;
     BufferPool mGpuBufferPools[MAX_POOL_COUNT];
 
     // Store the current "time" (really just a frame count) and LRU eviction parameters.
     uint64_t mCurrentFrame = 0;
+
+    uint64_t mGeneration = 0;
 };
 
 }// namespace filament::backend

@@ -115,6 +115,8 @@ void VulkanCommandBuffer::reset() noexcept {
     mWaitSemaphores.clear();
     mWaitSemaphoreStages.clear();
     mAge = 0; // 0 is an invalid age
+    mPendingTransferDstStages = 0;
+    mPendingTransferDstAccess = 0;
     mSubmission = mSemaphoreManager->acquire();
 
     // Internally we use the VK_INCOMPLETE status to mean "not yet submitted". When this fence
@@ -182,7 +184,25 @@ void VulkanCommandBuffer::begin(uint64_t age) noexcept {
     vkBeginCommandBuffer(mBuffer, &binfo);
 }
 
+void VulkanCommandBuffer::flushPendingTransferBarriers() noexcept {
+    if (mPendingTransferDstStages == 0) {
+        return;
+    }
+    VkMemoryBarrier const barrier{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = mPendingTransferDstAccess,
+    };
+    vkCmdPipelineBarrier(mBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, mPendingTransferDstStages, 0, 1,
+            &barrier, 0, nullptr, 0, nullptr);
+    mPendingTransferDstStages = 0;
+    mPendingTransferDstAccess = 0;
+}
+
 fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
+    // The buffers may only be read by the next command buffers.
+    flushPendingTransferBarriers();
+
     while (mMarkerCount > 0) {
         popMarker();
     }

@@ -80,10 +80,9 @@ public:
                 // parameters. In those cases, we can create fake pipelines ahead of time to ensure
                 // a cache hit when creating graphics pipelines at draw time, eliminating hitching.
                 bool enable_pipeline_cache_prewarming = false;
-                // On Unified Memory Architecture device, it is possible to bypass using the staging
-                // buffer. This is an experimental feature that still needs to be implemented fully
-                // before it can be fully enabled.
-                bool enable_staging_buffer_bypass = false;
+                // Write straight into the buffers that are host visible, instead of going through a
+                // staging buffer. On a Unified Memory Architecture device, this is all of them.
+                bool enable_staging_buffer_bypass = true;
                 // A client requires that swapchain be acquired in makeCurrent() (b/476144715).
                 bool enable_acquire_swapchain_in_make_current = false;
                 // Allow the usage of dynamic state when creating pipelines. This will reduce
