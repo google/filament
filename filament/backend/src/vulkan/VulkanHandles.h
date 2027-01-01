@@ -388,11 +388,6 @@ struct VulkanBufferObject;
 
 struct VulkanVertexBufferInfo : public HwVertexBufferInfo, fvkmemory::Resource {
 
-    using AttributeBitSet = utils::bitset32;
-    // This ensures that we have a bit for each of the attribute index, which ranges from
-    // [0, MAX_VERTEX_ATTRIBUTE_COUNT).
-    static_assert(sizeof(AttributeBitSet) * 8 >= MAX_VERTEX_ATTRIBUTE_COUNT);
-
     VulkanVertexBufferInfo(uint8_t bufferCount, uint8_t attributeCount,
             AttributeArray const& attributes);
 
@@ -404,20 +399,24 @@ struct VulkanVertexBufferInfo : public HwVertexBufferInfo, fvkmemory::Resource {
         return mInfo.mSoa.data<PipelineInfo::BUFFER_DESCRIPTION>();
     }
 
-    inline int8_t const* getAttributeToBuffer() const {
-        return mInfo.mSoa.data<PipelineInfo::ATTRIBUTE_TO_BUFFER_INDEX>();
+    // The buffer index (see VulkanVertexBuffer::setBuffer) that each binding reads from.
+    inline uint8_t const* getBindingToBuffer() const {
+        return mInfo.mSoa.data<PipelineInfo::BINDING_TO_BUFFER_INDEX>();
     }
 
+    // The byte offset in its buffer that each binding starts at.
     inline VkDeviceSize const* getOffsets() const {
         return mInfo.mSoa.data<PipelineInfo::OFFSETS>();
     }
 
+    // Number of elements in getAttribDescriptions().
     size_t getAttributeCount() const noexcept {
         return mInfo.mSoa.size();
     }
 
-    AttributeBitSet getDeclaredAttributes() const noexcept {
-        return mAttributes;
+    // Number of elements in getBufferDescriptions(), getBindingToBuffer() and getOffsets().
+    size_t getBindingCount() const noexcept {
+        return mBindingCount;
     }
 
 private:
@@ -426,22 +425,22 @@ private:
             mSoa.resize(size);
         }
 
-        // These correspond to the index of the element in the SoA
+        // These correspond to the index of the element in the SoA. Every array has one element per
+        // attribute. The last three describe the bindings, which use the first mBindingCount.
         static constexpr uint8_t ATTRIBUTE_DESCRIPTION = 0;
         static constexpr uint8_t BUFFER_DESCRIPTION = 1;
         static constexpr uint8_t OFFSETS = 2;
-        static constexpr uint8_t ATTRIBUTE_TO_BUFFER_INDEX = 3;
+        static constexpr uint8_t BINDING_TO_BUFFER_INDEX = 3;
 
         utils::StructureOfArrays<
             VkVertexInputAttributeDescription,
             VkVertexInputBindingDescription,
             VkDeviceSize,
-            int8_t
+            uint8_t
         > mSoa;
     };
 
-    // Tracks which attributes have been declared for the vbo.
-    AttributeBitSet mAttributes;
+    uint8_t mBindingCount = 0;
     PipelineInfo mInfo;
 };
 
@@ -457,9 +456,14 @@ struct VulkanVertexBuffer : public HwVertexBuffer, fvkmemory::Resource {
     inline VkBuffer* getVkBuffers() { return mBuffers.data(); }
     fvkmemory::resource_ptr<VulkanVertexBufferInfo> vbi;
 
-    // Returns whether all the declared attributes have a buffer attached.
+    // Returns whether all the bindings have a buffer attached.
     bool isValid() const noexcept {
-        return mAttributes == vbi->getDeclaredAttributes();
+        for (VkBuffer const buffer: mBuffers) {
+            if (buffer == VK_NULL_HANDLE) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Records that `commands` reads from the attached buffer objects.
@@ -467,11 +471,14 @@ struct VulkanVertexBuffer : public HwVertexBuffer, fvkmemory::Resource {
             fvkutils::CommandBufferAgeCounter const& ageCounter);
 
 private:
+    // The buffer attached at each binding of `vbi`.
     utils::FixedCapacityVector<VkBuffer> mBuffers;
     // The buffer object attached at each buffer index. Command buffers that read from a buffer
     // object hold its backing memory via referencedBy(), so replacing an entry here is safe.
     std::array<fvkmemory::resource_ptr<VulkanBufferObject>, MAX_VERTEX_BUFFER_COUNT> mResources;
-    VulkanVertexBufferInfo::AttributeBitSet mAttributes;
+    // The buffer indices that have a buffer object attached.
+    utils::bitset32 mAttachedBuffers;
+    static_assert(sizeof(mAttachedBuffers) * 8 >= MAX_VERTEX_BUFFER_COUNT);
 };
 
 struct VulkanIndexBuffer : public HwIndexBuffer, fvkmemory::Resource {

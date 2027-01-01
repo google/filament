@@ -2678,6 +2678,11 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     vkCmdBeginRenderPass(cmdbuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 
+    // With multiview, the bound vertex and index buffers are undefined when a subpass starts.
+    if (rpkey.base.viewCount > 1) {
+        mRenderPrimitiveState.age = 0;
+    }
+
     VkViewport viewport = {
         .x = (float) params.viewport.left,
         .y = (float) params.viewport.bottom,
@@ -2737,6 +2742,11 @@ void VulkanDriver::nextSubpass(int) {
 
     vkCmdNextSubpass(mCurrentRenderPass.commandBuffer->buffer(),
             VK_SUBPASS_CONTENTS_INLINE);
+
+    // With multiview, the bound vertex and index buffers are undefined when a subpass starts.
+    if (renderTarget->getBaseRenderPassKey(mCurrentRenderPass.params.subpassMask).viewCount > 1) {
+        mRenderPrimitiveState.age = 0;
+    }
 
     mPipelineCache.bindRenderPass(mCurrentRenderPass.renderPass,
             ++mCurrentRenderPass.currentSubpass);
@@ -3116,7 +3126,8 @@ void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
     mPipelineCache.bindRasterState(vulkanRasterState);
     mPipelineCache.bindStencilState(pipelineState.stencilState);
     mPipelineCache.bindPrimitiveTopology(topology);
-    mPipelineCache.bindVertexArray(attribDesc, bufferDesc, vbi->getAttributeCount());
+    mPipelineCache.bindVertexArray(attribDesc, vbi->getAttributeCount(), bufferDesc,
+            vbi->getBindingCount());
 
     // Note that we cannot reinit mPipeline because the .bindInDraw metadata that needs to carry
     // over even on bind.
@@ -3161,21 +3172,46 @@ void VulkanDriver::bindRenderPrimitive(Handle<HwRenderPrimitive> rph) {
     // to allow to call this before bindPipeline(), so the validation can only happen in draw()
     auto vbi = prim->vertexBuffer->vbi;
 
-    uint32_t const bufferCount = vbi->getAttributeCount();
+    uint32_t const bindingCount = vbi->getBindingCount();
     VkDeviceSize const* offsets = vbi->getOffsets();
     VkBuffer const* buffers = prim->vertexBuffer->getVkBuffers();
 
-    // Next bind the vertex buffers and index buffer. One potential performance improvement is to
-    // avoid rebinding these if they are already bound, but since we do not (yet) support subranges
-    // it would be rare for a client to make consecutive draw calls with the same render primitive.
-    // Both bindings are conditional: attribute-less primitives have 0 vertex buffers, and
-    // non-indexed primitives have no IndexBuffer at all.
-    if (bufferCount > 0) {
-        vkCmdBindVertexBuffers(cmdbuffer, 0, bufferCount, buffers, offsets);
+    // Bound buffers do not carry over to another command buffer.
+    auto& state = mRenderPrimitiveState;
+    if (UTILS_UNLIKELY(commands->age() != state.age)) {
+        state.vertexBuffers = {};
+        state.indexBuffer = VK_NULL_HANDLE;
+        state.age = commands->age();
+    }
+
+    // Next bind the vertex buffers and index buffer that are not already bound. This is common:
+    // primitives often share their buffers, and the same primitives are drawn in several passes.
+    // Comparing handles is safe because the command buffer holds the buffers that were bound, so
+    // their handles can't be reused while it is recording.
+    // Attribute-less primitives have 0 vertex buffers, and non-indexed primitives have no
+    // IndexBuffer at all.
+    uint32_t firstDirty = bindingCount;
+    uint32_t lastDirty = 0;
+    for (uint32_t i = 0; i < bindingCount; i++) {
+        if (state.vertexBuffers[i] != buffers[i] || state.vertexOffsets[i] != offsets[i]) {
+            state.vertexBuffers[i] = buffers[i];
+            state.vertexOffsets[i] = offsets[i];
+            firstDirty = std::min(firstDirty, i);
+            lastDirty = i;
+        }
+    }
+    if (firstDirty < bindingCount) {
+        vkCmdBindVertexBuffers(cmdbuffer, firstDirty, lastDirty - firstDirty + 1,
+                buffers + firstDirty, offsets + firstDirty);
     }
     if (prim->indexBuffer) {
-        vkCmdBindIndexBuffer(cmdbuffer, prim->indexBuffer->getVkBuffer(), 0,
-                prim->indexBuffer->indexType);
+        VkBuffer const indexBuffer = prim->indexBuffer->getVkBuffer();
+        VkIndexType const indexType = prim->indexBuffer->indexType;
+        if (state.indexBuffer != indexBuffer || state.indexType != indexType) {
+            state.indexBuffer = indexBuffer;
+            state.indexType = indexType;
+            vkCmdBindIndexBuffer(cmdbuffer, indexBuffer, 0, indexType);
+        }
     }
 }
 
@@ -3274,6 +3310,12 @@ void VulkanDriver::draw2(uint32_t indexOffset, uint32_t indexCount, uint32_t ins
 void VulkanDriver::drawArrays(uint32_t vertexOffset, uint32_t vertexCount,
         uint32_t instanceCount) {
     FVK_SYSTRACE_SCOPE();
+
+    // Don't draw if no render primitive has been bound
+    if (UTILS_VERY_UNLIKELY(!mRenderPrimitiveState.bound)) {
+        return;
+    }
+
     prepareDraw();
 
     constexpr uint32_t firstInstId = 0;
@@ -3398,6 +3440,7 @@ void VulkanDriver::endCommandRecording() {
 void VulkanDriver::invalidateBoundState() {
     mPipelineCache.resetBoundPipeline();
     mDescriptorSetCache.resetCachedState();
+    mRenderPrimitiveState.age = 0;
 }
 
 bool VulkanDriver::acquireNextSwapchainImage() {

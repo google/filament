@@ -51,6 +51,8 @@
 #include <utils/Allocator.h>
 #include <utils/compiler.h>
 
+#include <array>
+
 namespace test {
 struct SkipFrameTestPeer;
 } // namespace test
@@ -236,6 +238,15 @@ private:
     struct {
         // Indicates whether a render primitive has been bound for draw.
         bool bound = false;
+
+        // The vertex and index buffers bound in the command buffer of the given age, so that
+        // bindRenderPrimitive() only records what changes. Age 0 is never handed out, so setting it
+        // discards them.
+        uint64_t age = 0;
+        std::array<VkBuffer, MAX_VERTEX_ATTRIBUTE_COUNT> vertexBuffers = {};
+        std::array<VkDeviceSize, MAX_VERTEX_ATTRIBUTE_COUNT> vertexOffsets = {};
+        VkBuffer indexBuffer = VK_NULL_HANDLE;
+        VkIndexType indexType = VK_INDEX_TYPE_UINT16;
     } mRenderPrimitiveState {};
 
     bool const mIsSRGBSwapChainSupported;
