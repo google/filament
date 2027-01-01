@@ -16,6 +16,7 @@
 
 #include "VulkanHandles.h"
 
+#include "VulkanDescriptorSetCache.h"
 #include "VulkanDriver.h"
 #include "VulkanMemory.h"
 
@@ -188,24 +189,30 @@ VulkanDescriptorSetLayout::Bitmask VulkanDescriptorSetLayout::Bitmask::fromLayou
 }
 
 VulkanDescriptorSet::~VulkanDescriptorSet() {
-    for (auto const& setBundle: mSets) {
-        // recycleRetiredSets() may have already returned this VkDescriptorSet to the pool (and
-        // nulled out vkSet).
-        if (setBundle.vkSet != VK_NULL_HANDLE && setBundle.onRecycleFn) {
-            setBundle.onRecycleFn(this);
-        }
+    for (auto& setBundle: mSets) {
+        setBundle.recycle();
     }
 }
 
 VulkanDescriptorSet::VulkanDescriptorSet(fvkmemory::resource_ptr<VulkanDescriptorSetLayout> layout,
-        OnRecycle&& onRecycleFn, VkDescriptorSet vkSet)
+        VulkanDescriptorSetCache* cache, VulkanDescriptorPool* pool, VkDescriptorSet vkSet)
     : boundLayout(layout->getVkLayout()),
       dynamicUboMask(layout->bitmask.dynamicUbo),
       uniqueDynamicUboCount(layout->count.dynamicUbo),
       mLayout(layout),
       mCurrentSetIndex(0) {
     // There are no older sets to recycle yet, so this does not go through addNewSet().
-    mSets.push_back({ vkSet, std::move(onRecycleFn) });
+    mSets.push_back({ vkSet, boundLayout, cache, pool });
+}
+
+void VulkanDescriptorSet::InternalVkSet::recycle() noexcept {
+    if (vkSet == VK_NULL_HANDLE) {
+        return;
+    }
+    cache->recycleSet(pool, vkLayout, vkSet);
+    vkSet = VK_NULL_HANDLE;
+    pool = nullptr;
+    ages = {};
 }
 
 void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands,
@@ -226,7 +233,6 @@ void VulkanDescriptorSet::recycleRetiredSets(
         fvkutils::CommandBufferAgeCounter const& ageCounter) {
     size_t empty = 0;
     for (auto& setBundle: mSets) {
-        assert_invariant(setBundle.onRecycleFn);
         if (setBundle.vkSet == VK_NULL_HANDLE) {
             empty++;
             continue;
@@ -236,33 +242,27 @@ void VulkanDescriptorSet::recycleRetiredSets(
         // only safe because the caller (addNewSet()) is about to replace the current set, see the
         // declaration.
         if (!ageCounter.isInFlight(setBundle.ages)) {
-            setBundle.onRecycleFn(this);
-            setBundle.vkSet = VK_NULL_HANDLE;
-            setBundle.ages = {};
+            setBundle.recycle();
             empty++;
         }
     }
 
     if (empty > DESCRIPTOR_SET_GC_LIMIT) {
         std::vector<InternalVkSet> retainedSets;
-        for (auto& setBundle: mSets) {
+        for (auto const& setBundle: mSets) {
             if (setBundle.vkSet != VK_NULL_HANDLE) {
-                retainedSets.push_back({
-                    setBundle.vkSet,
-                    std::move(setBundle.onRecycleFn),
-                    setBundle.ages,
-                });
+                retainedSets.push_back(setBundle);
             }
         }
         std::swap(mSets, retainedSets);
     }
 }
 
-void VulkanDescriptorSet::addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn,
-        fvkutils::CommandBufferAgeCounter const& ageCounter) {
+void VulkanDescriptorSet::addNewSet(VulkanDescriptorSetCache* cache, VulkanDescriptorPool* pool,
+        VkDescriptorSet vkSet, fvkutils::CommandBufferAgeCounter const& ageCounter) {
     recycleRetiredSets(ageCounter);
     mCurrentSetIndex = mSets.size();
-    mSets.push_back({ vkSet, std::move(onRecycleFn) });
+    mSets.push_back({ vkSet, boundLayout, cache, pool });
 }
 
 // Creates a special "default" render target (i.e. associated with the swap chain)

@@ -53,6 +53,7 @@ inline uint8_t collapsedCount(Bitmask const& mask) {
 
 } // anonymous namespace
 
+class VulkanDescriptorPool;
 class VulkanDescriptorSetCache;
 
 struct VulkanBufferObject;
@@ -121,6 +122,8 @@ struct VulkanDescriptorSetLayout : public HwDescriptorSetLayout, fvkmemory::Reso
             return ret;
         }
     };
+    // Count is hashed as raw bytes, so it must not have any padding.
+    static_assert(sizeof(Count) == 16);
 
     VulkanDescriptorSetLayout(DescriptorSetLayout&& layout, VkDescriptorSetLayout vkLayout);
 
@@ -152,13 +155,10 @@ private:
 
 struct VulkanDescriptorSet : public HwDescriptorSet, fvkmemory::Resource {
 public:
-    // Because we need to recycle descriptor sets not used, we allow for a callback that the "Pool"
-    // can use to repackage the vk handle.
-    using OnRecycle = std::function<void(VulkanDescriptorSet*)>;
-
-    VulkanDescriptorSet(
-            fvkmemory::resource_ptr<VulkanDescriptorSetLayout> layout,
-            OnRecycle&& onRecycleFn, VkDescriptorSet vkSet);
+    // `vkSet` was allocated from `pool`, which is owned by `cache`. It is returned to that pool once
+    // it is no longer used.
+    VulkanDescriptorSet(fvkmemory::resource_ptr<VulkanDescriptorSetLayout> layout,
+            VulkanDescriptorSetCache* cache, VulkanDescriptorPool* pool, VkDescriptorSet vkSet);
 
     // NOLINTNEXTLINE(bugprone-exception-escape)
     ~VulkanDescriptorSet();
@@ -206,10 +206,29 @@ public:
 private:
     friend class VulkanDescriptorSetCache;
 
-    // Makes `vkSet` the current VkDescriptorSet. Every previous set, including the one that was
-    // current until now, is retired and recycled once no command buffer can use it anymore.
-    void addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn,
-            fvkutils::CommandBufferAgeCounter const& ageCounter);
+    struct InternalVkSet {
+        // This is VK_NULL_HANDLE once the set has been recycled.
+        VkDescriptorSet vkSet = VK_NULL_HANDLE;
+        // The layout that `vkSet` was allocated with.
+        VkDescriptorSetLayout vkLayout = VK_NULL_HANDLE;
+        VulkanDescriptorSetCache* cache = nullptr;
+        // The pool that `vkSet` was allocated from. The cache never destroys a pool that still has
+        // sets in use, so this is valid for as long as `vkSet` is.
+        VulkanDescriptorPool* pool = nullptr;
+        // The ages of the command buffers that bound this VkDescriptorSet. Every one of them must
+        // have completed before the VkDescriptorSet can be recycled. A single fence would not do,
+        // because the regular and the protected queues may complete out of order.
+        fvkutils::AgeSet ages;
+
+        // Returns `vkSet` to its pool. This is a no-op if it has already been recycled.
+        void recycle() noexcept;
+    };
+
+    // Makes `vkSet`, which was allocated from `pool` with the layout `boundLayout`, the current
+    // VkDescriptorSet. Every previous set, including the one that was current until now, is retired
+    // and recycled once no command buffer can use it anymore.
+    void addNewSet(VulkanDescriptorSetCache* cache, VulkanDescriptorPool* pool,
+            VkDescriptorSet vkSet, fvkutils::CommandBufferAgeCounter const& ageCounter);
 
     // Recycles the retired sets that are no longer in use, i.e. those that no recording or
     // executing command buffer has bound (including those that were never bound). It also
@@ -219,15 +238,6 @@ private:
     // be called from addNewSet(), immediately before the current set is replaced. Calling it at
     // any other time would recycle the VkDescriptorSet that getVkSet() still hands out.
     void recycleRetiredSets(fvkutils::CommandBufferAgeCounter const& ageCounter);
-
-    struct InternalVkSet {
-        VkDescriptorSet vkSet = {};
-        OnRecycle onRecycleFn;
-        // The ages of the command buffers that bound this VkDescriptorSet. Every one of them must
-        // have completed before the VkDescriptorSet can be recycled. A single fence would not do,
-        // because the regular and the protected queues may complete out of order.
-        fvkutils::AgeSet ages;
-    };
 
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> mLayout;
     backend::DescriptorSetOffsetArray mOffsets;
