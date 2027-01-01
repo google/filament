@@ -94,7 +94,8 @@ inline double MATH_PURE isqrt(double x) noexcept {
 inline int signbit(float x) noexcept {
 #if __has_builtin(__builtin_signbitf)
     // Note: on Android NDK, signbit() is a function call -- not what we want.
-    return __builtin_signbitf(x);
+    // The builtin only guarantees nonzero for a set sign bit; GCC returns the bit in place.
+    return __builtin_signbitf(x) != 0;
 #else
     return std::signbit(x);
 #endif
