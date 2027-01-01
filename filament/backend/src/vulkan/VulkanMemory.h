@@ -61,6 +61,9 @@ struct VulkanGpuBuffer {
     VmaAllocationInfo allocationInfo;
     uint32_t numBytes = 0;
     VulkanBufferBinding binding = VulkanBufferBinding::UNKNOWN;
+    // Whether host-visible memory was requested. It may still not be mapped, if the device has no
+    // host-visible device-local memory left; see VulkanBuffer::isMemcopyable().
+    bool hostMappable = false;
 };
 
 } // namespace filament::backend

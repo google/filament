@@ -1312,7 +1312,7 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
     context.mStagingBufferBypassEnabled =
             (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend.vulkan
                                                        .enable_staging_buffer_bypass
-                                             : false);
+                                             : true);
     context.mPipelineDynamicStateEnabled =
             (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend
                                                        .vulkan.enable_pipeline_dynamic_state

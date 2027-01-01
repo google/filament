@@ -132,7 +132,7 @@ constexpr std::array<FeatureDesc, sizeof(Features)> kFeatureDescriptors{{
           "Enable the shader program cache.",
           offsetof(Features, engine.enable_program_cache) },
         { "backend.vulkan.enable_staging_buffer_bypass",
-          "vulkan: enable a staging bypass logic for unified memory architecture.",
+          "vulkan: write straight into host-visible buffers, bypassing the staging buffers.",
           offsetof(Features, backend.vulkan.enable_staging_buffer_bypass), false },
         { "backend.vulkan.enable_acquire_swapchain_in_make_current",
           "vulkan: acquire the swapchain in makeCurrent() instead of beginRenderPass().",

@@ -382,7 +382,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
                   [this](PixelBufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); }),
           mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
           mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager,
-                  mCommands.getAgeCounter()),
+                  mCommands.getAgeCounter(), mBufferCache),
           mQueryManager(mContext, mPlatform->getDevice()),
           mExternalImageManager(&mSamplerCache, &mYcbcrConversionCache, &mDescriptorSetCache,
                   &mDescriptorSetLayoutCache),
@@ -894,10 +894,11 @@ void VulkanDriver::destroyVertexBuffer(Handle<HwVertexBuffer> vbh) {
 }
 
 void VulkanDriver::createIndexBufferCommon(Handle<HwIndexBuffer> ibh, ElementType elementType,
-        uint32_t indexCount, bool asynchronous, utils::ImmutableCString&& tag) {
+        uint32_t indexCount, BufferUsage usage, bool asynchronous,
+        utils::ImmutableCString&& tag) {
     auto elementSize = (uint8_t) getElementTypeSize(elementType);
-    auto ib = resource_ptr<VulkanIndexBuffer>::make(&mResourceManager, ibh, mContext, mAllocator,
-            mStagePool, mBufferCache, elementSize, indexCount);
+    auto ib = resource_ptr<VulkanIndexBuffer>::make(&mResourceManager, ibh, mAllocator, mStagePool,
+            mBufferCache, elementSize, indexCount, usage);
     ib->asynchronous = asynchronous;
     ib.inc();
     mResourceManager.associateHandle(ibh.getId(), std::move(tag));
@@ -906,7 +907,7 @@ void VulkanDriver::createIndexBufferCommon(Handle<HwIndexBuffer> ibh, ElementTyp
 void VulkanDriver::createIndexBufferR(Handle<HwIndexBuffer> ibh, ElementType elementType,
         uint32_t indexCount, BufferUsage usage, utils::ImmutableCString&& tag) {
     FVK_SYSTRACE_SCOPE();
-    createIndexBufferCommon(ibh, elementType, indexCount, /* asynchronous = */ false,
+    createIndexBufferCommon(ibh, elementType, indexCount, usage, /* asynchronous = */ false,
             std::move(tag));
 }
 
@@ -919,7 +920,7 @@ void VulkanDriver::createIndexBufferAsyncR(Handle<HwIndexBuffer> ibh, ElementTyp
     //  1. VMA (also a part of ResourceManager) is not thread-safe
     //  2. and the resource allocated via VMA must be almost immediately ready for use.
     // Only the callback is deferred through the JobQueue to preserve FIFO ordering.
-    createIndexBufferCommon(ibh, elementType, indexCount, /* asynchronous = */ true,
+    createIndexBufferCommon(ibh, elementType, indexCount, usage, /* asynchronous = */ true,
             std::move(tag));
 
     scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
@@ -945,8 +946,8 @@ void VulkanDriver::destroyIndexBuffer(Handle<HwIndexBuffer> ibh) {
 void VulkanDriver::createBufferObjectCommon(Handle<HwBufferObject> boh, uint32_t byteCount,
         BufferObjectBinding bindingType, BufferUsage usage, bool asynchronous,
         utils::ImmutableCString&& tag) {
-    auto bo = resource_ptr<VulkanBufferObject>::make(&mResourceManager, boh, mContext, mAllocator,
-            mStagePool, mBufferCache, byteCount, bindingType, usage);
+    auto bo = resource_ptr<VulkanBufferObject>::make(&mResourceManager, boh, mAllocator, mStagePool,
+            mBufferCache, byteCount, bindingType, usage);
     bo->asynchronous = asynchronous;
     bo.inc();
     mResourceManager.associateHandle(boh.getId(), std::move(tag));
@@ -2279,10 +2280,10 @@ void VulkanDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuff
 }
 
 void VulkanDriver::updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo,
-        BufferDescriptor&& bd, uint32_t byteOffset) {
+        BufferDescriptor&& bd, uint32_t byteOffset, bool unsynchronized) {
     // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
     if (VulkanCommandBuffer* commands =
-                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
+                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size, unsynchronized)) {
         commands->acquire(bo);
     }
     scheduleDestroy(std::move(bd));
@@ -2317,22 +2318,12 @@ void VulkanDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferOb
 void VulkanDriver::updateBufferObjectUnsynchronized(Handle<HwBufferObject> boh,
         BufferDescriptor&& bd, uint32_t byteOffset) {
     auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
-    // TODO: implement unsynchronized version
-    // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
-    if (VulkanCommandBuffer* commands =
-                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
-        commands->acquire(bo);
-    }
-    scheduleDestroy(std::move(bd));
+    updateBufferObjectCommon(bo, std::move(bd), byteOffset, /* unsynchronized = */ true);
 }
 
 void VulkanDriver::resetBufferObject(Handle<HwBufferObject> boh) {
-    // TODO: implement resetBufferObject(). This is equivalent to calling
-    // destroyBufferObject() followed by createBufferObject() keeping the same handle.
-    // It is actually okay to keep a no-op implementation, the intention here is to "orphan" the
-    // buffer (and possibly return it to a pool) and allocate a new one (or get it from a pool),
-    // so that no further synchronization with the GPU is needed.
-    // This is only useful if updateBufferObjectUnsynchronized() is implemented unsynchronizedly.
+    auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
+    bo->reset(mCommands);
 }
 
 void VulkanDriver::update3DImageCommon(resource_ptr<VulkanTexture> texture, uint32_t level,
@@ -2572,6 +2563,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     mPipelineCache.bindRenderPass(renderPass, 0);
 
+    commandBuffer->flushPendingTransferBarriers();
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
     // Create the VkFramebuffer or fetch it from cache.
@@ -3144,6 +3136,13 @@ void VulkanDriver::bindRenderPrimitive(Handle<HwRenderPrimitive> rph) {
     // This determines whether a draw call will be made or not.
     mRenderPrimitiveState.bound = true;
 
+    mRenderPrimitiveState.primitive = prim;
+    bindVertexAndIndexBuffers(prim);
+}
+
+void VulkanDriver::bindVertexAndIndexBuffers(resource_ptr<VulkanRenderPrimitive> prim) {
+    mRenderPrimitiveState.bufferGeneration = mBufferCache.getGeneration();
+
     VulkanCommandBuffer* commands = mCurrentRenderPass.commandBuffer;
     VkCommandBuffer cmdbuffer = commands->buffer();
     commands->acquire(prim);
@@ -3247,6 +3246,14 @@ void VulkanDriver::prepareDraw() {
         }
         mPipelineState.bindInDraw.first = false;
     }
+
+    // The vertex and index buffers may have been replaced since they were bound, if that was in an
+    // earlier render pass.
+    if (UTILS_UNLIKELY(mRenderPrimitiveState.primitive &&
+                mRenderPrimitiveState.bufferGeneration != mBufferCache.getGeneration())) {
+        bindVertexAndIndexBuffers(mRenderPrimitiveState.primitive);
+    }
+
     VulkanCommandBuffer* commands = mCurrentRenderPass.commandBuffer;
     mDescriptorSetCache.commit(commands, mPipelineState.pipelineLayout,
             mPipelineState.descriptorSetMask);
@@ -3398,6 +3405,7 @@ void VulkanDriver::endCommandRecording() {
 void VulkanDriver::invalidateBoundState() {
     mPipelineCache.resetBoundPipeline();
     mDescriptorSetCache.resetCachedState();
+    mRenderPrimitiveState.primitive = {};
 }
 
 bool VulkanDriver::acquireNextSwapchainImage() {

@@ -18,7 +18,6 @@
 
 #include "VulkanBufferCache.h"
 #include "VulkanCommands.h"
-#include "VulkanContext.h"
 #include "VulkanHandles.h"
 #include "VulkanMemory.h"
 
@@ -33,18 +32,46 @@ using namespace bluevk;
 
 namespace filament::backend {
 
-VulkanBufferProxy::VulkanBufferProxy(VulkanContext const& context, VmaAllocator allocator,
-        VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, VulkanBufferBinding binding,
-        BufferUsage usage, uint32_t numBytes)
-        : mStagingBufferBypassEnabled(context.stagingBufferBypassEnabled()),
-          mAllocator(allocator),
+namespace {
+
+// How the draws access a buffer.
+struct ConsumerScope {
+    VkPipelineStageFlags stages;
+    VkAccessFlags access;
+};
+
+ConsumerScope getConsumerScope(VulkanBufferBinding binding) noexcept {
+    constexpr VkPipelineStageFlags SHADER_STAGES =
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    switch (binding) {
+        case VulkanBufferBinding::VERTEX:
+            return { VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT };
+        case VulkanBufferBinding::INDEX:
+            return { VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_INDEX_READ_BIT };
+        case VulkanBufferBinding::UNIFORM:
+            return { SHADER_STAGES, VK_ACCESS_UNIFORM_READ_BIT };
+        case VulkanBufferBinding::SHADER_STORAGE:
+            return { SHADER_STAGES, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+        case VulkanBufferBinding::UNKNOWN:
+            break;
+    }
+    return { 0, 0 };
+}
+
+} // namespace
+
+VulkanBufferProxy::VulkanBufferProxy(VmaAllocator allocator, VulkanStagePool& stagePool,
+        VulkanBufferCache& bufferCache, VulkanBufferBinding binding, BufferUsage usage,
+        uint32_t numBytes)
+        : mAllocator(allocator),
           mStagePool(stagePool),
           mBufferCache(bufferCache),
-          mBuffer(mBufferCache.acquire(binding, numBytes)),
+          mBuffer(mBufferCache.acquire(binding, usage, numBytes)),
+          mNumBytes(numBytes),
           mUsage(usage) {}
 
 VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, const void* cpuData,
-        uint32_t byteOffset, uint32_t numBytes) {
+        uint32_t byteOffset, uint32_t numBytes, bool unsynchronized) {
     // The frontend is what actually enforces this, via always-on preconditions on setBuffer() and
     // friends. This is only a debug-time invariant check on internal callers, catching a bad range
     // before it reaches the memcpy below or the vkCmdCopyBuffer on the staging path.
@@ -55,25 +82,33 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
     UTILS_UNUSED_IN_RELEASE uint32_t const capacity = mBuffer->getGpuBuffer()->numBytes;
     assert_invariant(numBytes <= capacity && byteOffset <= capacity - numBytes);
 
-    // The buffer is being read (or written by a pending copy) if any command buffer that used it
-    // is still recording or executing.
     auto const& ageCounter = commands.getAgeCounter();
-    bool isBeingRead = ageCounter.isInFlight(mBuffer->getAges());
 
-    // Check if we can just memcpy directly to the GPU memory.
-    bool const isMemcopyable = mBuffer->isMemcopyable();
-
-    // If the buffer is marked as shared, it is guaranteed to be safe to do a memcpy.
-    bool const isShared = any(mUsage & BufferUsage::SHARED_WRITE_BIT);
-
-    // Writing directly into a buffer that is not being read is gated behind the staging buffer
-    // bypass feature flag.
-    bool const isSafeToWrite = isShared || (mStagingBufferBypassEnabled && !isBeingRead);
+    // Check if we can just memcpy directly to the GPU memory. It is only mapped if that is allowed
+    // at all, see VulkanBufferCache::isHostMappable().
+    bool isSafeToWrite = false;
+    if (mBuffer->isMemcopyable()) {
+        if (any(mUsage & BufferUsage::SHARED_WRITE_BIT)) {
+            // If the buffer is marked as shared, it is guaranteed to be safe to do a memcpy.
+            isSafeToWrite = true;
+        } else if (unsynchronized) {
+            // This cannot conflict with the draws, but a copy that hasn't executed yet would
+            // overwrite the new data.
+            isSafeToWrite = !mBuffer->isWriteInFlight(ageCounter);
+        } else {
+            isSafeToWrite = !mBuffer->isInFlight(ageCounter);
+        }
+        if (!isSafeToWrite && byteOffset == 0 && numBytes >= mNumBytes) {
+            // None of the previous contents are needed.
+            orphan();
+            isSafeToWrite = mBuffer->isMemcopyable();
+        }
+    }
 
     // Proceed with memcpy directly into the buffer. This records no GPU work, so it neither needs
     // a command buffer nor starts one. Nor does any command buffer need to hold mBuffer: the ones
     // that read it already do, and this proxy holds it for any later use.
-    if (isSafeToWrite && isMemcopyable) {
+    if (isSafeToWrite) {
         char* dest = static_cast<char*>(mBuffer->getGpuBuffer()->allocationInfo.pMappedData) +
                      byteOffset;
         memcpy(dest, cpuData, numBytes);
@@ -84,11 +119,17 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
 
     // The staging path records a copy, so it needs the recording command buffer, which this may
     // start. Starting one may also release completed ages (see CommandBufferPool::getRecording()),
-    // but `isBeingRead` is not used past this point.
+    // but `isSafeToWrite` is not used past this point.
     VulkanCommandBuffer& cmdbuf = commands.get();
 
-    // Keep track of the VulkanBuffer usage
-    cmdbuf.acquire(mBuffer);
+    uint64_t const age = cmdbuf.age();
+
+    // Keep track of the VulkanBuffer usage. See referencedBy().
+    bool const isReadIn = mBuffer->isReadIn(age);
+    bool const isWrittenIn = mBuffer->isWrittenIn(age);
+    if (!isReadIn && !isWrittenIn) {
+        cmdbuf.acquire(mBuffer);
+    }
 
     // Note: this should be stored within the command buffer before going out of
     // scope, so that the command buffer can manage its lifecycle.
@@ -98,42 +139,40 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
     memcpy(stage->mapping(), cpuData, numBytes);
     vmaFlushAllocation(mAllocator, stage->memory(), stage->offset(), numBytes);
 
-    // This means that we're recording a write into a command buffer that has already used this
-    // buffer, so it needs to add a barrier (to protect the write from writing over a read).
-    // Note that a previous use may also be a staging copy; the barrier is then redundant but
-    // harmless, since the copy is already ordered before this one by the barrier issued after it.
-    bool const issueBarrier = mBuffer->getAges().contains(cmdbuf.age());
-
-    // If there was a previous read, then we need to make sure the following write is properly
-    // synced with the previous read.
-    if (issueBarrier) {
-        VkAccessFlags srcAccess = 0;
-        VkPipelineStageFlags srcStage = 0;
-        if (getBinding() == VulkanBufferBinding::UNIFORM) {
-            srcAccess = VK_ACCESS_SHADER_READ_BIT;
-            srcStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        } else if (getBinding() == VulkanBufferBinding::VERTEX) {
-            srcAccess = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-            srcStage = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-        } else if (getBinding() == VulkanBufferBinding::INDEX) {
-            srcAccess = VK_ACCESS_INDEX_READ_BIT;
-            srcStage = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-        }
-
-        if (srcStage != 0) {
-            VkBufferMemoryBarrier barrier = {
-                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                .srcAccessMask = srcAccess,
-                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .buffer = getVkBuffer(),
-                .offset = byteOffset,
-                .size = numBytes,
-            };
-            vkCmdPipelineBarrier(cmdbuf.buffer(), srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-                    nullptr, 1, &barrier, 0, nullptr);
-        }
+    // The copy must not overwrite the buffer before the draws that were already recorded have read
+    // it, nor execute before an earlier copy into the same range. The latter is not needed for
+    // copies into distinct ranges, or distinct buffers, so that they can execute in parallel.
+    //
+    // For the draws and copies in earlier command buffers, one barrier is enough, before the first
+    // copy of this one. But for the draws in this one, `isReadIn` remains true once the barrier has
+    // been issued, because those that follow do not call referencedBy() if the buffer is still
+    // bound.
+    ConsumerScope const consumer = getConsumerScope(getBinding());
+    VkPipelineStageFlags srcStage = 0;
+    VkAccessFlags srcAccess = 0;
+    if (isReadIn || (!isWrittenIn && mBuffer->isReadInFlight(ageCounter))) {
+        srcStage |= consumer.stages;
+        srcAccess |= consumer.access & VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    if (mBuffer->overlapsWriteIn(age, byteOffset, numBytes) ||
+            (!isWrittenIn && mBuffer->isWriteInFlight(ageCounter))) {
+        srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+        srcAccess |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+    if (srcStage != 0) {
+        VkBufferMemoryBarrier const barrier = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask = srcAccess,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = getVkBuffer(),
+            // All of the previous copies, see VulkanBuffer::markWritten().
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        vkCmdPipelineBarrier(cmdbuf.buffer(), srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                nullptr, 1, &barrier, 0, nullptr);
     }
 
     VkBufferCopy region = {
@@ -145,43 +184,25 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
 
     // The copy executes when `commands` executes. Until then, a later loadFromCpu() must not
     // memcpy into this buffer, or this pending copy would overwrite the newer data.
-    mBuffer->markInFlight(ageCounter, cmdbuf.age());
+    mBuffer->markWritten(ageCounter, age, byteOffset, numBytes);
 
-    // Firstly, ensure that the copy finishes before the next draw call.
-    // Secondly, in case the user decides to upload another chunk (without ever using the first one)
-    // we need to ensure that this upload completes first (hence
-    // dstStageMask=VK_PIPELINE_STAGE_TRANSFER_BIT).
-    VkAccessFlags dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    VkPipelineStageFlags dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
-
-    if (getBinding() == VulkanBufferBinding::VERTEX) {
-        dstAccessMask |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-        dstStageMask |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-    } else if (getBinding() == VulkanBufferBinding::INDEX) {
-        dstAccessMask |= VK_ACCESS_INDEX_READ_BIT;
-        dstStageMask |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-    } else if (getBinding() == VulkanBufferBinding::UNIFORM) {
-        dstAccessMask |= VK_ACCESS_UNIFORM_READ_BIT;
-        dstStageMask |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
-    } else if (getBinding() == VulkanBufferBinding::SHADER_STORAGE) {
-        // TODO: implement me
-    }
-
-    VkBufferMemoryBarrier barrier = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = dstAccessMask,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = getVkBuffer(),
-        .offset = byteOffset,
-        .size = numBytes,
-    };
-
-    vkCmdPipelineBarrier(cmdbuf.buffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, dstStageMask, 0, 0,
-            nullptr, 1, &barrier, 0, nullptr);
+    // Ensure that the copy finishes before the next draw call.
+    cmdbuf.addPendingTransferBarrier(consumer.stages, consumer.access);
 
     return &cmdbuf;
+}
+
+void VulkanBufferProxy::reset(VulkanCommands const& commands) {
+    // Without direct writes, the updates are ordered by barriers, so there is nothing to gain.
+    if (mBuffer->isMemcopyable() && mBuffer->isInFlight(commands.getAgeCounter())) {
+        orphan();
+    }
+}
+
+void VulkanBufferProxy::orphan() {
+    // A buffer only returns to the cache once no command buffer holds it, so this one is idle.
+    mBuffer = mBufferCache.acquire(getBinding(), mUsage, mNumBytes);
+    mGeneration = mBufferCache.nextGeneration();
 }
 
 VkBuffer VulkanBufferProxy::getVkBuffer() const noexcept {
@@ -199,11 +220,13 @@ void VulkanBufferProxy::referencedBy(VulkanCommandBuffer& commands,
     // mBuffer right after it was acquired into that command buffer (here or in loadFromCpu()), so a
     // known age means the buffer is already held.
     uint64_t const age = commands.age();
-    if (mBuffer->getAges().contains(age)) {
+    if (mBuffer->isReadIn(age)) {
         return;
     }
-    commands.acquire(mBuffer);
-    mBuffer->markInFlight(ageCounter, age);
+    if (!mBuffer->isWrittenIn(age)) {
+        commands.acquire(mBuffer);
+    }
+    mBuffer->markRead(ageCounter, age);
 }
 
 } // namespace filament::backend

@@ -208,15 +208,26 @@ VulkanDescriptorSet::VulkanDescriptorSet(fvkmemory::resource_ptr<VulkanDescripto
     mSets.push_back({ vkSet, std::move(onRecycleFn) });
 }
 
+VulkanDescriptorSet::UniformBuffer const& VulkanDescriptorSet::setUniformBuffer(
+        UniformBuffer ubo) {
+    ubo.generation = ubo.bufferObject->getGeneration();
+    for (auto& entry: mUniformBuffers) {
+        if (entry.binding == ubo.binding) {
+            entry = std::move(ubo);
+            return entry;
+        }
+    }
+    mUniformBuffers.push_back(std::move(ubo));
+    return mUniformBuffers.back();
+}
+
 void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands,
         fvkutils::CommandBufferAgeCounter const& ageCounter) {
     // This will store an age associated with this command buffer into the VulkanBuffer, which
     // will allow us to determine whether a barrier is necessary or not.
-    mUboMask.forEachSetBit([this, &commands, &ageCounter](size_t index) {
-        // delibrately not ref-counted to save some cycles.
-        auto* bo = static_cast<VulkanBufferObject*>(mResources[index].get());
-        bo->referencedBy(commands, ageCounter);
-    });
+    for (auto& ubo: mUniformBuffers) {
+        ubo.bufferObject->referencedBy(commands, ageCounter);
+    }
     // The VkDescriptorSet cannot be recycled until this command buffer has completed.
     ageCounter.markInFlight(mSets[mCurrentSetIndex].ages, commands.age());
 }
@@ -581,33 +592,53 @@ void VulkanVertexBuffer::setBuffer(fvkmemory::resource_ptr<VulkanBufferObject> b
         uint32_t index) {
     assert_invariant(index < mResources.size());
     size_t const count = vbi->getAttributeCount();
-    VkBuffer* const vkbuffers = getVkBuffers();
     int8_t const* const attribToBuffer = vbi->getAttributeToBuffer();
     for (size_t attribIndex = 0; attribIndex < count; attribIndex++) {
         if (attribToBuffer[attribIndex] == static_cast<int8_t>(index)) {
-            vkbuffers[attribIndex] = bufferObject->getVkBuffer();
             mAttributes.set(attribIndex);
         }
     }
     mResources[index] = bufferObject;
+    updateVkBuffers();
 }
 
-void VulkanVertexBuffer::referencedBy(VulkanCommandBuffer& commands,
-        fvkutils::CommandBufferAgeCounter const& ageCounter) {
-    for (auto& bo: mResources) {
+void VulkanVertexBuffer::updateVkBuffers() {
+    mGenerationSum = 0;
+    for (auto const& bo: mResources) {
         if (bo) {
-            bo->referencedBy(commands, ageCounter);
+            mGenerationSum += bo->getGeneration();
+        }
+    }
+    size_t const count = vbi->getAttributeCount();
+    int8_t const* const attribToBuffer = vbi->getAttributeToBuffer();
+    for (size_t attribIndex = 0; attribIndex < count; attribIndex++) {
+        if (mAttributes[attribIndex]) {
+            mBuffers[attribIndex] = mResources[attribToBuffer[attribIndex]]->getVkBuffer();
         }
     }
 }
 
-VulkanBufferObject::VulkanBufferObject(VulkanContext const& context, VmaAllocator allocator,
-        VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, uint32_t byteCount,
-        BufferObjectBinding bindingType, BufferUsage usage)
+void VulkanVertexBuffer::referencedBy(VulkanCommandBuffer& commands,
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
+    uint64_t generationSum = 0;
+    for (auto& bo: mResources) {
+        if (bo) {
+            bo->referencedBy(commands, ageCounter);
+            generationSum += bo->getGeneration();
+        }
+    }
+    if (UTILS_UNLIKELY(generationSum != mGenerationSum)) {
+        updateVkBuffers();
+    }
+}
+
+VulkanBufferObject::VulkanBufferObject(VmaAllocator allocator, VulkanStagePool& stagePool,
+        VulkanBufferCache& bufferCache, uint32_t byteCount, BufferObjectBinding bindingType,
+        BufferUsage usage)
     : HwBufferObject(byteCount, false),
       bindingType(bindingType),
-      mBuffer(context, allocator, stagePool, bufferCache, getBufferObjectBinding(bindingType),
-              usage, byteCount) {}
+      mBuffer(allocator, stagePool, bufferCache, getBufferObjectBinding(bindingType), usage,
+              byteCount) {}
 
 VulkanRenderPrimitive::VulkanRenderPrimitive(PrimitiveType pt,
         fvkmemory::resource_ptr<VulkanVertexBuffer> vb,

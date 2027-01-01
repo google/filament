@@ -17,6 +17,7 @@
 #ifndef TNT_FILAMENT_BACKEND_CACHING_VULKANDESCRIPTORSETCACHE_H
 #define TNT_FILAMENT_BACKEND_CACHING_VULKANDESCRIPTORSETCACHE_H
 
+#include "VulkanBufferCache.h"
 #include "VulkanHandles.h"
 
 #include "vulkan/memory/ResourcePointer.h"
@@ -51,16 +52,18 @@ public:
     using DescriptorCount = VulkanDescriptorSetLayout::Count;
 
     // `ageCounter` is the counter shared by the command buffer pools (see
-    // VulkanCommands::getAgeCounter()), and must outlive this cache.
+    // VulkanCommands::getAgeCounter()). `bufferCache` tells when uniform buffers may have been
+    // replaced. Both must outlive this cache.
     VulkanDescriptorSetCache(VkDevice device, fvkmemory::ResourceManager* resourceManager,
-            fvkutils::CommandBufferAgeCounter const& ageCounter);
+            fvkutils::CommandBufferAgeCounter const& ageCounter,
+            VulkanBufferCache const& bufferCache);
     ~VulkanDescriptorSetCache();
 
     void terminate() noexcept;
 
     void updateBuffer(fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t binding,
-            fvkmemory::resource_ptr<VulkanBufferObject> bufferObject, VkDeviceSize offset,
-            VkDeviceSize size) noexcept;
+            fvkmemory::resource_ptr<VulkanBufferObject> bufferObject, uint32_t offset,
+            uint32_t size) noexcept;
 
     void updateSampler(fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t binding,
             fvkmemory::resource_ptr<VulkanTexture> texture, VkSampler sampler) noexcept;
@@ -79,8 +82,9 @@ public:
     fvkmemory::resource_ptr<VulkanDescriptorSet> createSet(Handle<HwDescriptorSet> handle,
             fvkmemory::resource_ptr<VulkanDescriptorSetLayout> layout);
 
-    // Create and set as current a new VkDescriptorSet using the `set` currently bound layout and
-    // copy all the bindings and ignoring the samplers bindings in the `samplerMask`.
+    // Create and set as current a new VkDescriptorSet using the `set` currently bound layout. This
+    // copies all the sampler bindings, except for those in `samplerMask`, and writes the current
+    // VkBuffer of each uniform buffer.
     void cloneSet(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
             fvkutils::SamplerBitmask samplerMask) noexcept;
 
@@ -100,19 +104,28 @@ public:
     void resetCachedState() noexcept { mLastBoundInfo = {}; }
 
 private:
-    void copySet(VkDescriptorSet srcSet, VkDescriptorSet destSet,
-            fvkutils::SamplerBitmask copyBindings) const;
+    // Clones `set` if any of its uniform buffers was replaced since it was last written.
+    void refreshUniformBuffers(fvkmemory::resource_ptr<VulkanDescriptorSet> set) noexcept;
 
     class DescriptorInfinitePool;
+
+    // The dynamic offsets of the set at each index, in binding order. Only the first
+    // `uniqueDynamicUboCount` offsets of each set are used.
+    using DynamicOffsetsArray =
+            std::array<std::array<uint32_t, VulkanDescriptorSetLayout::MAX_DYNAMIC_UBO_COUNT>,
+                    UNIQUE_DESCRIPTOR_SET_COUNT>;
 
     VkDevice mDevice;
     fvkmemory::ResourceManager* mResourceManager;
     // Tells which command buffers are still in flight. It is used to record which command buffers
     // bind a set, and to only recycle a retired VkDescriptorSet once all of them have completed.
     fvkutils::CommandBufferAgeCounter const& mAgeCounter;
+    VulkanBufferCache const& mBufferCache;
     std::unique_ptr<DescriptorInfinitePool> mDescriptorPool;
     std::pair<VulkanAttachment, VkDescriptorImageInfo> mInputAttachment;
     DescriptorSetArray mStashedSets = {};
+    // The offsets that were given to bind() with each stashed set.
+    DynamicOffsetsArray mStashedOffsets = {};
 
     // What vkCmdBindDescriptorSets has bound in the command buffer of age `age`. Descriptor set
     // bindings persist across draws (and pipeline layout changes, see commit()) within a command
@@ -133,6 +146,8 @@ private:
         // place. A VkDescriptorSet is only recycled once no command buffer can use it, so within
         // one command buffer equal handles mean the same descriptors.
         std::array<VkDescriptorSet, UNIQUE_DESCRIPTOR_SET_COUNT> boundVkSets = {};
+        // The dynamic offsets that were last bound at each index, for the set in boundSets.
+        DynamicOffsetsArray boundOffsets = {};
     } mLastBoundInfo;
 };
 

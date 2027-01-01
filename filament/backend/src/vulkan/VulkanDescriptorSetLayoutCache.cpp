@@ -19,6 +19,7 @@
 #include "VulkanHandles.h"
 
 #include <utils/Hash.h>
+#include <utils/Panic.h>
 
 namespace filament::backend {
 
@@ -166,6 +167,12 @@ VkDescriptorSetLayout VulkanDescriptorSetLayoutCache::getVkLayout(
 fvkmemory::resource_ptr<VulkanDescriptorSetLayout> VulkanDescriptorSetLayoutCache::createLayout(
         Handle<HwDescriptorSetLayout> handle, backend::DescriptorSetLayout&& info) {
     BitmaskGroup maskGroup = VulkanDescriptorSetLayout::Bitmask::fromLayoutDescription(info);
+    // VulkanDescriptorSetCache stores the dynamic offsets in arrays of this size.
+    uint32_t const dynamicUboCount =
+            VulkanDescriptorSetLayout::Count::fromLayoutBitmask(maskGroup).dynamicUbo;
+    FILAMENT_CHECK_PRECONDITION(dynamicUboCount <= VulkanDescriptorSetLayout::MAX_DYNAMIC_UBO_COUNT)
+            << "Too many dynamic uniform buffers in a descriptor set layout: " << dynamicUboCount
+            << " (max=" << +VulkanDescriptorSetLayout::MAX_DYNAMIC_UBO_COUNT << ")";
     auto layout = fvkmemory::resource_ptr<VulkanDescriptorSetLayout>::make(mResourceManager, handle,
             std::move(info), getVkLayout(maskGroup));
     return layout;

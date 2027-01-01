@@ -310,7 +310,7 @@ TEST_F(BackendTest, VulkanSkipFrameReclaimsAndEvictsCaches) {
     auto blitStageTex = api.createTexture(SamplerType::SAMPLER_2D, 1, TextureFormat::RGBA16F, 1,
             8, 8, 1, TextureUsage::SAMPLEABLE | TextureUsage::UPLOADABLE);
 
-    // Persistent and temporary uniform buffers (populate VulkanStagePool segments & VulkanBufferCache).
+    // Persistent and temporary uniform buffers (populate VulkanBufferCache).
     auto persistentUbo = api.createBufferObject(sizeof(SimpleMaterialParams),
             BufferObjectBinding::UNIFORM, BufferUsage::STATIC);
     auto tempUbo = api.createBufferObject(sizeof(SimpleMaterialParams),
@@ -354,6 +354,12 @@ TEST_F(BackendTest, VulkanSkipFrameReclaimsAndEvictsCaches) {
         api.bindRenderPrimitive(triangle.getRenderPrimitive());
         api.draw2(0, 3, 1);
         api.endRenderPass();
+        // A partial update of a buffer that is in use needs a VulkanStagePool segment.
+        auto* const color = static_cast<float4*>(std::malloc(sizeof(float4)));
+        ASSERT_NE(color, nullptr);
+        *color = float4(0, 1, 0, 1);
+        api.updateBufferObject(persistentUbo, BufferDescriptor(color, sizeof(float4),
+                [](void* buf, size_t, void*) { std::free(buf); }, nullptr), 0);
         api.commit(swapChain);
     }
 

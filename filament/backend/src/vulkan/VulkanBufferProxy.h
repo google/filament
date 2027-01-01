@@ -19,7 +19,6 @@
 
 #include "VulkanBufferCache.h"
 #include "VulkanCommands.h"
-#include "VulkanContext.h"
 #include "VulkanMemory.h"
 #include "VulkanStagePool.h"
 
@@ -37,18 +36,32 @@ struct VulkanCommandBuffer;
 // `VulkanBuffer` it references at runtime, wihtout affecting any external objects.
 class VulkanBufferProxy {
 public:
-    VulkanBufferProxy(VulkanContext const& context, VmaAllocator allocator,
-            VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, VulkanBufferBinding binding,
-            BufferUsage usage, uint32_t numBytes);
+    VulkanBufferProxy(VmaAllocator allocator, VulkanStagePool& stagePool,
+            VulkanBufferCache& bufferCache, VulkanBufferBinding binding, BufferUsage usage,
+            uint32_t numBytes);
 
     // Uploads `numBytes` of `cpuData` at `byteOffset`. This either writes straight into the
     // buffer's memory, or records a staging copy into the recording command buffer of `commands`.
     // A command buffer is only started (via VulkanCommands::get()) for the staging copy. Returns
     // the command buffer that the copy was recorded into, or nullptr if no GPU work was needed.
+    //
+    // This may replace the backing VulkanBuffer if the update covers all of it, see
+    // getGeneration(). If `unsynchronized` is true, then the caller guarantees that no draw that
+    // was already recorded reads the updated range.
     VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
-            uint32_t byteOffset, uint32_t numBytes);
+            uint32_t byteOffset, uint32_t numBytes, bool unsynchronized = false);
+
+    // Discards the contents of this buffer. If it is in flight, and could be written directly
+    // otherwise, then this replaces the backing VulkanBuffer with an idle one, such that the next
+    // loadFromCpu() needs neither a staging copy nor a barrier. The command buffers that use the
+    // previous one keep it alive until they complete, after which it is recycled.
+    void reset(VulkanCommands const& commands);
 
     VkBuffer getVkBuffer() const noexcept;
+
+    // Changes each time the backing VulkanBuffer, and therefore getVkBuffer(), is replaced. It only
+    // ever increases.
+    uint64_t getGeneration() const noexcept { return mGeneration; }
 
     // Records that `commands` reads from this buffer: the command buffer holds the backing
     // VulkanBuffer until it completes, and loadFromCpu() will not memcpy into it (and will issue a
@@ -60,12 +73,17 @@ public:
 private:
     VulkanBufferBinding getBinding() const noexcept;
 
-    bool const mStagingBufferBypassEnabled;
+    void orphan();
+
     VmaAllocator mAllocator;
     VulkanStagePool& mStagePool;
     VulkanBufferCache& mBufferCache;
 
     fvkmemory::resource_ptr<VulkanBuffer> mBuffer;
+
+    uint64_t mGeneration = 0;
+    // The size that was asked for. The backing VulkanBuffer may be larger.
+    uint32_t const mNumBytes;
 
     BufferUsage const mUsage;
 };

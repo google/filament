@@ -60,6 +60,10 @@ struct VulkanBufferObject;
 struct VulkanDescriptorSetLayout : public HwDescriptorSetLayout, fvkmemory::Resource {
     static constexpr uint8_t UNIQUE_DESCRIPTOR_SET_COUNT = 4;
     static constexpr uint8_t MAX_BINDINGS = filament::backend::MAX_DESCRIPTOR_COUNT;
+    // The maximum number of dynamic uniform buffers in one set. Filament needs at most 2 (see
+    // perRenderableDescriptorSetLayoutList), and Vulkan does not guarantee more than 8 for a whole
+    // pipeline layout (see maxDescriptorSetUniformBuffersDynamic).
+    static constexpr uint8_t MAX_DYNAMIC_UBO_COUNT = 8;
 
     using DescriptorSetLayoutArray = std::array<VkDescriptorSetLayout,
             VulkanDescriptorSetLayout::UNIQUE_DESCRIPTOR_SET_COUNT>;
@@ -167,21 +171,25 @@ public:
         return mSets[mCurrentSetIndex].vkSet;
     }
 
-    void setOffsets(backend::DescriptorSetOffsetArray&& offsets) noexcept {
-        mOffsets = std::move(offsets);
-    }
-
-    backend::DescriptorSetOffsetArray const* getOffsets() {
-        return &mOffsets;
-    }
-
+    // Keeps `res` alive for as long as this set. Use setUniformBuffer() for uniform buffers.
     template<typename Resource>
     void acquire(fvkmemory::resource_ptr<Resource> res) {
-        if (res->template isType<VulkanBufferObject>()) {
-            mUboMask.set(mResources.size());
-        }
         mResources.push_back(res);
     }
+
+    struct UniformBuffer {
+        fvkmemory::resource_ptr<VulkanBufferObject> bufferObject;
+        uint32_t offset;
+        uint32_t size;
+        // The generation of `bufferObject` when its VkBuffer was last written into the current
+        // VkDescriptorSet. See VulkanBufferProxy::getGeneration().
+        uint64_t generation;
+        uint8_t binding;
+        bool isDynamic;
+    };
+
+    // Records `ubo` with its current generation, in place of the one at the same binding, if any.
+    UniformBuffer const& setUniformBuffer(UniformBuffer ubo);
 
     // Records that `commands` binds the current VkDescriptorSet, and reads from its uniform
     // buffers.
@@ -230,12 +238,12 @@ private:
     };
 
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> mLayout;
-    backend::DescriptorSetOffsetArray mOffsets;
     std::vector<fvkmemory::resource_ptr<fvkmemory::Resource>> mResources;
     size_t mCurrentSetIndex;
     std::vector<InternalVkSet> mSets;
-    // Bit `i` is set if mResources[i] is a uniform buffer.
-    fvkutils::UniformBufferBitmask mUboMask;
+    std::vector<UniformBuffer> mUniformBuffers;
+    // The value of VulkanBufferCache::getGeneration() when mUniformBuffers were last checked.
+    uint64_t mBufferGeneration = 0;
 };
 
 struct VulkanMemoryMappedBuffer : public HwMemoryMappedBuffer, Resource {
@@ -450,9 +458,8 @@ struct VulkanVertexBuffer : public HwVertexBuffer, fvkmemory::Resource {
             fvkmemory::resource_ptr<VulkanVertexBufferInfo> vbi);
     void setBuffer(fvkmemory::resource_ptr<VulkanBufferObject> bufferObject, uint32_t index);
 
-    // TODO: because VulkanBufferObject is backed by VulkanBufferProxy, which could switch out the
-    // backing VkBuffer, we cannot store the VkBuffers for optimization here. We could store a dirty
-    // bit to indicate if a VkBuffer has changed maybe.
+    // The buffer objects may replace their VkBuffer, so these are only up to date after
+    // referencedBy().
     inline VkBuffer const* getVkBuffers() const { return mBuffers.data(); }
     inline VkBuffer* getVkBuffers() { return mBuffers.data(); }
     fvkmemory::resource_ptr<VulkanVertexBufferInfo> vbi;
@@ -462,26 +469,31 @@ struct VulkanVertexBuffer : public HwVertexBuffer, fvkmemory::Resource {
         return mAttributes == vbi->getDeclaredAttributes();
     }
 
-    // Records that `commands` reads from the attached buffer objects.
+    // Records that `commands` reads from the attached buffer objects, and updates getVkBuffers().
     void referencedBy(VulkanCommandBuffer& commands,
             fvkutils::CommandBufferAgeCounter const& ageCounter);
 
 private:
+    void updateVkBuffers();
+
     utils::FixedCapacityVector<VkBuffer> mBuffers;
     // The buffer object attached at each buffer index. Command buffers that read from a buffer
     // object hold its backing memory via referencedBy(), so replacing an entry here is safe.
     std::array<fvkmemory::resource_ptr<VulkanBufferObject>, MAX_VERTEX_BUFFER_COUNT> mResources;
     VulkanVertexBufferInfo::AttributeBitSet mAttributes;
+    // The sum of the generations of mResources when mBuffers was last updated. Generations only
+    // increase, so the sum changes whenever any of them does.
+    uint64_t mGenerationSum = 0;
 };
 
 struct VulkanIndexBuffer : public HwIndexBuffer, fvkmemory::Resource {
-    VulkanIndexBuffer(VulkanContext const& context, VmaAllocator allocator,
-            VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, uint8_t elementSize,
-            uint32_t indexCount)
+    VulkanIndexBuffer(VmaAllocator allocator, VulkanStagePool& stagePool,
+            VulkanBufferCache& bufferCache, uint8_t elementSize, uint32_t indexCount,
+            BufferUsage usage)
         : HwIndexBuffer(elementSize, indexCount, false),
           indexType(elementSize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32),
-          mBuffer(context, allocator, stagePool, bufferCache, VulkanBufferBinding::INDEX,
-                  BufferUsage::STATIC, elementSize * indexCount) {}
+          mBuffer(allocator, stagePool, bufferCache, VulkanBufferBinding::INDEX, usage,
+                  elementSize * indexCount) {}
 
     // See VulkanBufferProxy::loadFromCpu().
     inline VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
@@ -503,17 +515,23 @@ private:
 };
 
 struct VulkanBufferObject : public HwBufferObject, fvkmemory::Resource {
-    VulkanBufferObject(VulkanContext const& context, VmaAllocator allocator,
-            VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, uint32_t byteCount,
-            BufferObjectBinding bindingType, BufferUsage usage);
+    VulkanBufferObject(VmaAllocator allocator, VulkanStagePool& stagePool,
+            VulkanBufferCache& bufferCache, uint32_t byteCount, BufferObjectBinding bindingType,
+            BufferUsage usage);
 
     // See VulkanBufferProxy::loadFromCpu().
     inline VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
-            uint32_t byteOffset, uint32_t numBytes) {
-        return mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
+            uint32_t byteOffset, uint32_t numBytes, bool unsynchronized = false) {
+        return mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes, unsynchronized);
     }
 
+    // See VulkanBufferProxy::reset().
+    inline void reset(VulkanCommands const& commands) { mBuffer.reset(commands); }
+
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
+
+    // See VulkanBufferProxy::getGeneration().
+    inline uint64_t getGeneration() const noexcept { return mBuffer.getGeneration(); }
 
     inline void referencedBy(VulkanCommandBuffer& commands,
             fvkutils::CommandBufferAgeCounter const& ageCounter) {

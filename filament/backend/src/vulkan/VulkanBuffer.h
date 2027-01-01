@@ -26,6 +26,7 @@
 
 #include <utils/debug.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <utility>
@@ -50,17 +51,55 @@ public:
 
     VulkanGpuBuffer const* getGpuBuffer() const { return mGpuBuffer; }
 
-    // Records that the command buffer of age `age`, which must still be recording, reads from or
-    // writes into this buffer (e.g. a draw that reads it, or a vkCmdCopyBuffer into it).
-    void markInFlight(fvkutils::CommandBufferAgeCounter const& ageCounter, uint64_t age) {
-        ageCounter.markInFlight(mAges, age);
+    // Records that the command buffer of age `age`, which must still be recording, reads from this
+    // buffer (i.e. a draw that uses it).
+    void markRead(fvkutils::CommandBufferAgeCounter const& ageCounter, uint64_t age) {
+        ageCounter.markInFlight(mReadAges, age);
     }
 
-    // Returns the ages of the command buffers that read from or wrote into this buffer. Some of
-    // them may have completed since; use CommandBufferAgeCounter::isInFlight() to
-    // find the ones that are still in flight.
-    fvkutils::AgeSet const& getAges() const {
-        return mAges;
+    // Records that the command buffer of age `age`, which must still be recording, copies into
+    // [byteOffset, byteOffset + numBytes). If that overlaps an earlier copy of the same command
+    // buffer (see overlapsWriteIn()), then the caller must have ordered them with a barrier that
+    // covers the whole buffer.
+    void markWritten(fvkutils::CommandBufferAgeCounter const& ageCounter, uint64_t age,
+            uint32_t byteOffset, uint32_t numBytes) {
+        uint32_t const byteEnd = byteOffset + numBytes;
+        if (!isWrittenIn(age) || overlapsWriteIn(age, byteOffset, numBytes)) {
+            mWriteBegin = byteOffset;
+            mWriteEnd = byteEnd;
+        } else {
+            mWriteBegin = std::min(mWriteBegin, byteOffset);
+            mWriteEnd = std::max(mWriteEnd, byteEnd);
+        }
+        ageCounter.markInFlight(mWriteAges, age);
+    }
+
+    bool isReadIn(uint64_t age) const noexcept { return mReadAges.contains(age); }
+
+    bool isWrittenIn(uint64_t age) const noexcept { return mWriteAges.contains(age); }
+
+    // Returns true if the command buffer of age `age` may already have copied into
+    // [byteOffset, byteOffset + numBytes) without a barrier since. Only the smallest range that
+    // covers the previous copies is tracked, so this can be true for a gap between them.
+    bool overlapsWriteIn(uint64_t age, uint32_t byteOffset, uint32_t numBytes) const noexcept {
+        return isWrittenIn(age) && byteOffset < mWriteEnd && mWriteBegin < byteOffset + numBytes;
+    }
+
+    // Returns true if a command buffer that reads from this buffer is still recording or executing.
+    bool isReadInFlight(fvkutils::CommandBufferAgeCounter const& ageCounter) const noexcept {
+        return ageCounter.isInFlight(mReadAges);
+    }
+
+    // Returns true if a command buffer that copies into this buffer is still recording or
+    // executing.
+    bool isWriteInFlight(fvkutils::CommandBufferAgeCounter const& ageCounter) const noexcept {
+        return ageCounter.isInFlight(mWriteAges);
+    }
+
+    // Returns true if a command buffer that reads from, or copies into, this buffer is still
+    // recording or executing.
+    bool isInFlight(fvkutils::CommandBufferAgeCounter const& ageCounter) const noexcept {
+        return isReadInFlight(ageCounter) || isWriteInFlight(ageCounter);
     }
 
     bool isMemcopyable() const {
@@ -72,7 +111,15 @@ private:
     VulkanGpuBuffer const* mGpuBuffer;
     OnRecycle mOnRecycleFn;
 
-    fvkutils::AgeSet mAges;
+    // The ages of the command buffers that read from, and copied into, this buffer. Some of them
+    // may have completed since.
+    fvkutils::AgeSet mReadAges;
+    fvkutils::AgeSet mWriteAges;
+
+    // The range written by the last command buffer that copied into this buffer. See
+    // overlapsWriteIn().
+    uint32_t mWriteBegin = 0;
+    uint32_t mWriteEnd = 0;
 };
 
 }// namespace filament::backend
