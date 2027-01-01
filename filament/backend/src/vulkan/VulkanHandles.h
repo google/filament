@@ -60,6 +60,10 @@ struct VulkanBufferObject;
 struct VulkanDescriptorSetLayout : public HwDescriptorSetLayout, fvkmemory::Resource {
     static constexpr uint8_t UNIQUE_DESCRIPTOR_SET_COUNT = 4;
     static constexpr uint8_t MAX_BINDINGS = filament::backend::MAX_DESCRIPTOR_COUNT;
+    // The maximum number of dynamic uniform buffers in one set. Filament needs at most 2 (see
+    // perRenderableDescriptorSetLayoutList), and Vulkan does not guarantee more than 8 for a whole
+    // pipeline layout (see maxDescriptorSetUniformBuffersDynamic).
+    static constexpr uint8_t MAX_DYNAMIC_UBO_COUNT = 8;
 
     using DescriptorSetLayoutArray = std::array<VkDescriptorSetLayout,
             VulkanDescriptorSetLayout::UNIQUE_DESCRIPTOR_SET_COUNT>;
@@ -167,26 +171,27 @@ public:
         return mSets[mCurrentSetIndex].vkSet;
     }
 
-    void setOffsets(backend::DescriptorSetOffsetArray&& offsets) noexcept {
-        mOffsets = std::move(offsets);
-    }
-
-    backend::DescriptorSetOffsetArray const* getOffsets() {
-        return &mOffsets;
-    }
-
     template<typename Resource>
     void acquire(fvkmemory::resource_ptr<Resource> res) {
         if (res->template isType<VulkanBufferObject>()) {
             mUboMask.set(mResources.size());
         }
         mResources.push_back(res);
+        // `res` was not in the set the last time that referencedBy() was called.
+        mReferencedAge = 0;
     }
 
     // Records that `commands` binds the current VkDescriptorSet, and reads from its uniform
     // buffers.
     void referencedBy(VulkanCommandBuffer& commands,
             fvkutils::CommandBufferAgeCounter const& ageCounter);
+
+    // Returns true if `commands` was the last command buffer passed to referencedBy(), and neither
+    // the current VkDescriptorSet nor its contents have changed since. Calling referencedBy() again
+    // would then have no effect.
+    bool isReferencedBy(VulkanCommandBuffer const& commands) const noexcept {
+        return mReferencedAge == commands.age();
+    }
 
     // The current layout used by the descriptor set. This one will match the bindings, including
     // external samplers data.
@@ -230,12 +235,13 @@ private:
     };
 
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> mLayout;
-    backend::DescriptorSetOffsetArray mOffsets;
     std::vector<fvkmemory::resource_ptr<fvkmemory::Resource>> mResources;
     size_t mCurrentSetIndex;
     std::vector<InternalVkSet> mSets;
     // Bit `i` is set if mResources[i] is a uniform buffer.
     fvkutils::UniformBufferBitmask mUboMask;
+    // See isReferencedBy(). 0 is not the age of any command buffer.
+    uint64_t mReferencedAge = 0;
 };
 
 struct VulkanMemoryMappedBuffer : public HwMemoryMappedBuffer, Resource {

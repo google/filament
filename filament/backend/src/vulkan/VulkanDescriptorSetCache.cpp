@@ -296,7 +296,11 @@ void VulkanDescriptorSetCache::terminate() noexcept{
 void VulkanDescriptorSetCache::bind(uint8_t setIndex,
         fvkmemory::resource_ptr<VulkanDescriptorSet> set,
         backend::DescriptorSetOffsetArray&& offsets) {
-    set->setOffsets(std::move(offsets));
+    // The offsets live in the command stream, so they are gone once this command has executed. Copy
+    // them, since the set may be bound much later (or bound again, see commit()).
+    uint8_t const offsetCount = set->uniqueDynamicUboCount;
+    assert_invariant(offsetCount == 0 || !offsets.empty());
+    std::copy_n(offsets.data(), offsetCount, mStashedOffsets[setIndex].begin());
     mStashedSets[setIndex] = set;
 }
 
@@ -306,6 +310,11 @@ void VulkanDescriptorSetCache::unbind(uint8_t setIndex) {
     mLastBoundInfo.boundSets[setIndex] = {};
     mLastBoundInfo.boundVkSets[setIndex] = VK_NULL_HANDLE;
     mLastBoundInfo.boundWithLayout.unset(setIndex);
+}
+
+void VulkanDescriptorSetCache::invalidateBindings() noexcept {
+    // commit() binds a set again when its VkDescriptorSet is not the one recorded here.
+    mLastBoundInfo.boundVkSets = {};
 }
 
 void VulkanDescriptorSetCache::commit(VulkanCommandBuffer* commands,
@@ -356,10 +365,13 @@ void VulkanDescriptorSetCache::commit(VulkanCommandBuffer* commands,
         bool const sameVkSet = set->getVkSet() == last.boundVkSets[index];
         bool needsBind;
         if (mStashedSets[index]) {
-            // Sets with dynamic UBOs are always re-bound, since bind() may have changed their
-            // offsets.
-            bool const alreadyBound = sameLayout && last.boundWithLayout[index] && sameVkSet;
-            needsBind = !alreadyBound || set->uniqueDynamicUboCount > 0;
+            auto const& offsets = mStashedOffsets[index];
+            bool const sameOffsets = std::equal(offsets.begin(),
+                    offsets.begin() + set->uniqueDynamicUboCount, last.boundOffsets[index].begin());
+            // isReferencedBy() is false if the contents of the set changed after it was bound.
+            bool const alreadyBound = sameLayout && last.boundWithLayout[index] && sameVkSet &&
+                    sameOffsets && set->isReferencedBy(*commands);
+            needsBind = !alreadyBound;
         } else {
             // Still bound from an earlier commit, with unchanged offsets. It only needs to be
             // re-bound if its VkDescriptorSet has changed (or was cleared by a prior disturbance).
@@ -374,19 +386,48 @@ void VulkanDescriptorSetCache::commit(VulkanCommandBuffer* commands,
     });
 
     if (bindMask.any()) {
-        VkCommandBuffer const cmdbuffer = commands->buffer();
+        // Each run of consecutive sets is bound with a single call. A call takes the offsets of all
+        // of its sets as one array, in set order.
+        std::array<uint32_t, UNIQUE_DESCRIPTOR_SET_COUNT *
+                VulkanDescriptorSetLayout::MAX_DYNAMIC_UBO_COUNT> runOffsets;
+        uint32_t runOffsetCount = 0;
+        uint32_t runFirst = 0;
+        uint32_t runCount = 0;
+        auto const bindRun = [&]() {
+            if (runCount > 0) {
+                vkCmdBindDescriptorSets(commands->buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        pipelineLayout, runFirst, runCount, &last.boundVkSets[runFirst],
+                        runOffsetCount, runOffsets.data());
+            }
+        };
+
         bindMask.forEachSetBit([&](size_t index) {
-            // Copy, since getSet() may return a reference to last.boundSets[index], which is
-            // overwritten below.
-            fvkmemory::resource_ptr<VulkanDescriptorSet> set = getSet(index);
-            VkDescriptorSet const vkset = set->getVkSet();
-            commands->acquire(set);
-            vkCmdBindDescriptorSets(cmdbuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
-                    index, 1, &vkset, set->uniqueDynamicUboCount, set->getOffsets()->data());
-            set->referencedBy(*commands, mAgeCounter);
-            last.boundSets[index] = set;
-            last.boundVkSets[index] = vkset;
+            if (index != runFirst + runCount) {
+                bindRun();
+                runFirst = uint32_t(index);
+                runCount = 0;
+                runOffsetCount = 0;
+            }
+
+            if (mStashedSets[index]) {
+                last.boundSets[index] = mStashedSets[index];
+                last.boundOffsets[index] = mStashedOffsets[index];
+            }
+            auto& set = last.boundSets[index];
+            last.boundVkSets[index] = set->getVkSet();
+
+            std::copy_n(last.boundOffsets[index].begin(), set->uniqueDynamicUboCount,
+                    runOffsets.begin() + runOffsetCount);
+            runOffsetCount += set->uniqueDynamicUboCount;
+            runCount++;
+
+            // When only the offsets changed, `commands` already holds the set and its buffers.
+            if (!set->isReferencedBy(*commands)) {
+                commands->acquire(set);
+                set->referencedBy(*commands, mAgeCounter);
+            }
         });
+        bindRun();
 
         // Any set above `disturbedFrom` that was not re-bound in this commit may have been
         // disturbed in Vulkan, so forget its bound VkDescriptorSet (while keeping boundSets so a

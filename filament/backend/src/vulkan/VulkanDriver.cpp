@@ -2678,6 +2678,11 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     vkCmdBeginRenderPass(cmdbuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 
+    // With multiview, all the state that was set before is undefined at the start of a subpass.
+    if (rpkey.base.viewCount > 1) {
+        mDescriptorSetCache.invalidateBindings();
+    }
+
     VkViewport viewport = {
         .x = (float) params.viewport.left,
         .y = (float) params.viewport.bottom,
@@ -2737,6 +2742,11 @@ void VulkanDriver::nextSubpass(int) {
 
     vkCmdNextSubpass(mCurrentRenderPass.commandBuffer->buffer(),
             VK_SUBPASS_CONTENTS_INLINE);
+
+    // See beginRenderPass().
+    if (renderTarget->getBaseRenderPassKey(mCurrentRenderPass.params.subpassMask).viewCount > 1) {
+        mDescriptorSetCache.invalidateBindings();
+    }
 
     mPipelineCache.bindRenderPass(mCurrentRenderPass.renderPass,
             ++mCurrentRenderPass.currentSubpass);

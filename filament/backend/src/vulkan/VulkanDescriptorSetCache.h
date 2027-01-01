@@ -73,6 +73,11 @@ public:
 
     void unbind(uint8_t setIndex);
 
+    // Forgets what is bound in the command buffer, but not the sets and offsets given to bind(). The
+    // next draws then bind the sets that they use again. This must be called whenever Vulkan makes
+    // the bindings undefined within a command buffer.
+    void invalidateBindings() noexcept;
+
     void commit(VulkanCommandBuffer* commands, VkPipelineLayout pipelineLayout,
             fvkutils::DescriptorSetMask const& setMask);
 
@@ -105,6 +110,12 @@ private:
 
     class DescriptorInfinitePool;
 
+    // The dynamic offsets of the set at each index, in binding order. Only the first
+    // `uniqueDynamicUboCount` offsets of each set are used.
+    using DynamicOffsetsArray =
+            std::array<std::array<uint32_t, VulkanDescriptorSetLayout::MAX_DYNAMIC_UBO_COUNT>,
+                    UNIQUE_DESCRIPTOR_SET_COUNT>;
+
     VkDevice mDevice;
     fvkmemory::ResourceManager* mResourceManager;
     // Tells which command buffers are still in flight. It is used to record which command buffers
@@ -113,6 +124,8 @@ private:
     std::unique_ptr<DescriptorInfinitePool> mDescriptorPool;
     std::pair<VulkanAttachment, VkDescriptorImageInfo> mInputAttachment;
     DescriptorSetArray mStashedSets = {};
+    // The offsets that were given to bind() with each stashed set.
+    DynamicOffsetsArray mStashedOffsets = {};
 
     // What vkCmdBindDescriptorSets has bound in the command buffer of age `age`. Descriptor set
     // bindings persist across draws (and pipeline layout changes, see commit()) within a command
@@ -133,6 +146,8 @@ private:
         // place. A VkDescriptorSet is only recycled once no command buffer can use it, so within
         // one command buffer equal handles mean the same descriptors.
         std::array<VkDescriptorSet, UNIQUE_DESCRIPTOR_SET_COUNT> boundVkSets = {};
+        // The dynamic offsets that were last bound at each index, for the set in boundSets.
+        DynamicOffsetsArray boundOffsets = {};
     } mLastBoundInfo;
 };
 
