@@ -3855,6 +3855,23 @@ TEST_F(glTFIOTest, UnsupportedPrimitiveTypeIsRejected) {
     }
 }
 
+// glTF 2.0 spec, "Interpolation" appendix: the tangent terms of a CUBICSPLINE segment are
+// scaled by the keyframe duration (t_{k+1} - t_k).
+TEST(glTFIOMath, CubicSplineScalesTangentsByDuration) {
+    // Out-tangent only, keyframes one second apart: p(0.5) = (0.125 - 0.5 + 0.5) * 1.
+    EXPECT_FLOAT_EQ(cubicSpline(0.0f, 1.0f, 0.0f, 0.0f, 0.5f, 1.0f), 0.125f);
+
+    // Same curve with keyframes two seconds apart: the tangent contribution doubles.
+    EXPECT_FLOAT_EQ(cubicSpline(0.0f, 1.0f, 0.0f, 0.0f, 0.5f, 2.0f), 0.25f);
+
+    // In-tangent only: p(0.25) = (0.015625 - 0.0625) * 1.
+    EXPECT_FLOAT_EQ(cubicSpline(0.0f, 0.0f, 0.0f, 1.0f, 0.25f, 1.0f), -0.046875f);
+
+    // The endpoints are the keyframe values regardless of the tangents.
+    EXPECT_FLOAT_EQ(cubicSpline(2.0f, 5.0f, 3.0f, 7.0f, 0.0f, 1.5f), 2.0f);
+    EXPECT_FLOAT_EQ(cubicSpline(2.0f, 5.0f, 3.0f, 7.0f, 1.0f, 1.5f), 3.0f);
+}
+
 #undef EXPECT_FLOAT3_EQ
 
 int main(int argc, char** argv) {

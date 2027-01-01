@@ -89,7 +89,8 @@ struct AnimatorImpl {
     FixedCapacityVector<mat4f> crossFade;
     void addChannels(const FixedCapacityVector<Entity>& nodeMap, const cgltf_animation& srcAnim,
             Animation& dst);
-    void applyAnimation(const Channel& channel, float t, size_t prevIndex, size_t nextIndex);
+    void applyAnimation(const Channel& channel, float t, float duration, size_t prevIndex,
+            size_t nextIndex);
     void stashCrossFade();
     void applyCrossFade(float alpha);
     void resetBoneMatrices(FFilamentInstance* instance);
@@ -417,6 +418,7 @@ void Animator::applyAnimation(size_t animationIndex, float time) const {
 
         // Compute the interpolant (between 0 and 1) and determine the keyframe pair.
         float t = 0.0f;
+        float duration = 0.0f;
         size_t nextIndex;
         size_t prevIndex;
         if (iter == times.end()) {
@@ -435,6 +437,7 @@ void Animator::applyAnimation(size_t animationIndex, float time) const {
             assert(deltaTime >= 0);
             if (deltaTime > 0) {
                 t = (time - prevTime) / deltaTime;
+                duration = deltaTime;
             }
         }
         if (UTILS_UNLIKELY(!sampler->indices.empty())) {
@@ -446,7 +449,7 @@ void Animator::applyAnimation(size_t animationIndex, float time) const {
             t = 0.0f;
         }
 
-        mImpl->applyAnimation(channel, t, prevIndex, nextIndex);
+        mImpl->applyAnimation(channel, t, duration, prevIndex, nextIndex);
     }
 }
 
@@ -580,8 +583,8 @@ void AnimatorImpl::addChannels(const FixedCapacityVector<Entity>& nodeMap,
     }
 }
 
-void AnimatorImpl::applyAnimation(const Channel& channel, float t, size_t prevIndex,
-        size_t nextIndex) {
+void AnimatorImpl::applyAnimation(const Channel& channel, float t, float duration,
+        size_t prevIndex, size_t nextIndex) {
     const Sampler* sampler = channel.sourceData;
     TrsTransformManager::Instance trsNode = trsTransformManager->getInstance(channel.targetEntity);
     TransformManager::Instance node = transformManager->getInstance(channel.targetEntity);
@@ -596,7 +599,7 @@ void AnimatorImpl::applyAnimation(const Channel& channel, float t, size_t prevIn
                 float3 tang0 = srcVec3[prevIndex * 3 + 2];
                 float3 tang1 = srcVec3[nextIndex * 3];
                 float3 vert1 = srcVec3[nextIndex * 3 + 1];
-                scale = cubicSpline(vert0, tang0, vert1, tang1, t);
+                scale = cubicSpline(vert0, tang0, vert1, tang1, t, duration);
             } else {
                 scale = ((1 - t) * srcVec3[prevIndex]) + (t * srcVec3[nextIndex]);
             }
@@ -612,7 +615,7 @@ void AnimatorImpl::applyAnimation(const Channel& channel, float t, size_t prevIn
                 float3 tang0 = srcVec3[prevIndex * 3 + 2];
                 float3 tang1 = srcVec3[nextIndex * 3];
                 float3 vert1 = srcVec3[nextIndex * 3 + 1];
-                translation = cubicSpline(vert0, tang0, vert1, tang1, t);
+                translation = cubicSpline(vert0, tang0, vert1, tang1, t, duration);
             } else {
                 translation = ((1 - t) * srcVec3[prevIndex]) + (t * srcVec3[nextIndex]);
             }
@@ -628,7 +631,7 @@ void AnimatorImpl::applyAnimation(const Channel& channel, float t, size_t prevIn
                 quatf tang0 = srcQuat[prevIndex * 3 + 2];
                 quatf tang1 = srcQuat[nextIndex * 3];
                 quatf vert1 = srcQuat[nextIndex * 3 + 1];
-                rotation = normalize(cubicSpline(vert0, tang0, vert1, tang1, t));
+                rotation = normalize(cubicSpline(vert0, tang0, vert1, tang1, t, duration));
             } else {
                 rotation = slerp(srcQuat[prevIndex], srcQuat[nextIndex], t);
             }
@@ -655,7 +658,7 @@ void AnimatorImpl::applyAnimation(const Channel& channel, float t, size_t prevIn
                     float tang0 = outTangents[comp + prevIndex * valuesPerKeyframe];
                     float tang1 = inTangents[comp + nextIndex * valuesPerKeyframe];
                     float vert1 = splineVerts[comp + nextIndex * valuesPerKeyframe];
-                    weights[comp] = cubicSpline(vert0, tang0, vert1, tang1, t);
+                    weights[comp] = cubicSpline(vert0, tang0, vert1, tang1, t, duration);
                 }
             } else {
                 const int count = std::min(valuesPerKeyframe, (int) MAX_MORPH_TARGETS);
