@@ -266,7 +266,7 @@ public:
         const T a1 = a * t;
         const T sina = std::sqrt(T(1) - cos_a * cos_a);
         if (sina < value_eps) {
-            return normalize(lerp(p, q, t));
+            return normalize(lerp(d < 0 ? -p : p, q, t));
         }
         const T isina = 1 / sina;
         const T s0 = std::sin(a0) * isina;
