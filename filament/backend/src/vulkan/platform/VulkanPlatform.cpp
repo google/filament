@@ -1082,6 +1082,16 @@ VkPhysicalDeviceLimits const& VulkanPlatform::getPhysicalDeviceLimits() const no
     return mImpl->mContext.getPhysicalDeviceLimits();
 }
 
+VkPhysicalDeviceMemoryProperties const&
+VulkanPlatform::getPhysicalDeviceMemoryProperties() const noexcept {
+    return mImpl->mContext.getMemoryProperties();
+}
+
+VulkanPlatform::ImageData VulkanPlatform::createVkImageFromExternal(ExternalImageHandleRef image,
+        uint32_t logicalWidth, uint32_t logicalHeight, ExternalImageMetadata const&) const {
+    return createVkImageFromExternal(image, logicalWidth, logicalHeight);
+}
+
 void VulkanPlatform::registerPipelineCachePrewarmExternalFormat(
         const ExternalYcbcrFormat& format) noexcept {
     mImpl->mContext.addPipelineCachePrewarmExternalFormat(format);

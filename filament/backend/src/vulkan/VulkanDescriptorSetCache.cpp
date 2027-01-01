@@ -139,12 +139,9 @@ public:
     }
 
     VkDescriptorSet obtainSet(VkDescriptorSetLayout vklayout) {
-        auto itr = findSets(vklayout);
-        if (itr != mUnused.end()) {
-            // If we don't have any unused, then just return an empty handle.
-            if (itr->second.empty()) {
-                return VK_NULL_HANDLE;
-            }
+        // Note that the list of unused sets can be empty if they have all been handed out again, in
+        // which case we must still allocate from the remaining capacity.
+        if (auto itr = findSets(vklayout); itr != mUnused.end() && !itr->second.empty()) {
             std::vector<VkDescriptorSet>& sets = itr->second;
             auto set = sets.back();
             sets.pop_back();
@@ -308,6 +305,20 @@ void VulkanDescriptorSetCache::unbind(uint8_t setIndex) {
     mLastBoundInfo.boundWithLayout.unset(setIndex);
 }
 
+VkDescriptorSetLayout VulkanDescriptorSetCache::getExternalSamplerLayout(
+        VulkanCommandBuffer const& commands, uint8_t setIndex) const noexcept {
+    assert_invariant(setIndex < UNIQUE_DESCRIPTOR_SET_COUNT);
+    if (auto const& stashed = mStashedSets[setIndex]; stashed) {
+        return stashed->getExternalSamplerLayout();
+    }
+    // See commit(): bindings do not carry over to another command buffer.
+    if (mLastBoundInfo.age != commands.age()) {
+        return VK_NULL_HANDLE;
+    }
+    auto const& last = mLastBoundInfo.boundSets[setIndex];
+    return last ? last->getExternalSamplerLayout() : VK_NULL_HANDLE;
+}
+
 void VulkanDescriptorSetCache::commit(VulkanCommandBuffer* commands,
         VkPipelineLayout pipelineLayout, fvkutils::DescriptorSetMask const& setMask) {
     auto& last = mLastBoundInfo;
@@ -443,19 +454,32 @@ void VulkanDescriptorSetCache::updateBuffer(fvkmemory::resource_ptr<VulkanDescri
 void VulkanDescriptorSetCache::updateSampler(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
         uint8_t binding, fvkmemory::resource_ptr<VulkanTexture> texture,
         VkSampler sampler) noexcept {
-    auto const& samplerMask = set->getLayout()->bitmask.sampler;
-    size_t const vbit = binding + fvkutils::getVertexStageShift<fvkutils::SamplerBitmask>();
-    size_t const fbit = binding + fvkutils::getFragmentStageShift<fvkutils::SamplerBitmask>();
-    if (UTILS_VERY_UNLIKELY(!samplerMask.test(vbit) && !samplerMask.test(fbit))) {
-        return;
+    if (writeSampler(*set.get(), binding, *texture.get(), sampler)) {
+        set->acquire(texture);
+    }
+}
+
+void VulkanDescriptorSetCache::updateExternalSampler(
+        fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t binding,
+        fvkmemory::resource_ptr<VulkanTexture> texture, VkSampler sampler) noexcept {
+    assert_invariant(!mAgeCounter.isInFlight(set->getCurrentAges()));
+    if (writeSampler(*set.get(), binding, *texture.get(), sampler)) {
+        set->acquireExternalImage(binding, texture);
+    }
+}
+
+bool VulkanDescriptorSetCache::writeSampler(VulkanDescriptorSet const& set, uint8_t binding,
+        VulkanTexture& texture, VkSampler sampler) const noexcept {
+    if (UTILS_VERY_UNLIKELY(!set.getLayout()->hasSampler(binding))) {
+        return false;
     }
 
-    VkDescriptorSet const vkset = set->getVkSet();
-    VkImageSubresourceRange const range = texture->getPrimaryViewRange();
+    VkDescriptorSet const vkset = set.getVkSet();
+    VkImageSubresourceRange const range = texture.getPrimaryViewRange();
     VkDescriptorImageInfo info = {
         .sampler = sampler,
-        .imageView = texture->getView(range),
-        .imageLayout = fvkutils::getVkLayout(texture->getSamplerLayout()),
+        .imageView = texture.getView(range),
+        .imageLayout = fvkutils::getVkLayout(texture.getSamplerLayout()),
     };
     VkWriteDescriptorSet descriptorWrite = {
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -467,7 +491,7 @@ void VulkanDescriptorSetCache::updateSampler(fvkmemory::resource_ptr<VulkanDescr
         .pImageInfo = &info,
     };
     vkUpdateDescriptorSets(mDevice, 1, &descriptorWrite, 0, nullptr);
-    set->acquire(texture);
+    return true;
 }
 
 void VulkanDescriptorSetCache::updateInputAttachment(
@@ -502,7 +526,7 @@ void VulkanDescriptorSetCache::cloneSet(fvkmemory::resource_ptr<VulkanDescriptor
     // bindings.
     Bitmask const ubo = layout->bitmask.ubo | layout->bitmask.dynamicUbo;
     // Don't copy the samplers in the mask
-    Bitmask samplers = layout->bitmask.sampler ^ samplerMask;
+    Bitmask const samplers = layout->bitmask.sampler & ~samplerMask;
     Bitmask const copyBindings = foldBitsInHalf(ubo | samplers);
 
     VkDescriptorSet const srcSet = set->getVkSet();
@@ -511,6 +535,15 @@ void VulkanDescriptorSetCache::cloneSet(fvkmemory::resource_ptr<VulkanDescriptor
             [this, layoutCount = layout->count, genLayout, newSet](
                     VulkanDescriptorSet*) { this->manualRecycle(layoutCount, genLayout, newSet); },
             mAgeCounter);
+}
+
+void VulkanDescriptorSetCache::ensureNotInFlight(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
+        fvkutils::SamplerBitmask samplerMask) noexcept {
+    if (mAgeCounter.isInFlight(set->getCurrentAges())) {
+        cloneSet(std::move(set), samplerMask);
+    } else {
+        set->recycleRetiredSets(mAgeCounter, /*includeCurrent=*/false);
+    }
 }
 
 VkDescriptorSet VulkanDescriptorSetCache::getVkSet(DescriptorCount const& count,
@@ -531,19 +564,22 @@ void VulkanDescriptorSetCache::gc() { mStashedSets = {}; }
 
 void VulkanDescriptorSetCache::copySet(VkDescriptorSet srcSet, VkDescriptorSet dstSet,
         fvkutils::SamplerBitmask bindings) const {
-    // TODO: fix the size for better memory management
-    std::vector<VkCopyDescriptorSet> copies;
+    VkCopyDescriptorSet copies[VulkanDescriptorSetLayout::MAX_BINDINGS];
+    uint32_t count = 0;
     bindings.forEachSetBit([&](size_t index) {
-        copies.push_back({
+        assert_invariant(count < VulkanDescriptorSetLayout::MAX_BINDINGS);
+        copies[count++] = {
             .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
             .srcSet = srcSet,
             .srcBinding = (uint32_t) index,
             .dstSet = dstSet,
             .dstBinding = (uint32_t) index,
             .descriptorCount = 1,
-        });
+        };
     });
-    vkUpdateDescriptorSets(mDevice, 0, nullptr, copies.size(), copies.data());
+    if (count > 0) {
+        vkUpdateDescriptorSets(mDevice, 0, nullptr, count, copies);
+    }
 }
 
 

@@ -31,6 +31,8 @@
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>    // ASSERT_POSTCONDITION
 
+#include <algorithm>
+
 using namespace bluevk;
 
 namespace filament::backend {
@@ -223,46 +225,62 @@ void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands,
 
 
 void VulkanDescriptorSet::recycleRetiredSets(
-        fvkutils::CommandBufferAgeCounter const& ageCounter) {
+        fvkutils::CommandBufferAgeCounter const& ageCounter, bool includeCurrent) {
     size_t empty = 0;
-    for (auto& setBundle: mSets) {
+    for (size_t i = 0; i < mSets.size(); ++i) {
+        if (i == mCurrentSetIndex && !includeCurrent) {
+            continue;
+        }
+        auto& setBundle = mSets[i];
         assert_invariant(setBundle.onRecycleFn);
         if (setBundle.vkSet == VK_NULL_HANDLE) {
             empty++;
             continue;
         }
         // The GPU may still be using the set if any command buffer that bound it is recording or
-        // executing. A set that was never bound has no ages, so it is recycled right away. This is
-        // only safe because the caller (addNewSet()) is about to replace the current set, see the
-        // declaration.
+        // executing. A set that was never bound has no ages, so it is recycled right away.
         if (!ageCounter.isInFlight(setBundle.ages)) {
             setBundle.onRecycleFn(this);
             setBundle.vkSet = VK_NULL_HANDLE;
             setBundle.ages = {};
+            setBundle.externalImages.clear();
             empty++;
         }
     }
 
     if (empty > DESCRIPTOR_SET_GC_LIMIT) {
         std::vector<InternalVkSet> retainedSets;
-        for (auto& setBundle: mSets) {
-            if (setBundle.vkSet != VK_NULL_HANDLE) {
-                retainedSets.push_back({
-                    setBundle.vkSet,
-                    std::move(setBundle.onRecycleFn),
-                    setBundle.ages,
-                });
+        size_t currentSetIndex = 0;
+        for (size_t i = 0; i < mSets.size(); ++i) {
+            if (mSets[i].vkSet != VK_NULL_HANDLE) {
+                if (i == mCurrentSetIndex) {
+                    currentSetIndex = retainedSets.size();
+                }
+                retainedSets.push_back(std::move(mSets[i]));
             }
         }
         std::swap(mSets, retainedSets);
+        mCurrentSetIndex = currentSetIndex;
     }
 }
 
 void VulkanDescriptorSet::addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn,
         fvkutils::CommandBufferAgeCounter const& ageCounter) {
-    recycleRetiredSets(ageCounter);
+    recycleRetiredSets(ageCounter, /*includeCurrent=*/true);
     mCurrentSetIndex = mSets.size();
     mSets.push_back({ vkSet, std::move(onRecycleFn) });
+}
+
+void VulkanDescriptorSet::acquireExternalImage(uint8_t binding,
+        fvkmemory::resource_ptr<fvkmemory::Resource> image) {
+    auto& images = mSets[mCurrentSetIndex].externalImages;
+    auto const iter = std::find_if(images.begin(), images.end(),
+            [binding](auto const& entry) { return entry.first == binding; });
+    if (iter != images.end()) {
+        iter->second = std::move(image);
+    } else {
+        images.emplace_back(binding, std::move(image));
+    }
 }
 
 // Creates a special "default" render target (i.e. associated with the swap chain)

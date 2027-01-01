@@ -229,6 +229,11 @@ public:
     fvkmemory::resource_ptr<VulkanStage::Segment> acquireStage(size_t requestedBytes,
             uint32_t alignment = 0);
 
+    // Same as acquireStage(), but returns null if the request is too large or if the memory can't
+    // be allocated, instead of panicking.
+    fvkmemory::resource_ptr<VulkanStage::Segment> tryAcquireStage(size_t requestedBytes,
+            uint32_t alignment = 0);
+
     // Returns an image that can be used as the source of vkCmdBlitImage. The image is in the
     // TRANSFER_SRC layout when returned, and callers must leave it in that layout once done.
     // If the device supports VK_FORMAT_FEATURE_BLIT_SRC_BIT for the format with linear tiling,

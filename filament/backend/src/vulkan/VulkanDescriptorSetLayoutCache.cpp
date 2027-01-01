@@ -19,12 +19,16 @@
 #include "VulkanHandles.h"
 
 #include <utils/Hash.h>
+#include <utils/Slice.h>
+
+#include <algorithm>
 
 namespace filament::backend {
 
 namespace {
 
 using BitmaskGroup = VulkanDescriptorSetLayout::Bitmask;
+using ImmutableSampler = VulkanDescriptorSetLayoutCache::ImmutableSampler;
 
 template<typename Bitmask>
 uint32_t appendBindings(VkDescriptorSetLayoutBinding* toBind, VkDescriptorType type,
@@ -62,7 +66,7 @@ uint32_t appendBindings(VkDescriptorSetLayoutBinding* toBind, VkDescriptorType t
 
 uint32_t appendSamplerBindings(VkDescriptorSetLayoutBinding* toBind,
         fvkutils::SamplerBitmask const& mask,
-        utils::FixedCapacityVector<std::pair<uint64_t, VkSampler>> const& immutableSamplers) {
+        utils::Slice<ImmutableSampler const> immutableSamplers) {
     using Bitmask = fvkutils::SamplerBitmask;
     uint32_t count = 0;
     Bitmask alreadySeen;
@@ -106,8 +110,7 @@ uint32_t appendSamplerBindings(VkDescriptorSetLayoutBinding* toBind,
     return count;
 }
 
-uint64_t computeImmutableSamplerHash(
-        utils::FixedCapacityVector<std::pair<uint64_t, VkSampler>> const& samplers) {
+uint64_t computeImmutableSamplerHash(utils::Slice<ImmutableSampler const> samplers) {
     size_t const size = samplers.size();
     if (size == 0) {
         return 0;
@@ -133,7 +136,7 @@ void VulkanDescriptorSetLayoutCache::terminate() noexcept {
 
 VkDescriptorSetLayout VulkanDescriptorSetLayoutCache::getVkLayout(
         VulkanDescriptorSetLayout::Bitmask const& bitmasks,
-        utils::FixedCapacityVector<std::pair<uint64_t, VkSampler>> immutableSamplers) {
+        utils::Slice<ImmutableSampler const> immutableSamplers) {
     LayoutKey key = {
         .bitmask = bitmasks,
         .immutableSamplerHash = computeImmutableSamplerHash(immutableSamplers),

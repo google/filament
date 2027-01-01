@@ -20,7 +20,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace filament::backend::fvkutils {
@@ -235,6 +238,106 @@ TEST(VulkanYuvStagingTest, PackStridedLumaSemiPlanarChromaAndClampedSource) {
 
     for (size_t i = static_cast<size_t>(layout.totalBufferSize); i < dst.size(); ++i) {
         EXPECT_EQ(dst[i], SENTINEL);
+    }
+}
+
+// Packs pictures of various sizes with every chroma layout, and compares the result with a
+// straightforward implementation of the conversion.
+TEST(VulkanYuvStagingTest, PackChromaLayouts) {
+    enum class Chroma { NV12, NV12_UNEQUAL_ROW_STRIDES, NV21, I420, YV12, STRIDED };
+    constexpr uint8_t SENTINEL = 0xA5;
+    constexpr size_t GUARD_SIZE = 32;
+
+    auto const u = [](uint32_t row, uint32_t col) { return uint8_t(3 + row * 7 + col * 5); };
+    auto const v = [](uint32_t row, uint32_t col) { return uint8_t(101 + row * 11 + col * 3); };
+
+    // 1023 and above need more than one of the chunks used to interleave planar chroma.
+    for (uint32_t const width: { 1u, 2u, 3u, 16u, 17u, 511u, 512u, 513u, 1023u, 1026u, 1920u }) {
+        for (uint32_t const height: { 1u, 2u, 5u }) {
+            for (uint32_t const padding: { 0u, 13u }) {
+                for (Chroma const chroma: { Chroma::NV12, Chroma::NV12_UNEQUAL_ROW_STRIDES,
+                             Chroma::NV21, Chroma::I420, Chroma::YV12, Chroma::STRIDED }) {
+                    SCOPED_TRACE(testing::Message() << width << "x" << height << " padding="
+                                                    << padding << " chroma=" << int(chroma));
+                    uint32_t const chromaWidth = (width + 1) / 2;
+                    uint32_t const chromaHeight = (height + 1) / 2;
+                    bool const isPlanar = chroma == Chroma::I420 || chroma == Chroma::YV12;
+                    uint32_t const pixelStride = isPlanar ? 1 : (chroma == Chroma::STRIDED ? 3 : 2);
+                    uint32_t const rowStride = chromaWidth * pixelStride + padding;
+                    // The rows of both planes are only side by side if they have the same stride.
+                    uint32_t const vRowStride = chroma == Chroma::NV12_UNEQUAL_ROW_STRIDES
+                            ? rowStride * 2
+                            : rowStride;
+
+                    // Both planes are in the same allocation, which has the exact size, such that
+                    // ASan catches any read past the end.
+                    size_t const planeSize = size_t(rowStride) * chromaHeight;
+                    size_t uOffset = 0;
+                    size_t vOffset = 1;
+                    size_t uvSize = size_t(vRowStride) * (chromaHeight - 1) + 1 +
+                            size_t(chromaWidth - 1) * pixelStride + 1;
+                    if (chroma == Chroma::NV21) {
+                        std::swap(uOffset, vOffset);
+                    } else if (chroma == Chroma::I420) {
+                        vOffset = planeSize;
+                        uvSize = 2 * planeSize;
+                    } else if (chroma == Chroma::YV12) {
+                        uOffset = planeSize;
+                        vOffset = 0;
+                        uvSize = 2 * planeSize;
+                    }
+                    std::vector<uint8_t> uvSrc(uvSize, 0xEE);
+                    for (uint32_t r = 0; r < chromaHeight; ++r) {
+                        for (uint32_t c = 0; c < chromaWidth; ++c) {
+                            uvSrc[vOffset + size_t(r) * vRowStride + c * pixelStride] = v(r, c);
+                        }
+                    }
+                    // This may overwrite some V samples if the row strides are not the same, so
+                    // what we expect is what the source ends up with, not what was written to it.
+                    for (uint32_t r = 0; r < chromaHeight; ++r) {
+                        for (uint32_t c = 0; c < chromaWidth; ++c) {
+                            uvSrc[uOffset + size_t(r) * rowStride + c * pixelStride] = u(r, c);
+                        }
+                    }
+                    std::vector<uint8_t> const ySrc(size_t(width) * height, 42);
+
+                    Yuv420SourcePlanes const src = {
+                        .yData = ySrc.data(),
+                        .yRowStride = width,
+                        .yPixelStride = 1,
+                        .uData = uvSrc.data() + uOffset,
+                        .uRowStride = rowStride,
+                        .uPixelStride = pixelStride,
+                        .vData = uvSrc.data() + vOffset,
+                        .vRowStride = vRowStride,
+                        .vPixelStride = pixelStride,
+                        .chromaWidth = chromaWidth,
+                        .chromaHeight = chromaHeight,
+                    };
+
+                    auto const layout = computeYuv420StagingLayout(width, height);
+                    ASSERT_TRUE(layout.valid());
+                    size_t const dstSize = size_t(layout.totalBufferSize);
+                    std::vector<uint8_t> dst(GUARD_SIZE + dstSize + GUARD_SIZE, SENTINEL);
+                    ASSERT_TRUE(packYuv420ToNv12(src, width, height, dst.data() + GUARD_SIZE,
+                            dstSize, layout));
+
+                    std::vector<uint8_t> expected(dst.size(), SENTINEL);
+                    uint8_t* const expectedY = expected.data() + GUARD_SIZE;
+                    std::fill_n(expectedY, size_t(layout.yPlaneSize), uint8_t(42));
+                    uint8_t* const expectedUv = expectedY + size_t(layout.uvPlaneOffset);
+                    for (uint32_t r = 0; r < layout.chromaHeight; ++r) {
+                        for (uint32_t c = 0; c < layout.chromaWidth; ++c) {
+                            uint8_t* const sample =
+                                    expectedUv + size_t(r) * layout.uvRowStride + c * 2;
+                            sample[0] = src.uData[size_t(r) * rowStride + c * pixelStride];
+                            sample[1] = src.vData[size_t(r) * vRowStride + c * pixelStride];
+                        }
+                    }
+                    EXPECT_EQ(dst, expected);
+                }
+            }
+        }
     }
 }
 

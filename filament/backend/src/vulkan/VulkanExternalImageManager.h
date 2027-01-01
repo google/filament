@@ -21,8 +21,17 @@
 
 #include <backend/DriverEnums.h>
 
+#include <utils/bitset.h>
+
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
 #include <vector>
+
+namespace test {
+struct VulkanExternalImageTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
@@ -55,12 +64,20 @@ public:
 
     void removeDescriptorSet(fvkmemory::resource_ptr<VulkanDescriptorSet> set);
 
+    // Associates `image` with a binding of `set`, and flags `set` with the minimum amount of work
+    // that bindDescriptorSet() needs to do: isLayoutDirty if the immutable sampler of the binding
+    // is new or has changed, or isExternalImageDirty if only the image has.
     void bindExternallySampledTexture(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
             uint8_t bindingPoint, fvkmemory::resource_ptr<VulkanTexture> image,
             SamplerParams samplerParams);
 
-    void clearTextureBinding(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
+    // Returns true if there was an externally sampled image at `bindingPoint`, in which case the
+    // layout of `set` must be updated.
+    bool clearTextureBinding(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
                              uint8_t bindingPoint);
+
+    // Whether any descriptor set currently has an externally sampled image.
+    bool hasBindings() const noexcept { return !mSetBindings.empty(); }
 
     VkSamplerYcbcrConversion getVkSamplerYcbcrConversion(
             VulkanPlatform::ExternalImageMetadata const& metadata);
@@ -71,9 +88,18 @@ public:
     // - Create a new descriptor set based on the new layout and copy the old descriptor set
     // bindings that don't use external samplers.
     // - Update the bindings that use external samplers.
-    void updateSetAndLayout(fvkmemory::resource_ptr<VulkanDescriptorSet> set);
+    // The bindings in `excludeBindings` are not copied from the old descriptor set; the caller must
+    // update them.
+    void updateSetAndLayout(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
+            utils::bitset64 excludeBindings = {});
+
+    // Update the bindings that use external samplers, without changing the descriptor set layout.
+    // This is only valid if none of the immutable samplers have changed. A new descriptor set is
+    // only created if the current one is still in use by the GPU.
+    void updateExternalImages(fvkmemory::resource_ptr<VulkanDescriptorSet> set);
 
 private:
+    friend struct ::test::VulkanExternalImageTestPeer;
 
     VulkanSamplerCache* mSamplerCache;
     VulkanYcbcrConversionCache* mYcbcrConversionCache;
@@ -89,6 +115,21 @@ private:
         fvkmemory::resource_ptr<VulkanDescriptorSet> set;
         VkSampler sampler = VK_NULL_HANDLE;
     };
+
+    // A descriptor set has at most one entry per binding point.
+    struct SetBindings {
+        std::array<SetBindingInfo const*, VulkanDescriptorSetLayout::MAX_BINDINGS> bindings;
+        size_t count = 0;
+        // The bindings that are declared as external samplers in the layout.
+        fvkutils::SamplerBitmask externalSamplers;
+    };
+
+    // Gathers the bindings of `set`. The result points into mSetBindings.
+    SetBindings getSetBindings(
+            fvkmemory::resource_ptr<VulkanDescriptorSet> const& set) const noexcept;
+
+    void writeSetBindings(fvkmemory::resource_ptr<VulkanDescriptorSet> const& set,
+            SetBindings const& setBindings) const noexcept;
 
     // Use vectors instead of hash maps because we only expect small number of entries.
     std::vector<SetBindingInfo> mSetBindings;

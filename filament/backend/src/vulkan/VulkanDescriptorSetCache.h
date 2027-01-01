@@ -65,6 +65,12 @@ public:
     void updateSampler(fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t binding,
             fvkmemory::resource_ptr<VulkanTexture> texture, VkSampler sampler) noexcept;
 
+    // Same as updateSampler(), but for an image that is expected to be replaced often (e.g. a video
+    // frame): it is released once the VkDescriptorSet being written is retired and no longer in
+    // flight, instead of when `set` is destroyed. Call ensureNotInFlight() first.
+    void updateExternalSampler(fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t binding,
+            fvkmemory::resource_ptr<VulkanTexture> texture, VkSampler sampler) noexcept;
+
     void updateInputAttachment(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
             VulkanAttachment const& attachment) noexcept;
 
@@ -84,6 +90,13 @@ public:
     void cloneSet(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
             fvkutils::SamplerBitmask samplerMask) noexcept;
 
+    // Makes the current VkDescriptorSet of `set` safe to update. Vulkan does not allow updating a
+    // set that is bound in a command buffer that is recording or executing, so if that's the case
+    // this is equivalent to cloneSet(). Otherwise, this only recycles the previous VkDescriptorSets
+    // that are not in use anymore.
+    void ensureNotInFlight(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
+            fvkutils::SamplerBitmask samplerMask) noexcept;
+
     // This method is meant to be used with external samplers
     VkDescriptorSet getVkSet(DescriptorCount const& count, VkDescriptorSetLayout vklayout);
 
@@ -91,15 +104,22 @@ public:
     void manualRecycle(VulkanDescriptorSetLayout::Count const& count, VkDescriptorSetLayout vklayout,
             VkDescriptorSet vkSet);
 
-    // Returns the sets stashed by bind() since the last commit(). These are not necessarily the
-    // sets that are bound in the command buffer; see mLastBoundInfo for those.
-    DescriptorSetArray const& getStashedSets() const { return mStashedSets; }
+    // Returns the external sampler layout (see VulkanDescriptorSet) of the set that the next
+    // commit() on `commands` will use at `setIndex`. This is either the set stashed by bind() since
+    // the last commit, or the one left bound by an earlier commit. Returns VK_NULL_HANDLE if there
+    // is no such set.
+    VkDescriptorSetLayout getExternalSamplerLayout(VulkanCommandBuffer const& commands,
+            uint8_t setIndex) const noexcept;
 
     void gc();
 
     void resetCachedState() noexcept { mLastBoundInfo = {}; }
 
 private:
+    // Returns false if `set` has no sampler at `binding`.
+    bool writeSampler(VulkanDescriptorSet const& set, uint8_t binding, VulkanTexture& texture,
+            VkSampler sampler) const noexcept;
+
     void copySet(VkDescriptorSet srcSet, VkDescriptorSet destSet,
             fvkutils::SamplerBitmask copyBindings) const;
 

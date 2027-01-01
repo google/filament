@@ -28,9 +28,12 @@
 #include <bluevk/BlueVK.h>
 
 #include <utils/bitset.h>
-#include <utils/FixedCapacityVector.h>
+#include <utils/Slice.h>
 
 #include <tsl/robin_map.h>
+
+#include <cstdint>
+#include <utility>
 
 namespace filament::backend {
 
@@ -45,9 +48,12 @@ public:
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> createLayout(
             Handle<HwDescriptorSetLayout> handle, backend::DescriptorSetLayout&& info);
 
+    // A binding index and the immutable sampler to bake into the layout for it.
+    using ImmutableSampler = std::pair<uint64_t, VkSampler>;
+
     // This method is meant to be used with external samplers
     VkDescriptorSetLayout getVkLayout(VulkanDescriptorSetLayout::Bitmask const& bitmasks,
-            utils::FixedCapacityVector<std::pair<uint64_t, VkSampler>> immutableSamplers = {});
+            utils::Slice<ImmutableSampler const> immutableSamplers = {});
 
 private:
     VkDevice mDevice;

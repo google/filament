@@ -149,6 +149,10 @@ public:
         return mPhysicalDeviceProperties.properties.limits;
     }
 
+    inline VkPhysicalDeviceMemoryProperties const& getMemoryProperties() const noexcept {
+        return mMemoryProperties;
+    }
+
     inline VkPhysicalDeviceProperties const& getPhysicalDeviceProperties() const noexcept {
         return mPhysicalDeviceProperties.properties;
     }
