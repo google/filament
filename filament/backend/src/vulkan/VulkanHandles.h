@@ -474,7 +474,7 @@ private:
     VulkanVertexBufferInfo::AttributeBitSet mAttributes;
 };
 
-struct VulkanIndexBuffer : public HwIndexBuffer, fvkmemory::Resource {
+struct VulkanIndexBuffer : public HwIndexBuffer, fvkmemory::ThreadSafeResource {
     VulkanIndexBuffer(VulkanContext const& context, VmaAllocator allocator,
             VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, uint8_t elementSize,
             uint32_t indexCount)
@@ -487,6 +487,12 @@ struct VulkanIndexBuffer : public HwIndexBuffer, fvkmemory::Resource {
     inline VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
             uint32_t byteOffset, uint32_t numBytes) {
         return mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
+    }
+
+    // See VulkanBufferProxy::loadFromCpuWithStaging().
+    inline void loadFromCpuWithStaging(VulkanCommandBuffer& cmdbuf, const void* cpuData,
+            uint32_t byteOffset, uint32_t numBytes) {
+        mBuffer.loadFromCpuWithStaging(cmdbuf, cpuData, byteOffset, numBytes);
     }
 
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
@@ -511,6 +517,12 @@ struct VulkanBufferObject : public HwBufferObject, fvkmemory::Resource {
     inline VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
             uint32_t byteOffset, uint32_t numBytes) {
         return mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
+    }
+
+    // See VulkanBufferProxy::loadFromCpuWithStaging().
+    inline void loadFromCpuWithStaging(VulkanCommandBuffer& cmdbuf, const void* cpuData,
+            uint32_t byteOffset, uint32_t numBytes) {
+        mBuffer.loadFromCpuWithStaging(cmdbuf, cpuData, byteOffset, numBytes);
     }
 
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
