@@ -142,7 +142,7 @@ VkImageSubresourceRange VulkanAttachment::getSubresourceRange() const {
         .baseMipLevel = uint32_t(level),
         .levelCount = 1,
         .baseArrayLayer = uint32_t(layer),
-        .layerCount = layerCount,
+        .layerCount = std::max<uint32_t>(1u, layerCount),
     };
 }
 

@@ -14,18 +14,27 @@
  * limitations under the License.
  */
 
+#include <filament/Camera.h>
 #include <filament/Engine.h>
 #include <filament/Renderer.h>
+#include <filament/RenderTarget.h>
 #include <filament/Scene.h>
 #include <filament/Skybox.h>
+#include <filament/Texture.h>
 #include <filament/View.h>
 #include <filament/Viewport.h>
 
+#include <backend/CallbackHandler.h>
 #include <backend/PixelBufferDescriptor.h>
 
 #include <utils/EntityManager.h>
 
 #include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstdint>
+#include <future>
+#include <vector>
 
 using namespace filament;
 using namespace backend;
@@ -156,4 +165,81 @@ TEST_F(RenderingTest, VisibleRenderableCount) {
     EXPECT_EQ(mView->getVisibleRenderableCount(), -1);
 
     mEngine->destroy(viewB);
+}
+
+TEST(StandaloneReadPixelsTest, StandaloneReadPixelsCompletesWithoutNextFrame) {
+    struct ImmediateHandler final : public CallbackHandler {
+        void post(void* user, Callback cb) override { cb(user); }
+    };
+
+    Engine* engine = Engine::create(Engine::Backend::VULKAN);
+    if (!engine) {
+        GTEST_SKIP() << "Vulkan backend unavailable";
+    }
+
+    constexpr uint32_t kSize = 16;
+    Renderer* renderer = engine->createRenderer();
+    Scene* scene = engine->createScene();
+    utils::Entity cameraEntity = utils::EntityManager::get().create();
+    Camera* camera = engine->createCamera(cameraEntity);
+    Skybox* skybox = Skybox::Builder().color({ 1.0f, 0.0f, 0.0f, 1.0f }).build(*engine);
+    scene->setSkybox(skybox);
+
+    Texture* color = Texture::Builder()
+            .width(kSize)
+            .height(kSize)
+            .levels(1)
+            .format(Texture::InternalFormat::RGBA8)
+            .usage(Texture::Usage::COLOR_ATTACHMENT | Texture::Usage::BLIT_SRC)
+            .build(*engine);
+    RenderTarget* rt = RenderTarget::Builder()
+            .texture(RenderTarget::AttachmentPoint::COLOR, color)
+            .build(*engine);
+
+    View* view = engine->createView();
+    view->setViewport({ 0, 0, kSize, kSize });
+    view->setScene(scene);
+    view->setCamera(camera);
+    view->setRenderTarget(rt);
+    view->setPostProcessingEnabled(false);
+    view->setDithering(View::Dithering::NONE);
+
+    renderer->renderStandaloneView(view);
+
+    ImmediateHandler handler;
+    std::vector<uint8_t> pixels(size_t(kSize) * kSize * 4, 0);
+    std::promise<void> done;
+    auto future = done.get_future();
+    renderer->readPixels(rt, 0, 0, kSize, kSize,
+            PixelBufferDescriptor(pixels.data(), pixels.size(), PixelDataFormat::RGBA,
+                    PixelDataType::UBYTE, &handler,
+                    [](void*, size_t, void* user) {
+                        static_cast<std::promise<void>*>(user)->set_value();
+                    },
+                    &done));
+
+    // Only flush the command stream (no flushAndWait() and no beginFrame()/endFrame()).
+    engine->flush();
+    auto const waitResult = future.wait_for(std::chrono::seconds(30));
+
+    // Ensure any pending callback drains before destroying `handler` and `engine`.
+    engine->flushAndWait();
+
+    EXPECT_EQ(waitResult, std::future_status::ready);
+    if (waitResult == std::future_status::ready) {
+        EXPECT_EQ(pixels[0], 0xff);
+        EXPECT_EQ(pixels[1], 0x00);
+        EXPECT_EQ(pixels[2], 0x00);
+        EXPECT_EQ(pixels[3], 0xff);
+    }
+
+    engine->destroy(view);
+    engine->destroy(rt);
+    engine->destroy(color);
+    engine->destroy(skybox);
+    engine->destroyCameraComponent(cameraEntity);
+    utils::EntityManager::get().destroy(cameraEntity);
+    engine->destroy(scene);
+    engine->destroy(renderer);
+    Engine::destroy(&engine);
 }

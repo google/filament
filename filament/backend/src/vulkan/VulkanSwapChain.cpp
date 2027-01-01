@@ -139,15 +139,26 @@ void VulkanSwapChain::present(DriverBase& driver) {
             .baseArrayLayer = 0,
             .layerCount = mLayerCount,
     };
-    if (!mHeadless && mTransitionSwapChainImageLayoutForPresent) {
-        VulkanCommandBuffer& commands = mCommands->get();
-        mColors[mCurrentSwapIndex]->transitionLayout(&commands, subresources, VulkanLayout::PRESENT);
+    bool const protectedSwapChain = !mHeadless && isProtected();
+    if (!mHeadless) {
+        if (mTransitionSwapChainImageLayoutForPresent) {
+            VulkanCommandBuffer& commands =
+                    protectedSwapChain ? mCommands->getProtected() : mCommands->get();
+            mColors[mCurrentSwapIndex]->transitionLayout(&commands, subresources,
+                    VulkanLayout::PRESENT);
+        } else if (!mCommands->isRecording(protectedSwapChain)) {
+            // Ensure the matching pool records so any injected acquire semaphore is consumed and a
+            // presentation semaphore is signaled even on an empty frame or after a mid-frame flush.
+            (void) (protectedSwapChain ? mCommands->getProtected() : mCommands->get());
+        }
     }
 
-    mCommands->flush();
+    mCommands->flush(/*needPresentSemaphore=*/!mHeadless, protectedSwapChain);
 
     // We only present if it is not headless. No-op for headless.
     if (!mHeadless) {
+        // acquireFinishedSignal() is only populated if the matching pool (and any earlier
+        // dependent pool) succeeded.
         auto finishedDrawing = mCommands->acquireFinishedSignal();
         if (UTILS_UNLIKELY(!finishedDrawing)) {
             // Queue submission failed (e.g. OOM or VK_ERROR_DEVICE_LOST), so neither the layout
@@ -258,7 +269,7 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
 
     if (imageSyncData.imageReadySemaphore != VK_NULL_HANDLE) {
         mCommands->injectDependency(imageSyncData.imageReadySemaphore,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, isProtected());
     }
     mAcquired = true;
 

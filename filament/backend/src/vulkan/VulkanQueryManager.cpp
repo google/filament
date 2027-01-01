@@ -202,9 +202,9 @@ VulkanQueryManager::QueryResult VulkanQueryManager::getResult(
 
     // getTimerQueryValue is a synchronous call and might occur before both timestamp commands have
     // been processed, which is an error according to the validation layer that ships in the
-    // Android NDK even when VK_QUERY_RESULT_WITH_AVAILABILITY_BIT is set. Notably,
-    // FRenderer::endFrame commits the swapchain before calling endTimerQuery, splitting beginQuery
-    // and endQuery across two command buffers without a semaphore link between them. Both fences
+    // Android NDK even when VK_QUERY_RESULT_WITH_AVAILABILITY_BIT is set. Callers may commit the
+    // swapchain between beginTimerQuery and endTimerQuery, splitting them across two command
+    // buffers without a semaphore link between them. Both fences
     // must therefore reach VK_SUCCESS before vkGetQueryPoolResults is called. Holding the timer
     // query's mutex across both the completion check and vkGetQueryPoolResults also prevents the
     // pair from being retired and reset on the backend thread

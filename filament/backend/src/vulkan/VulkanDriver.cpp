@@ -377,8 +377,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mYcbcrConversionCache(mPlatform->getDevice()),
           mSamplerCache(mPlatform->getDevice()),
           mBlitter(mPlatform->getPhysicalDevice(), &mCommands),
-          mReadPixels(mPlatform->getDevice(), mContext, mPlatform->getGraphicsQueue(),
-                  mPlatform->getGraphicsQueueFamilyIndex(),
+          mReadPixels(mPlatform->getDevice(), mContext,
                   [this](PixelBufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); }),
           mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
           mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager,
@@ -508,6 +507,7 @@ void VulkanDriver::terminate() {
     mQueryManager.terminate();
 
     mBlitter.terminate();
+    assert_invariant(!mCommands.isRecording());
     mReadPixels.terminate();
 
     // Allow the stage pool to clean up.
@@ -802,6 +802,7 @@ void VulkanDriver::finish(int dummy) {
     // lets the buffer updates that follow finish() take the staging buffer bypass.
     mCommands.gc();
 
+    assert_invariant(!mCommands.isRecording());
     mReadPixels.runUntilComplete();
 }
 
@@ -1315,6 +1316,10 @@ void VulkanDriver::createRenderTargetR(Handle<HwRenderTarget> rth,
 
     FVK_SYSTRACE_SCOPE();
 
+    if (layerCount == 0) {
+        layerCount = 1;
+    }
+
     UTILS_UNUSED_IN_RELEASE math::vec2<uint32_t> tmin = {std::numeric_limits<uint32_t>::max()};
     UTILS_UNUSED_IN_RELEASE math::vec2<uint32_t> tmax = {0};
     UTILS_UNUSED_IN_RELEASE size_t attachmentCount = 0;
@@ -1385,18 +1390,15 @@ void VulkanDriver::destroyRenderTarget(Handle<HwRenderTarget> rth) {
 }
 
 void VulkanDriver::createFenceR(Handle<HwFence> fh, utils::ImmutableCString&& tag) {
-    VulkanCommandBuffer* cmdbuf;
-    if (mCurrentRenderPass.commandBuffer) {
-        cmdbuf = mCurrentRenderPass.commandBuffer;
-    } else {
-        cmdbuf = &mCommands.get();
-    }
+    std::shared_ptr<VulkanCmdFence> fenceStatus = mCurrentRenderPass.commandBuffer
+            ? mCurrentRenderPass.commandBuffer->getFenceStatus()
+            : mCommands.getActiveOrMostRecentFenceStatus();
     // Note at this point, the fence has already been constructed via createFenceS, so we just tag
-    // it with appropriate VulkanCmdFence, which is associated with the current, recording command
-    // buffer.
+    // it with the active recording command buffer's VulkanCmdFence (or the most recently submitted
+    // fence when idle, avoiding an empty submission).
     auto fence = resource_ptr<VulkanFence>::cast(&mResourceManager, fh);
     signalFence([&] {
-        fence->setFence(cmdbuf->getFenceStatus());
+        fence->setFence(std::move(fenceStatus));
     });
     mResourceManager.associateHandle(fh.getId(), std::move(tag));
 }
@@ -2847,8 +2849,7 @@ void VulkanDriver::stopCapture(int) {}
 void VulkanDriver::readPixels(Handle<HwRenderTarget> src, uint32_t x, uint32_t y, uint32_t width,
         uint32_t height, PixelBufferDescriptor&& pbd) {
     auto srcTarget = resource_ptr<VulkanRenderTarget>::cast(&mResourceManager, src);
-    endCommandRecording();
-    mReadPixels.run(srcTarget, x, y, width, height, std::move(pbd));
+    mReadPixels.run(mCommands.get(), srcTarget, x, y, width, height, std::move(pbd));
 }
 
 void VulkanDriver::readTexture(Handle<HwTexture> src, uint8_t level, uint16_t layer, uint32_t x,
@@ -2858,8 +2859,8 @@ void VulkanDriver::readTexture(Handle<HwTexture> src, uint8_t level, uint16_t la
     // Currently, we don't support 3D textures since pbd doesn't support it.
     assert_invariant(srcTexture->target != SamplerType::SAMPLER_3D);
 
-    endCommandRecording();
-    mReadPixels.run(srcTexture, level, layer, x, y, width, height, std::move(pbd));
+    mReadPixels.run(mCommands.get(), srcTexture, level, layer, x, y, width, height,
+            std::move(pbd));
 }
 
 void VulkanDriver::readBufferSubData(backend::BufferObjectHandle boh,

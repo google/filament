@@ -92,9 +92,15 @@ struct VulkanCommandBuffer {
     void popMarker() noexcept;
     void insertEvent(char const* marker) noexcept;
 
+    struct SubmitResult {
+        bool submitted = false;
+        fvkmemory::resource_ptr<VulkanSemaphore> chainSemaphore;
+        fvkmemory::resource_ptr<VulkanSemaphore> presentSemaphore;
+    };
+
     void begin(uint64_t age) noexcept;
 
-    fvkmemory::resource_ptr<VulkanSemaphore> submit();
+    SubmitResult submit(bool signalChain, bool signalPresent);
 
     inline void refreshStatus(VkDevice device) {
         mFenceStatus->refreshStatus(device);
@@ -137,7 +143,6 @@ private:
     fvkutils::StaticVector<VkSemaphore, 2> mWaitSemaphores;
     fvkutils::StaticVector<VkPipelineStageFlags, 2> mWaitSemaphoreStages;
     VkCommandBuffer mBuffer;
-    fvkmemory::resource_ptr<VulkanSemaphore> mSubmission;
     std::shared_ptr<VulkanCmdFence> mFenceStatus;
     std::vector<HeldResource> mResources;
     uint64_t mAge;
@@ -156,10 +161,14 @@ struct CommandBufferPool {
     ~CommandBufferPool();
 
     VulkanCommandBuffer& getRecording();
+    std::shared_ptr<VulkanCmdFence> getRecordingFenceStatus() const {
+        assert_invariant(isRecording());
+        return mBuffers[mRecording]->getFenceStatus();
+    }
 
     void gc();
     void update();
-    fvkmemory::resource_ptr<VulkanSemaphore> flush();
+    VulkanCommandBuffer::SubmitResult flush(bool signalChain, bool signalPresent);
     void wait();
     void waitFor(VkSemaphore previousAction, VkPipelineStageFlags waitStage);
 
@@ -199,9 +208,10 @@ private:
 // command buffer in the recording state, while the "flush" method releases a command buffer and
 // changes its state from recording to executing. Some of the operational details are listed below.
 //
-// - Manages a dependency chain of submitted command buffers using VkSemaphore.
-//    - This creates a guarantee of in-order execution.
-//    - Semaphores are recycled to prevent create / destroy churn.
+// - Orders cross-queue submissions (regular <-> protected) using recycled VkSemaphores while
+//   relying on Vulkan's submission-order guarantee (and ordinary pipeline barriers) within a single
+//   queue, only signaling a semaphore when requested for presentation or when a protected pool is
+//   active.
 //
 // - Allows 1 user to inject a "dependency" semaphore that stalls the next flush.
 //    - This is used for asynchronous acquisition of a swap chain image, since the GPU
@@ -236,29 +246,50 @@ public:
         return mAgeCounter;
     }
 
-    // Submits the current command buffer if it exists, then sets "current" to null.
-    // If there are no outstanding commands then nothing happens and this returns false.
-    bool flush();
+    // Returns true if either pool (or the specified pool) currently has a recording command buffer.
+    bool isRecording() const noexcept {
+        return isRecording(false) || isRecording(true);
+    }
 
-    // Returns the "rendering finished" semaphore for the most recent flush and removes
-    // it from the existing dependency chain. This is especially useful for setting up
-    // vkQueuePresentKHR.
+    bool isRecording(bool isProtected) const noexcept {
+        CommandBufferPool const* pool = isProtected ? mProtectedPool.get() : mPool.get();
+        return pool && pool->isRecording();
+    }
+
+    // Submits the current command buffer(s) if any exist, then resets "current" to null.
+    // Pass `needPresentSemaphore = true` when the caller will immediately consume the signaled
+    // semaphore via `acquireFinishedSignal()` for presentation; `presentIsProtected` selects which
+    // pool's submission signals that semaphore (so a partial failure of the matching pool never
+    // hands back the other pool's semaphore).
+    // If there are no outstanding commands then nothing happens and this returns false.
+    bool flush(bool needPresentSemaphore = false, bool presentIsProtected = false);
+
+    // Returns the "rendering finished" semaphore produced by the most recent flush that passed
+    // `needPresentSemaphore = true` (and whose matching pool succeeded). This does not disturb
+    // `mLastSubmit`, so cross-queue chaining remains intact when a protected pool is active.
     fvkmemory::resource_ptr<VulkanSemaphore> acquireFinishedSignal() {
-        fvkmemory::resource_ptr<VulkanSemaphore> sem = mLastSubmit;
-        mLastSubmit = {};
+        fvkmemory::resource_ptr<VulkanSemaphore> sem = std::move(mPresentSemaphore);
+        mPresentSemaphore = {};
         return sem;
     }
 
-    std::shared_ptr<VulkanCmdFence> getMostRecentFenceStatus() {
+    std::shared_ptr<VulkanCmdFence> getMostRecentFenceStatus() const {
         return mLastFenceStatus;
     }
 
-    // Takes a semaphore that signals when the next flush can occur. Only one injected
-    // semaphore is allowed per flush. Useful after calling vkAcquireNextImageKHR.
-    // waitStage
-    void injectDependency(VkSemaphore next, VkPipelineStageFlags waitStage) {
+    // Returns the fence of the currently recording command buffer (preferring the protected pool
+    // when both are recording, since flush() submits it after the regular pool), or the most
+    // recent submitted fence if neither pool is recording, without starting a new command buffer.
+    std::shared_ptr<VulkanCmdFence> getActiveOrMostRecentFenceStatus() const;
+
+    // Takes a semaphore that signals when the next flush on the matching pool (protected vs.
+    // regular) can occur. Only one injected semaphore is allowed per flush. Useful after calling
+    // vkAcquireNextImageKHR.
+    void injectDependency(VkSemaphore next, VkPipelineStageFlags waitStage,
+            bool isProtected = false) {
         mInjectedDependency = next;
         mInjectedDependencyWaitStage = waitStage;
+        mInjectedDependencyIsProtected = isProtected;
     }
 
     // Destroys all command buffers that are no longer in use.
@@ -295,6 +326,7 @@ private:
 
     VkSemaphore mInjectedDependency = VK_NULL_HANDLE;
     fvkmemory::resource_ptr<VulkanSemaphore> mLastSubmit;
+    fvkmemory::resource_ptr<VulkanSemaphore> mPresentSemaphore;
 
     // Start out with a completed fence, because if no commands have
     // been queued or submited, then by definition, all pending work
@@ -303,6 +335,8 @@ private:
             VulkanCmdFence::completed();
 
     VkPipelineStageFlags mInjectedDependencyWaitStage = 0;
+    bool mInjectedDependencyIsProtected = false;
+    bool mLastSubmitProtected = false;
 };
 
 } // namespace filament::backend

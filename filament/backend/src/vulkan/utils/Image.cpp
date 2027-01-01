@@ -143,19 +143,19 @@ getVkTransition(const VulkanLayoutTransition& transition) {
 
 }// anonymous namespace
 
-bool transitionLayout(VkCommandBuffer cmdbuffer,
-        VulkanLayoutTransition transition) {
+bool getTransitionBarrier(VulkanLayoutTransition const& transition, VkImageMemoryBarrier& barrier,
+        VkPipelineStageFlags& srcStage, VkPipelineStageFlags& dstStage) {
     if (transition.oldLayout == transition.newLayout) {
         return false;
     }
-    auto [srcAccessMask, dstAccessMask, srcStage, dstStage, oldLayout, newLayout]
+    auto [srcAccessMask, dstAccessMask, computedSrcStage, computedDstStage, oldLayout, newLayout]
             = getVkTransition(transition);
     if (oldLayout == newLayout) {
         return false;
     }
 
     assert_invariant(transition.image != VK_NULL_HANDLE && "No image for transition");
-    VkImageMemoryBarrier barrier = {
+    barrier = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = srcAccessMask,
             .dstAccessMask = dstAccessMask,
@@ -166,7 +166,20 @@ bool transitionLayout(VkCommandBuffer cmdbuffer,
             .image = transition.image,
             .subresourceRange = transition.subresources,
     };
-   vkCmdPipelineBarrier(cmdbuffer, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    srcStage = computedSrcStage;
+    dstStage = computedDstStage;
+    return true;
+}
+
+bool transitionLayout(VkCommandBuffer cmdbuffer,
+        VulkanLayoutTransition transition) {
+    VkImageMemoryBarrier barrier{};
+    VkPipelineStageFlags srcStage = 0;
+    VkPipelineStageFlags dstStage = 0;
+    if (!getTransitionBarrier(transition, barrier, srcStage, dstStage)) {
+        return false;
+    }
+    vkCmdPipelineBarrier(cmdbuffer, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     return true;
 }
 

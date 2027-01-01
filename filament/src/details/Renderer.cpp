@@ -621,6 +621,8 @@ void FRenderer::endFrame() {
     FILAMENT_CHECK_PRECONDITION(mSwapChain && engine.isValid(mSwapChain))
             << "SwapChain must remain valid until endFrame is called.";
 
+    mFrameInfoManager.endTimerQuery(driver);
+
     // mSwapChain cannot be null by construction
     mSwapChain->commit(driver);
     mSwapChain = nullptr;
@@ -676,8 +678,14 @@ void FRenderer::readPixels(FRenderTarget const* renderTarget,
                         "release of Filament.";
     }
 
-    RendererUtils::readPixels(mEngine.getDriverApi(), renderTarget->getHwHandle(),
+    FEngine::DriverApi& driver = mEngine.getDriverApi();
+    RendererUtils::readPixels(driver, renderTarget->getHwHandle(),
             xoffset, yoffset, width, height, std::move(buffer));
+    if (mSwapChain == nullptr) {
+        // Outside beginFrame()/endFrame() (e.g. after renderStandaloneView()), no commit() or
+        // endFrame() follows to submit the backend command buffer containing the readback copy.
+        driver.flush();
+    }
 }
 
 void FRenderer::copyFrame(FSwapChain* dstSwapChain, filament::Viewport const& dstViewport,

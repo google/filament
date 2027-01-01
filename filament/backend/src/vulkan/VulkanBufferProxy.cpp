@@ -98,11 +98,12 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
     memcpy(stage->mapping(), cpuData, numBytes);
     vmaFlushAllocation(mAllocator, stage->memory(), stage->offset(), numBytes);
 
-    // This means that we're recording a write into a command buffer that has already used this
-    // buffer, so it needs to add a barrier (to protect the write from writing over a read).
-    // Note that a previous use may also be a staging copy; the barrier is then redundant but
-    // harmless, since the copy is already ordered before this one by the barrier issued after it.
-    bool const issueBarrier = mBuffer->getAges().contains(cmdbuf.age());
+    // Emit a pre-copy barrier whenever the buffer is still in flight in ANY command buffer (not
+    // only `cmdbuf.age()`), because intra-queue submissions do not chain through a binary
+    // semaphore. Re-query after commands.get() in case acquiring a recording slot waited on and
+    // reclaimed earlier command buffers. Note that a prior in-flight use may also be a staging
+    // copy; the barrier is then redundant but harmless.
+    bool const issueBarrier = ageCounter.isInFlight(mBuffer->getAges());
 
     // If there was a previous read, then we need to make sure the following write is properly
     // synced with the previous read.
@@ -110,7 +111,7 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
         VkAccessFlags srcAccess = 0;
         VkPipelineStageFlags srcStage = 0;
         if (getBinding() == VulkanBufferBinding::UNIFORM) {
-            srcAccess = VK_ACCESS_SHADER_READ_BIT;
+            srcAccess = VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
             srcStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         } else if (getBinding() == VulkanBufferBinding::VERTEX) {
             srcAccess = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
@@ -118,6 +119,9 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
         } else if (getBinding() == VulkanBufferBinding::INDEX) {
             srcAccess = VK_ACCESS_INDEX_READ_BIT;
             srcStage = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+        } else if (getBinding() == VulkanBufferBinding::SHADER_STORAGE) {
+            srcAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            srcStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         }
 
         if (srcStage != 0) {
@@ -164,7 +168,8 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
         dstAccessMask |= VK_ACCESS_UNIFORM_READ_BIT;
         dstStageMask |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
     } else if (getBinding() == VulkanBufferBinding::SHADER_STORAGE) {
-        // TODO: implement me
+        dstAccessMask |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        dstStageMask |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
     }
 
     VkBufferMemoryBarrier barrier = {

@@ -29,6 +29,18 @@
 #include <utils/debug.h>
 #include <utils/Hash.h>
 
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+#include <bluevk/BlueVK.h>
+// On Linux with X11, BlueVK pulls in <X11/Xlib.h> whose `None` macro collides with
+// ShaderUniformType::None below.
+#ifdef None
+#undef None
+#endif
+
+#include <memory>
+#include <mutex>
+#endif
+
 #include <cstdint>
 #include <fstream>
 #include <algorithm>
@@ -732,6 +744,195 @@ TEST_F(ReadPixelsTest, ReadPixelsPerformance) {
 
     api.finish();
     executeCommands();
+}
+
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+namespace {
+
+struct ScopedReadPixelsVulkanProbe {
+    inline static std::mutex sMutex;
+    inline static PFN_vkQueueSubmit sOrigSubmit = nullptr;
+    inline static PFN_vkCmdPipelineBarrier sOrigBarrier = nullptr;
+    inline static uint32_t sSubmitCount = 0;
+    inline static uint32_t sAllCommandsBarriers = 0;
+    inline static uint32_t sCombinedPostCopyBarriers = 0;
+    inline static uint32_t sUndefinedNewLayoutBarriers = 0;
+
+    ScopedReadPixelsVulkanProbe() {
+        std::lock_guard const lock(sMutex);
+        sSubmitCount = 0;
+        sAllCommandsBarriers = 0;
+        sCombinedPostCopyBarriers = 0;
+        sUndefinedNewLayoutBarriers = 0;
+        sOrigSubmit = bluevk::vkQueueSubmit;
+        sOrigBarrier = bluevk::vkCmdPipelineBarrier;
+        bluevk::vkQueueSubmit = &submitHook;
+        bluevk::vkCmdPipelineBarrier = &barrierHook;
+    }
+
+    ~ScopedReadPixelsVulkanProbe() {
+        std::lock_guard const lock(sMutex);
+        bluevk::vkQueueSubmit = sOrigSubmit;
+        bluevk::vkCmdPipelineBarrier = sOrigBarrier;
+        sOrigSubmit = nullptr;
+        sOrigBarrier = nullptr;
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL submitHook(VkQueue queue, uint32_t submitCount,
+            VkSubmitInfo const* pSubmits, VkFence fence) {
+        PFN_vkQueueSubmit orig = nullptr;
+        {
+            std::lock_guard const lock(sMutex);
+            orig = sOrigSubmit;
+            sSubmitCount += submitCount;
+        }
+        return orig(queue, submitCount, pSubmits, fence);
+    }
+
+    static VKAPI_ATTR void VKAPI_CALL barrierHook(VkCommandBuffer commandBuffer,
+            VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
+            VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount,
+            VkMemoryBarrier const* pMemoryBarriers, uint32_t bufferMemoryBarrierCount,
+            VkBufferMemoryBarrier const* pBufferMemoryBarriers, uint32_t imageMemoryBarrierCount,
+            VkImageMemoryBarrier const* pImageMemoryBarriers) {
+        PFN_vkCmdPipelineBarrier orig = nullptr;
+        {
+            std::lock_guard const lock(sMutex);
+            orig = sOrigBarrier;
+            if ((srcStageMask & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0) {
+                ++sAllCommandsBarriers;
+            }
+            if (bufferMemoryBarrierCount == 1 && imageMemoryBarrierCount == 1 &&
+                    (dstStageMask & VK_PIPELINE_STAGE_HOST_BIT) != 0) {
+                ++sCombinedPostCopyBarriers;
+            }
+            for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
+                if (pImageMemoryBarriers[i].newLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                    ++sUndefinedNewLayoutBarriers;
+                }
+            }
+        }
+        orig(commandBuffer, srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount,
+                pMemoryBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers,
+                imageMemoryBarrierCount, pImageMemoryBarriers);
+    }
+};
+
+} // namespace
+#endif // FILAMENT_DRIVER_SUPPORTS_VULKAN
+
+TEST_F(ReadPixelsTest, MidFrameInterleavedReadPixelsMipAndLayer) {
+    // Use a 3-mip, 3-layer 2D array texture and render into (mip=1, layer=2) while leaving the
+    // swapped coordinate (mip=2, layer=1) untouched (UNDEFINED on Vulkan). Interleave multiple
+    // mid-frame readPixels() calls with render passes in a single frame.
+    constexpr uint32_t kBaseSize = 16;
+    constexpr uint8_t kMipLevels = 3;
+    constexpr uint16_t kLayers = 3;
+    constexpr uint32_t kMip1Size = kBaseSize >> 1;
+
+    DriverApi& api = getDriverApi();
+    Handle<HwSwapChain> const swapChain =
+            addCleanup(api.createSwapChainHeadless(kBaseSize, kBaseSize, 0));
+    api.makeCurrent(swapChain, swapChain);
+
+    TextureUsage const usage = TextureUsage::COLOR_ATTACHMENT | TextureUsage::BLIT_SRC;
+    Handle<HwTexture> const tex = addCleanup(api.createTexture(SamplerType::SAMPLER_2D_ARRAY,
+            kMipLevels, TextureFormat::RGBA8, 1, kBaseSize, kBaseSize, kLayers, usage));
+
+    Handle<HwRenderTarget> const rtMip1Layer2 = addCleanup(api.createRenderTarget(
+            TargetBufferFlags::COLOR, kMip1Size, kMip1Size, 1, 0, { { tex, 1, 2 } }, {}, {}));
+    Handle<HwRenderTarget> const rtMip0Layer1 = addCleanup(api.createRenderTarget(
+            TargetBufferFlags::COLOR, kBaseSize, kBaseSize, 1, 0, { { tex, 0, 1 } }, {}, {}));
+
+    struct Capture {
+        uint8_t* data = nullptr;
+        size_t size = 0;
+        bool done = false;
+    };
+    auto makeCapture = [](uint32_t dim) {
+        Capture c{};
+        c.size = size_t(dim) * dim * 4;
+        c.data = static_cast<uint8_t*>(std::calloc(1, c.size));
+        return c;
+    };
+    auto makePbd = [](Capture& c, uint32_t dim) {
+        return PixelBufferDescriptor(c.data, c.size, PixelDataFormat::RGBA, PixelDataType::UBYTE,
+                1, 0, 0, dim,
+                [](void*, size_t, void* user) { static_cast<Capture*>(user)->done = true; }, &c);
+    };
+    auto expectSolid = [](Capture const& c, uint8_t r, uint8_t g, uint8_t b, char const* label) {
+        ASSERT_TRUE(c.done) << label;
+        for (size_t i = 0; i < c.size; i += 4) {
+            EXPECT_EQ(c.data[i + 0], r) << label << " px " << (i / 4);
+            EXPECT_EQ(c.data[i + 1], g) << label << " px " << (i / 4);
+            EXPECT_EQ(c.data[i + 2], b) << label << " px " << (i / 4);
+            EXPECT_EQ(c.data[i + 3], 255) << label << " px " << (i / 4);
+        }
+    };
+
+    Capture cGreen = makeCapture(kMip1Size);
+    Capture cBlue = makeCapture(kBaseSize);
+    Capture cRed = makeCapture(kMip1Size);
+    flushAndWait();
+
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+    std::unique_ptr<ScopedReadPixelsVulkanProbe> probe;
+    if (matchesEnvironment(Backend::VULKAN)) {
+        probe = std::make_unique<ScopedReadPixelsVulkanProbe>();
+    }
+#endif
+
+    api.beginFrame(0, 0, 0);
+
+    RenderPassParams pMip1 = getClearColorDepthRenderPass(math::float4(0, 1, 0, 1));
+    pMip1.viewport = { 0, 0, kMip1Size, kMip1Size };
+    api.beginRenderPass(rtMip1Layer2, pMip1);
+    api.endRenderPass();
+
+    // Readback 1: GREEN at (mip=1, layer=2) before overwriting it in the same frame.
+    api.readPixels(rtMip1Layer2, 0, 0, kMip1Size, kMip1Size, makePbd(cGreen, kMip1Size));
+
+    // Overwrite (mip=1, layer=2) with RED.
+    pMip1.clearColor = math::double4(1, 0, 0, 1);
+    api.beginRenderPass(rtMip1Layer2, pMip1);
+    api.endRenderPass();
+
+    // Render BLUE into (mip=0, layer=1) and read it back.
+    RenderPassParams pMip0 = getClearColorDepthRenderPass(math::float4(0, 0, 1, 1));
+    pMip0.viewport = { 0, 0, kBaseSize, kBaseSize };
+    api.beginRenderPass(rtMip0Layer1, pMip0);
+    api.endRenderPass();
+    api.readPixels(rtMip0Layer1, 0, 0, kBaseSize, kBaseSize, makePbd(cBlue, kBaseSize));
+
+    // Readback 3: RED at (mip=1, layer=2) (via readTexture on Vulkan to cover both entry points).
+    if (matchesEnvironment(Backend::VULKAN)) {
+        api.readTexture(tex, 1, 2, 0, 0, kMip1Size, kMip1Size, makePbd(cRed, kMip1Size));
+    } else {
+        api.readPixels(rtMip1Layer2, 0, 0, kMip1Size, kMip1Size, makePbd(cRed, kMip1Size));
+    }
+
+    api.commit(swapChain);
+    api.endFrame(0);
+    flushAndWait();
+
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+    if (probe) {
+        std::lock_guard const lock(ScopedReadPixelsVulkanProbe::sMutex);
+        EXPECT_EQ(ScopedReadPixelsVulkanProbe::sSubmitCount, 1u);
+        EXPECT_EQ(ScopedReadPixelsVulkanProbe::sAllCommandsBarriers, 0u);
+        EXPECT_EQ(ScopedReadPixelsVulkanProbe::sCombinedPostCopyBarriers, 3u);
+        EXPECT_EQ(ScopedReadPixelsVulkanProbe::sUndefinedNewLayoutBarriers, 0u);
+    }
+    probe.reset();
+#endif
+
+    expectSolid(cGreen, 0, 255, 0, "first readPixels (mip=1, layer=2, GREEN)");
+    expectSolid(cBlue, 0, 0, 255, "second readPixels (mip=0, layer=1, BLUE)");
+    expectSolid(cRed, 255, 0, 0, "third readback after overwrite (mip=1, layer=2, RED)");
+
+    std::free(cGreen.data);
+    std::free(cBlue.data);
+    std::free(cRed.data);
 }
 
 } // namespace test
