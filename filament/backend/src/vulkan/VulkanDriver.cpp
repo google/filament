@@ -593,6 +593,10 @@ void VulkanDriver::collectGarbage() {
 
     mResourceManager.gc();
 
+    // Trim last, after the resources above have released their semaphores and fences.
+    mCommands.trim();
+    mSemaphoreManager.gc();
+
 #if FVK_ENABLED(FVK_DEBUG_RESOURCE_LEAK)
     mResourceManager.print();
 #endif
@@ -677,6 +681,8 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
         mResourceManager.drain();
         mStagePool.evictAll();
         mBufferCache.evictAll();
+        mCommands.evictAll();
+        mSemaphoreManager.evictAll();
     } else {
         // Free what the retired command buffers released so the stage pool sees completed
         // segments as empty, then age out ref-counted transient caches.
@@ -685,6 +691,8 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
         mBufferCache.gc();
         mFramebufferCache.gcFramebuffers();
         mResourceManager.gc();
+        mCommands.trim();
+        mSemaphoreManager.gc();
     }
 
     // Do not advance mPipelineCache (or render passes in mFramebufferCache, which mPipelineCache
@@ -786,6 +794,9 @@ void VulkanDriver::finish(int dummy) {
     }
 
     endCommandRecording();
+
+    // A swapchain image may have been acquired without rendering to it.
+    mCommands.flushWithDependencies();
 
     // It's not enough to wait on the fences of the buffers submitted.  Present calls are
     // submitted to this same queue, so the more correct option is to call vkQueueWaitIdle.

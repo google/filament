@@ -30,6 +30,7 @@
 
 #include <utils/FixedCapacityVector.h>
 
+#include <deque>
 #include <memory>
 
 using namespace bluevk;
@@ -37,7 +38,9 @@ using namespace bluevk;
 namespace filament::backend {
 
 class VulkanCommands;
+struct VulkanCmdFence;
 struct VulkanFramebuffer;
+struct VulkanSemaphore;
 
 // A wrapper around the platform implementation of swapchain.
 struct VulkanSwapChain : public HwSwapChain, fvkmemory::Resource {
@@ -102,9 +105,27 @@ struct VulkanSwapChain : public HwSwapChain, fvkmemory::Resource {
     void setCurrentFramebuffer(fvkmemory::resource_ptr<VulkanFramebuffer> framebuffer) noexcept;
 
 private:
-    static constexpr int IMAGE_READY_SEMAPHORE_COUNT = FVK_MAX_COMMAND_BUFFERS;
+    // Platforms that manage semaphores of their own typically use a fixed number of them in turn,
+    // like VulkanPlatformSurfaceSwapChain does with FVK_MAX_COMMAND_BUFFERS of them. This is the
+    // number of frames in flight after which we wait for the oldest one, so that its semaphore can
+    // be used again. It is lower than the number of semaphores because an image can be acquired
+    // without being presented. In practice, acquiring an image already limits the number of frames
+    // in flight to far less than this.
+    static constexpr size_t MAX_PLATFORM_SEMAPHORES_IN_FLIGHT = FVK_MAX_COMMAND_BUFFERS / 2;
 
     void update();
+
+    // Hands a semaphore that was used for a presentation back to the pool.
+    void releaseFinishedDrawing(fvkmemory::resource_ptr<VulkanSemaphore>& semaphore);
+
+    // Makes the next submission wait until the image that the platform acquired is available.
+    void waitForImage(VulkanPlatform::ImageSyncData const& imageSyncData,
+            fvkmemory::resource_ptr<VulkanSemaphore>& acquireSemaphore,
+            VkPipelineStageFlags waitStage);
+
+    // Waits until the platform can use its next semaphore. Returns false if this could not wait, in
+    // which case no image must be acquired.
+    bool limitPlatformSemaphoresInFlight();
 
     VulkanPlatform* mPlatform;
     VulkanContext const& mContext;
@@ -115,6 +136,13 @@ private:
     bool const mHeadless;
     bool const mFlushAndWaitOnResize;
     bool const mTransitionSwapChainImageLayoutForPresent;
+    // Whether to provide the platform with the semaphores that signal that an image is ready.
+    bool mProvidesAcquireSemaphore;
+    // Whether an image was abandoned, or the swapchain could not be recreated yet. Images can only
+    // be given back by presenting them or by recreating the swapchain.
+    bool mNeedsRecreate = false;
+    // The frames in flight that wait on a semaphore of the platform, oldest first.
+    std::deque<std::shared_ptr<VulkanCmdFence>> mPlatformSemaphoreFences;
 
     // These fields store a callback to notify the client that Filament is commiting a frame.
     struct {

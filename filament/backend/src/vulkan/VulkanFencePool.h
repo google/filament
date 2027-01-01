@@ -36,6 +36,8 @@ namespace filament::backend {
  */
 class VulkanFencePool {
 public:
+    // Creates `minPoolSize` fences up front. The pool grows on demand, and gc() shrinks it back to
+    // that size.
     VulkanFencePool(VulkanContext const& context, VkDevice device, uint32_t minPoolSize);
 
     // Acquires a shareable fence status object that contains
@@ -44,8 +46,15 @@ public:
     // goes out of scope.
     std::shared_ptr<VulkanCmdFence> acquireFenceStatus() noexcept;
 
-    // Clears idle fences, as well as cmdFences that are no longer alive.
+    // Forgets the cmdFences that are no longer alive. This does not destroy any fence.
+    void removeExpiredStatuses() noexcept;
+
+    // Destroys the fences that have been idle for more than FVK_MAX_SYNC_OBJECT_AGE frames, as long
+    // as the pool is larger than its minimum size. Must be called once per frame.
     void gc() noexcept;
+
+    // Destroys all of the idle fences.
+    void evictAll() noexcept;
 
     // Reclaims fences from all fenceStatus objects, and then clears the
     // fence list.
@@ -59,7 +68,7 @@ private:
 
     // Releases a fence back into the pool. Typically done in the recycle function
     // of a VulkanCmdFence created by this pool.
-    void releaseFence(VkFence fence) noexcept;
+    void releaseFence(VkFence fence, bool submitted) noexcept;
 
     // Allocates a fence within the pool. This is done when there are no free fences
     // available to give out in acquireFence().

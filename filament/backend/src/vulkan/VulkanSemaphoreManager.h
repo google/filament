@@ -23,10 +23,13 @@
 
 #include <bluevk/BlueVK.h>
 
-#include <vector>
+#include <cstdint>
+#include <deque>
+#include <utility>
 
 namespace filament::backend {
 
+// Recycles semaphores. The pool grows on demand, and gc() shrinks it back to a small size.
 class VulkanSemaphoreManager {
 public:
     using Semaphore = fvkmemory::resource_ptr<VulkanSemaphore>;
@@ -37,13 +40,28 @@ public:
     void terminate();
     Semaphore acquire();
 
+    // Destroys the semaphores that have been idle for more than FVK_MAX_SYNC_OBJECT_AGE frames, as
+    // long as the pool is larger than its minimum size. Must be called once per frame.
+    void gc();
+
+    // Destroys all of the idle semaphores.
+    void evictAll();
+
 private:
+    // Number of semaphores that are created up front, and that gc() does not go below.
+    static constexpr uint32_t MIN_POOL_SIZE = 4;
+
     friend struct VulkanSemaphore;
     void recycle(VkSemaphore semaphore);
+    void destroy(VkSemaphore semaphore);
 
     VkDevice mDevice;
     fvkmemory::ResourceManager* mResourceManager;
-    std::vector<VkSemaphore> mPool;
+    // The idle semaphores with the frame they were recycled in, least recently used first.
+    std::deque<std::pair<uint64_t, VkSemaphore>> mPool;
+    // Counts both the idle semaphores and the ones in use.
+    uint32_t mNumSemaphores = 0;
+    uint64_t mCurrFrame = 0;
 };
 
 } // namespace filament::backend

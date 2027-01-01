@@ -31,6 +31,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 using namespace bluevk;
 
@@ -117,9 +118,14 @@ protected:
     bool queryFrameTimestamps(uint64_t frameId, FrameTimestamps* outFrameTimestamps) const override;
 
 private:
-    static constexpr int IMAGE_READY_SEMAPHORE_COUNT = FVK_MAX_COMMAND_BUFFERS;
+    // Large enough for a semaphore to not be in use anymore by the time it comes around again. See
+    // VulkanSwapChain::MAX_PLATFORM_SEMAPHORES_IN_FLIGHT.
+    static constexpr size_t MAX_IMAGE_READY_SEMAPHORE_COUNT = FVK_MAX_COMMAND_BUFFERS;
 
     VkResult create();
+
+    // Returns the semaphore to use when the backend does not provide one.
+    VkSemaphore getImageReadySemaphore();
 
     VkInstance mInstance;
     VkPhysicalDevice mPhysicalDevice;
@@ -127,13 +133,14 @@ private:
     VkSurfaceKHR mSurface;
     VkSwapchainKHR mSwapchain = VK_NULL_HANDLE;
     VkExtent2D const mFallbackExtent;
-    VkSemaphore mImageReady[IMAGE_READY_SEMAPHORE_COUNT];
-    uint32_t mCurrentImageReadyIndex;
+    // Filled on demand, and then used in turn.
+    std::vector<VkSemaphore> mImageReady;
+    uint32_t mCurrentImageReadyIndex = 0;
 
     bool const mUsesRGB = false;
     bool const mHasStencil = false;
     bool const mIsProtected = false;
-    bool mSuboptimal;
+    bool mSuboptimal = false;
     UTILS_UNUSED void* mNativeWindow = nullptr;
 
     uint32_t mArbitraryFrameId = 0;

@@ -204,6 +204,14 @@ constexpr static const int FVK_REQUIRED_VERSION_MINOR = 1;
 // Heuristic: Triple Buffering (3) multiplied by maximum number of renderpasses (15).
 constexpr static const int FVK_MAX_COMMAND_BUFFERS = 3 * 15;
 
+// Number of frames before the fences, semaphores and command buffer memory that a burst of command
+// buffers left idle are released.
+//
+// The number of command buffers in flight depends on how fast the GPU is, so it varies from frame to
+// frame even when the workload does not. This must be long enough to not release, and then create
+// again, objects that are only idle between two peaks.
+constexpr static const uint32_t FVK_MAX_SYNC_OBJECT_AGE = 30;
+
 // Number of command buffer submissions that should occur before an unused pipeline is removed
 // from the cache.
 //

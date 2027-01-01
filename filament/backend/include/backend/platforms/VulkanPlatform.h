@@ -117,8 +117,17 @@ public:
         // The index of the next image as returned by vkAcquireNextImage or equivalent.
         uint32_t imageIndex = INVALID_IMAGE_INDEX;
 
-        // Semaphore to be signaled once the image is available.
+        // Semaphore to be signaled once the image is available, or VK_NULL_HANDLE if it already is.
+        // If acquire() returns VK_SUCCESS or VK_SUBOPTIMAL_KHR, then the backend waits on this
+        // semaphore exactly once. It is ignored otherwise.
         VkSemaphore imageReadySemaphore = VK_NULL_HANDLE;
+
+        // Optional input: an unsignaled semaphore that is owned by the backend, or VK_NULL_HANDLE.
+        // An implementation can signal it instead of managing semaphores of its own, in which case
+        // it must also return it as `imageReadySemaphore`. The backend does not provide it again
+        // until the submission that waits on it has completed. If another semaphore is returned
+        // instead, then the backend stops providing one for this swapchain.
+        VkSemaphore backendSemaphore = VK_NULL_HANDLE;
     };
 
     VulkanPlatform();
