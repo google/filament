@@ -3372,6 +3372,12 @@ void OpenGLDriver::makeCurrent(Handle<HwSwapChain> schDraw, Handle<HwSwapChain> 
 
     mCurrentDrawSwapChain = scDraw;
 
+    // A platform may rotate its default FBO in makeCurrent() without switching OpenGL contexts
+    // (for example, an EGLImage-backed swapchain). Invalidate the cached default FBO for the active
+    // context so the next bindFramebuffer(..., 0) re-queries getDefaultFramebufferObject() without
+    // requiring a full postContextChange / synchronizeStateAndCache().
+    getBackendState().invalidateDefaultFramebuffer();
+
     // From the GL spec for glViewport and glScissor:
     // When a GL context is first attached to a window, width and height are set to the
     // dimensions of that window.
