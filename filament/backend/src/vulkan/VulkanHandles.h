@@ -420,6 +420,14 @@ struct VulkanVertexBufferInfo : public HwVertexBufferInfo, fvkmemory::Resource {
         return mAttributes;
     }
 
+    uint32_t getVertexInputId() const noexcept {
+        return mVertexInputId;
+    }
+
+    void setVertexInputId(uint32_t id) noexcept {
+        mVertexInputId = id;
+    }
+
 private:
     struct PipelineInfo {
         PipelineInfo(size_t size) : mSoa(size /* capacity */) {
@@ -442,6 +450,8 @@ private:
 
     // Tracks which attributes have been declared for the vbo.
     AttributeBitSet mAttributes;
+    // Canonical vertex-input registry ID assigned once by VulkanPipelineCache.
+    uint32_t mVertexInputId = 0;
     PipelineInfo mInfo;
 };
 

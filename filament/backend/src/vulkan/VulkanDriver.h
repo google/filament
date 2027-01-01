@@ -53,6 +53,7 @@
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VulkanPipelineCacheTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -70,6 +71,7 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VulkanPipelineCacheTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;
 
@@ -221,6 +223,14 @@ private:
 
         std::pair<bool, BindInDrawBundle> bindInDraw = {false, {}};
     } mPipelineState {};
+
+    // 1-entry cache avoiding a VulkanVertexBufferInfo handle lookup when consecutive draws share
+    // the same immutable HwVertexBufferInfo. Invalidated in destroyVertexBufferInfo() and
+    // terminate().
+    struct {
+        Handle<HwVertexBufferInfo> handle = {};
+        uint32_t vertexInputId = 0;
+    } mLastVertexBufferInfo {};
 
     struct {
         // This tracks whether the app has seen external samplers bound to a the descriptor set.

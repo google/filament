@@ -321,6 +321,13 @@ VulkanPipelineCache::VulkanPipelineCache(DriverBase& driver, VulkanPlatform& pla
             });
     }
 
+    // Reserve ID 0 for empty (attribute-less or dynamic-vertex-input) state.
+    mVertexInputEntries.emplace_back();
+    mVertexInputHashes.push_back(0);
+    if (mHasVertexInputDynamicState) {
+        mDynamicVertexInputEntries.emplace_back();
+    }
+
 #if FVK_ENABLED(FVK_DEBUG_SHADER_MODULE)
     FVK_LOGD << "Vertex input dynamic state supported: " << mHasVertexInputDynamicState;
     FVK_LOGD << "Extended dynamic state supported: " << mHasDynamicState;
@@ -328,6 +335,140 @@ VulkanPipelineCache::VulkanPipelineCache(DriverBase& driver, VulkanPlatform& pla
     FVK_LOGD << "Color write enable supported: " << mHasColorWriteEnable;
     FVK_LOGD << "Pipeline protected access supported: " << mHasPipelineProtectedAccess;
 #endif
+}
+
+VulkanPipelineCache::VertexInputEntry const&
+VulkanPipelineCache::getPrewarmVertexInput() noexcept {
+    // On some platforms, vertex attributes + bindings are required in order
+    // for pipelines to be linked. Build a synthetic 16-vec4 layout once.
+    static VertexInputEntry const sEntry = []() {
+        VertexInputEntry entry = {};
+        entry.attributeCount = VERTEX_ATTRIBUTE_COUNT;
+        entry.bindingCount = VERTEX_ATTRIBUTE_COUNT;
+        for (uint32_t i = 0; i < VERTEX_ATTRIBUTE_COUNT; ++i) {
+            entry.attributes[i] = {
+                .location = i,
+                .binding = i,
+                .format = VK_FORMAT_R8G8B8A8_UNORM, // sensible default, just needs 4 channels.
+                .offset = 0,
+            };
+            entry.bindings[i] = {
+                .binding = i,
+                .stride = sizeof(float) * 4, // vec4
+                .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+            };
+        }
+        return entry;
+    }();
+    return sEntry;
+}
+
+uint32_t VulkanPipelineCache::registerVertexInput(
+        VkVertexInputAttributeDescription const* attribDesc, uint32_t attribCount,
+        VkVertexInputBindingDescription const* bufferDesc, uint32_t bindingCount) {
+    assert_invariant(attribCount <= VERTEX_ATTRIBUTE_COUNT);
+    assert_invariant(bindingCount <= VERTEX_ATTRIBUTE_COUNT);
+
+    if (attribCount == 0 && bindingCount == 0) {
+        return 0;
+    }
+
+    // Zero-initialize all unused slots and padding bytes for deterministic hashing/comparison.
+    VertexInputDescription desc = {};
+    uint8_t numAttribs = 0;
+    for (uint32_t i = 0; i < attribCount; ++i) {
+        if (attribDesc[i].format > 0) {
+            desc.attributes[numAttribs++] = attribDesc[i];
+        }
+    }
+    uint8_t numBindings = 0;
+    for (uint32_t i = 0; i < bindingCount; ++i) {
+        if (bufferDesc[i].stride > 0) {
+            desc.bindings[numBindings++] = bufferDesc[i];
+        }
+    }
+    desc.attributeCount = numAttribs;
+    desc.bindingCount = numBindings;
+
+    if (numAttribs == 0 && numBindings == 0) {
+        return 0;
+    }
+
+    uint32_t const hash = VertexInputHashFn{}(desc);
+    for (uint32_t i = 1; i < mVertexInputEntries.size(); ++i) {
+        if (mVertexInputHashes[i] != hash) {
+            continue;
+        }
+        VertexInputEntry const& existing = mVertexInputEntries[i];
+        if (existing.attributeCount != numAttribs || existing.bindingCount != numBindings) {
+            continue;
+        }
+        bool match = true;
+        for (uint32_t j = 0; j < numAttribs; ++j) {
+            VkVertexInputAttributeDescription const& a = existing.attributes[j];
+            VertexInputAttributeDescription const& b = desc.attributes[j];
+            if (a.location != b.location || a.binding != b.binding ||
+                    a.format != VkFormat(b.format) || a.offset != b.offset) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) {
+            continue;
+        }
+        for (uint32_t j = 0; j < numBindings; ++j) {
+            VkVertexInputBindingDescription const& a = existing.bindings[j];
+            VertexInputBindingDescription const& b = desc.bindings[j];
+            if (a.binding != b.binding || a.stride != b.stride ||
+                    a.inputRate != VkVertexInputRate(b.inputRate)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return i;
+        }
+    }
+
+    uint32_t const id = static_cast<uint32_t>(mVertexInputEntries.size());
+    VertexInputEntry entry = {};
+    entry.attributeCount = numAttribs;
+    entry.bindingCount = numBindings;
+    for (uint32_t i = 0; i < numAttribs; ++i) {
+        entry.attributes[i] = desc.attributes[i];
+    }
+    for (uint32_t i = 0; i < numBindings; ++i) {
+        entry.bindings[i] = desc.bindings[i];
+    }
+    mVertexInputEntries.push_back(entry);
+    mVertexInputHashes.push_back(hash);
+
+    if (mHasVertexInputDynamicState) {
+        DynamicVertexInputEntry dynamicEntry = {};
+        for (uint32_t i = 0; i < numAttribs; ++i) {
+            dynamicEntry.attributes[i] = {
+                .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+                .pNext = nullptr,
+                .location = entry.attributes[i].location,
+                .binding = entry.attributes[i].binding,
+                .format = entry.attributes[i].format,
+                .offset = entry.attributes[i].offset,
+            };
+        }
+        for (uint32_t i = 0; i < numBindings; ++i) {
+            dynamicEntry.bindings[i] = {
+                .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+                .pNext = nullptr,
+                .binding = entry.bindings[i].binding,
+                .stride = entry.bindings[i].stride,
+                .inputRate = entry.bindings[i].inputRate,
+                .divisor = 1,
+            };
+        }
+        mDynamicVertexInputEntries.push_back(dynamicEntry);
+    }
+
+    return id;
 }
 
 void VulkanPipelineCache::bindLayout(VkPipelineLayout layout) noexcept {
@@ -358,7 +499,13 @@ VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipelin
         .handle = VK_NULL_HANDLE,
         .lastUsed = mCurrentTime,
     };
-    cacheEntry.handle = createPipeline(mStaticPipelineKey, mBoundRenderPass, &cacheEntry.binarySize);
+    VertexInputEntry const* vertexInput = nullptr;
+    if (!mHasVertexInputDynamicState) {
+        assert_invariant(mStaticPipelineKey.vertexInputId < mVertexInputEntries.size());
+        vertexInput = &mVertexInputEntries[mStaticPipelineKey.vertexInputId];
+    }
+    cacheEntry.handle = createPipeline(
+            mStaticPipelineKey, mBoundRenderPass, vertexInput, &cacheEntry.binarySize);
 
     assert_invariant(cacheEntry.handle != VK_NULL_HANDLE && "Pipeline handle is VK_NULL_HANDLE");
     return &mPipelines.emplace(mStaticPipelineKey, cacheEntry).first.value();
@@ -416,13 +563,7 @@ void VulkanPipelineCache::asyncPrewarmCache(
         },
         // We're using dynamic rendering, so this should be empty.
         .compatibleRenderPassHash = 0,
-        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-        .subpassIndex = 0,
-        // Prewarming targets unprotected rendering.
-        .protectedAccess = 0,
-        // We're using vertex input dynamic state, so these should be empty.
-        .vertexAttributes = {},
-        .vertexBuffers = {},
+        .layout = layout,
         // Create a reasonable default raster state; we're assuming this is not cached.
         .rasterState = {
             .cullMode = VK_CULL_MODE_NONE,
@@ -446,20 +587,13 @@ void VulkanPipelineCache::asyncPrewarmCache(
             .depthBiasSlopeFactor = 0.f,
         },
         .stencilState = {},
-        .layout = layout,
+        .vertexInputId = 0,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        .subpassIndex = 0,
+        // Prewarming targets unprotected rendering.
+        .protectedAccess = 0,
+        .padding = 0,
     };
-
-    // On some platforms, vertex attributes + bindings are required in order
-    // for pipelines to be linked. Create those proactively here.
-    for (uint32_t i = 0; i < VERTEX_ATTRIBUTE_COUNT; ++i) {
-        key.vertexAttributes[i].location = i;
-        key.vertexAttributes[i].binding  = i;
-        key.vertexAttributes[i].format   = VK_FORMAT_R8G8B8A8_UNORM; // sensible default, just needs 4 channels.
-        key.vertexAttributes[i].offset   = 0;
-        key.vertexBuffers[i].binding     = i;
-        key.vertexBuffers[i].stride      = sizeof(float) * 4; // vec4
-        key.vertexBuffers[i].inputRate   = VK_VERTEX_INPUT_RATE_VERTEX;
-    }
 
     PipelineDynamicOptions dynamicOptions {
         .useDynamicVertexInputState = false,
@@ -489,7 +623,12 @@ void VulkanPipelineCache::asyncPrewarmCache(
                 return;
             }
 
-            VkPipeline pipeline = createPipeline(key, VK_NULL_HANDLE, dynamicOptions, nullptr);
+            VertexInputEntry const* const vertexInput =
+                    (dynamicOptions.useDynamicVertexInputState || mHasVertexInputDynamicState)
+                            ? nullptr
+                            : &getPrewarmVertexInput();
+            VkPipeline pipeline = createPipeline(
+                    key, VK_NULL_HANDLE, vertexInput, dynamicOptions, nullptr);
             mCallbackManager.put(cmh);
             // We don't actually need this pipeline, we just wanted to force the
             // driver to cache the pipeline's information.
@@ -503,7 +642,8 @@ void VulkanPipelineCache::asyncPrewarmCache(
 }
 
 VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderPass renderPass,
-        const PipelineDynamicOptions& dynamicOptions, size_t* outBinarySize) noexcept {
+        VertexInputEntry const* vertexInput, const PipelineDynamicOptions& dynamicOptions,
+        size_t* outBinarySize) noexcept {
     assert_invariant(key.shaders[0] && "Vertex shader is not bound.");
     assert_invariant(key.layout && "No pipeline layout specified");
     assert_invariant((dynamicOptions.useDynamicRenderPasses || renderPass != VK_NULL_HANDLE) &&
@@ -532,26 +672,16 @@ VkPipeline VulkanPipelineCache::createPipeline(const PipelineKey& key, VkRenderP
     const bool hasVertexInputState = !dynamicOptions.useDynamicVertexInputState && !mHasVertexInputDynamicState;
 
     VkPipelineVertexInputStateCreateInfo vertexInputState;
-    VkVertexInputAttributeDescription vertexAttributes[VERTEX_ATTRIBUTE_COUNT];
-    VkVertexInputBindingDescription vertexBuffers[VERTEX_ATTRIBUTE_COUNT];
     if (hasVertexInputState) {
-        uint32_t numVertexAttribs = 0;
-        uint32_t numVertexBuffers = 0;
-
-        for (uint32_t i = 0; i < VERTEX_ATTRIBUTE_COUNT; i++) {
-            if (key.vertexAttributes[i].format > 0) {
-                vertexAttributes[numVertexAttribs++] = key.vertexAttributes[i];
-            }
-            if (key.vertexBuffers[i].stride > 0) {
-                vertexBuffers[numVertexBuffers++] = key.vertexBuffers[i];
-            }
-        }
+        assert_invariant(vertexInput != nullptr);
         vertexInputState = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-            .vertexBindingDescriptionCount = numVertexBuffers,
-            .pVertexBindingDescriptions = vertexBuffers,
-            .vertexAttributeDescriptionCount = numVertexAttribs,
-            .pVertexAttributeDescriptions = vertexAttributes,
+            .vertexBindingDescriptionCount = vertexInput->bindingCount,
+            .pVertexBindingDescriptions =
+                    vertexInput->bindingCount ? vertexInput->bindings : nullptr,
+            .vertexAttributeDescriptionCount = vertexInput->attributeCount,
+            .pVertexAttributeDescriptions =
+                    vertexInput->attributeCount ? vertexInput->attributes : nullptr,
         };
     }
 
@@ -866,26 +996,12 @@ void VulkanPipelineCache::bindPrimitiveTopology(VkPrimitiveTopology topology) no
     }
 }
 
-void VulkanPipelineCache::bindVertexArray(VkVertexInputAttributeDescription const* attribDesc,
-        VkVertexInputBindingDescription const* bufferDesc, uint8_t count) {
-    PipelineKey& targetKey = mHasVertexInputDynamicState ?
-            mDynamicPipelineKey : mStaticPipelineKey;
-    for (size_t i = 0; i < VERTEX_ATTRIBUTE_COUNT; i++) {
-        if (i < count) {
-            targetKey.vertexAttributes[i] = attribDesc[i];
-            targetKey.vertexBuffers[i] = bufferDesc[i];
-        } else {
-            targetKey.vertexAttributes[i] = VertexInputAttributeDescription{};
-            targetKey.vertexBuffers[i] = VertexInputBindingDescription{};
-        }
-    }
-
+void VulkanPipelineCache::bindVertexInput(uint32_t vertexInputId) noexcept {
+    assert_invariant(vertexInputId < mVertexInputEntries.size());
     if (mHasVertexInputDynamicState) {
-        // TODO: Hash only once in VulkanVertexBufferInfo to avoid recomputing every bind call.
-        mDynamicVertexHash = utils::hash::murmur3(
-            reinterpret_cast<const uint32_t*>(targetKey.vertexAttributes),
-            (sizeof(targetKey.vertexAttributes) + sizeof(targetKey.vertexBuffers)) / 4,
-            0);
+        mDynamicVertexInputId = vertexInputId;
+    } else {
+        mStaticPipelineKey.vertexInputId = vertexInputId;
     }
 }
 
@@ -905,7 +1021,7 @@ void VulkanPipelineCache::resetBoundPipeline() {
     mBoundPipeline = {};
     mBoundDynamicState = {};
     mForceDirtyDynamicState = true;
-    mBoundVertexHash = 0;
+    mBoundVertexInputId = UINT32_MAX;
 }
 
 void VulkanPipelineCache::terminate() noexcept {
@@ -918,6 +1034,11 @@ void VulkanPipelineCache::terminate() noexcept {
 
     mCallbackManager.terminate();
     mCompilerThreadPool.terminate();
+
+    mVertexInputEntries.clear();
+    mVertexInputHashes.clear();
+    mDynamicVertexInputEntries.clear();
+    mDynamicVertexInputId = 0;
 
     // The pool dropped any queued save, so one is made here whenever this run created a pipeline
     // (the size check skips the write if it already happened). Nothing created means nothing to
@@ -996,16 +1117,20 @@ void VulkanPipelineCache::gc() noexcept {
             }
         }
 
-        // Figure out which pipelines have exceeded their time to live. Their keys are stored rather
-        // than iterators because tsl::robin_map::erase() invalidates every iterator.
+        // Figure out which pipelines have exceeded their time to live. Their keys are stored in a
+        // parallel array rather than inline in ExpiredCandidate so sorting moves only compact
+        // metadata (and iterators cannot be stored because tsl::robin_map::erase() invalidates
+        // them).
         struct ExpiredCandidate {
             Timestamp lastUsed;
             size_t binarySize;
-            PipelineKey key;
+            size_t keyIndex;
         };
         using PipeIterator = decltype(mPipelines)::iterator;
         std::vector<ExpiredCandidate> expiredCandidates;
+        std::vector<PipelineKey> expiredKeys;
         expiredCandidates.reserve(mPipelines.size());
+        expiredKeys.reserve(mPipelines.size());
 
         for (PipeIterator iter = mPipelines.begin(); iter != mPipelines.end(); ++iter) {
             const PipelineCacheEntry& cacheEntry = iter.value();
@@ -1013,8 +1138,9 @@ void VulkanPipelineCache::gc() noexcept {
                 expiredCandidates.push_back({
                     cacheEntry.lastUsed,
                     cacheEntry.binarySize,
-                    iter->first,
+                    expiredKeys.size(),
                 });
+                expiredKeys.push_back(iter->first);
             }
         }
 
@@ -1060,7 +1186,9 @@ void VulkanPipelineCache::gc() noexcept {
         for (PipeIterator iter = mPipelines.begin();
                 iter != mPipelines.end() && !expiredCandidates.empty();) {
             auto const candidate = std::find_if(expiredCandidates.begin(), expiredCandidates.end(),
-                    [&](const ExpiredCandidate& c) { return equal(c.key, iter->first); });
+                    [&](const ExpiredCandidate& c) {
+                        return equal(expiredKeys[c.keyIndex], iter->first);
+                    });
             if (candidate == expiredCandidates.end()) {
                 ++iter;
                 continue;
@@ -1126,7 +1254,7 @@ uint16_t VulkanPipelineCache::computeDirtyDynamicState() noexcept {
     uint16_t dirty = DIRTY_NONE;
 
     if (mHasVertexInputDynamicState) {
-        if (mDynamicVertexHash != mBoundVertexHash) {
+        if (mDynamicVertexInputId != mBoundVertexInputId) {
             dirty |= DIRTY_VERTEX_INPUT;
         }
     }
@@ -1179,32 +1307,17 @@ uint16_t VulkanPipelineCache::computeDirtyDynamicState() noexcept {
 
 void VulkanPipelineCache::bindDynamicState(VkCommandBuffer cmdbuffer, uint16_t dirtyMask) {
     if (dirtyMask & DIRTY_VERTEX_INPUT) {
-        uint32_t numVertexAttribs = 0;
-        uint32_t numVertexBuffers = 0;
-        VkVertexInputAttributeDescription2EXT vertexAttributes[VERTEX_ATTRIBUTE_COUNT];
-        VkVertexInputBindingDescription2EXT vertexBuffers[VERTEX_ATTRIBUTE_COUNT];
-        for (uint32_t i = 0; i < VERTEX_ATTRIBUTE_COUNT; i++) {
-            if (mDynamicPipelineKey.vertexAttributes[i].format > 0) {
-                vertexAttributes[numVertexAttribs++] = VkVertexInputAttributeDescription2EXT{
-                    .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
-                    .location = mDynamicPipelineKey.vertexAttributes[i].location,
-                    .binding = mDynamicPipelineKey.vertexAttributes[i].binding,
-                    .format = (VkFormat) mDynamicPipelineKey.vertexAttributes[i].format,
-                    .offset = mDynamicPipelineKey.vertexAttributes[i].offset,
-                };
-            }
-            if (mDynamicPipelineKey.vertexBuffers[i].stride > 0) {
-                vertexBuffers[numVertexBuffers++] = VkVertexInputBindingDescription2EXT{
-                    .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
-                    .binding = mDynamicPipelineKey.vertexBuffers[i].binding,
-                    .stride = mDynamicPipelineKey.vertexBuffers[i].stride,
-                    .inputRate = (VkVertexInputRate) mDynamicPipelineKey.vertexBuffers[i].inputRate,
-                    .divisor = 1,
-                };
-            }
-        }
-        mBoundVertexHash = mDynamicVertexHash;
-        vkCmdSetVertexInputEXT(cmdbuffer, numVertexBuffers, vertexBuffers, numVertexAttribs, vertexAttributes);
+        assert_invariant(mDynamicVertexInputId < mVertexInputEntries.size());
+        assert_invariant(mDynamicVertexInputId < mDynamicVertexInputEntries.size());
+        VertexInputEntry const& entry = mVertexInputEntries[mDynamicVertexInputId];
+        DynamicVertexInputEntry const& dynamicEntry =
+                mDynamicVertexInputEntries[mDynamicVertexInputId];
+        mBoundVertexInputId = mDynamicVertexInputId;
+        vkCmdSetVertexInputEXT(cmdbuffer,
+                entry.bindingCount,
+                entry.bindingCount ? dynamicEntry.bindings : nullptr,
+                entry.attributeCount,
+                entry.attributeCount ? dynamicEntry.attributes : nullptr);
     }
 
     if (dirtyMask & DIRTY_DEPTH_BIAS) {

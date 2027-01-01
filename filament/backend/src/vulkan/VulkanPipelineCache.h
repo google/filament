@@ -36,9 +36,11 @@
 #include <atomic>
 #include <cstdint>
 #include <type_traits>
+#include <vector>
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VulkanPipelineCacheTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -134,6 +136,12 @@ public:
     // Creates a new pipeline if necessary and binds it using vkCmdBindPipeline.
     void bindPipeline(VulkanCommandBuffer* commands);
 
+    // Registers a vertex input layout and returns its canonical deduplicated ID.
+    // ID 0 is reserved for empty (attribute-less) vertex input. Backend-thread only.
+    uint32_t registerVertexInput(
+            VkVertexInputAttributeDescription const* attribDesc, uint32_t attribCount,
+            VkVertexInputBindingDescription const* bufferDesc, uint32_t bindingCount);
+
     // Each of the following methods are fast and do not make Vulkan calls.
     void bindLayout(VkPipelineLayout layout) noexcept;
     void bindProgram(fvkmemory::resource_ptr<VulkanProgram> program) noexcept;
@@ -143,8 +151,7 @@ public:
             int subpassIndex) noexcept;
     void unbindRenderPass() noexcept;
     void bindPrimitiveTopology(VkPrimitiveTopology topology) noexcept;
-    void bindVertexArray(VkVertexInputAttributeDescription const* attribDesc,
-            VkVertexInputBindingDescription const* bufferDesc, uint8_t count);
+    void bindVertexInput(uint32_t vertexInputId) noexcept;
 
     // Force recording all the dynamic state on the next bindPipeline call by setting
     // all the dynamic states as dirty.
@@ -159,6 +166,7 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VulkanPipelineCacheTestPeer;
 
     // PIPELINE CACHE KEY
     // ------------------
@@ -201,21 +209,39 @@ private:
         uint32_t stride;
     };
 
+    // Canonical, zero-padded vertex input layout key used for deduplication.
+    struct VertexInputDescription {
+        VertexInputAttributeDescription attributes[VERTEX_ATTRIBUTE_COUNT];
+        VertexInputBindingDescription bindings[VERTEX_ATTRIBUTE_COUNT];
+        uint8_t attributeCount;
+        uint8_t bindingCount;
+        uint8_t padding[2];
+    };
+
+    static_assert(std::is_trivially_copyable<VertexInputDescription>::value,
+            "VertexInputDescription must be trivially copyable for fast hashing.");
+    static_assert(sizeof(VertexInputDescription) == 260,
+            "VertexInputDescription must not have implicit padding.");
+    static_assert(sizeof(VertexInputDescription) % 4 == 0,
+            "VertexInputDescription size must be a multiple of 4 for murmur hashing.");
+
+    using VertexInputHashFn = utils::hash::MurmurHashFn<VertexInputDescription>;
+
     // The pipeline key is a POD that represents all currently bound states that form the immutable
     // VkPipeline object. The size:offset comments below are expressed in bytes.
-    struct PipelineKey {                                                          // size : offset
-        VkShaderModule shaders[SHADER_MODULE_COUNT];                              //  16  : 0
-        uint64_t compatibleRenderPassHash;                                        //  8   : 16
-        uint16_t topology;                                                        //  2   : 24
-        uint8_t subpassIndex;                                                     //  1   : 26
+    struct PipelineKey {                                // size : offset
+        VkShaderModule shaders[SHADER_MODULE_COUNT];    //  16  : 0
+        uint64_t compatibleRenderPassHash;              //   8  : 16
+        VkPipelineLayout layout;                        //   8  : 24
+        RasterState rasterState;                        //  16  : 32
+        StencilState stencilState;                      //  12  : 48
+        uint32_t vertexInputId;                         //   4  : 60
+        uint16_t topology;                              //   2  : 64
+        uint8_t subpassIndex;                           //   1  : 66
         // Non-zero if the pipeline is used in a protected command buffer. Only meaningful if
         // VK_EXT_pipeline_protected_access is enabled, otherwise it is always zero.
-        uint8_t protectedAccess;                                                  //  1   : 27
-        VertexInputAttributeDescription vertexAttributes[VERTEX_ATTRIBUTE_COUNT]; //  128 : 28
-        VertexInputBindingDescription vertexBuffers[VERTEX_ATTRIBUTE_COUNT];      //  128 : 156
-        RasterState rasterState;                                                  //  16  : 284
-        StencilState stencilState;                                                //  12  : 300
-        VkPipelineLayout layout;                                                  //  8   : 312
+        uint8_t protectedAccess;                        //   1  : 67
+        uint32_t padding;                               //   4  : 68
     };
 
     // Provides information about any dynamic state that should be used in creation of the
@@ -231,7 +257,11 @@ private:
         uint8_t stereoscopicViewCount = 2;
     };
 
-    static_assert(sizeof(PipelineKey) == 320, "PipelineKey must not have implicit padding.");
+    static_assert(std::is_trivially_copyable<PipelineKey>::value,
+            "PipelineKey must be trivially copyable for fast hashing.");
+    static_assert(sizeof(PipelineKey) == 72, "PipelineKey must not have implicit padding.");
+    static_assert(sizeof(PipelineKey) % 4 == 0,
+            "PipelineKey size must be a multiple of 4 for murmur hashing.");
 
     using PipelineHashFn = utils::hash::MurmurHashFn<PipelineKey>;
 
@@ -242,6 +272,23 @@ private:
 #if defined(__clang__)
     #pragma clang diagnostic pop
 #endif
+
+    // Ready-to-pass static createPipeline() vertex-input arrays.
+    struct VertexInputEntry {
+        VkVertexInputAttributeDescription attributes[VERTEX_ATTRIBUTE_COUNT];
+        VkVertexInputBindingDescription bindings[VERTEX_ATTRIBUTE_COUNT];
+        uint32_t attributeCount = 0;
+        uint32_t bindingCount = 0;
+    };
+
+    // Ready-to-pass vkCmdSetVertexInputEXT() arrays, allocated only when
+    // mHasVertexInputDynamicState is true.
+    struct DynamicVertexInputEntry {
+        VkVertexInputAttributeDescription2EXT attributes[VERTEX_ATTRIBUTE_COUNT];
+        VkVertexInputBindingDescription2EXT bindings[VERTEX_ATTRIBUTE_COUNT];
+    };
+
+    static VertexInputEntry const& getPrewarmVertexInput() noexcept;
 
     // The timestamp associated with a given cache entry represents time as a count of flush
     // events since the cache was constructed. If any cache entry was most recently used over
@@ -263,17 +310,27 @@ private:
 
     PipelineMap mPipelines;
 
+    // Backend-thread-only canonical vertex input layout registry. Index 0 is reserved for empty
+    // (attribute-less) vertex input. mVertexInputHashes stores the Murmur3 hash of each entry's
+    // canonical VertexInputDescription for fast deduplication without instantiating a second
+    // robin_map. mDynamicVertexInputEntries is populated in parallel with mVertexInputEntries
+    // only when mHasVertexInputDynamicState is true.
+    std::vector<VertexInputEntry> mVertexInputEntries;
+    std::vector<uint32_t> mVertexInputHashes;
+    std::vector<DynamicVertexInputEntry> mDynamicVertexInputEntries;
+
     // Creates a pipeline, with all optional dynamic pipeline states disabled.
     // Note - because PipelineDynamicOptions is defined within VulkanPipelineCache,
     // we cannot define the function with a default arg for it explicitly.
     inline VkPipeline createPipeline(const PipelineKey& key, VkRenderPass renderPass,
-            size_t* outBinarySize) noexcept {
-        return createPipeline(key, renderPass, {}, outBinarySize);
+            VertexInputEntry const* vertexInput, size_t* outBinarySize) noexcept {
+        return createPipeline(key, renderPass, vertexInput, {}, outBinarySize);
     }
 
     // These helpers all return unstable pointers that should not be stored.
     VkPipeline createPipeline(const PipelineKey& key, VkRenderPass renderPass,
-            const PipelineDynamicOptions& dynamicOptions, size_t* outBinarySize) noexcept;
+            VertexInputEntry const* vertexInput, const PipelineDynamicOptions& dynamicOptions,
+            size_t* outBinarySize) noexcept;
 
     uint16_t computeDirtyDynamicState() noexcept;
 
@@ -324,17 +381,17 @@ private:
     // Dynamic state currently recorded in the active command buffer.
     PipelineKey mBoundDynamicState = {};
 
-    // Dynamic vertex input hash computed in bindVertexArray.
-    uint32_t mDynamicVertexHash = 0;
-    uint32_t mBoundVertexHash = 0;
+    // Dynamic vertex input ID staged by bindVertexInput() and recorded in the command buffer.
+    uint32_t mDynamicVertexInputId = 0;
+    uint32_t mBoundVertexInputId = UINT32_MAX;
 
     // Set to true on command buffer resets to force all dynamic states to emit on the first draw.
     bool mForceDirtyDynamicState = true;
 
-    // Age of the command buffer that mBoundPipeline, mBoundDynamicState and mBoundVertexHash were
-    // recorded into. Bound state does not carry over to another command buffer, so bindPipeline()
-    // discards it when the age changes. Age 0 is never handed out, so the initial value never
-    // matches.
+    // Age of the command buffer that mBoundPipeline, mBoundDynamicState and mBoundVertexInputId
+    // were recorded into. Bound state does not carry over to another command buffer, so
+    // bindPipeline() discards it when the age changes. Age 0 is never handed out, so the initial
+    // value never matches.
     uint64_t mBoundAge = 0;
 
     // Thread pool that allows us to "prewarm" the pipeline cache, reducing draw-time
