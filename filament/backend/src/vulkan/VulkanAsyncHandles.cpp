@@ -29,8 +29,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <utility>
 
 using namespace bluevk;
 
@@ -189,13 +191,13 @@ void VulkanProgram::flushPushConstants(VkPipelineLayout layout) {
     mQueuedPushConstants.clear();
 }
 
-VulkanCmdFence::VulkanCmdFence(VkFence fence, std::function<void(VkFence)> recycleFn)
-    : mFence(fence), mRecycleFn(recycleFn) {
+VulkanCmdFence::VulkanCmdFence(VkFence fence, std::shared_ptr<VulkanFencePool> pool)
+    : mFence(fence), mPool(std::move(pool)) {
 }
 
 VulkanCmdFence::~VulkanCmdFence() {
-    if (mRecycleFn != nullptr) {
-        mRecycleFn(mFence);
+    if (mPool) {
+        mPool->releaseFence(mFence);
     }
 }
 
@@ -206,13 +208,14 @@ std::shared_ptr<VulkanCmdFence> VulkanCmdFence::completed() noexcept {
 }
 
 void VulkanCmdFence::refreshStatus(VkDevice device) {
-    if (mFence != VK_NULL_HANDLE) {
-        VkResult const status = vkGetFenceStatus(device, mFence);
-        if (status == VK_SUCCESS) {
-            setStatus(status);
-        } else if (status < 0) {
-            fail(status);
-        }
+    if (mFence == VK_NULL_HANDLE || getStatus() != VK_NOT_READY) {
+        return;
+    }
+    VkResult const status = vkGetFenceStatus(device, mFence);
+    if (status == VK_SUCCESS) {
+        markCompleted();
+    } else if (status == VK_ERROR_DEVICE_LOST) {
+        fail(status);
     }
 }
 
@@ -259,18 +262,15 @@ FenceStatus VulkanCmdFence::wait(VkDevice device, uint64_t const timeout,
     }
 
     if (status == VK_SUCCESS) {
-        setStatus(status);
+        markCompleted();
         return FenceStatus::CONDITION_SATISFIED;
     }
 
-    if (status < 0) {
+    // Other errors are only reported to the caller, because the GPU might not be done yet.
+    if (status == VK_ERROR_DEVICE_LOST) {
         fail(status);
     }
     return FenceStatus::ERROR; // not supported
-}
-
-void VulkanCmdFence::swapRecycleFn(std::function<void(VkFence)> recycleFn) {
-    mRecycleFn = recycleFn;
 }
 
 } // namespace filament::backend

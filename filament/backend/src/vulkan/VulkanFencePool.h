@@ -23,9 +23,14 @@
 #include <utils/compiler.h>
 #include <utils/Mutex.h>
 
+#include <cstdint>
 #include <deque>
+#include <memory>
 #include <utility>
-#include <vector>
+
+namespace test {
+struct SkipFrameTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
@@ -33,10 +38,23 @@ namespace filament::backend {
  * Manages the lifecycle for VkFence objects. Thread-safe so fences whose last shared_ptr
  * reference is dropped from a caller/worker thread (e.g. VulkanDriver::fenceWait on the main or
  * FrameInfoGpuComplete thread) can be safely returned to the pool.
+ *
+ * Every VulkanCmdFence that the pool hands out shares its ownership, so that a fence can be
+ * released at any time relative to terminate(), including while terminate() is running on another
+ * thread. This does not keep the VkDevice alive: every VulkanCmdFence, including the ones held
+ * outside of the backend, must be destroyed before vkDestroyDevice().
  */
-class VulkanFencePool {
+class VulkanFencePool : public std::enable_shared_from_this<VulkanFencePool> {
+    // Only create() can make one of these, which guarantees that a shared_ptr owns the pool.
+    struct Passkey {
+        explicit Passkey() = default;
+    };
+
 public:
-    VulkanFencePool(VulkanContext const& context, VkDevice device, uint32_t minPoolSize);
+    static std::shared_ptr<VulkanFencePool> create(VulkanContext const& context, VkDevice device,
+            uint32_t minPoolSize);
+
+    VulkanFencePool(Passkey, VulkanContext const& context, VkDevice device, uint32_t minPoolSize);
 
     // Acquires a shareable fence status object that contains
     // a fence acquired from the pool. The fence status will
@@ -44,21 +62,26 @@ public:
     // goes out of scope.
     std::shared_ptr<VulkanCmdFence> acquireFenceStatus() noexcept;
 
-    // Clears idle fences, as well as cmdFences that are no longer alive.
+    // Destroys the fences that have been idle for a few frames, down to the minimum pool size.
+    // This advances the age of the idle fences, so it should be called once per frame.
     void gc() noexcept;
 
-    // Reclaims fences from all fenceStatus objects, and then clears the
-    // fence list.
+    // Destroys all idle fences. The fences that are still in use are destroyed when they are
+    // released. No fence can be acquired after this.
     void terminate() noexcept;
 
 private:
-    // Acquires a fence from the pool. This is private because we need mechanisms
-    // to ensure that all fences are returned *during* terminate. Instead, users
-    // can use acquireFenceStatus(), which tracks fences.
+    friend struct ::test::SkipFrameTestPeer;
+
+    // Allows a VulkanCmdFence to release its fence when it is destroyed.
+    friend struct VulkanCmdFence;
+
+    // Acquires a fence from the pool. This is private because every fence must be released.
+    // Instead, users can use acquireFenceStatus(), which releases its fence on destruction.
     VkFence acquireFence() noexcept UTILS_REQUIRES(mMutex);
 
-    // Releases a fence back into the pool. Typically done in the recycle function
-    // of a VulkanCmdFence created by this pool.
+    // Releases a fence back into the pool, or destroys it if the pool has been terminated. Called
+    // on any thread by the destructor of a VulkanCmdFence created by this pool.
     void releaseFence(VkFence fence) noexcept;
 
     // Allocates a fence within the pool. This is done when there are no free fences
@@ -69,14 +92,16 @@ private:
     // as well as when the pool is terminated.
     void destroyFence(VkFence fence) const noexcept;
 
+    // Must not be used after terminate(). The VkDevice of a shared context can outlive this
+    // context, in which case a fence can still be released once the context is gone.
     VulkanContext const& mContext;
     const VkDevice mDevice;
     const uint32_t mMinPoolSize;
     utils::Mutex mMutex;
     std::deque<std::pair<uint64_t, VkFence>> mFences UTILS_GUARDED_BY(mMutex);
-    std::vector<std::weak_ptr<VulkanCmdFence>> mFenceStatuses UTILS_GUARDED_BY(mMutex);
     uint32_t mNumFences UTILS_GUARDED_BY(mMutex) = 0;
     uint64_t mCurrFrame UTILS_GUARDED_BY(mMutex) = 0;
+    bool mTerminated UTILS_GUARDED_BY(mMutex) = false;
 };
 
 } // namespace filament::backend
