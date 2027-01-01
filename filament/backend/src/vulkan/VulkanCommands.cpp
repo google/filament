@@ -503,6 +503,7 @@ bool VulkanCommands::flush() {
         if (UTILS_LIKELY(dependency)) {
             injectedDependency = VK_NULL_HANDLE;
             mInjectedDependency = VK_NULL_HANDLE;
+            mInjectedDependencyWaitStage = 0;
             mLastSubmit = dependency;
             hasSubmitted = true;
         }

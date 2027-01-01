@@ -35,6 +35,7 @@
 
 namespace filament::backend {
 
+struct VulkanRenderTarget;
 struct VulkanTexture;
 
 struct VulkanStream : public HwStream, fvkmemory::ThreadSafeResource {
@@ -300,10 +301,30 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
     bool isExternallySampled() const { return mState->mYcbcr.conversion != VK_NULL_HANDLE; }
 
     bool transitionLayout(VulkanCommandBuffer* commands, VkImageSubresourceRange const& range,
-            VulkanLayout newLayout);
+            VulkanLayout newLayout, VkPipelineStageFlags minSrcStage = 0);
 
     bool transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceRange const& range,
-            VulkanLayout newLayout);
+            VulkanLayout newLayout, VkPipelineStageFlags minSrcStage = 0);
+
+    bool hasUndefinedSubresources(VkImageSubresourceRange const& range) const noexcept;
+
+    // Transitions any UNDEFINED subresources in `range` to `newLayout`, skipping subresources
+    // actively attached to `activeRenderTarget` (if non-null) and setting
+    // `*outHasDeferredSubresources` to true if any UNDEFINED subresource was skipped.
+    // Lazily acquires the appropriate command buffer (protected or regular) only when a barrier
+    // is actually emitted.
+    bool transitionUndefinedSubresources(VulkanCommands& commands,
+            VkImageSubresourceRange const& range, VulkanLayout newLayout,
+            VulkanRenderTarget const* activeRenderTarget = nullptr,
+            bool* outHasDeferredSubresources = nullptr);
+
+    bool isPendingSampledTransition() const noexcept { return mPendingSampledTransition; }
+    void setPendingSampledTransition(bool pending) noexcept { mPendingSampledTransition = pending; }
+
+    bool isPrimaryViewInitialized() const noexcept { return mPrimaryViewInitialized; }
+    void setPrimaryViewInitialized(bool initialized) noexcept {
+        mPrimaryViewInitialized = initialized;
+    }
 
     void attachmentToSamplerBarrier(VulkanCommandBuffer* commands,
             VkImageSubresourceRange const& range);
@@ -346,6 +367,8 @@ private:
     VkImageSubresourceRange mPrimaryViewRange;
 
     VkComponentMapping mSwizzle {};
+    bool mPendingSampledTransition = false;
+    bool mPrimaryViewInitialized = false;
 };
 
 } // namespace filament::backend

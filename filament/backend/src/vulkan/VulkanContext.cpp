@@ -40,9 +40,8 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugUtilsCallback(VkDebugUtilsMessageSeverityFla
     if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
         FVK_LOGE << "VULKAN ERROR: (" << cbdata->pMessageIdName << ") " << cbdata->pMessage;
     } else {
-        // TODO: emit best practices warnings about aggressive pipeline barriers.
-        if (strstr(cbdata->pMessage, "ALL_GRAPHICS_BIT") ||
-                strstr(cbdata->pMessage, "ALL_COMMANDS_BIT")) {
+        // VulkanReadPixels still emits ALL_COMMANDS_BIT on its TRANSFER_SRC fallback barrier.
+        if (strstr(cbdata->pMessage, "ALL_COMMANDS_BIT")) {
             return VK_FALSE;
         }
         FVK_LOGW << "VULKAN WARNING: (" << cbdata->pMessageIdName << ") " << cbdata->pMessage;
@@ -142,7 +141,7 @@ VkImageSubresourceRange VulkanAttachment::getSubresourceRange() const {
         .baseMipLevel = uint32_t(level),
         .levelCount = 1,
         .baseArrayLayer = uint32_t(layer),
-        .layerCount = layerCount,
+        .layerCount = layerCount ? uint32_t(layerCount) : 1u,
     };
 }
 

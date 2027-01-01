@@ -24,6 +24,7 @@
 #include <android/native_window.h>
 #endif
 
+#include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>
 #include <utils/algorithm.h>
 #include <utils/compiler.h>
@@ -48,8 +49,8 @@ getVkTransition(const VulkanLayoutTransition& transition) {
 
     switch (transition.oldLayout) {
         case VulkanLayout::UNDEFINED:
-            srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-            srcStage = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+            srcAccessMask = 0;
+            srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
             break;
         case VulkanLayout::COLOR_ATTACHMENT:
             srcAccessMask =
@@ -62,7 +63,7 @@ getVkTransition(const VulkanLayoutTransition& transition) {
             break;
         case VulkanLayout::FRAG_READ:
             srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            srcStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            srcStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             break;
         case VulkanLayout::VERT_READ:
             srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -82,15 +83,15 @@ getVkTransition(const VulkanLayoutTransition& transition) {
             break;
         case VulkanLayout::DEPTH_SAMPLER:
             srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            srcStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            srcStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             break;
         case VulkanLayout::COLOR_ATTACHMENT_RESOLVE:
             srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             srcStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
             break;
         case VulkanLayout::PRESENT:
-            srcAccessMask = VK_ACCESS_NONE;
-            srcStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            srcAccessMask = 0;
+            srcStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
             break;
     }
 
@@ -107,6 +108,10 @@ getVkTransition(const VulkanLayoutTransition& transition) {
         case VulkanLayout::FRAG_READ:
             dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             dstStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            if (transition.oldLayout == VulkanLayout::UNDEFINED ||
+                    transition.oldLayout == VulkanLayout::TRANSFER_DST) {
+                dstStage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+            }
             break;
         case VulkanLayout::VERT_READ:
             dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -128,13 +133,26 @@ getVkTransition(const VulkanLayoutTransition& transition) {
         case VulkanLayout::DEPTH_SAMPLER:
             dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             dstStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            if (transition.oldLayout == VulkanLayout::UNDEFINED ||
+                    transition.oldLayout == VulkanLayout::TRANSFER_DST) {
+                dstStage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+            }
             break;
         case VulkanLayout::PRESENT:
+            dstAccessMask = 0;
+            dstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            break;
         case VulkanLayout::COLOR_ATTACHMENT_RESOLVE:
         case VulkanLayout::UNDEFINED:
             dstAccessMask = 0;
             dstStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
             break;
+    }
+
+    if (transition.minSrcStage != 0) {
+        srcStage = (srcStage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
+                ? transition.minSrcStage
+                : (srcStage | transition.minSrcStage);
     }
 
     return std::make_tuple(srcAccessMask, dstAccessMask, srcStage, dstStage,
@@ -166,7 +184,54 @@ bool transitionLayout(VkCommandBuffer cmdbuffer,
             .image = transition.image,
             .subresourceRange = transition.subresources,
     };
-   vkCmdPipelineBarrier(cmdbuffer, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    vkCmdPipelineBarrier(cmdbuffer, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    return true;
+}
+
+bool transitionLayoutBatch(VkCommandBuffer cmdbuffer, VkImage image, VulkanLayout oldLayout,
+        VulkanLayout newLayout, VkImageSubresourceRange const* ranges, uint32_t rangeCount,
+        VkPipelineStageFlags minSrcStage) {
+    if (rangeCount == 0 || oldLayout == newLayout) {
+        return false;
+    }
+    VulkanLayoutTransition const prototype = {
+            .image = image,
+            .oldLayout = oldLayout,
+            .newLayout = newLayout,
+            .subresources = {},
+            .minSrcStage = minSrcStage,
+    };
+    auto [srcAccessMask, dstAccessMask, srcStage, dstStage, oldVkLayout, newVkLayout] =
+            getVkTransition(prototype);
+    if (oldVkLayout == newVkLayout) {
+        return false;
+    }
+
+    assert_invariant(image != VK_NULL_HANDLE && "No image for transition");
+    constexpr uint32_t kStackBarrierCount = 16;
+    VkImageMemoryBarrier stackBarriers[kStackBarrierCount];
+    utils::FixedCapacityVector<VkImageMemoryBarrier> heapBarriers;
+    VkImageMemoryBarrier* barriers = stackBarriers;
+    if (rangeCount > kStackBarrierCount) {
+        heapBarriers.reserve(rangeCount);
+        heapBarriers.resize(rangeCount);
+        barriers = heapBarriers.data();
+    }
+    for (uint32_t i = 0; i < rangeCount; ++i) {
+        barriers[i] = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = srcAccessMask,
+                .dstAccessMask = dstAccessMask,
+                .oldLayout = oldVkLayout,
+                .newLayout = newVkLayout,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = ranges[i],
+        };
+    }
+    vkCmdPipelineBarrier(cmdbuffer, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, rangeCount,
+            barriers);
     return true;
 }
 

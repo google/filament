@@ -462,24 +462,68 @@ uint8_t VulkanRenderTarget::getColorTargetCount(const VulkanRenderPassContext& p
     return count;
 }
 
+bool VulkanRenderTarget::hasAttachmentImage(VkImage image) const noexcept {
+    if (image == VK_NULL_HANDLE) {
+        return false;
+    }
+    for (auto const& attachment : mInfo->attachments) {
+        if (attachment.getImage() == image) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VulkanRenderTarget::isSubresourceAttached(VkImage image, uint32_t layer,
+        uint32_t level) const noexcept {
+    if (image == VK_NULL_HANDLE) {
+        return false;
+    }
+    for (auto const& attachment : mInfo->attachments) {
+        if (attachment.getImage() != image) {
+            continue;
+        }
+        VkImageSubresourceRange const range = attachment.getSubresourceRange();
+        if (level >= range.baseMipLevel && level < range.baseMipLevel + range.levelCount &&
+                layer >= range.baseArrayLayer && layer < range.baseArrayLayer + range.layerCount) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& commands) {
     auto& attachments = mInfo->attachments;
     auto samples = mInfo->baseRpKey.samples;
-    auto barrier = [&commands](VulkanAttachment& attachment, VulkanLayout const layout) {
+    auto barrier = [&commands](VulkanAttachment& attachment, VulkanLayout const layout,
+                           VkPipelineStageFlags minSrcStage = 0) {
         auto tex = attachment.texture;
-        auto const& range = attachment.getSubresourceRange();
-        if (tex->getLayout(range.baseMipLevel, range.baseArrayLayer) != layout &&
-                !tex->transitionLayout(&commands, range, layout)) {
+        VkImageSubresourceRange const range = attachment.getSubresourceRange();
+        bool allInLayout = true;
+        for (uint32_t layer = range.baseArrayLayer, end = range.baseArrayLayer + range.layerCount;
+                layer < end; ++layer) {
+            if (tex->getLayout(layer, range.baseMipLevel) != layout) {
+                allInLayout = false;
+                break;
+            }
+        }
+        if (!allInLayout && !tex->transitionLayout(&commands, range, layout, minSrcStage)) {
             // If the layout transition did not emit a barrier, we do it manually here.
             tex->samplerToAttachmentBarrier(&commands, range);
         }
     };
 
+    // Swapchain color images wait on imageReadySemaphore at COLOR_ATTACHMENT_OUTPUT_BIT. Ensure
+    // both UNDEFINED -> COLOR_ATTACHMENT (first use / post-resize) and PRESENT -> COLOR_ATTACHMENT
+    // chain with that semaphore wait.
+    VkPipelineStageFlags const colorMinSrcStage =
+            isSwapChain() ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : 0;
+
     for (uint8_t i = 0, count = uint8_t(mInfo->colors.count()); i < count; ++i) {
         auto& attachment = attachments[i];
         auto tex = attachment.texture;
         if (samples == 1 || tex->samples == 1) {
-            barrier(attachment, VulkanLayout::COLOR_ATTACHMENT);
+            barrier(attachment, VulkanLayout::COLOR_ATTACHMENT, colorMinSrcStage);
         }
     }
     if (mInfo->msaaIndex != Auxiliary::UNDEFINED_INDEX) {
@@ -489,7 +533,44 @@ void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& comman
         }
     }
     if (mInfo->depthStencilIndex != Auxiliary::UNDEFINED_INDEX) {
-        barrier(attachments[mInfo->depthStencilIndex], VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
+        auto& depthAttachment = attachments[mInfo->depthStencilIndex];
+        auto tex = depthAttachment.texture;
+        VkImageSubresourceRange const range = depthAttachment.getSubresourceRange();
+        bool allInLayout = true;
+        for (uint32_t layer = range.baseArrayLayer, end = range.baseArrayLayer + range.layerCount;
+                layer < end; ++layer) {
+            if (tex->getLayout(layer, range.baseMipLevel) !=
+                    VulkanLayout::DEPTH_STENCIL_ATTACHMENT) {
+                allInLayout = false;
+                break;
+            }
+        }
+        if (!allInLayout) {
+            if (!tex->transitionLayout(&commands, range, VulkanLayout::DEPTH_STENCIL_ATTACHMENT)) {
+                tex->samplerToAttachmentBarrier(&commands, range);
+            }
+        } else if (isSwapChain()) {
+            // A single depth image is shared across all swapchain color images and stays in
+            // DEPTH_STENCIL_ATTACHMENT between frames. Because the swapchain acquire semaphore
+            // waits at COLOR_ATTACHMENT_OUTPUT_BIT (and mLastSubmit waits at FRAGMENT_SHADER |
+            // TRANSFER), order this pass's depth clear/tests after the prior frame's depth writes.
+            VkImageMemoryBarrier const depthBarrier = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = tex->getVkImage(),
+                .subresourceRange = range,
+            };
+            vkCmdPipelineBarrier(commands.buffer(), VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                    &depthBarrier);
+            commands.acquire(tex);
+        }
     }
     if (mInfo->msaaDepthStencilIndex != Auxiliary::UNDEFINED_INDEX) {
         barrier(attachments[mInfo->msaaDepthStencilIndex], VulkanLayout::DEPTH_STENCIL_ATTACHMENT);

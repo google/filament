@@ -349,6 +349,9 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return isSwapChain() && mInfo->colors[0];
     }
 
+    bool hasAttachmentImage(VkImage image) const noexcept;
+    bool isSubresourceAttached(VkImage image, uint32_t layer, uint32_t level) const noexcept;
+
     void emitBarriersBeginRenderPass(VulkanCommandBuffer& commands);
 
     void emitBarriersEndRenderPass(VulkanCommandBuffer& commands);

@@ -51,6 +51,8 @@
 #include <utils/Allocator.h>
 #include <utils/compiler.h>
 
+#include <vector>
+
 namespace test {
 struct SkipFrameTestPeer;
 } // namespace test
@@ -154,6 +156,11 @@ private:
     // Returns whether the acquire was successful
     bool acquireNextSwapchainImage();
 
+    // Transitions any still-UNDEFINED subresources of queued sampled textures that do not overlap
+    // active attachments of `rt` (which emitBarriersBeginRenderPass() transitions instead).
+    void flushPendingSampledTransitions(resource_ptr<VulkanRenderTarget> const& rt);
+    bool pruneDeadPendingSampledTransitions();
+
     bool skipDueToEmptyRenderPass() const {
         return !bool(mCurrentRenderPass.renderTarget);
     }
@@ -251,6 +258,10 @@ private:
     // setAcquiredImage is a DECL_DRIVER_API_SYNCHRONOUS_N which means we don't necessarily have the
     // data to process it at call time. So we store it and process it during updateStreams.
     std::vector<resource_ptr<VulkanStream>> mStreamsWithPendingAcquiredImage;
+
+    // Regular textures bound to descriptor sets while still containing UNDEFINED subresources.
+    // Flushed at the next beginRenderPass() before vkCmdBeginRenderPass().
+    std::vector<resource_ptr<VulkanTexture>> mPendingSampledTransitions;
 };
 
 } // namespace filament::backend
