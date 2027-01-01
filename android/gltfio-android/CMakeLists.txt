@@ -78,6 +78,8 @@ set(GLTFIO_SRCS
         src/main/cpp/FilamentInstance.cpp
         src/main/cpp/MaterialKey.cpp
         src/main/cpp/MaterialKey.h
+        src/main/cpp/PlatformWebpProvider.cpp
+        src/main/cpp/PlatformWebpProvider.h
         src/main/cpp/UbershaderProvider.cpp
         src/main/cpp/ResourceLoader.cpp
 
@@ -128,6 +130,7 @@ target_link_libraries(gltfio-jni
         PRIVATE uberzlib
         PRIVATE perfetto        # needed only when FILAMENT_ENABLE_PERFETTO is defined
         PRIVATE log             # needed only when perfetto above is used
+        PRIVATE jnigraphics     # needed by PlatformWebpProvider
         PRIVATE zstd
 )
 if (FILAMENT_SUPPORTS_WEBP_TEXTURES)
