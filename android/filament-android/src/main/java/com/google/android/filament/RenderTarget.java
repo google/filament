@@ -250,6 +250,15 @@ public class RenderTarget {
         /**
          * Sets the number of samples used for MSAA (Multisample Anti-Aliasing).
          *
+         * <p>When {@code samples > 1} and a color attachment is backed by a single-sampled texture,
+         * the backend renders into an internal multisampled buffer and automatically resolves it
+         * at the end of each render pass. That internal buffer is transient to a single render
+         * pass: its contents are discarded after resolving and are undefined at the start of a
+         * subsequent render pass. As a result, rendering multiple Views into the same auto-resolved
+         * RenderTarget is not supported because a later View may overwrite earlier ones. To
+         * preserve multisampled contents across render passes or Views, attach a multisampled
+         * texture (which is not auto-resolved).</p>
+         *
          * @param samples The number of samples used for multisampling.
          *
          * @return A reference to this Builder for chaining calls.

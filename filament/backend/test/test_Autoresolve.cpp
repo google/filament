@@ -55,7 +55,7 @@ TEST_F(BackendTest, Autoresolve) {
     // Create a texture with sample count = 1.
     Handle<HwTexture> texture = addCleanup(api.createTexture(SamplerType::SAMPLER_2D, 1,
             TextureFormat::RGBA8, 1, kRenderTargetSize, kRenderTargetSize, 1,
-            TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLEABLE));
+            TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLEABLE | TextureUsage::BLIT_SRC));
 
     // render a red triangle to a RenderTarget with 4 samples.
     {

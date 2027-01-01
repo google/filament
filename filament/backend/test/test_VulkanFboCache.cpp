@@ -458,16 +458,17 @@ TEST_F(VulkanFboCacheTest, DepthLayoutTransitionReusesFramebuffer) {
     expectPixel(pixels, kSize / 2, kSize / 2, 0, 255, 0);
 }
 
-// Runs a CLEAR pass followed by a LOAD + draw pass on a 4x MSAA auto-resolve render target and
-// reads back the resolved texture. Verifies compatible-pass FBO reuse with MSAA and resolve
-// attachments (samples > 1, needsResolveMask != 0).
+// Runs a CLEAR pass followed by a non-clearing, non-discarding fullscreen draw pass on a 4x MSAA
+// auto-resolve render target and reads back the resolved texture after each pass. Verifies
+// compatible-pass FBO reuse with MSAA and resolve attachments (samples > 1, needsResolveMask != 0)
+// without relying on preserved sidecar contents across passes.
 TEST_F(VulkanFboCacheTest, MsaaAutoresolveAcrossCompatiblePasses) {
     SKIP_IF_NOT(Backend::VULKAN, "VulkanFboCache is a Vulkan backend feature");
 
     DriverApi& api = getDriverApi();
     auto swapChain = createHeadless();
     Shader shader(api, *mCleanup, ShaderConfig{
-            .vertexShader = kCenterVertexShader,
+            .vertexShader = kFullscreenFarVertexShader,
             .fragmentShader = kGreenFragmentShader,
             .uniforms = {},
     });
@@ -483,18 +484,82 @@ TEST_F(VulkanFboCacheTest, MsaaAutoresolveAcrossCompatiblePasses) {
     auto const loadPass = makePass(TargetBufferFlags::NONE, TargetBufferFlags::NONE,
             TargetBufferFlags::NONE);
 
-    std::vector<uint8_t> pixels;
-    bool readDone = false;
+    std::vector<uint8_t> pass1Pixels;
+    std::vector<uint8_t> pass2Pixels;
+    bool pass1Done = false;
+    bool pass2Done = false;
     {
         RenderFrame frame(api);
         api.beginRenderPass(rt, clearPass);
         api.endRenderPass();
 
+        queueReadback(rt, pass1Pixels, pass1Done);
+
         api.beginRenderPass(rt, loadPass);
         drawTriangle(ps, triangle);
         api.endRenderPass();
 
-        queueReadback(rt, pixels, readDone);
+        queueReadback(rt, pass2Pixels, pass2Done);
+        api.commit(swapChain);
+    }
+    flushAndWait();
+
+    ASSERT_TRUE(pass1Done);
+    expectPixel(pass1Pixels, 0, 0, 255, 0, 0);
+    expectPixel(pass1Pixels, kSize / 2, kSize / 2, 255, 0, 0);
+
+    ASSERT_TRUE(pass2Done);
+    expectPixel(pass2Pixels, 0, 0, 0, 255, 0);
+    expectPixel(pass2Pixels, kSize / 2, kSize / 2, 0, 255, 0);
+}
+
+// Clears an explicit 4x MSAA color texture (needsResolveMask == 0) to red, then loads it in a
+// second pass and draws a green center triangle. Resolves to a 1x texture for readback and
+// verifies that non-auto-resolved MSAA attachments still preserve STORE_OP_STORE / LOAD_OP_LOAD.
+TEST_F(VulkanFboCacheTest, MsaaExplicitTargetClearThenLoad) {
+    SKIP_IF_NOT(Backend::VULKAN, "VulkanFboCache is a Vulkan backend feature");
+
+    DriverApi& api = getDriverApi();
+    auto swapChain = createHeadless();
+    Shader shader(api, *mCleanup, ShaderConfig{
+            .vertexShader = kCenterVertexShader,
+            .fragmentShader = kGreenFragmentShader,
+            .uniforms = {},
+    });
+    TrianglePrimitive triangle(api);
+    PipelineState const ps = makePipeline(shader, triangle);
+
+    auto msaaTex = addCleanup(api.createTexture(SamplerType::SAMPLER_2D, 1, TextureFormat::RGBA8,
+            /* samples */ 4, kSize, kSize, 1,
+            TextureUsage::COLOR_ATTACHMENT | TextureUsage::BLIT_SRC));
+    auto resolveTex = addCleanup(api.createTexture(SamplerType::SAMPLER_2D, 1, TextureFormat::RGBA8,
+            1, kSize, kSize, 1,
+            TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLEABLE | TextureUsage::BLIT_DST |
+                    TextureUsage::BLIT_SRC));
+
+    auto msaaRt = addCleanup(api.createRenderTarget(
+            TargetBufferFlags::COLOR0, kSize, kSize, /* samples */ 4, 1, {{ msaaTex }}, {}, {}));
+    auto resolveRt = addCleanup(api.createRenderTarget(
+            TargetBufferFlags::COLOR0, kSize, kSize, 1, 1, {{ resolveTex }}, {}, {}));
+
+    auto const clearPass = makePass(TargetBufferFlags::COLOR0, TargetBufferFlags::COLOR0,
+            TargetBufferFlags::NONE, { 1.0, 0.0, 0.0, 1.0 });
+    auto const loadPass = makePass(TargetBufferFlags::NONE, TargetBufferFlags::NONE,
+            TargetBufferFlags::NONE);
+
+    std::vector<uint8_t> pixels;
+    bool readDone = false;
+    {
+        RenderFrame frame(api);
+        api.beginRenderPass(msaaRt, clearPass);
+        api.endRenderPass();
+
+        api.beginRenderPass(msaaRt, loadPass);
+        drawTriangle(ps, triangle);
+        api.endRenderPass();
+
+        api.resolve(resolveTex, 0, 0, msaaTex, 0, 0);
+        queueReadback(resolveRt, pixels, readDone);
         api.commit(swapChain);
     }
     flushAndWait();
