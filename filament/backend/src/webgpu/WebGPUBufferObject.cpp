@@ -45,11 +45,17 @@ namespace {
 
 [[nodiscard]] constexpr wgpu::BufferUsage getBufferObjectUsage(
         const BufferObjectBinding bindingType) noexcept {
-    switch (bindingType) {
-        case BufferObjectBinding::VERTEX:         return wgpu::BufferUsage::Vertex;
-        case BufferObjectBinding::UNIFORM:        return wgpu::BufferUsage::Uniform;
-        case BufferObjectBinding::SHADER_STORAGE: return wgpu::BufferUsage::Storage;
+    wgpu::BufferUsage usage = wgpu::BufferUsage::None;
+    if (any(bindingType & BufferObjectBinding::VERTEX)) {
+        usage |= wgpu::BufferUsage::Vertex;
     }
+    if (any(bindingType & BufferObjectBinding::UNIFORM)) {
+        usage |= wgpu::BufferUsage::Uniform;
+    }
+    if (any(bindingType & BufferObjectBinding::SHADER_STORAGE)) {
+        usage |= wgpu::BufferUsage::Storage;
+    }
+    return usage;
 }
 
 } // namespace
@@ -84,9 +90,17 @@ WebGPUBufferObject::WebGPUBufferObject(wgpu::Device const& device,
         const BufferObjectBinding bindingType, const uint32_t byteCount, const bool asynchronous)
         : HwBufferObject{ byteCount, asynchronous } {
     if (bindingType == BufferObjectBinding::VERTEX) {
-        // The GPU buffer is created when attaching to a vertex buffer.
+        // Pure VERTEX buffers defer GPU buffer creation until attaching to a vertex buffer so
+        // unsupported vertex formats or unaligned strides can be CPU-repacked if needed.
         mVertexState = std::make_unique<VertexState>();
         return;
+    }
+    if (any(bindingType & BufferObjectBinding::VERTEX)) {
+        // Buffers combining VERTEX with SHADER_STORAGE may be bound to compute shaders before
+        // attaching to a VertexBuffer and cannot undergo CPU vertex repacking, so allocate eagerly
+        // on the direct path.
+        mVertexState = std::make_unique<VertexState>();
+        mVertexState->path = VertexState::Path::DIRECT;
     }
     createBuffer(device, wgpu::BufferUsage::CopyDst | getBufferObjectUsage(bindingType), byteCount,
             "buffer_object");
@@ -203,9 +217,9 @@ void WebGPUBufferObject::attachToVertexBuffer(WebGPUVertexBuffer& vertexBuffer,
             break;
         case VertexState::Path::DIRECT:
             FILAMENT_CHECK_PRECONDITION(!needsTransform)
-                    << "This vertex buffer object was previously attached with a layout that "
-                       "WebGPU supports directly, and cannot be attached with a layout that "
-                       "needs a format conversion";
+                    << "This vertex buffer object uses a direct GPU buffer (either previously "
+                       "attached with a WebGPU-native layout or created with SHADER_STORAGE) and "
+                       "cannot be attached with a layout that needs format conversion";
             break;
         case VertexState::Path::TRANSFORM:
             FILAMENT_CHECK_PRECONDITION(needsTransform && slots == state.slots)

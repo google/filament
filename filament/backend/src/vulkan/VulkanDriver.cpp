@@ -2222,7 +2222,7 @@ size_t VulkanDriver::getUniformBufferOffsetAlignment() {
 
 void VulkanDriver::setVertexBufferObjectCommon(resource_ptr<VulkanVertexBuffer> vb, uint32_t index,
         resource_ptr<VulkanBufferObject> bo) {
-    assert_invariant(bo->bindingType == BufferObjectBinding::VERTEX);
+    assert_invariant(any(bo->bindingType & BufferObjectBinding::VERTEX));
     vb->setBuffer(bo, index);
 }
 

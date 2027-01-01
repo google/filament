@@ -364,11 +364,7 @@ io::ostream& operator<<(io::ostream& out, SamplerCompareFunc func) {
 }
 
 io::ostream& operator<<(io::ostream& out, BufferObjectBinding binding) {
-    switch (binding) {
-        CASE(BufferObjectBinding, VERTEX)
-        CASE(BufferObjectBinding, UNIFORM)
-        CASE(BufferObjectBinding, SHADER_STORAGE)
-    }
+    out << to_string(binding);
     return out;
 }
 

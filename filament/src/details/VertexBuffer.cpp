@@ -482,8 +482,8 @@ void FVertexBuffer::setBufferObjectAt(FEngine& engine, uint8_t const bufferIndex
             << "buffer objects disabled, use setBufferAt() instead";
     FILAMENT_CHECK_PRECONDITION(bufferObject != nullptr)
             << "bufferObject cannot be null";
-    FILAMENT_CHECK_PRECONDITION(bufferObject->getBindingType() == BufferObject::BindingType::VERTEX)
-            << "bufferObject binding type must be VERTEX but is "
+    FILAMENT_CHECK_PRECONDITION(any(bufferObject->getBindingType() & BufferObject::BindingType::VERTEX))
+            << "bufferObject binding type must include VERTEX but is "
             << to_string(bufferObject->getBindingType());
     FILAMENT_CHECK_PRECONDITION(bufferIndex < mBufferCount)
             << "bufferIndex must be < bufferCount";
@@ -504,8 +504,8 @@ AsyncCallId FVertexBuffer::setBufferObjectAtAsync(FEngine& engine, uint8_t const
             << "buffer objects disabled, use setBufferAt() instead";
     FILAMENT_CHECK_PRECONDITION(bufferObject != nullptr)
             << "bufferObject cannot be null";
-    FILAMENT_CHECK_PRECONDITION(bufferObject->getBindingType() == BufferObject::BindingType::VERTEX)
-            << "bufferObject binding type must be VERTEX but is "
+    FILAMENT_CHECK_PRECONDITION(any(bufferObject->getBindingType() & BufferObject::BindingType::VERTEX))
+            << "bufferObject binding type must include VERTEX but is "
             << to_string(bufferObject->getBindingType());
     FILAMENT_CHECK_PRECONDITION(bufferIndex < mBufferCount)
             << "bufferIndex must be < bufferCount";
