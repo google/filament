@@ -1186,6 +1186,11 @@ public class Engine {
     /**
      * Asynchronously ensures that the variants of the specified Material needed to render it in the provided View are compiled.
      *
+     * The lighting and shadowing features depend on the lights in the View's Scene at the time of
+     * this call, so the Scene must be set on the View and its lights added beforehand.
+     * Point and spot lights are assumed to be visible: the specialization used when they're all
+     * outside of the camera's frustum is not compiled.
+     *
      * @param priority Which priority queue to use, LOW or HIGH.
      * @param material The Material to compile.
      * @param view The View in which the material will be rendered.

@@ -1803,13 +1803,21 @@ bool* FEngine::getFeatureFlagPtr(std::string_view name, bool const allowConstant
     return FeatureFlagManager::getFeatureFlagPtr(name, allowConstant);
 }
 
-FixedCapacityVector<Variant> FEngine::getMaterialCompileVariants(
+namespace {
+
+FScene::LightingState evaluateViewLighting(FView const* view) noexcept {
+    FScene const* const scene = view->getScene();
+    return scene ? scene->evaluateLightingState() : FScene::LightingState{};
+}
+
+FixedCapacityVector<Variant> getMaterialCompileVariantsImpl(
         FView const* view,
         FMaterial const* material,
-        tribool const skinning) noexcept {
+        tribool const skinning,
+        FScene::LightingState const& lighting) noexcept {
 
-    // the maximum possible is 6 variants (2 color + 2 depth + 2 motion vectors)
-    auto variants = FixedCapacityVector<Variant>::with_capacity(6);
+    // the maximum possible is 8 variants (2 color + 2 depth + 2 depth moments + 2 motion vectors)
+    auto variants = FixedCapacityVector<Variant>::with_capacity(8);
 
     // apply() iteratively expands the `variants` vector by mutating existing elements
     // in-place if `value` is determinate, or by duplicating them if `value` is indeterminate.
@@ -1847,26 +1855,31 @@ FixedCapacityVector<Variant> FEngine::getMaterialCompileVariants(
     variants.push_back(baseVariant);
     apply(0, skinning, &Variant::setSkinning);
 
-    Variant depthVariant{};
-    if (isMaterialLit && view->hasShadowing()) {
-        // needsShadowMap() is no good here, because it can change based on the visibility of the shadow maps
-        depthVariant = Variant{Variant::DEPTH_VARIANT};
-        depthVariant.setDepthMoments(view->getShadowType() == ShadowType::VSM);
-    }
-    if (view->hasPostProcessPass()) {
-        // This is needed if we're going to generate the structure pass. That is however very hard to tell
-        // because the logic exists only in the FrameGraph. For now, we assume that if postFx is enabled, we'll
-        // need the depth variant.
-        depthVariant = Variant{Variant::DEPTH_VARIANT};
-    }
-
-    if (Variant::isValidDepthVariant(depthVariant)) {
-        // if we have a valid depth variant, add the stereo and skinning bits
+    auto addDepthVariants = [&](bool const depthMoments) {
+        Variant depthVariant{ Variant::DEPTH_VARIANT };
+        depthVariant.setDepthMoments(depthMoments);
         depthVariant.setStereo(view->hasStereo());
 
         size_t const depthStart = variants.size();
         variants.push_back(depthVariant);
         apply(depthStart, skinning, &Variant::setSkinning);
+    };
+
+    // Use options + live scene state rather than hasShadowing(), which is only latched by
+    // FView::prepare(): warm-up typically happens before the first frame.
+    bool const hasShadowPass =
+            isMaterialLit && view->isShadowingEnabled() && lighting.hasShadowCaster;
+    // This must match the shadow pass variant in FRenderer::renderJob().
+    bool const useDepthMoments = view->hasVSM() || view->hasPCSS();
+
+    // The structure pass needs the regular depth variant. Whether there is one is very hard to
+    // tell because the logic exists only in the FrameGraph. For now, we assume that if postFx is
+    // enabled, we'll need it.
+    if (view->hasPostProcessPass() || (hasShadowPass && !useDepthMoments)) {
+        addDepthVariants(false);
+    }
+    if (hasShadowPass && useDepthMoments) {
+        addDepthVariants(true);
     }
 
     // Use the options-derived state rather than isMotionVectorsActive(), which is only latched
@@ -1885,16 +1898,22 @@ FixedCapacityVector<Variant> FEngine::getMaterialCompileVariants(
     return variants;
 }
 
-FixedCapacityVector<DynamicSpecConstKey> FEngine::getMaterialCompileDynamicSpecConstKey(
-        FView const* view, FMaterial const* material, tribool const shadowReceiver) noexcept {
+FixedCapacityVector<DynamicSpecConstKey> getMaterialCompileDynamicSpecConstKeyImpl(
+        FView const* view,
+        FMaterial const* material,
+        tribool const shadowReceiver,
+        FScene::LightingState const& lighting) noexcept {
     // Will add more as we turn more variants into spec constants
     // the maximum possible is 2 keys (with and without shadow receiving)
     auto keys = FixedCapacityVector<DynamicSpecConstKey>::with_capacity(2);
     DynamicSpecConstKey baseKey;
     const bool isMaterialLit = material->getDefinition().isVariantLit;
-    baseKey.setDynamicLighting(isMaterialLit && view->hasDynamicLighting());
-    baseKey.setExtraDirectionalLights(isMaterialLit && view->hasExtraDirectionalLights());
-    baseKey.setDirectionalLighting(isMaterialLit && view->hasDirectionalLighting());
+    // Use live scene state rather than FView::has*Lighting(), which default to false and are
+    // only latched during FView::prepare(). Culling isn't known here, so frames where all the
+    // positional lights are culled use a program that isn't precompiled.
+    baseKey.setDynamicLighting(isMaterialLit && lighting.hasDynamicLighting);
+    baseKey.setExtraDirectionalLights(isMaterialLit && lighting.hasExtraDirectionalLights);
+    baseKey.setDirectionalLighting(isMaterialLit && lighting.hasDirectionalLighting);
     // Note: fog can also be disabled per renderable (RenderableManager::setFogEnabled()); like
     // the variant-based precompile before it, we only precompile the view-level choice here.
     baseKey.setFog(view->hasFog());
@@ -1913,6 +1932,25 @@ FixedCapacityVector<DynamicSpecConstKey> FEngine::getMaterialCompileDynamicSpecC
     return keys;
 }
 
+} // anonymous namespace
+
+FixedCapacityVector<Variant> FEngine::getMaterialCompileVariants(
+        FView const* view,
+        FMaterial const* material,
+        tribool const skinning) noexcept {
+    FScene::LightingState const lighting =
+            material->getDefinition().isVariantLit && view->isShadowingEnabled()
+            ? evaluateViewLighting(view) : FScene::LightingState{};
+    return getMaterialCompileVariantsImpl(view, material, skinning, lighting);
+}
+
+FixedCapacityVector<DynamicSpecConstKey> FEngine::getMaterialCompileDynamicSpecConstKey(
+        FView const* view, FMaterial const* material, tribool const shadowReceiver) noexcept {
+    FScene::LightingState const lighting = material->getDefinition().isVariantLit
+            ? evaluateViewLighting(view) : FScene::LightingState{};
+    return getMaterialCompileDynamicSpecConstKeyImpl(view, material, shadowReceiver, lighting);
+}
+
 void FEngine::compile(
         CompilerPriorityQueue const priority,
         FMaterial const* material,
@@ -1921,9 +1959,11 @@ void FEngine::compile(
         tribool const skinning,
         CallbackHandler* handler,
         Invocable<void(Material*)>&& callback) {
-    auto const variants = getMaterialCompileVariants(view, material, skinning);
-    auto const dynamicSpecConstKeys =
-            getMaterialCompileDynamicSpecConstKey(view, material, shadowReceiver);
+    FScene::LightingState const lighting = material->getDefinition().isVariantLit
+            ? evaluateViewLighting(view) : FScene::LightingState{};
+    auto const variants = getMaterialCompileVariantsImpl(view, material, skinning, lighting);
+    auto const dynamicSpecConstKeys = getMaterialCompileDynamicSpecConstKeyImpl(
+            view, material, shadowReceiver, lighting);
     const_cast<FMaterial*>(material)->compile(priority, variants, dynamicSpecConstKeys, handler,
             std::move(callback));
 }
