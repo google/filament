@@ -27,8 +27,10 @@
 #include <utils/ostream.h>
 #include <utils/sstream.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <shared_mutex>
 
@@ -37,6 +39,11 @@ using namespace bluevk;
 namespace filament::backend {
 
 namespace {
+
+uint64_t nextProgramId() noexcept {
+    static std::atomic<uint64_t> sNextProgramId{ 1 };
+    return sNextProgramId.fetch_add(1, std::memory_order_relaxed);
+}
 
 inline VkShaderStageFlags getVkStage(backend::ShaderStage stage) {
     switch(stage) {
@@ -110,7 +117,7 @@ void PushConstantDescription::write(VkCommandBuffer cmdbuf, VkPipelineLayout lay
 VulkanProgram::VulkanProgram(VulkanContext const& context, VkDevice device,
         Program const& builder) noexcept
         : HwProgram(builder.getName()),
-          mInfo(new(std::nothrow) PipelineInfo(builder)),
+          mInfo(new(std::nothrow) PipelineInfo(builder, nextProgramId())),
           mDevice(device) {
 
     utils::io::sstream ss;
@@ -120,7 +127,40 @@ VulkanProgram::VulkanProgram(VulkanContext const& context, VkDevice device,
     Program::ShaderSource const& blobs = builder.getShadersSource();
     auto& modules = mInfo->shaders;
     auto const& specializationConstants = builder.getSpecializationConstants();
+    bool const useSpecConstantWorkaround = context.requiresSpecConstantWorkaround();
     std::vector<uint32_t> shader;
+
+    if (!useSpecConstantWorkaround && !specializationConstants.empty()) {
+        size_t const count = specializationConstants.size();
+        mInfo->specEntries =
+                utils::FixedCapacityVector<VkSpecializationMapEntry>::with_capacity(count);
+        mInfo->specData = utils::FixedCapacityVector<uint32_t>::with_capacity(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto const& val = specializationConstants[i];
+            uint32_t word = 0;
+            if (std::holds_alternative<bool>(val)) {
+                word = std::get<bool>(val) ? VK_TRUE : VK_FALSE;
+            } else if (std::holds_alternative<float>(val)) {
+                float const fval = std::get<float>(val);
+                std::memcpy(&word, &fval, sizeof(word));
+            } else {
+                int32_t const ival = std::get<int32_t>(val);
+                std::memcpy(&word, &ival, sizeof(word));
+            }
+            mInfo->specEntries.push_back({
+                .constantID = static_cast<uint32_t>(i),
+                .offset = static_cast<uint32_t>(i * sizeof(uint32_t)),
+                .size = sizeof(uint32_t),
+            });
+            mInfo->specData.push_back(word);
+        }
+        mInfo->specInfo = {
+            .mapEntryCount = static_cast<uint32_t>(mInfo->specEntries.size()),
+            .pMapEntries = mInfo->specEntries.data(),
+            .dataSize = mInfo->specData.size() * sizeof(uint32_t),
+            .pData = mInfo->specData.data(),
+        };
+    }
 
     static_assert(static_cast<ShaderStage>(0) == ShaderStage::VERTEX &&
             static_cast<ShaderStage>(1) == ShaderStage::FRAGMENT &&
@@ -129,13 +169,13 @@ VulkanProgram::VulkanProgram(VulkanContext const& context, VkDevice device,
     for (size_t i = 0; i < MAX_SHADER_MODULES; i++) {
         Program::ShaderBlob const& blob = blobs[i];
 
-        uint32_t* data = (uint32_t*) blob.data();
+        uint32_t const* data = reinterpret_cast<uint32_t const*>(blob.data());
         size_t dataSize = blob.size();
 
-        if (!specializationConstants.empty()) {
+        if (useSpecConstantWorkaround && !specializationConstants.empty()) {
             fvkutils::workaroundSpecConstant(blob, specializationConstants, shader);
-            data = (uint32_t*) shader.data();
-            dataSize = shader.size() * 4;
+            data = shader.data();
+            dataSize = shader.size() * sizeof(uint32_t);
         }
 
         VkShaderModule& module = modules[i];
