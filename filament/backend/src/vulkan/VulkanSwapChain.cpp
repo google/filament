@@ -141,7 +141,10 @@ void VulkanSwapChain::present(DriverBase& driver) {
     };
     if (!mHeadless && mTransitionSwapChainImageLayoutForPresent) {
         VulkanCommandBuffer& commands = mCommands->get();
-        mColors[mCurrentSwapIndex]->transitionLayout(&commands, subresources, VulkanLayout::PRESENT);
+        // Pass COLOR_ATTACHMENT_OUTPUT_BIT as minSrcStage so UNDEFINED -> PRESENT (e.g. early
+        // acquire followed by commit with no swapchain render pass) chains with imageReadySemaphore.
+        mColors[mCurrentSwapIndex]->transitionLayout(&commands, subresources, VulkanLayout::PRESENT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     }
 
     mCommands->flush();
@@ -241,7 +244,17 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
                 break;
             }
         }
-        result = mPlatform->acquire(swapChain, &imageSyncData);
+        if (mCommands->isRecording()) {
+            result = mPlatform->tryAcquire(swapChain, &imageSyncData);
+            if (result == VK_TIMEOUT || result == VK_NOT_READY) {
+                // Submit recorded offscreen passes before blocking on display back-pressure so the
+                // GPU can execute them while we wait for the next swapchain image.
+                mCommands->flush();
+                result = mPlatform->acquire(swapChain, &imageSyncData);
+            }
+        } else {
+            result = mPlatform->acquire(swapChain, &imageSyncData);
+        }
     }
 
     if (result != VK_SUCCESS) {
@@ -258,7 +271,7 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
 
     if (imageSyncData.imageReadySemaphore != VK_NULL_HANDLE) {
         mCommands->injectDependency(imageSyncData.imageReadySemaphore,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     }
     mAcquired = true;
 

@@ -64,6 +64,11 @@ struct VulkanPlatformPrivate {
     bool mForceXCBSwapchain = false;
 
     int64_t mPresentationTime = 0;
+
+    // Scoped non-blocking probe flag set by VulkanPlatform::tryAcquire() so base
+    // VulkanPlatform::acquire() executes a timeout-0 acquire without bypassing subclass acquire()
+    // overrides.
+    bool mTryAcquireProbe = false;
 };
 
 namespace {
@@ -946,7 +951,21 @@ VulkanPlatform::SwapChainBundle VulkanPlatform::getSwapChainBundle(SwapChainPtr 
 }
 
 VkResult VulkanPlatform::acquire(SwapChainPtr handle, ImageSyncData* outImageSyncData) {
-    return static_cast<VulkanPlatformSwapChainBase*>(handle)->acquire(outImageSyncData);
+    auto* swapChain = static_cast<VulkanPlatformSwapChainBase*>(handle);
+    if (mImpl->mTryAcquireProbe) {
+        return swapChain->tryAcquire(outImageSyncData);
+    }
+    return swapChain->acquire(outImageSyncData);
+}
+
+VkResult VulkanPlatform::tryAcquire(SwapChainPtr handle, ImageSyncData* outImageSyncData) {
+    struct ScopedProbe {
+        bool& flag;
+        bool prev;
+        explicit ScopedProbe(bool& f) noexcept : flag(f), prev(f) { flag = true; }
+        ~ScopedProbe() { flag = prev; }
+    } const scopedProbe(mImpl->mTryAcquireProbe);
+    return acquire(handle, outImageSyncData);
 }
 
 VkResult VulkanPlatform::present(SwapChainPtr handle, uint32_t index, VkSemaphore finishedDrawing) {

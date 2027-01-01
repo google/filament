@@ -236,6 +236,12 @@ public:
         return mAgeCounter;
     }
 
+    // Returns true if either the regular or protected pool is currently recording a command buffer.
+    bool isRecording() const noexcept {
+        return (mPool && mPool->isRecording()) ||
+                (mProtectedPool && mProtectedPool->isRecording());
+    }
+
     // Submits the current command buffer if it exists, then sets "current" to null.
     // If there are no outstanding commands then nothing happens and this returns false.
     bool flush();
@@ -255,10 +261,22 @@ public:
 
     // Takes a semaphore that signals when the next flush can occur. Only one injected
     // semaphore is allowed per flush. Useful after calling vkAcquireNextImageKHR.
-    // waitStage
     void injectDependency(VkSemaphore next, VkPipelineStageFlags waitStage) {
         mInjectedDependency = next;
         mInjectedDependencyWaitStage = waitStage;
+    }
+
+    // Widens the wait stage mask of an already-injected dependency semaphore (if any). Used when
+    // a non-render-pass operation (e.g. a transfer blit) targets the swapchain image before the
+    // dependency is consumed by flush().
+    void widenInjectedDependencyWaitStage(VkPipelineStageFlags stage) noexcept {
+        if (mInjectedDependency != VK_NULL_HANDLE) {
+            mInjectedDependencyWaitStage |= stage;
+        }
+    }
+
+    bool hasInjectedDependency() const noexcept {
+        return mInjectedDependency != VK_NULL_HANDLE;
     }
 
     // Destroys all command buffers that are no longer in use.

@@ -63,6 +63,10 @@ struct VulkanLayoutTransition {
     VulkanLayout oldLayout {};
     VulkanLayout newLayout {};
     VkImageSubresourceRange subresources {};
+    // Optional minimum source pipeline stage to chain with an external semaphore wait (e.g.,
+    // swapchain acquire). When non-zero, TOP_OF_PIPE_BIT is replaced by minSrcStage and any other
+    // source stage is ORed with minSrcStage.
+    VkPipelineStageFlags minSrcStage = 0;
 };
 
 namespace fvkutils {
@@ -92,9 +96,15 @@ constexpr inline VkImageLayout getVkLayout(VulkanLayout layout) {
     }
 }
 
-// Returns true if a transition has been added to the command buffer, false otherwis (where there is
-// no transition necessary).
+// Returns true if a transition has been added to the command buffer, false otherwise (where there
+// is no transition necessary).
 bool transitionLayout(VkCommandBuffer cmdbuffer, VulkanLayoutTransition transition);
+
+// Emits a single vkCmdPipelineBarrier transitioning all `ranges` of `image` from `oldLayout` to
+// `newLayout`. Returns true if a barrier was recorded.
+bool transitionLayoutBatch(VkCommandBuffer cmdbuffer, VkImage image, VulkanLayout oldLayout,
+        VulkanLayout newLayout, VkImageSubresourceRange const* ranges, uint32_t rangeCount,
+        VkPipelineStageFlags minSrcStage = 0);
 
 bool isVkDepthFormat(VkFormat format);
 

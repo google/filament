@@ -30,9 +30,11 @@ public:
 
     void blit(VkFilter filter,
             VulkanAttachment dst, const VkOffset3D* dstRectPair,
-            VulkanAttachment src, const VkOffset3D* srcRectPair);
+            VulkanAttachment src, const VkOffset3D* srcRectPair,
+            VkPipelineStageFlags dstMinSrcStage = 0);
 
-    void resolve(VulkanAttachment dst, VulkanAttachment src);
+    void resolve(VulkanAttachment dst, VulkanAttachment src,
+            VkPipelineStageFlags dstMinSrcStage = 0);
 
     void terminate() noexcept;
 

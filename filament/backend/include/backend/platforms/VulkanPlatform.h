@@ -619,6 +619,28 @@ protected:
      */
     void registerPipelineCachePrewarmExternalFormat(const ExternalYcbcrFormat& format) noexcept;
 
+public:
+    /**
+     * Non-blocking variant of acquire() that attempts to acquire the next swapchain image without
+     * waiting on the presentation engine. Returns VK_TIMEOUT or VK_NOT_READY if no image is
+     * immediately available, leaving synchronization state unchanged so a subsequent acquire() can
+     * block until one becomes ready.
+     *
+     * The default implementation invokes virtual acquire() with a scoped non-blocking probe flag
+     * enabled for the base VulkanPlatform::acquire() implementation. Subclasses that override
+     * acquire() with a custom swapchain do not need to override tryAcquire(); subclasses that
+     * wrap VulkanPlatform::acquire() remain invoked during probes and must either handle
+     * VK_TIMEOUT/VK_NOT_READY or override tryAcquire() directly.
+     *
+     * Note: appending this virtual method is source-compatible, but binary subclasses compiled
+     * against an older header must be rebuilt.
+     *
+     * @param handle           The handle returned by createSwapChain()
+     * @param outImageSyncData The synchronization data used for image readiness
+     * @return                 Result of the non-blocking acquire attempt
+     */
+    virtual VkResult tryAcquire(SwapChainPtr handle, ImageSyncData* outImageSyncData);
+
 private:
     /**
      * Contains information about features that should be requested

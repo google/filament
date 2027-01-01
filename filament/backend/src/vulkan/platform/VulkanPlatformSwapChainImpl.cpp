@@ -338,15 +338,16 @@ VkResult VulkanPlatformSurfaceSwapChain::create() {
     return result;
 }
 
-VkResult VulkanPlatformSurfaceSwapChain::acquire(VulkanPlatform::ImageSyncData* outImageSyncData) {
+VkResult VulkanPlatformSurfaceSwapChain::acquireWithTimeout(
+        VulkanPlatform::ImageSyncData* outImageSyncData, uint64_t timeout) {
     if (UTILS_VERY_UNLIKELY(mSurfaceLost)) {
         return VK_ERROR_SURFACE_LOST_KHR;
     }
 
-    mCurrentImageReadyIndex = (mCurrentImageReadyIndex + 1) % IMAGE_READY_SEMAPHORE_COUNT;
-    outImageSyncData->imageReadySemaphore = mImageReady[mCurrentImageReadyIndex];
-    VkResult result = vkAcquireNextImageKHR(mDevice, mSwapchain, UINT64_MAX,
-            outImageSyncData->imageReadySemaphore, VK_NULL_HANDLE, &outImageSyncData->imageIndex);
+    uint32_t const nextIndex = (mCurrentImageReadyIndex + 1) % IMAGE_READY_SEMAPHORE_COUNT;
+    VkSemaphore const imageReady = mImageReady[nextIndex];
+    VkResult const result = vkAcquireNextImageKHR(mDevice, mSwapchain, timeout,
+            imageReady, VK_NULL_HANDLE, &outImageSyncData->imageIndex);
 
     // Users should be notified of a suboptimal surface, but it should not cause a cascade of
     // log messages or a loop of re-creations.
@@ -359,7 +360,25 @@ VkResult VulkanPlatformSurfaceSwapChain::acquire(VulkanPlatform::ImageSyncData* 
         mSurfaceLost = true;
     }
 
+    // Only advance the semaphore index when an image was actually acquired. On VK_TIMEOUT,
+    // VK_NOT_READY, or an error, the semaphore remains unsignaled and reusable.
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+        mCurrentImageReadyIndex = nextIndex;
+        outImageSyncData->imageReadySemaphore = imageReady;
+    } else {
+        outImageSyncData->imageReadySemaphore = VK_NULL_HANDLE;
+    }
+
     return result;
+}
+
+VkResult VulkanPlatformSurfaceSwapChain::acquire(VulkanPlatform::ImageSyncData* outImageSyncData) {
+    return acquireWithTimeout(outImageSyncData, UINT64_MAX);
+}
+
+VkResult VulkanPlatformSurfaceSwapChain::tryAcquire(
+        VulkanPlatform::ImageSyncData* outImageSyncData) {
+    return acquireWithTimeout(outImageSyncData, 0);
 }
 
 VkResult VulkanPlatformSurfaceSwapChain::present(uint32_t index, VkSemaphore finished) {
@@ -576,6 +595,11 @@ VkResult VulkanPlatformHeadlessSwapChain::acquire(VulkanPlatform::ImageSyncData*
     outImageSyncData->imageIndex = mCurrentIndex;
     mCurrentIndex = (mCurrentIndex + 1) % HEADLESS_SWAPCHAIN_SIZE;
     return VK_SUCCESS;
+}
+
+VkResult VulkanPlatformHeadlessSwapChain::tryAcquire(
+        VulkanPlatform::ImageSyncData* outImageSyncData) {
+    return acquire(outImageSyncData);
 }
 
 int VulkanPlatformHeadlessSwapChain::setFrameRate(float,

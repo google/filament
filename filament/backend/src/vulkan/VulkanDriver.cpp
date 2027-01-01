@@ -295,8 +295,8 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugReportCallback(VkDebugReportFlagsEXT flags,
     if (flags & VK_DEBUG_REPORT_ERROR_BIT_EXT) {
         FVK_LOGE << "VULKAN ERROR: (" << pLayerPrefix << ") " << pMessage;
     } else {
-        // TODO: emit best practices warnings about aggressive pipeline barriers.
-        if (strstr(pMessage, "ALL_GRAPHICS_BIT") || strstr(pMessage, "ALL_COMMANDS_BIT")) {
+        // VulkanReadPixels still emits ALL_COMMANDS_BIT on its TRANSFER_SRC fallback barrier.
+        if (strstr(pMessage, "ALL_COMMANDS_BIT")) {
             return VK_FALSE;
         }
         FVK_LOGW << "VULKAN WARNING: (" << pLayerPrefix << ") " << pMessage;
@@ -503,6 +503,10 @@ void VulkanDriver::terminate() {
     mCurrentSwapChain = {};
     mDefaultRenderTarget = {};
     mFallbackExternalTexture = {};
+    for (auto& tex : mPendingSampledTransitions) {
+        tex->setPendingSampledTransition(false);
+    }
+    mPendingSampledTransitions.clear();
     mPipelineState = {};
 
     mQueryManager.terminate();
@@ -592,6 +596,9 @@ void VulkanDriver::collectGarbage() {
     mPipelineCache.gc();
 
     mResourceManager.gc();
+    if (pruneDeadPendingSampledTransitions()) {
+        mResourceManager.drain();
+    }
 
 #if FVK_ENABLED(FVK_DEBUG_RESOURCE_LEAK)
     mResourceManager.print();
@@ -668,6 +675,9 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
 
     if (any(flags & SkipFrameFlags::KEEP_CACHES)) {
         mResourceManager.gc();
+        if (pruneDeadPendingSampledTransitions()) {
+            mResourceManager.drain();
+        }
         mStagePool.reclaimCompleted();
     } else if (any(flags & SkipFrameFlags::EVICT_CACHES)) {
         // Evict framebuffers first, then drain ResourceManager so retired staging segments,
@@ -675,12 +685,18 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
         // all freed before pool eviction runs.
         mFramebufferCache.evictAll();
         mResourceManager.drain();
+        if (pruneDeadPendingSampledTransitions()) {
+            mResourceManager.drain();
+        }
         mStagePool.evictAll();
         mBufferCache.evictAll();
     } else {
         // Free what the retired command buffers released so the stage pool sees completed
         // segments as empty, then age out ref-counted transient caches.
         mResourceManager.gc();
+        if (pruneDeadPendingSampledTransitions()) {
+            mResourceManager.drain();
+        }
         mStagePool.gc();
         mBufferCache.gc();
         mFramebufferCache.gcFramebuffers();
@@ -753,6 +769,19 @@ void VulkanDriver::updateDescriptorSetTexture(
         // with an external sampler.
         mAppState.hasBoundExternalImages = true;
     } else {
+        if (texture->isSampleable() && !texture->isPrimaryViewInitialized()) {
+            if (texture->hasUndefinedSubresources(texture->getPrimaryViewRange())) {
+                FILAMENT_CHECK_PRECONDITION(!mCurrentRenderPass.commandBuffer)
+                        << "Cannot bind an uninitialized texture to a descriptor set inside an "
+                           "active render pass.";
+                if (!texture->isPendingSampledTransition()) {
+                    texture->setPendingSampledTransition(true);
+                    mPendingSampledTransitions.push_back(texture);
+                }
+            } else {
+                texture->setPrimaryViewInitialized(true);
+            }
+        }
         VulkanSamplerCache::Params cacheParams = {
             .sampler = params,
         };
@@ -998,11 +1027,19 @@ void VulkanDriver::createTextureCommon(Handle<HwTexture> th, SamplerType target,
             mPlatform->getPhysicalDevice(), mContext, mAllocator, &mResourceManager, &mCommands,
             target, levels, format, samples, w, h, depth, usage, mStagePool, mSmallImagePool);
 
-    // Do transition to default layout.
-    VulkanCommandBuffer& commandsBuf = mCommands.get();
-    auto const& primaryViewRange = texture->getPrimaryViewRange();
-    auto const defaultLayout = texture->getDefaultLayout();
-    texture->transitionLayout(&commandsBuf, primaryViewRange, defaultLayout);
+    // Leave newly created textures in UNDEFINED without opening a command buffer. Enqueue pure
+    // SAMPLEABLE textures (no attachment usage) so untouched textures transition before the next
+    // render pass even if bound to a descriptor set after beginRenderPass(); uploaded textures
+    // clear UNDEFINED before beginRenderPass() and incur zero barriers. Attachment-capable
+    // textures remain unqueued until bound for sampling so FrameGraph render targets do not
+    // transition prematurely before being rendered into.
+    constexpr TextureUsage ATTACHMENT_USAGES = TextureUsage::COLOR_ATTACHMENT |
+            TextureUsage::DEPTH_ATTACHMENT | TextureUsage::STENCIL_ATTACHMENT;
+    if (any(usage & TextureUsage::SAMPLEABLE) && none(usage & ATTACHMENT_USAGES) &&
+            !texture->isTransientAttachment()) {
+        texture->setPendingSampledTransition(true);
+        mPendingSampledTransitions.push_back(texture);
+    }
 
     texture->asynchronous = asynchronous;
     texture.inc();
@@ -2460,7 +2497,8 @@ void VulkanDriver::generateMipmaps(Handle<HwTexture> th) {
         srch = dsth;
     } while ((srcw > 1 || srch > 1) && ++level < t->levels - 1);
 
-    VulkanCommandBuffer* commandBuffer = &mCommands.get();
+    VulkanCommandBuffer* commandBuffer =
+            t->getIsProtected() ? &mCommands.getProtected() : &mCommands.get();
     // Here we transition to the whole image to the most likely next layout.
     t->transitionLayout(commandBuffer, t->getPrimaryViewRange(), t->getDefaultLayout());
 }
@@ -2571,6 +2609,8 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
             mFramebufferCache.getRenderPass(rpkey, &mResourceManager);
 
     mPipelineCache.bindRenderPass(renderPass, 0);
+
+    flushPendingSampledTransitions(rt);
 
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
@@ -2847,6 +2887,28 @@ void VulkanDriver::stopCapture(int) {}
 void VulkanDriver::readPixels(Handle<HwRenderTarget> src, uint32_t x, uint32_t y, uint32_t width,
         uint32_t height, PixelBufferDescriptor&& pbd) {
     auto srcTarget = resource_ptr<VulkanRenderTarget>::cast(&mResourceManager, src);
+    bool const isDepthStencil = pbd.format == PixelDataFormat::DEPTH_COMPONENT ||
+            pbd.format == PixelDataFormat::DEPTH_STENCIL;
+    // If readPixels targets an acquired swapchain color image that has not yet been transitioned
+    // into a renderable layout (e.g. early acquire -> readPixels before render, or after an
+    // earlier offscreen flush already consumed imageReadySemaphore) or still has an unconsumed
+    // acquire semaphore with nothing recorded, pre-transition to TRANSFER_SRC on mCommands with
+    // minSrcStage = TRANSFER_BIT so endCommandRecording() chains with either the widened acquire
+    // wait or mLastSubmit's TRANSFER_BIT wait before VulkanReadPixels runs.
+    if (srcTarget == mDefaultRenderTarget && !isDepthStencil && srcTarget->isSwapchainBound()) {
+        VulkanAttachment srcAttachment = srcTarget->getColor(0);
+        VulkanLayout const oldLayout = srcAttachment.getLayout();
+        if (oldLayout == VulkanLayout::UNDEFINED || oldLayout == VulkanLayout::PRESENT ||
+                (mCommands.hasInjectedDependency() && !mCommands.isRecording())) {
+            if (mCommands.hasInjectedDependency()) {
+                mCommands.widenInjectedDependencyWaitStage(VK_PIPELINE_STAGE_TRANSFER_BIT);
+            }
+            VulkanCommandBuffer& cmd =
+                    srcTarget->isProtected() ? mCommands.getProtected() : mCommands.get();
+            srcAttachment.texture->transitionLayout(&cmd, srcAttachment.getSubresourceRange(),
+                    VulkanLayout::TRANSFER_SRC, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        }
+    }
     endCommandRecording();
     mReadPixels.run(srcTarget, x, y, width, height, std::move(pbd));
 }
@@ -2975,8 +3037,15 @@ void VulkanDriver::blitDEPRECATED(TargetBufferFlags buffers,
     // acquired and associated with the default render target. It's okay to call
     // acquireNextSwapchainImage() even if a swapchain image has already been bound to the default
     // render target.
+    VkPipelineStageFlags dstMinSrcStage = 0;
     if (dstTarget == mDefaultRenderTarget) {
-        acquireNextSwapchainImage();
+        if (!acquireNextSwapchainImage()) {
+            return;
+        }
+        // Swapchain acquire waits at COLOR_ATTACHMENT_OUTPUT_BIT by default, so widen the wait
+        // stage and chain the transition with TRANSFER_BIT when blitting directly into it.
+        mCommands.widenInjectedDependencyWaitStage(VK_PIPELINE_STAGE_TRANSFER_BIT);
+        dstMinSrcStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
 
     VkFilter const vkfilter = (filter == SamplerMagFilter::NEAREST) ?
@@ -3002,9 +3071,10 @@ void VulkanDriver::blitDEPRECATED(TargetBufferFlags buffers,
     auto const& srcAttachment = srcTarget->getColor(0);
 
     if (srcAttachment.texture->samples > 1) {
-        mBlitter.resolve(dstAttachment, srcAttachment);
+        mBlitter.resolve(dstAttachment, srcAttachment, dstMinSrcStage);
     } else {
-        mBlitter.blit(vkfilter, dstAttachment, dstOffsets, srcAttachment, srcOffsets);
+        mBlitter.blit(vkfilter, dstAttachment, dstOffsets, srcAttachment, srcOffsets,
+                dstMinSrcStage);
     }
 }
 
@@ -3400,6 +3470,69 @@ void VulkanDriver::invalidateBoundState() {
     mDescriptorSetCache.resetCachedState();
 }
 
+void VulkanDriver::flushPendingSampledTransitions(resource_ptr<VulkanRenderTarget> const& rt) {
+    if (UTILS_LIKELY(mPendingSampledTransitions.empty())) {
+        return;
+    }
+
+    VulkanRenderTarget const* activeRt = rt ? rt.get() : nullptr;
+    size_t writeIdx = 0;
+    for (size_t i = 0, count = mPendingSampledTransitions.size(); i < count; ++i) {
+        auto& tex = mPendingSampledTransitions[i];
+        // Drop unreferenced textures (only held by this queue) without recording barriers.
+        if (tex->getCount() == 1) {
+            tex->setPendingSampledTransition(false);
+            continue;
+        }
+
+        bool deferredAny = false;
+        VulkanLayout const samplerLayout = tex->getSamplerLayout();
+        if (samplerLayout != VulkanLayout::UNDEFINED) {
+            auto const& range = tex->getPrimaryViewRange();
+            if (tex->hasUndefinedSubresources(range)) {
+                tex->transitionUndefinedSubresources(mCommands, range, samplerLayout, activeRt,
+                        &deferredAny);
+            }
+        }
+
+        if (deferredAny) {
+            // At least one UNDEFINED subresource overlaps an active attachment of `rt`; keep
+            // queued until a pass where it is no longer attached.
+            if (writeIdx != i) {
+                mPendingSampledTransitions[writeIdx] = std::move(tex);
+            }
+            writeIdx++;
+            continue;
+        }
+
+        tex->setPendingSampledTransition(false);
+        tex->setPrimaryViewInitialized(true);
+    }
+    mPendingSampledTransitions.resize(writeIdx);
+}
+
+bool VulkanDriver::pruneDeadPendingSampledTransitions() {
+    if (UTILS_LIKELY(mPendingSampledTransitions.empty())) {
+        return false;
+    }
+    size_t writeIdx = 0;
+    bool pruned = false;
+    for (size_t i = 0, count = mPendingSampledTransitions.size(); i < count; ++i) {
+        auto& tex = mPendingSampledTransitions[i];
+        if (tex->getCount() == 1) {
+            tex->setPendingSampledTransition(false);
+            pruned = true;
+            continue;
+        }
+        if (writeIdx != i) {
+            mPendingSampledTransitions[writeIdx] = std::move(tex);
+        }
+        writeIdx++;
+    }
+    mPendingSampledTransitions.resize(writeIdx);
+    return pruned;
+}
+
 bool VulkanDriver::acquireNextSwapchainImage() {
     assert_invariant(mCurrentSwapChain);
     assert_invariant(mDefaultRenderTarget);
@@ -3413,12 +3546,10 @@ bool VulkanDriver::acquireNextSwapchainImage() {
     auto const [acquired, backingChanged] = mCurrentSwapChain->acquire();
     // Note that the swapchain releases its own framebuffers when its backing images change, so
     // the FBO cache does not need to be reset here.
-    if (backingChanged) {
-        if (mPlatform->getCustomization().flushAndWaitOnWindowResize) {
-            // In this scenario the command buffer was flushed, so we need
-            // to set again the pipeline state and descriptor set state.
-            invalidateBoundState();
-        }
+    if (backingChanged && mPlatform->getCustomization().flushAndWaitOnWindowResize) {
+        // In this scenario the command buffer was flushed, so we need
+        // to set again the pipeline state and descriptor set state.
+        invalidateBoundState();
     }
     // Note that ordering this after the above lines is necessary since we set the swapchain image
     // to the render target in bindSwapChain().

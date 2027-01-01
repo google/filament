@@ -49,6 +49,8 @@ struct VulkanPlatformSwapChainBase : public Platform::SwapChain {
 
     virtual VkResult acquire(VulkanPlatform::ImageSyncData* outImageSyncData) = 0;
 
+    virtual VkResult tryAcquire(VulkanPlatform::ImageSyncData* outImageSyncData) = 0;
+
     virtual VkResult present(uint32_t index, VkSemaphore finished) = 0;
 
     virtual VkResult recreate() = 0;
@@ -92,6 +94,8 @@ struct VulkanPlatformSurfaceSwapChain : public VulkanPlatformSwapChainBase {
 
     virtual VkResult acquire(VulkanPlatform::ImageSyncData* outImageSyncData) override;
 
+    virtual VkResult tryAcquire(VulkanPlatform::ImageSyncData* outImageSyncData) override;
+
     virtual VkResult present(uint32_t index, VkSemaphore finished) override;
 
     virtual VkResult recreate() override;
@@ -120,6 +124,7 @@ private:
     static constexpr int IMAGE_READY_SEMAPHORE_COUNT = FVK_MAX_COMMAND_BUFFERS;
 
     VkResult create();
+    VkResult acquireWithTimeout(VulkanPlatform::ImageSyncData* outImageSyncData, uint64_t timeout);
 
     VkInstance mInstance;
     VkPhysicalDevice mPhysicalDevice;
@@ -127,13 +132,13 @@ private:
     VkSurfaceKHR mSurface;
     VkSwapchainKHR mSwapchain = VK_NULL_HANDLE;
     VkExtent2D const mFallbackExtent;
-    VkSemaphore mImageReady[IMAGE_READY_SEMAPHORE_COUNT];
-    uint32_t mCurrentImageReadyIndex;
+    VkSemaphore mImageReady[IMAGE_READY_SEMAPHORE_COUNT] = {};
+    uint32_t mCurrentImageReadyIndex = 0;
 
     bool const mUsesRGB = false;
     bool const mHasStencil = false;
     bool const mIsProtected = false;
-    bool mSuboptimal;
+    bool mSuboptimal = false;
     UTILS_UNUSED void* mNativeWindow = nullptr;
 
     uint32_t mArbitraryFrameId = 0;
@@ -154,6 +159,8 @@ struct VulkanPlatformHeadlessSwapChain : public VulkanPlatformSwapChainBase {
     ~VulkanPlatformHeadlessSwapChain() override;
 
     virtual VkResult acquire(VulkanPlatform::ImageSyncData* outImageSyncData) override;
+
+    virtual VkResult tryAcquire(VulkanPlatform::ImageSyncData* outImageSyncData) override;
 
     virtual VkResult present(uint32_t index, VkSemaphore finished) override;
 

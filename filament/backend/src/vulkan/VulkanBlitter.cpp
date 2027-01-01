@@ -36,7 +36,8 @@ namespace {
 
 inline void blitFast(VulkanCommandBuffer* commands, VkImageAspectFlags aspect, VkFilter filter,
         VulkanAttachment src, VulkanAttachment dst,
-        const VkOffset3D srcRect[2], const VkOffset3D dstRect[2]) {
+        const VkOffset3D srcRect[2], const VkOffset3D dstRect[2],
+        VkPipelineStageFlags dstMinSrcStage) {
     VkCommandBuffer const cmdbuf = commands->buffer();
     if constexpr (FVK_ENABLED(FVK_DEBUG_BLITTER)) {
         FVK_LOGE << "Fast blit from=" << src.texture->getVkImage() << ", level=" << (int) src.level
@@ -58,7 +59,7 @@ inline void blitFast(VulkanCommandBuffer* commands, VkImageAspectFlags aspect, V
     VulkanLayout oldDstLayout = dst.getLayout();
 
     src.texture->transitionLayout(commands, srcRange, VulkanLayout::TRANSFER_SRC);
-    dst.texture->transitionLayout(commands, dstRange, VulkanLayout::TRANSFER_DST);
+    dst.texture->transitionLayout(commands, dstRange, VulkanLayout::TRANSFER_DST, dstMinSrcStage);
 
     const VkImageBlit blitRegions[1] = {{
             .srcSubresource = { aspect, src.level, src.layer, 1 },
@@ -83,7 +84,8 @@ inline void blitFast(VulkanCommandBuffer* commands, VkImageAspectFlags aspect, V
 }
 
 inline void resolveFast(VulkanCommandBuffer* commands, VkImageAspectFlags aspect,
-        VulkanAttachment src, VulkanAttachment dst) {
+        VulkanAttachment src, VulkanAttachment dst,
+        VkPipelineStageFlags dstMinSrcStage) {
     VkCommandBuffer const cmdbuffer = commands->buffer();
     if constexpr (FVK_ENABLED(FVK_DEBUG_BLITTER)) {
         FVK_LOGD << "Fast blit from=" << src.texture->getVkImage() << ",level=" << (int) src.level
@@ -99,7 +101,7 @@ inline void resolveFast(VulkanCommandBuffer* commands, VkImageAspectFlags aspect
     VulkanLayout oldDstLayout = dst.getLayout();
 
     src.texture->transitionLayout(commands, srcRange, VulkanLayout::TRANSFER_SRC);
-    dst.texture->transitionLayout(commands, dstRange, VulkanLayout::TRANSFER_DST);
+    dst.texture->transitionLayout(commands, dstRange, VulkanLayout::TRANSFER_DST, dstMinSrcStage);
 
     assert_invariant(
             aspect != VK_IMAGE_ASPECT_DEPTH_BIT && "Resolve with depth is not yet supported.");
@@ -111,7 +113,7 @@ inline void resolveFast(VulkanCommandBuffer* commands, VkImageAspectFlags aspect
             .extent = { src.getExtent2D().width, src.getExtent2D().height, 1 },
     }};
     vkCmdResolveImage(cmdbuffer,
-            src.getImage(), fvkutils::getVkLayout(src.getLayout()),
+            src.getImage(), fvkutils::getVkLayout(VulkanLayout::TRANSFER_SRC),
             dst.getImage(), fvkutils::getVkLayout(VulkanLayout::TRANSFER_DST),
             1, resolveRegions);
     if (oldSrcLayout == VulkanLayout::UNDEFINED) {
@@ -134,7 +136,8 @@ struct BlitterUniforms {
 VulkanBlitter::VulkanBlitter(VkPhysicalDevice physicalDevice, VulkanCommands* commands) noexcept
         : mPhysicalDevice(physicalDevice), mCommands(commands) {}
 
-void VulkanBlitter::resolve(VulkanAttachment dst, VulkanAttachment src) {
+void VulkanBlitter::resolve(VulkanAttachment dst, VulkanAttachment src,
+        VkPipelineStageFlags dstMinSrcStage) {
 
     // src and dst should have the same aspect here
     VkImageAspectFlags const aspect = src.texture->getImageAspect();
@@ -160,12 +163,13 @@ void VulkanBlitter::resolve(VulkanAttachment dst, VulkanAttachment src) {
             mCommands->getProtected() : mCommands->get();
     commands.acquire(src.texture);
     commands.acquire(dst.texture);
-    resolveFast(&commands, aspect, src, dst);
+    resolveFast(&commands, aspect, src, dst, dstMinSrcStage);
 }
 
 void VulkanBlitter::blit(VkFilter filter,
         VulkanAttachment dst, const VkOffset3D* dstRectPair,
-        VulkanAttachment src, const VkOffset3D* srcRectPair) {
+        VulkanAttachment src, const VkOffset3D* srcRectPair,
+        VkPipelineStageFlags dstMinSrcStage) {
 #if FVK_ENABLED(FVK_DEBUG_BLIT_FORMAT)
     VkPhysicalDevice const gpu = mPhysicalDevice;
     VkFormatProperties info;
@@ -186,7 +190,7 @@ void VulkanBlitter::blit(VkFilter filter,
             mCommands->getProtected() : mCommands->get();
     commands.acquire(src.texture);
     commands.acquire(dst.texture);
-    blitFast(&commands, aspect, filter, src, dst, srcRectPair, dstRectPair);
+    blitFast(&commands, aspect, filter, src, dst, srcRectPair, dstRectPair, dstMinSrcStage);
 }
 
 void VulkanBlitter::terminate() noexcept {

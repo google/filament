@@ -19,6 +19,7 @@
 #include "DataReshaper.h"
 #include "VulkanCommands.h"
 #include "VulkanContext.h"
+#include "VulkanHandles.h"
 #include "VulkanMemory.h"
 
 #include "vulkan/memory/ResourcePointer.h"
@@ -31,6 +32,8 @@
 #include <utils/compiler.h>
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>
+
+#include <vector>
 
 using namespace bluevk;
 
@@ -793,7 +796,10 @@ void VulkanTexture::updateImageWithBlit(const PixelBufferDescriptor& data, uint3
     VkImageSubresourceRange const range = { aspect, miplevel, 1, layer, layerCount };
 
     VulkanLayout const newLayout = VulkanLayout::TRANSFER_DST;
-    VulkanLayout const oldLayout = getLayout(layer, miplevel);
+    VulkanLayout nextLayout = getLayout(layer, miplevel);
+    if (nextLayout == VulkanLayout::UNDEFINED) {
+        nextLayout = getDefaultLayout();
+    }
     transitionLayout(&commands, range, newLayout);
 
     utils::FixedCapacityVector<VkImageBlit> blitRegions(numSlices);
@@ -822,7 +828,7 @@ void VulkanTexture::updateImageWithBlit(const PixelBufferDescriptor& data, uint3
             mState->mTextureImage, fvkutils::getVkLayout(newLayout), numSlices, blitRegions.data(),
             VK_FILTER_NEAREST);
 
-    transitionLayout(&commands, range, oldLayout);
+    transitionLayout(&commands, range, nextLayout);
 }
 
 VulkanLayout VulkanTexture::getDefaultLayout() const {
@@ -853,8 +859,9 @@ VkImageAspectFlags VulkanTexture::getImageAspect() const {
 }
 
 bool VulkanTexture::transitionLayout(VulkanCommandBuffer* commands,
-        VkImageSubresourceRange const& range, VulkanLayout newLayout) {
-    if (transitionLayout(commands->buffer(), range, newLayout)) {
+        VkImageSubresourceRange const& range, VulkanLayout newLayout,
+        VkPipelineStageFlags minSrcStage) {
+    if (transitionLayout(commands->buffer(), range, newLayout, minSrcStage)) {
         commands->acquire(fvkmemory::resource_ptr<VulkanTexture>::cast(this));
         return true;
     }
@@ -862,7 +869,7 @@ bool VulkanTexture::transitionLayout(VulkanCommandBuffer* commands,
 }
 
 bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceRange const& range,
-        VulkanLayout newLayout) {
+        VulkanLayout newLayout, VkPipelineStageFlags minSrcStage) {
     VulkanLayout const oldLayout = getLayout(range.baseArrayLayer, range.baseMipLevel);
 
     uint32_t const firstLayer = range.baseArrayLayer;
@@ -875,7 +882,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
     // trigger the validation layer saying that the `oldLayout` provided is incorrect.
     // TODO: transition by multiple slices with more sophisticated range finding.
     bool transitionSliceBySlice = false;
-    for (uint32_t i = firstLayer; i < lastLayer; ++i) {
+    for (uint32_t i = firstLayer; i < lastLayer && !transitionSliceBySlice; ++i) {
         for (uint32_t j = firstLevel; j < lastLevel; ++j) {
             if (oldLayout != getLayout(i, j)) {
                 transitionSliceBySlice = true;
@@ -892,7 +899,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
                 if (layout == newLayout) {
                     continue;
                 }
-                hasTransitions = hasTransitions || fvkutils::transitionLayout(cmdbuf, {
+                hasTransitions |= fvkutils::transitionLayout(cmdbuf, {
                     .image = mState->mTextureImage,
                     .oldLayout = layout,
                     .newLayout = newLayout,
@@ -903,6 +910,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
                         .baseArrayLayer = i,
                         .layerCount = 1,
                     },
+                    .minSrcStage = minSrcStage,
                 });
             }
         }
@@ -912,6 +920,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
             .oldLayout = oldLayout,
             .newLayout = newLayout,
             .subresources = range,
+            .minSrcStage = minSrcStage,
         });
     }
 
@@ -938,6 +947,114 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
     }
 
     return hasTransitions;
+}
+
+bool VulkanTexture::hasUndefinedSubresources(VkImageSubresourceRange const& range) const noexcept {
+    if (range.layerCount == 0 || range.levelCount == 0) {
+        return false;
+    }
+    if (mState->mSubresourceLayouts.rangeCount() == 0) {
+        return true;
+    }
+    uint32_t const firstLayer = range.baseArrayLayer;
+    uint32_t const lastLayer = firstLayer + range.layerCount;
+    uint32_t const firstLevel = range.baseMipLevel;
+    uint32_t const lastLevel = firstLevel + range.levelCount;
+    for (uint32_t layer = firstLayer; layer < lastLayer; ++layer) {
+        for (uint32_t level = firstLevel; level < lastLevel; ++level) {
+            if (getLayout(layer, level) == VulkanLayout::UNDEFINED) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool VulkanTexture::transitionUndefinedSubresources(VulkanCommands& commands,
+        VkImageSubresourceRange const& range, VulkanLayout newLayout,
+        VulkanRenderTarget const* activeRenderTarget, bool* outHasDeferredSubresources) {
+    if (outHasDeferredSubresources) {
+        *outHasDeferredSubresources = false;
+    }
+    if (range.layerCount == 0 || range.levelCount == 0 || newLayout == VulkanLayout::UNDEFINED) {
+        return false;
+    }
+
+    bool const hasAttachedImage = activeRenderTarget &&
+            activeRenderTarget->hasAttachmentImage(mState->mTextureImage);
+
+    if (!hasAttachedImage && mState->mSubresourceLayouts.rangeCount() == 0) {
+        VulkanCommandBuffer& cmd =
+                mState->mIsProtected ? commands.getProtected() : commands.get();
+        if (fvkutils::transitionLayout(cmd.buffer(), {
+                .image = mState->mTextureImage,
+                .oldLayout = VulkanLayout::UNDEFINED,
+                .newLayout = newLayout,
+                .subresources = range,
+            })) {
+            setLayout(range, newLayout);
+            cmd.acquire(fvkmemory::resource_ptr<VulkanTexture>::cast(this));
+            return true;
+        }
+        return false;
+    }
+
+    uint32_t const firstLayer = range.baseArrayLayer;
+    uint32_t const lastLayer = firstLayer + range.layerCount;
+    uint32_t const firstLevel = range.baseMipLevel;
+    uint32_t const lastLevel = firstLevel + range.levelCount;
+
+    std::vector<VkImageSubresourceRange> undefinedRanges;
+    bool deferredAny = false;
+    for (uint32_t layer = firstLayer; layer < lastLayer; ++layer) {
+        uint32_t level = firstLevel;
+        while (level < lastLevel) {
+            if (getLayout(layer, level) != VulkanLayout::UNDEFINED) {
+                ++level;
+                continue;
+            }
+            if (hasAttachedImage &&
+                    activeRenderTarget->isSubresourceAttached(mState->mTextureImage, layer, level)) {
+                deferredAny = true;
+                ++level;
+                continue;
+            }
+            uint32_t const runStart = level;
+            ++level;
+            while (level < lastLevel && getLayout(layer, level) == VulkanLayout::UNDEFINED &&
+                    (!hasAttachedImage || !activeRenderTarget->isSubresourceAttached(
+                            mState->mTextureImage, layer, level))) {
+                ++level;
+            }
+            undefinedRanges.push_back({
+                .aspectMask = range.aspectMask,
+                .baseMipLevel = runStart,
+                .levelCount = level - runStart,
+                .baseArrayLayer = layer,
+                .layerCount = 1,
+            });
+        }
+    }
+
+    if (outHasDeferredSubresources) {
+        *outHasDeferredSubresources = deferredAny;
+    }
+    if (undefinedRanges.empty()) {
+        return false;
+    }
+
+    VulkanCommandBuffer& cmd =
+            mState->mIsProtected ? commands.getProtected() : commands.get();
+    bool const transitioned = fvkutils::transitionLayoutBatch(cmd.buffer(),
+            mState->mTextureImage, VulkanLayout::UNDEFINED, newLayout,
+            undefinedRanges.data(), uint32_t(undefinedRanges.size()));
+    for (VkImageSubresourceRange const& subrange : undefinedRanges) {
+        setLayout(subrange, newLayout);
+    }
+    if (transitioned) {
+        cmd.acquire(fvkmemory::resource_ptr<VulkanTexture>::cast(this));
+    }
+    return transitioned;
 }
 
 void VulkanTexture::samplerToAttachmentBarrier(VulkanCommandBuffer* commands,
@@ -992,6 +1109,7 @@ void VulkanTexture::setLayout(VkImageSubresourceRange const& range, VulkanLayout
     assert_invariant(firstLayer <= 0xffff && lastLayer <= 0xffff);
 
     if (newLayout == VulkanLayout::UNDEFINED) {
+        mPrimaryViewInitialized = false;
         for (uint32_t layer = firstLayer; layer < lastLayer; ++layer) {
             uint32_t const first = (layer << 16) | firstLevel;
             uint32_t const last = (layer << 16) | lastLevel;
