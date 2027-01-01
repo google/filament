@@ -446,6 +446,11 @@ public:
          */
         bool isChromaConversionRequired = false;
 
+        /**
+         * The image must be created with VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT
+         */
+        bool isCubeCompatible = false;
+
         inline bool valid() const noexcept {
             return width > 0 && height > 0 && mipLevels > 0 && layers > 0;
         }
@@ -465,7 +470,7 @@ public:
      *
      * @param image   the external image to read
      * @param dstData destination, at least dstSize bytes
-     * @param dstSize ImageData::Bundle::stagingBufferSize
+     * @param dstSize size of dstData in bytes, at least the size of both padded planes
      * @param width   ImageData::Bundle::stagingWidth
      * @param height  ImageData::Bundle::stagingHeight
      * @return true if dstData was filled, false to leave the texture unchanged.
@@ -479,17 +484,23 @@ public:
         struct Bundle {
             VkImage image = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
-            // For CPU decoded YUV images we need a CPU staging buffer
+            // Deprecated. The backend now manages the staging buffer of CPU decoded YUV images, so
+            // these don't need to be set anymore. They are not used, other than to destroy them.
             VkBuffer stagingBuffer = VK_NULL_HANDLE;
             VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
-            // Required with stagingBuffer: its size in bytes, and the dimensions of the picture
-            // copied into it (before padding to even dimensions).
             VkDeviceSize stagingBufferSize = 0;
+            // CPU decoded YUV images are copied into `image` through a staging buffer that is
+            // filled with copyExternalImageToMemoryYUV(). These are the dimensions of the picture
+            // (before padding to even dimensions), and they must be 0 for all other images.
             uint32_t stagingWidth = 0;
             uint32_t stagingHeight = 0;
 
             inline bool valid() const noexcept {
                 return image != VK_NULL_HANDLE;
+            }
+
+            inline bool isStagingRequired() const noexcept {
+                return stagingWidth > 0 && stagingHeight > 0;
             }
         };
         // It's possible for the external image to also have a known VK format. We need to create an
@@ -604,6 +615,11 @@ protected:
     VkPhysicalDeviceLimits const& getPhysicalDeviceLimits() const noexcept;
 
     /**
+     * Query the selected physical device memory properties.
+     */
+    VkPhysicalDeviceMemoryProperties const& getPhysicalDeviceMemoryProperties() const noexcept;
+
+    /**
      * Query if RenderDoc capture mode is enabled for the backend.
      */
     bool isRenderDocCaptureEnabled() const noexcept;
@@ -618,6 +634,22 @@ protected:
      *               extracted from an AHardwareBuffer.
      */
     void registerPipelineCachePrewarmExternalFormat(const ExternalYcbcrFormat& format) noexcept;
+
+public:
+    /**
+     * Same as createVkImageFromExternal() above, but with the metadata that has already been
+     * extracted from the image, so that the platform doesn't need to do so a second time. This is
+     * the version that the backend calls. The default implementation ignores the metadata and calls
+     * the version above.
+     *
+     * @param image         the external image to import
+     * @param logicalWidth  width of the picture, which may be smaller than the external image
+     * @param logicalHeight height of the picture, which may be smaller than the external image
+     * @param metadata      the valid metadata returned by extractExternalImageMetadata() for image
+     * @see extractExternalImageMetadata()
+     */
+    virtual ImageData createVkImageFromExternal(ExternalImageHandleRef image, uint32_t logicalWidth,
+            uint32_t logicalHeight, ExternalImageMetadata const& metadata) const;
 
 private:
     /**

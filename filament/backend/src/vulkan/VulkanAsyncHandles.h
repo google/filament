@@ -101,6 +101,15 @@ struct VulkanProgram : public HwProgram, fvkmemory::ThreadSafeResource {
      */
     void flushPushConstants(VkPipelineLayout layout);
 
+    /**
+     * Drops any queued push constants. This must be called before queuing push constants for a
+     * newly bound pipeline, because those of the previous one may still be there if it was never
+     * used for drawing, and they refer to a command buffer that may be gone.
+     */
+    inline void discardPushConstants() noexcept {
+        mQueuedPushConstants.clear();
+    }
+
     inline VkShaderModule getVertexShader() const {
         return mInfo->shaders[0];
     }

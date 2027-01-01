@@ -67,7 +67,7 @@
 
 #if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
     #if defined(__ANDROID__)
-        #include "backend/platforms/VulkanPlatformAndroid.h"
+        #include "vulkan/platform/VulkanPlatformAndroidImpl.h"
     #elif defined(__APPLE__)
         #include "backend/platforms/VulkanPlatformApple.h"
     #elif defined(__linux__)
@@ -121,7 +121,7 @@ Platform* PlatformFactory::create(Backend* backend) noexcept {
     if (*backend == Backend::VULKAN) {
         #if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
             #if defined(__ANDROID__)
-                return new VulkanPlatformAndroid();
+                return new VulkanPlatformAndroidImpl();
             #elif defined(__APPLE__)
                 return new VulkanPlatformApple();
             #elif defined(__linux__)

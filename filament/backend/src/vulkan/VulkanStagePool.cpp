@@ -23,6 +23,7 @@
 #include "vulkan/utils/Conversion.h"
 #include "vulkan/utils/Image.h"
 
+#include <utils/compiler.h>
 #include <utils/Panic.h>
 
 #include <algorithm>
@@ -73,15 +74,28 @@ VulkanStagePool::VulkanStagePool(VmaAllocator allocator, fvkmemory::ResourceMana
 
 fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireStage(size_t requestedBytes,
         uint32_t alignment) {
+    auto segment = tryAcquireStage(requestedBytes, alignment);
+    FILAMENT_CHECK_POSTCONDITION(bool(segment))
+            << "Unable to allocate a stage of " << requestedBytes << " bytes.";
+    return segment;
+}
+
+fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::tryAcquireStage(
+        size_t requestedBytes, uint32_t alignment) {
     // Stages track capacities and offsets in 32 bits. FTexture::setImageCommon caps texture
-    // uploads at INT32_MAX bytes, so the request still fits after alignment.
-    assert_invariant(requestedBytes <= std::numeric_limits<uint32_t>::max());
+    // uploads at INT32_MAX bytes, so those requests still fit after alignment.
+    constexpr VkDeviceSize MAX_BYTES = std::numeric_limits<uint32_t>::max();
+    if (UTILS_UNLIKELY(requestedBytes > MAX_BYTES)) {
+        return {};
+    }
 
     // Apply alignment to the byte count to ensure that, when we later flush
     // data written by the host, we only flush the atoms that we modified, and
     // no adjacent atoms.
     VkDeviceSize const alignedBytes = alignToNonCoherentAtomSize(requestedBytes);
-    assert_invariant(alignedBytes <= std::numeric_limits<uint32_t>::max());
+    if (UTILS_UNLIKELY(alignedBytes > MAX_BYTES)) {
+        return {};
+    }
     uint32_t const numBytes = uint32_t(alignedBytes);
 
     if (numBytes > STAGE_SIZE) {
@@ -117,6 +131,9 @@ fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireStage(size
 
     if (!pStage) {
         pStage = allocateNewStage(STAGE_SIZE);
+        if (UTILS_UNLIKELY(!pStage)) {
+            return {};
+        }
     }
 
     // Note: this allocation updates `currentOffset` and `segments` within
@@ -166,6 +183,9 @@ fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireLargeStage
         mFreeLargeStages.erase(best);
     } else {
         pStage = allocateNewStage(numBytes);
+        if (UTILS_UNLIKELY(!pStage)) {
+            return {};
+        }
     }
 
     // The segment is not tracked by the stage's segment list; instead, its release returns the
@@ -214,17 +234,19 @@ VulkanStage* VulkanStagePool::allocateNewStage(uint32_t capacity) {
     }
 #endif
 
-    void* pMapping = nullptr;
-    if (result == VK_SUCCESS) {
-        result = vmaMapMemory(mAllocator, memory, &pMapping);
-
-#if FVK_ENABLED(FVK_DEBUG_STAGING_ALLOCATION)
-        if (result != VK_SUCCESS) {
-            FVK_LOGE << "Memory mapping erryr: " << result << utils::io::endl;
-        }
-#endif
+    if (UTILS_UNLIKELY(result != VK_SUCCESS)) {
+        return nullptr;
     }
-    (void) result;
+
+    void* pMapping = nullptr;
+    result = vmaMapMemory(mAllocator, memory, &pMapping);
+    if (UTILS_UNLIKELY(result != VK_SUCCESS)) {
+#if FVK_ENABLED(FVK_DEBUG_STAGING_ALLOCATION)
+        FVK_LOGE << "Memory mapping error: " << result;
+#endif
+        vmaDestroyBuffer(mAllocator, buffer, memory);
+        return nullptr;
+    }
 
     return new VulkanStage(memory, buffer, capacity, pMapping);
 }

@@ -312,10 +312,9 @@ uint8_t getAlignmentForBufferToImageCopy(VkFormat format) {
 
 VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommands* commands,
         VmaAllocator allocator, VkDevice device, VkImage image, VkDeviceMemory deviceMemory,
-        VmaAllocation allocation, VkDeviceMemory stagingMemory, VkBuffer stagingBuffer,
-        Platform::ExternalImageHandle ahBuffer, VkFormat format, VkImageViewType viewType,
-        uint8_t levels, uint8_t layerCount, VkSamplerYcbcrConversion ycbcrConversion,
-        VkImageUsageFlags usage, bool isProtected, VkDeviceSize stagingBufferSize,
+        VmaAllocation allocation, Platform::ExternalImageHandle ahBuffer, VkFormat format,
+        VkImageViewType viewType, uint8_t levels, uint8_t layerCount,
+        VkSamplerYcbcrConversion ycbcrConversion, VkImageUsageFlags usage, bool isProtected,
         uint32_t stagingLogicalWidth, uint32_t stagingLogicalHeight)
     : mStagePool(stagePool),
       mCommands(commands),
@@ -328,8 +327,8 @@ VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommand
       mViewType(viewType),
       mFullViewRange{ fvkutils::getImageAspect(format), 0, levels, 0, layerCount },
       mYcbcr{ ycbcrConversion },
-      mSoftwareYUVStaging{ stagingMemory, stagingBuffer, stagingBufferSize, stagingLogicalWidth,
-              stagingLogicalHeight, std::move(ahBuffer) },
+      mSoftwareYUVStaging{ stagingLogicalWidth, stagingLogicalHeight, false /* uploaded */,
+              std::move(ahBuffer) },
       mDefaultLayout(getDefaultLayoutImpl(usage)),
       mUsage(usage),
       mIsProtected(isProtected) {
@@ -345,13 +344,6 @@ VulkanTextureState::~VulkanTextureState() {
     } else if (mTextureImageMemory != VK_NULL_HANDLE) {
         vkDestroyImage(mDevice, mTextureImage, VKALLOC);
         vkFreeMemory(mDevice, mTextureImageMemory, VKALLOC);
-    }
-    if (mSoftwareYUVStaging.buffer != VK_NULL_HANDLE) {
-        vkDestroyBuffer(mDevice, mSoftwareYUVStaging.buffer, VKALLOC);
-        if (mSoftwareYUVStaging.memory != VK_NULL_HANDLE) {
-            vkFreeMemory(mDevice, mSoftwareYUVStaging.memory, VKALLOC);
-        }
-        mSoftwareYUVStaging.ahbuffer = Platform::ExternalImageHandle();
     }
 }
 
@@ -380,7 +372,9 @@ VkImageView VulkanTextureState::getImageView(VkImageSubresourceRange range, VkIm
         .flags = 0,
         .image = mTextureImage,
         .viewType = viewType,
-        .format = mYcbcr.conversion != VK_NULL_HANDLE ? VK_FORMAT_UNDEFINED : mVkFormat,
+        // This is VK_FORMAT_UNDEFINED for an image with an external format. A software decoded YUV
+        // image also has a conversion, but its view must have the format of the image.
+        .format = mVkFormat,
         .components = swizzle,
         .subresourceRange = range,
     };
@@ -394,20 +388,18 @@ VkImageView VulkanTextureState::getImageView(VkImageSubresourceRange range, VkIm
 VulkanTexture::VulkanTexture(VulkanContext const& context, VkDevice device, VmaAllocator allocator,
         fvkmemory::ResourceManager* resourceManager, VulkanCommands* commands, VkImage image,
         VkDeviceMemory memory, VkFormat format, VkSamplerYcbcrConversion conversion,
-        VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
-        uint8_t levels, uint8_t samples, uint32_t width, uint32_t height, uint32_t depth,
-        TextureUsage tusage, VulkanStagePool& stagePool, VkDeviceSize stagingBufferSize,
+        Platform::ExternalImageHandle ahBuffer, uint8_t levels, uint8_t samples, uint32_t width,
+        uint32_t height, uint32_t depth, TextureUsage tusage, VulkanStagePool& stagePool,
         uint32_t stagingLogicalWidth, uint32_t stagingLogicalHeight)
     : HwTexture(getSamplerTypeFromDepth(depth), levels, samples, width, height, depth,
               TextureFormat::UNUSED, tusage, false),
       mState(fvkmemory::resource_ptr<VulkanTextureState>::construct(resourceManager, stagePool,
               commands, allocator, device, image, memory, VmaAllocation{} /* allocation */,
-              stagingMemory, stagingBuffer, std::move(ahBuffer),
-              format, fvkutils::getViewType(SamplerType::SAMPLER_2D),
+              std::move(ahBuffer), format, fvkutils::getViewType(SamplerType::SAMPLER_2D),
               /*mipLevels=*/levels, getLayerCountFromDepth(depth), conversion,
               getUsage(context, samples, VK_NULL_HANDLE, format, tusage),
               any(tusage & TextureUsage::PROTECTED),
-              stagingBufferSize, stagingLogicalWidth, stagingLogicalHeight)) {
+              stagingLogicalWidth, stagingLogicalHeight)) {
     mPrimaryViewRange = mState->mFullViewRange;
 }
 
@@ -561,8 +553,8 @@ VulkanTexture::VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice,
 
     mState = fvkmemory::resource_ptr<VulkanTextureState>::construct(resourceManager, stagePool,
             commands, allocator, device, textureImage, VK_NULL_HANDLE /* deviceMemory */,
-            textureImageAllocation, VK_NULL_HANDLE, VK_NULL_HANDLE, Platform::ExternalImageHandle(),
-            vkFormat, fvkutils::getViewType(target), levels, getLayerCount(target, depth),
+            textureImageAllocation, Platform::ExternalImageHandle(), vkFormat,
+            fvkutils::getViewType(target), levels, getLayerCount(target, depth),
             VK_NULL_HANDLE /* ycbcrConversion */, imageInfo.usage, isProtected);
 
     // Spec out the "primary" VkImageView that shaders use to sample from the image.

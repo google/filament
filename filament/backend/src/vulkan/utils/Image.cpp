@@ -141,6 +141,28 @@ getVkTransition(const VulkanLayoutTransition& transition) {
             getVkLayout(transition.oldLayout), getVkLayout(transition.newLayout));
 }
 
+// Interleaves `count` contiguous Cb and Cr samples into `dst`. The destination is usually
+// write-combined memory, for which byte sized writes are slow, so this goes through a small cached
+// buffer. This also gives the compiler a simple loop to vectorize.
+void interleaveChroma(uint8_t* dst, uint8_t const* u, uint8_t const* v, size_t count) noexcept {
+    constexpr size_t CHUNK = 256;
+    uint8_t chunk[CHUNK * 2];
+    while (count > 0) {
+        size_t const n = std::min(count, CHUNK);
+        uint8_t const* UTILS_RESTRICT const uSrc = u;
+        uint8_t const* UTILS_RESTRICT const vSrc = v;
+        for (size_t i = 0; i < n; ++i) {
+            chunk[i * 2 + 0] = uSrc[i];
+            chunk[i * 2 + 1] = vSrc[i];
+        }
+        std::memcpy(dst, chunk, n * 2);
+        dst += n * 2;
+        u += n;
+        v += n;
+        count -= n;
+    }
+}
+
 }// anonymous namespace
 
 bool transitionLayout(VkCommandBuffer cmdbuffer,
@@ -382,11 +404,17 @@ bool packYuv420ToNv12(Yuv420SourcePlanes const& src, uint32_t const srcWidth,
                 yRowDst[col] = yRowSrc[size_t(col) * size_t(src.yPixelStride)];
             }
         }
-        uint8_t const edgeLuma = yRowDst[srcWidth - 1u];
+        // Avoid reading back from the destination, which may be uncached memory.
+        uint8_t const edgeLuma = yRowSrc[size_t(srcWidth - 1u) * size_t(src.yPixelStride)];
         for (uint32_t col = srcWidth; col < layout.imageWidth; ++col) {
             yRowDst[col] = edgeLuma;
         }
     }
+
+    // The source is already NV12 (apart from its row stride) if Cb and Cr are interleaved.
+    bool const isSemiPlanar = src.uPixelStride == 2u && src.vPixelStride == 2u &&
+            src.vData == src.uData + 1 && src.uRowStride == src.vRowStride;
+    bool const isPlanar = src.uPixelStride == 1u && src.vPixelStride == 1u;
 
     // Pack interleaved Cb/Cr chroma plane (plane 1, NV12 layout) with row stride = chromaWidth * 2.
     for (uint32_t row = 0; row < layout.chromaHeight; ++row) {
@@ -394,13 +422,19 @@ bool packYuv420ToNv12(Yuv420SourcePlanes const& src, uint32_t const srcWidth,
         uint8_t* const uvRowDst = uvDst + size_t(row) * size_t(layout.uvRowStride);
         uint8_t const* const uRowSrc = src.uData + size_t(srcRow) * size_t(src.uRowStride);
         uint8_t const* const vRowSrc = src.vData + size_t(srcRow) * size_t(src.vRowStride);
-        for (uint32_t col = 0; col < srcChromaWidth; ++col) {
-            uvRowDst[size_t(col) * 2u + 0u] = uRowSrc[size_t(col) * size_t(src.uPixelStride)];
-            uvRowDst[size_t(col) * 2u + 1u] = vRowSrc[size_t(col) * size_t(src.vPixelStride)];
+        if (isSemiPlanar) {
+            std::memcpy(uvRowDst, uRowSrc, size_t(srcChromaWidth) * 2u);
+        } else if (isPlanar) {
+            interleaveChroma(uvRowDst, uRowSrc, vRowSrc, srcChromaWidth);
+        } else {
+            for (uint32_t col = 0; col < srcChromaWidth; ++col) {
+                uvRowDst[size_t(col) * 2u + 0u] = uRowSrc[size_t(col) * size_t(src.uPixelStride)];
+                uvRowDst[size_t(col) * 2u + 1u] = vRowSrc[size_t(col) * size_t(src.vPixelStride)];
+            }
         }
         if (UTILS_UNLIKELY(srcChromaWidth < layout.chromaWidth)) {
-            uint8_t const edgeU = uvRowDst[size_t(srcChromaWidth - 1u) * 2u + 0u];
-            uint8_t const edgeV = uvRowDst[size_t(srcChromaWidth - 1u) * 2u + 1u];
+            uint8_t const edgeU = uRowSrc[size_t(srcChromaWidth - 1u) * size_t(src.uPixelStride)];
+            uint8_t const edgeV = vRowSrc[size_t(srcChromaWidth - 1u) * size_t(src.vPixelStride)];
             for (uint32_t col = srcChromaWidth; col < layout.chromaWidth; ++col) {
                 uvRowDst[size_t(col) * 2u + 0u] = edgeU;
                 uvRowDst[size_t(col) * 2u + 1u] = edgeV;

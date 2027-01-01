@@ -26,16 +26,26 @@
 
 #include <backend/platforms/VulkanPlatform.h>
 
+#include <utils/bitset.h>
+#include <utils/debug.h>
+
 #include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace filament::backend {
 
 namespace {
 
-template<typename T>
-void erasep(std::vector<T>& v, std::function<bool(T const&)> f) {
-    auto newEnd = std::remove_if(v.begin(), v.end(), f);
+// Returns whether anything was erased.
+template<typename T, typename Predicate>
+bool erasep(std::vector<T>& v, Predicate const& f) {
+    auto const newEnd = std::remove_if(v.begin(), v.end(), f);
+    bool const erased = newEnd != v.end();
     v.erase(newEnd, v.end());
+    return erased;
 }
 
 }// namespace
@@ -54,56 +64,75 @@ void VulkanExternalImageManager::terminate() {
     mSetBindings.clear();
 }
 
-void VulkanExternalImageManager::updateSetAndLayout(
-        fvkmemory::resource_ptr<VulkanDescriptorSet> set) {
-    utils::FixedCapacityVector<
-            std::tuple<uint8_t, VkSampler, fvkmemory::resource_ptr<VulkanTexture>>>
-            samplerAndBindings;
-    samplerAndBindings.reserve(MAX_SAMPLER_COUNT);
-
-    fvkmemory::resource_ptr<VulkanDescriptorSetLayout> const& layout = set->getLayout();
-    fvkutils::SamplerBitmask actualExternalSamplers;
-    for (auto& bindingInfo: mSetBindings) {
+VulkanExternalImageManager::SetBindings VulkanExternalImageManager::getSetBindings(
+        fvkmemory::resource_ptr<VulkanDescriptorSet> const& set) const noexcept {
+    auto const& externalSampler = set->getLayout()->bitmask.externalSampler;
+    SetBindings result;
+    for (auto const& bindingInfo: mSetBindings) {
         if (bindingInfo.set != set) {
             continue;
         }
-
-        uint8_t binding = bindingInfo.binding;
-        uint8_t const vertexIndex =
-                binding + fvkutils::getVertexStageShift<fvkutils::SamplerBitmask>();
-        uint8_t const fragmentIndex =
-                binding + fvkutils::getFragmentStageShift<fvkutils::SamplerBitmask>();
-
-        if (layout->bitmask.externalSampler.test(vertexIndex)) {
-            actualExternalSamplers.set(vertexIndex);
+        size_t const vertexIndex =
+                bindingInfo.binding + fvkutils::getVertexStageShift<fvkutils::SamplerBitmask>();
+        size_t const fragmentIndex =
+                bindingInfo.binding + fvkutils::getFragmentStageShift<fvkutils::SamplerBitmask>();
+        if (externalSampler.test(vertexIndex)) {
+            result.externalSamplers.set(vertexIndex);
         }
-
-        if (layout->bitmask.externalSampler.test(fragmentIndex)) {
-            actualExternalSamplers.set(fragmentIndex);
+        if (externalSampler.test(fragmentIndex)) {
+            result.externalSamplers.set(fragmentIndex);
         }
+        assert_invariant(result.count < result.bindings.size());
+        result.bindings[result.count++] = &bindingInfo;
+    }
+    return result;
+}
 
-        samplerAndBindings.push_back(
-                { bindingInfo.binding, bindingInfo.sampler, bindingInfo.image });
+void VulkanExternalImageManager::writeSetBindings(
+        fvkmemory::resource_ptr<VulkanDescriptorSet> const& set,
+        SetBindings const& setBindings) const noexcept {
+    for (size_t i = 0; i < setBindings.count; ++i) {
+        auto const& [binding, image, _, sampler] = *setBindings.bindings[i];
+        mDescriptorSetCache->updateExternalSampler(set, binding, image, sampler);
+    }
+}
+
+void VulkanExternalImageManager::updateSetAndLayout(
+        fvkmemory::resource_ptr<VulkanDescriptorSet> set, utils::bitset64 excludeBindings) {
+    SetBindings setBindings = getSetBindings(set);
+
+    // Sort by binding number, since the order of the samplers matters for the layout cache.
+    std::sort(setBindings.bindings.begin(), setBindings.bindings.begin() + setBindings.count,
+            [](auto const* a, auto const* b) { return a->binding < b->binding; });
+
+    std::array<VulkanDescriptorSetLayoutCache::ImmutableSampler,
+            VulkanDescriptorSetLayout::MAX_BINDINGS> samplers;
+    for (size_t i = 0; i < setBindings.count; ++i) {
+        samplers[i] = { setBindings.bindings[i]->binding, setBindings.bindings[i]->sampler };
     }
 
-    // Sort by binding number
-    std::sort(samplerAndBindings.begin(), samplerAndBindings.end(), [](auto const& a, auto const& b) {
-        return std::get<0>(a) < std::get<0>(b);
+    set->boundLayout = mDescriptorSetLayoutCache->getVkLayout(set->getLayout()->bitmask,
+            { samplers.data(), setBindings.count });
+
+    fvkutils::SamplerBitmask skippedSamplers = setBindings.externalSamplers;
+    excludeBindings.forEachSetBit([&](size_t binding) {
+        skippedSamplers.set(binding + fvkutils::getVertexStageShift<fvkutils::SamplerBitmask>());
+        skippedSamplers.set(binding + fvkutils::getFragmentStageShift<fvkutils::SamplerBitmask>());
     });
+    mDescriptorSetCache->cloneSet(set, skippedSamplers);
 
-    utils::FixedCapacityVector<std::pair<uint64_t,VkSampler>> outSamplers;
-    outSamplers.reserve(MAX_SAMPLER_COUNT);
-    std::for_each(samplerAndBindings.begin(), samplerAndBindings.end(),
-            [&](auto const& b) { outSamplers.push_back({ static_cast<uint64_t>(std::get<0>(b)), std::get<1>(b) }); });
+    writeSetBindings(set, setBindings);
+    set->isLayoutDirty = false;
+    set->isExternalImageDirty = false;
+}
 
-    set->boundLayout = mDescriptorSetLayoutCache->getVkLayout(layout->bitmask, outSamplers);
-
-    mDescriptorSetCache->cloneSet(set, actualExternalSamplers);
-
-    // Update the external samplers in the set
-    for (auto& [binding, sampler, image]: samplerAndBindings) {
-        mDescriptorSetCache->updateSampler(set, binding, image, sampler);
-    }
+void VulkanExternalImageManager::updateExternalImages(
+        fvkmemory::resource_ptr<VulkanDescriptorSet> set) {
+    assert_invariant(!set->isLayoutDirty);
+    SetBindings const setBindings = getSetBindings(set);
+    mDescriptorSetCache->ensureNotInFlight(set, setBindings.externalSamplers);
+    writeSetBindings(set, setBindings);
+    set->isExternalImageDirty = false;
 }
 
 VkSamplerYcbcrConversion VulkanExternalImageManager::getVkSamplerYcbcrConversion(
@@ -136,7 +165,7 @@ VkSamplerYcbcrConversion VulkanExternalImageManager::getVkSamplerYcbcrConversion
 
 void VulkanExternalImageManager::removeDescriptorSet(
         fvkmemory::resource_ptr<VulkanDescriptorSet> inSet) {
-    erasep<SetBindingInfo>(mSetBindings,
+    erasep(mSetBindings,
             [&](auto const& bindingInfo) { return (bindingInfo.set == inSet); });
 }
 
@@ -162,21 +191,29 @@ void VulkanExternalImageManager::bindExternallySampledTexture(
 
     // Do a replace if a binding+set already exists (i.e. streaming texture)
     auto itr = std::find_if(mSetBindings.begin(), mSetBindings.end(),
-            [set, bindingPoint](auto const& bindingInfo) {
+            [&set, bindingPoint](auto const& bindingInfo) {
                 return (bindingInfo.set == set && bindingInfo.binding == bindingPoint);
             });
 
-    if (itr != mSetBindings.end()) {
-        itr->image = image;
-        itr->sampler = sampler;
-    } else {
+    set->isAnExternalSamplerBound = true;
+    if (itr == mSetBindings.end()) {
         mSetBindings.push_back({ bindingPoint, image, set, sampler });
+        set->isLayoutDirty = true;
+        return;
+    }
+    if (itr->sampler != sampler) {
+        itr->sampler = sampler;
+        set->isLayoutDirty = true;
+    }
+    if (itr->image != image) {
+        itr->image = image;
+        set->isExternalImageDirty = true;
     }
 }
 
-void VulkanExternalImageManager::clearTextureBinding(
+bool VulkanExternalImageManager::clearTextureBinding(
         fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t bindingPoint) {
-    erasep<SetBindingInfo>(mSetBindings, [set, bindingPoint](auto const& bindingInfo) {
+    return erasep(mSetBindings, [&set, bindingPoint](auto const& bindingInfo) {
         return (bindingInfo.set == set && bindingInfo.binding == bindingPoint);
     });
 }

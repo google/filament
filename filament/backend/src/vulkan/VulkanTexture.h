@@ -77,10 +77,9 @@ private:
 struct VulkanTextureState : public fvkmemory::Resource {
     VulkanTextureState(VulkanStagePool& stagePool, VulkanCommands* commands, VmaAllocator allocator,
             VkDevice device, VkImage image, VkDeviceMemory deviceMemory, VmaAllocation allocation,
-            VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
-            VkFormat format, VkImageViewType viewType, uint8_t levels, uint8_t layerCount,
-            VkSamplerYcbcrConversion ycbcrConversion, VkImageUsageFlags usage, bool isProtected,
-            VkDeviceSize stagingBufferSize = 0, uint32_t stagingLogicalWidth = 0,
+            Platform::ExternalImageHandle ahBuffer, VkFormat format, VkImageViewType viewType,
+            uint8_t levels, uint8_t layerCount, VkSamplerYcbcrConversion ycbcrConversion,
+            VkImageUsageFlags usage, bool isProtected, uint32_t stagingLogicalWidth = 0,
             uint32_t stagingLogicalHeight = 0);
 
     ~VulkanTextureState();
@@ -145,14 +144,14 @@ private:
 
     } mYcbcr;
 
-    // Note: In the case of a software decoded YUV frame we introduced a staging buffer
-    // we need to copy the data from this source every time the data changes
-    struct SoftwareYUVStaging{
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VkDeviceSize size = 0;
+    // Note: In the case of a software decoded YUV frame, the data is copied from the external image
+    // through a staging buffer, and we need to do so every time the data changes. This is only used
+    // if both dimensions are non-zero.
+    struct SoftwareYUVStaging {
         uint32_t logicalWidth = 0;
         uint32_t logicalHeight = 0;
+        // Whether the external image has been copied into the texture at least once.
+        bool uploaded = false;
         // Note: this may or may not be acceptable on one hand this is a platform object
         // by definition it is platform agnostic. On the other hand this would be the
         // only place where a platform specific object is tied to the VulkanTexture.
@@ -184,11 +183,9 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
     VulkanTexture(VulkanContext const& context, VkDevice device, VmaAllocator allocator,
             fvkmemory::ResourceManager* resourceManager, VulkanCommands* commands, VkImage image,
             VkDeviceMemory memory, VkFormat format, VkSamplerYcbcrConversion conversion,
-            VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
-            uint8_t levels, uint8_t samples, uint32_t width, uint32_t height, uint32_t depth,
-            TextureUsage tusage, VulkanStagePool& stagePool,
-            VkDeviceSize stagingBufferSize = 0, uint32_t stagingLogicalWidth = 0,
-            uint32_t stagingLogicalHeight = 0);
+            Platform::ExternalImageHandle ahBuffer, uint8_t levels, uint8_t samples, uint32_t width,
+            uint32_t height, uint32_t depth, TextureUsage tusage, VulkanStagePool& stagePool,
+            uint32_t stagingLogicalWidth = 0, uint32_t stagingLogicalHeight = 0);
 
     // Constructor for creating a texture view for wrt specific mip range
     VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice, VulkanContext const& context,
@@ -269,24 +266,22 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
         return mState->mIsProtected;
     }
 
-    bool isYUVStaging() {
-        return (mState->mSoftwareYUVStaging.buffer != VK_NULL_HANDLE);
+    bool isYUVStaging() const noexcept {
+        auto const& staging = mState->mSoftwareYUVStaging;
+        return staging.logicalWidth > 0 && staging.logicalHeight > 0;
     }
 
-    VkDeviceMemory getYUVStagingMemory() {
-        return mState->mSoftwareYUVStaging.memory;
+    // Whether the external image has already been copied into this texture.
+    bool isYUVStagingUploaded() const noexcept {
+        return mState->mSoftwareYUVStaging.uploaded;
     }
 
-    VkBuffer getYUVStagingBuffer() {
-        return mState->mSoftwareYUVStaging.buffer;
+    void setYUVStagingUploaded() noexcept {
+        mState->mSoftwareYUVStaging.uploaded = true;
     }
 
     Platform::ExternalImageHandle getYUVStagingHandle() {
         return mState->mSoftwareYUVStaging.ahbuffer;
-    }
-
-    VkDeviceSize getYUVStagingBufferSize() const noexcept {
-        return mState->mSoftwareYUVStaging.size;
     }
 
     uint32_t getYUVStagingLogicalWidth() const noexcept {

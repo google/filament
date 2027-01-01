@@ -300,6 +300,7 @@ if (FILAMENT_SUPPORTS_VULKAN)
         list(APPEND SRCS
             include/backend/platforms/VulkanPlatformAndroid.h
             src/vulkan/platform/VulkanPlatformAndroid.cpp
+            src/vulkan/platform/VulkanPlatformAndroidImpl.h
         )
     endif()
 endif()
@@ -648,6 +649,7 @@ if (FILAMENT_BUILD_TESTING)
         if (FILAMENT_SUPPORTS_VULKAN)
             list(APPEND BACKEND_TEST_SRC
                     test/test_VulkanCommandBufferAgeCounter.cpp
+                    test/test_VulkanExternalImageBindings.cpp
                     test/test_VulkanExternalImageFallback.cpp
                     test/test_VulkanFboCache.cpp
                     test/test_VulkanSpirvUtils.cpp

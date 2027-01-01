@@ -53,6 +53,7 @@
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VulkanExternalImageTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -70,6 +71,7 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VulkanExternalImageTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;
 
@@ -160,6 +162,14 @@ private:
 
     resource_ptr<VulkanTexture> getOrCreateFallbackExternalTexture();
 
+    // Creates and caches the texture of an image that `stream` hasn't provided before. Returns null
+    // if the image is not valid, in which case the stream should keep its previous image.
+    resource_ptr<VulkanTexture> importStreamedImage(resource_ptr<VulkanStream> stream, void* image,
+            Platform::ExternalImageHandleRef externalImage);
+
+    // Makes `texture` the current image of `stream`.
+    void setStreamedImage(resource_ptr<VulkanStream> stream, resource_ptr<VulkanTexture> texture);
+
     JobQueue* getJobQueue() const noexcept { return mJobQueue.get(); }
     JobWorker* getJobWorker() const noexcept { return mJobWorker.get(); }
 
@@ -209,7 +219,6 @@ private:
     struct BindInDrawBundle {
         PipelineState pipelineState = {};
         fvkutils::DescriptorSetMask descriptorSetMask = {};
-        resource_ptr<VulkanProgram> program = {};
     };
 
     struct {
@@ -220,18 +229,20 @@ private:
         fvkutils::DescriptorSetMask descriptorSetMask = {};
 
         std::pair<bool, BindInDrawBundle> bindInDraw = {false, {}};
+        // The external sampler layouts (see VulkanDescriptorSet) that `pipelineLayout` was created
+        // from. This is only set when bindInDraw is used.
+        VulkanDescriptorSetLayout::DescriptorSetLayoutArray externalSamplerLayouts = {};
     } mPipelineState {};
 
-    struct {
-        // This tracks whether the app has seen external samplers bound to a the descriptor set.
-        // This will force bindPipeline to take a slow path.
-        bool hasExternalSamplerLayouts = false;
-        bool hasBoundExternalImages = false;
+    // Returns whether an externally sampled image could be bound to a descriptor set whose layout
+    // has external samplers. This forces bindPipeline to take a slow path.
+    bool hasExternalSamplers() const noexcept {
+        return mExternalSamplerSetCount > 0 &&
+                (mExternalImageManager.hasBindings() || mStreamedImageManager.hasBindings());
+    }
 
-        bool hasExternalSamplers() const noexcept {
-            return hasExternalSamplerLayouts && hasBoundExternalImages;
-        }
-    } mAppState {};
+    // The number of descriptor sets that are alive and whose layout has external samplers.
+    uint32_t mExternalSamplerSetCount = 0;
 
     struct {
         // Indicates whether a render primitive has been bound for draw.

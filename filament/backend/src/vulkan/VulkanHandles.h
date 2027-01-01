@@ -38,6 +38,13 @@
 #include <utils/StructureOfArrays.h>
 
 #include <array>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace test {
+struct VulkanExternalImageTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
@@ -139,6 +146,13 @@ struct VulkanDescriptorSetLayout : public HwDescriptorSetLayout, fvkmemory::Reso
 
     bool hasExternalSamplers() const noexcept { return bitmask.externalSampler.count() > 0; }
 
+    // Returns whether any stage has a sampler at `binding`.
+    bool hasSampler(uint8_t binding) const noexcept {
+        using Bitmask = fvkutils::SamplerBitmask;
+        return bitmask.sampler.test(binding + fvkutils::getVertexStageShift<Bitmask>()) ||
+               bitmask.sampler.test(binding + fvkutils::getFragmentStageShift<Bitmask>());
+    }
+
     Bitmask const bitmask;
     Count const count;
 
@@ -165,6 +179,12 @@ public:
 
     VkDescriptorSet getVkSet() const noexcept {
         return mSets[mCurrentSetIndex].vkSet;
+    }
+
+    // Returns boundLayout if it has immutable samplers for external images, or VK_NULL_HANDLE if
+    // it's the layout that this set was created with.
+    VkDescriptorSetLayout getExternalSamplerLayout() const noexcept {
+        return boundLayout != mLayout->getVkLayout() ? boundLayout : VK_NULL_HANDLE;
     }
 
     void setOffsets(backend::DescriptorSetOffsetArray&& offsets) noexcept {
@@ -201,10 +221,15 @@ public:
     // Flag to indicate if the current layout needs to be recreated or not.
     // This should only set to `true` when a external sampler image is bound to the descriptor set.
     bool isLayoutDirty = false;
+    // Set when an externally sampled image has changed but its immutable sampler has not, in which
+    // case boundLayout is still right and only the descriptors need to be updated.
+    bool isExternalImageDirty = false;
     bool isAnExternalSamplerBound = false;
+    bool isStreamedTextureBound = false;
 
 private:
     friend class VulkanDescriptorSetCache;
+    friend struct ::test::VulkanExternalImageTestPeer;
 
     // Makes `vkSet` the current VkDescriptorSet. Every previous set, including the one that was
     // current until now, is retired and recycled once no command buffer can use it anymore.
@@ -213,12 +238,13 @@ private:
 
     // Recycles the retired sets that are no longer in use, i.e. those that no recording or
     // executing command buffer has bound (including those that were never bound). It also
-    // compacts mSets, which invalidates mCurrentSetIndex.
+    // compacts mSets, and updates mCurrentSetIndex accordingly.
     //
-    // This treats *every* entry in mSets as retired, including the current one, so it must only
-    // be called from addNewSet(), immediately before the current set is replaced. Calling it at
-    // any other time would recycle the VkDescriptorSet that getVkSet() still hands out.
-    void recycleRetiredSets(fvkutils::CommandBufferAgeCounter const& ageCounter);
+    // If `includeCurrent` is true, this also treats the current set as retired, which is only
+    // valid in addNewSet(), immediately before the current set is replaced. Doing so at any other
+    // time would recycle the VkDescriptorSet that getVkSet() still hands out.
+    void recycleRetiredSets(fvkutils::CommandBufferAgeCounter const& ageCounter,
+            bool includeCurrent);
 
     struct InternalVkSet {
         VkDescriptorSet vkSet = {};
@@ -227,7 +253,21 @@ private:
         // have completed before the VkDescriptorSet can be recycled. A single fence would not do,
         // because the regular and the protected queues may complete out of order.
         fvkutils::AgeSet ages;
+        // The externally sampled images this VkDescriptorSet points to, and their binding. Unlike
+        // mResources, these are replaced on every video frame, so they are only kept for as long
+        // as a command buffer may read them through this VkDescriptorSet.
+        std::vector<std::pair<uint8_t, fvkmemory::resource_ptr<fvkmemory::Resource>>>
+                externalImages;
     };
+
+    fvkutils::AgeSet const& getCurrentAges() const noexcept {
+        return mSets[mCurrentSetIndex].ages;
+    }
+
+    // Keeps `image` alive for as long as the current VkDescriptorSet may be read, and releases the
+    // image that was previously acquired for `binding`.
+    void acquireExternalImage(uint8_t binding,
+            fvkmemory::resource_ptr<fvkmemory::Resource> image);
 
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> mLayout;
     backend::DescriptorSetOffsetArray mOffsets;

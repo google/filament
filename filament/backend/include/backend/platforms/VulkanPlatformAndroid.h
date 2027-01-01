@@ -54,6 +54,11 @@ public:
 
     ImageData createVkImageFromExternal(ExternalImageHandleRef image,
             uint32_t logicalWidth, uint32_t logicalHeight) const override;
+    // This class doesn't override the version that takes the metadata, such that it still calls the
+    // version above if a derived class only overrides that one. A derived class that doesn't need
+    // to customize this can call importExternalImage() to avoid extracting the metadata twice, as
+    // the platform returned by PlatformFactory does.
+    using VulkanPlatform::createVkImageFromExternal;
 
     /**
      * Converts a sync to an external file descriptor, if possible. Accepts an
@@ -90,6 +95,15 @@ public:
             ChangeFrameRateStrategy strategy) noexcept override;
 
 protected:
+    /**
+     * Creates and binds the VkImage of an external image that was created by createExternalImage().
+     *
+     * @param metadata the metadata returned by extractExternalImageMetadata() for image
+     * @see createVkImageFromExternal()
+     */
+    ImageData importExternalImage(ExternalImageHandleRef image, uint32_t logicalWidth,
+            uint32_t logicalHeight, ExternalImageMetadata const& metadata) const;
+
     ExtensionSet getSwapchainInstanceExtensions() const override;
 
     using SurfaceBundle = SurfaceBundle;
