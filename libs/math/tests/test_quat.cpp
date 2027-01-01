@@ -343,6 +343,22 @@ TEST_F(QuatTest, SlerpOppositeSign) {
     }
 }
 
+TEST_F(QuatTest, NlerpOppositeSign) {
+    // q and -q represent the same rotation, so nlerp() between them must stay
+    // at that rotation instead of collapsing to identity at the midpoint.
+    quatf const qa = { 0.7070f, 0.7070f, 0.0f, 0.0f };
+    quatf const qb = -qa;
+    float3 const expected = normalize(qa) * float3{ 0, 0, 1 };
+
+    for (float const t : { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f }) {
+        quatf const qs = nlerp(qa, qb, t);
+        float3 const v = qs * float3{ 0, 0, 1 };
+        EXPECT_NEAR(v.x, expected.x, 1e-5f) << "t=" << t;
+        EXPECT_NEAR(v.y, expected.y, 1e-5f) << "t=" << t;
+        EXPECT_NEAR(v.z, expected.z, 1e-5f) << "t=" << t;
+    }
+}
+
 TEST_F(QuatTest, Conversions) {
     quat qd;
     quatf qf;
