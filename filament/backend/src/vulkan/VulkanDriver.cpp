@@ -66,6 +66,23 @@ namespace filament::backend {
 
 namespace {
 
+TargetBufferFlags getPresentAttachments(
+        VulkanFboCache::CompatibleRenderPassKey const& base) noexcept {
+    TargetBufferFlags present = TargetBufferFlags::NONE;
+    for (int i = 0; i < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; i++) {
+        if (base.colorFormat[i] != VK_FORMAT_UNDEFINED) {
+            present |= TargetBufferFlags(uint32_t(TargetBufferFlags::COLOR0) << i);
+        }
+    }
+    if (fvkutils::isVkDepthFormat(base.depthStencilFormat)) {
+        present |= TargetBufferFlags::DEPTH;
+    }
+    if (fvkutils::isVkStencilFormat(base.depthStencilFormat)) {
+        present |= TargetBufferFlags::STENCIL;
+    }
+    return present;
+}
+
 // The image behind a CPU staged YUV texture is padded to even dimensions, so its extent comes from
 // the staging layout and not from the external image metadata.
 fvkutils::Yuv420StagingLayout getYUVStagingLayout(VulkanPlatform::ImageData::Bundle const& bundle,
@@ -2529,11 +2546,6 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
     // the non-sampling case.
     VkCommandBuffer const cmdbuffer = commandBuffer->buffer();
 
-    // Scissor is reset with each render pass
-    // This also takes care of VUID-vkCmdDrawIndexed-None-07832.
-    VkRect2D const scissor{ .offset = { 0, 0 }, .extent = extent };
-    vkCmdSetScissor(cmdbuffer, 0, 1, &scissor);
-
     VulkanLayout currentDepthStencilLayout = VulkanLayout::UNDEFINED;
     TargetBufferFlags clearVal = params.flags.clear;
     TargetBufferFlags discardEndVal = params.flags.discardEnd;
@@ -2611,18 +2623,28 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
     commandBuffer->acquire(renderPass);
     commandBuffer->acquire(vkfb);
 
+    // Narrow renderArea to the viewport when no present color attachment is cleared and every
+    // cleared depth/stencil attachment is discarded at the end of the pass (so pixels outside
+    // the viewport are undefined afterwards anyway). Any preserved clear must cover the full
+    // target because VK_ATTACHMENT_LOAD_OP_CLEAR is restricted to renderArea. Empty or completely
+    // offscreen viewports fall back to the full target extent.
+    VkRect2D renderArea = { .offset = { 0, 0 }, .extent = extent };
+    if (fvkutils::canNarrowRenderArea(
+                getPresentAttachments(rpkey.base), clearVal, discardEndVal)) {
+        VkRect2D const vpRect = fvkutils::clampViewportToExtent(params.viewport, extent);
+        if (vpRect.extent.width > 0 && vpRect.extent.height > 0) {
+            renderArea = vpRect;
+        }
+    }
+    rt->transformClientRectToPlatform(&renderArea);
+
     // Populate the structures required for vkCmdBeginRenderPass.
     VkRenderPassBeginInfo renderPassInfo {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = renderPass->getVkRenderPass(),
         .framebuffer = vkfb->getVkFramebuffer(),
-
-        // The renderArea field constrains the LoadOp, but scissoring does not.
-        // Therefore, we do not set the scissor rect here, we only need it in draw().
-        .renderArea = { .offset = {}, .extent = extent }
+        .renderArea = renderArea,
     };
-
-    rt->transformClientRectToPlatform(&renderPassInfo.renderArea);
 
     VkClearValue clearValues[
             MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT + MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT +
@@ -2678,6 +2700,10 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     vkCmdBeginRenderPass(cmdbuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 
+    // Scissor is reset with each render pass and bounded by renderArea so draws cannot reach
+    // outside renderArea. This also takes care of VUID-vkCmdDrawIndexed-None-07832.
+    vkCmdSetScissor(cmdbuffer, 0, 1, &renderArea);
+
     VkViewport viewport = {
         .x = (float) params.viewport.left,
         .y = (float) params.viewport.bottom,
@@ -2695,6 +2721,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         .renderTarget = rt,
         .renderPass = renderPass,
         .params = params,
+        .renderArea = renderArea,
         .currentSubpass = 0,
     };
 }
@@ -2718,6 +2745,7 @@ void VulkanDriver::endRenderPass(int) {
     mCurrentRenderPass.renderTarget = {};
     mCurrentRenderPass.renderPass = {};
     mCurrentRenderPass.commandBuffer = nullptr;
+    mCurrentRenderPass.renderArea = {};
 
     mPipelineCache.resetBoundDynamicState();
     mPipelineCache.unbindRenderPass();
@@ -3302,30 +3330,10 @@ void VulkanDriver::scissor(Viewport scissorBox) {
     }
 
     VkCommandBuffer cmdbuffer = mCurrentRenderPass.commandBuffer->buffer();
-
-    // TODO: it's a common case that scissor() is called with (0, 0, maxint, maxint)
-    //       we should maybe have a fast path for this and avoid vkCmdSetScissor() if possible
-
-    // Set scissoring.
-    // clamp left-bottom to 0,0 and avoid overflows
-    constexpr int32_t maxvali  = std::numeric_limits<int32_t>::max();
-    constexpr uint32_t maxvalu  = std::numeric_limits<int32_t>::max();
-    int32_t l = scissorBox.left;
-    int32_t b = scissorBox.bottom;
-    uint32_t w = std::min(maxvalu, scissorBox.width);
-    uint32_t h = std::min(maxvalu, scissorBox.height);
-    int32_t r = (l > int32_t(maxvalu - w)) ? maxvali : l + int32_t(w);
-    int32_t t = (b > int32_t(maxvalu - h)) ? maxvali : b + int32_t(h);
-    l = std::max(0, l);
-    b = std::max(0, b);
-    assert_invariant(r >= l && t >= b);
-    VkRect2D scissor{
-            .offset = { l, b },
-            .extent = { uint32_t(r - l), uint32_t(t - b) }
-    };
-
     auto rt = mCurrentRenderPass.renderTarget;
+    VkRect2D scissor = fvkutils::clampViewportToExtent(scissorBox, rt->getExtent());
     rt->transformClientRectToPlatform(&scissor);
+    scissor = fvkutils::intersectRects(scissor, mCurrentRenderPass.renderArea);
     vkCmdSetScissor(cmdbuffer, 0, 1, &scissor);
 }
 

@@ -27,6 +27,13 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <vector>
+
 using namespace filament;
 using namespace backend;
 
@@ -157,3 +164,154 @@ TEST_F(RenderingTest, VisibleRenderableCount) {
 
     mEngine->destroy(viewB);
 }
+
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+// Included after gtest because BlueVK pulls in <X11/Xlib.h> on Linux, whose None/Bool macros
+// collide with gtest headers.
+#include <bluevk/BlueVK.h>
+
+namespace {
+
+class VulkanBeginRenderPassRecorder {
+public:
+    VulkanBeginRenderPassRecorder()
+            : mOrigBeginRenderPass(bluevk::vkCmdBeginRenderPass) {
+        sActive = this;
+        bluevk::vkCmdBeginRenderPass = &onBeginRenderPass;
+    }
+
+    ~VulkanBeginRenderPassRecorder() {
+        bluevk::vkCmdBeginRenderPass = mOrigBeginRenderPass;
+        sActive = nullptr;
+    }
+
+    VulkanBeginRenderPassRecorder(VulkanBeginRenderPassRecorder const&) = delete;
+    VulkanBeginRenderPassRecorder& operator=(VulkanBeginRenderPassRecorder const&) = delete;
+
+    std::vector<VkRect2D> renderAreas() const {
+        std::lock_guard<std::mutex> const lock(mMutex);
+        return mRenderAreas;
+    }
+
+private:
+    static VKAPI_ATTR void VKAPI_CALL onBeginRenderPass(VkCommandBuffer commandBuffer,
+            VkRenderPassBeginInfo const* pRenderPassBegin, VkSubpassContents contents) {
+        auto* self = sActive;
+        {
+            std::lock_guard<std::mutex> const lock(self->mMutex);
+            self->mRenderAreas.push_back(pRenderPassBegin->renderArea);
+        }
+        self->mOrigBeginRenderPass(commandBuffer, pRenderPassBegin, contents);
+    }
+
+    PFN_vkCmdBeginRenderPass mOrigBeginRenderPass;
+    mutable std::mutex mMutex;
+    std::vector<VkRect2D> mRenderAreas;
+    static inline VulkanBeginRenderPassRecorder* sActive = nullptr;
+};
+
+} // anonymous namespace
+
+TEST(VulkanRenderingTest, SecondViewSubViewportNarrowsRenderAreaOnSwapChain) {
+    constexpr uint32_t kWidth = 256;
+    constexpr uint32_t kHeight = 256;
+
+    Engine* engine = Engine::create(Engine::Backend::VULKAN);
+    if (!engine) {
+        GTEST_SKIP() << "Vulkan isn't available";
+    }
+
+    SwapChain* swapChain = engine->createSwapChain(kWidth, kHeight);
+    Renderer* renderer = engine->createRenderer();
+    renderer->setClearOptions({
+        .clearColor = { 1.0f, 0.0f, 0.0f, 1.0f },
+        .clear = true,
+        .discard = true,
+    });
+
+    utils::Entity const cameraEntity = utils::EntityManager::get().create();
+    Camera* camera = engine->createCamera(cameraEntity);
+
+    Scene* scene1 = engine->createScene();
+    Skybox* skybox1 = Skybox::Builder().color({ 1.0f, 0.0f, 0.0f, 1.0f }).build(*engine);
+    scene1->setSkybox(skybox1);
+
+    Scene* scene2 = engine->createScene();
+    Skybox* skybox2 = Skybox::Builder().color({ 0.0f, 1.0f, 0.0f, 1.0f }).build(*engine);
+    scene2->setSkybox(skybox2);
+
+    View* view1 = engine->createView();
+    view1->setViewport({ 0, 0, kWidth, kHeight });
+    view1->setScene(scene1);
+    view1->setCamera(camera);
+    view1->setPostProcessingEnabled(false);
+    view1->setDithering(View::Dithering::NONE);
+
+    View* view2 = engine->createView();
+    view2->setViewport({ 16, 32, 64, 48 });
+    view2->setScene(scene2);
+    view2->setCamera(camera);
+    view2->setPostProcessingEnabled(false);
+    view2->setDithering(View::Dithering::NONE);
+
+    // Wait for engine setup and BlueVK initialization so the render thread is idle while we
+    // install and remove the hook.
+    engine->flushAndWait();
+
+    std::vector<uint8_t> pixels(kWidth * kHeight * 4, 0);
+    bool readDone = false;
+    std::vector<VkRect2D> recordedAreas;
+    {
+        VulkanBeginRenderPassRecorder recorder;
+        PixelBufferDescriptor pbd(pixels.data(), pixels.size(), PixelDataFormat::RGBA,
+                PixelDataType::UBYTE,
+                [](void*, size_t, void* user) {
+                    *static_cast<bool*>(user) = true;
+                },
+                &readDone);
+
+        ASSERT_TRUE(renderer->beginFrame(swapChain));
+        renderer->render(view1);
+        renderer->render(view2);
+        renderer->readPixels(0, 0, kWidth, kHeight, std::move(pbd));
+        renderer->endFrame();
+        engine->flushAndWait();
+        recordedAreas = recorder.renderAreas();
+    }
+
+    ASSERT_EQ(recordedAreas.size(), 2u);
+    EXPECT_EQ(recordedAreas[0].offset.x, 0);
+    EXPECT_EQ(recordedAreas[0].offset.y, 0);
+    EXPECT_EQ(recordedAreas[0].extent.width, kWidth);
+    EXPECT_EQ(recordedAreas[0].extent.height, kHeight);
+
+    // Second view viewport {16, 32, 64, 48} flips in platform Y to 256 - 32 - 48 = 176.
+    EXPECT_EQ(recordedAreas[1].offset.x, 16);
+    EXPECT_EQ(recordedAreas[1].offset.y, 176);
+    EXPECT_EQ(recordedAreas[1].extent.width, 64u);
+    EXPECT_EQ(recordedAreas[1].extent.height, 48u);
+
+    ASSERT_TRUE(readDone);
+    // Corner pixel (0, 0) outside view2 remains red from view1.
+    EXPECT_EQ(pixels[0], 255);
+    EXPECT_EQ(pixels[1], 0);
+    EXPECT_EQ(pixels[2], 0);
+    // Center of view2 in top-left image space: (48, 200) is green from view2.
+    size_t const innerOffset = (200u * kWidth + 48u) * 4u;
+    EXPECT_EQ(pixels[innerOffset + 0], 0);
+    EXPECT_EQ(pixels[innerOffset + 1], 255);
+    EXPECT_EQ(pixels[innerOffset + 2], 0);
+
+    engine->destroyCameraComponent(cameraEntity);
+    utils::EntityManager::get().destroy(cameraEntity);
+    engine->destroy(scene1);
+    engine->destroy(scene2);
+    engine->destroy(skybox1);
+    engine->destroy(skybox2);
+    engine->destroy(view1);
+    engine->destroy(view2);
+    engine->destroy(renderer);
+    engine->destroy(swapChain);
+    Engine::destroy(&engine);
+}
+#endif
