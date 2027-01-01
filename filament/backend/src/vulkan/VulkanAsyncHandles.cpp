@@ -27,6 +27,7 @@
 #include <utils/ostream.h>
 #include <utils/sstream.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -37,6 +38,11 @@ using namespace bluevk;
 namespace filament::backend {
 
 namespace {
+
+// Monotonically increasing identifier assigned to each VulkanProgram so pipeline cache keys
+// never alias when a Vulkan driver recycles destroyed VkShaderModule handle values.
+// Starts at 1 because 0 is reserved for an empty / default-initialized PipelineKey.
+std::atomic<uint64_t> sNextProgramId{ 1 };
 
 inline VkShaderStageFlags getVkStage(backend::ShaderStage stage) {
     switch(stage) {
@@ -110,7 +116,8 @@ void PushConstantDescription::write(VkCommandBuffer cmdbuf, VkPipelineLayout lay
 VulkanProgram::VulkanProgram(VulkanContext const& context, VkDevice device,
         Program const& builder) noexcept
         : HwProgram(builder.getName()),
-          mInfo(new(std::nothrow) PipelineInfo(builder)),
+          mInfo(new(std::nothrow) PipelineInfo(
+                  builder, sNextProgramId.fetch_add(1, std::memory_order_relaxed))),
           mDevice(device) {
 
     utils::io::sstream ss;
