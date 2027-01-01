@@ -271,7 +271,7 @@ private:
     std::shared_ptr<VulkanCmdFence> sharedFence;
 };
 
-struct VulkanSync : fvkmemory::ThreadSafeResource, public HwSync {
+struct VulkanSync : public HwSync, fvkmemory::ThreadSafeResource {
     struct CallbackData {
         CallbackHandler* handler;
         Platform::SyncCallback cb;

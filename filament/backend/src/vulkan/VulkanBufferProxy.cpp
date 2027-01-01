@@ -194,10 +194,10 @@ VulkanBufferBinding VulkanBufferProxy::getBinding() const noexcept {
 
 void VulkanBufferProxy::referencedBy(VulkanCommandBuffer& commands,
         fvkutils::CommandBufferAgeCounter const& ageCounter) {
-    // This is called on every draw that reads the buffer, and each acquire() appends to the command
-    // buffer's resource list, so only acquire once per command buffer. An age is only recorded in
-    // mBuffer right after it was acquired into that command buffer (here or in loadFromCpu()), so a
-    // known age means the buffer is already held.
+    // This is called on every draw that reads the buffer, so skip the work below when it was already
+    // done for this command buffer. An age is only recorded in mBuffer right after it was acquired
+    // into that command buffer (here or in loadFromCpu()), so a known age means the buffer is
+    // already held.
     uint64_t const age = commands.age();
     if (mBuffer->getAges().contains(age)) {
         return;

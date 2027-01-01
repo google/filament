@@ -24,6 +24,10 @@
 #include <atomic>
 #include <cstdint>
 
+namespace filament::backend {
+struct VulkanCommandBuffer;
+} // namespace filament::backend
+
 namespace filament::backend::fvkmemory {
 
 using CounterIndex = int32_t;
@@ -112,6 +116,17 @@ private:
         return mHandleConsideredDestroyed;
     }
 
+    // Marks this as acquired by the command buffer of age `age`, which must then hold a reference.
+    // Returns false if that command buffer was already the last one to acquire this. Ages are never
+    // reused, so a stale age can't be mistaken for a current one. Backend thread only.
+    bool markAcquired(uint64_t age) noexcept {
+        if (mLastAcquiredAge == age) {
+            return false;
+        }
+        mLastAcquiredAge = age;
+        return true;
+    }
+
     template <typename T>
     inline void init(HandleId id, ResourceManager* resManager) {
         this->id = id;
@@ -121,6 +136,9 @@ private:
 
     void destroy(ResourceType type, HandleId id);
 
+    // The age of the last command buffer to acquire this. 0 is not a valid age. This comes first to
+    // avoid padding on 32-bit platforms.
+    uint64_t mLastAcquiredAge = 0; // 8
     ResourceManager* resManager; // 8
     HandleId id;                 // 4
     uint32_t mCount      : 24;
@@ -129,6 +147,7 @@ private:
                                           //   is 4 bytes.
 
     friend class ResourceManager;
+    friend struct ::filament::backend::VulkanCommandBuffer;
 
     template <typename D>
     friend struct resource_ptr;
@@ -141,6 +160,8 @@ struct ThreadSafeResource {
           mCount(0),
           restype(ResourceType::UNDEFINED_TYPE),
           mHandleConsideredDestroyed(false) {}
+
+    uint32_t getCount() const { return mCount.load(std::memory_order_relaxed); }
 
 private:
     inline void inc() noexcept {
@@ -163,6 +184,16 @@ private:
         return mHandleConsideredDestroyed;
     }
 
+    // See Resource::markAcquired(). Unlike the reference count, this is not atomic: command buffers
+    // are only recorded on the backend thread.
+    bool markAcquired(uint64_t age) noexcept {
+        if (mLastAcquiredAge == age) {
+            return false;
+        }
+        mLastAcquiredAge = age;
+        return true;
+    }
+
     template <typename T>
     inline void init(HandleId id, ResourceManager* resManager) {
         this->id = id;
@@ -172,6 +203,7 @@ private:
 
     void destroy(ResourceType type, HandleId id);
 
+    uint64_t mLastAcquiredAge = 0; // 8, see Resource::mLastAcquiredAge
     ResourceManager* resManager;  // 8
     HandleId id;                  // 4
     std::atomic<uint32_t> mCount; // 4
@@ -179,6 +211,7 @@ private:
     bool mHandleConsideredDestroyed : 1;  // restype + mHandleConsideredDestroyed is 1 byte
 
     friend class ResourceManager;
+    friend struct ::filament::backend::VulkanCommandBuffer;
 
     template <typename D>
     friend struct resource_ptr;
