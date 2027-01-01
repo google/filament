@@ -216,6 +216,13 @@ void FrameInfoManager::beginFrame(FSwapChain* swapChain, DriverApi& driver,
 #endif
 }
 
+void FrameInfoManager::endTimerQuery(DriverApi& driver) noexcept {
+    if (!mLastBeginFrameSkipped && mHasTimerQueries) {
+        // close the timer query before commit so begin and end share one command buffer
+        driver.endTimerQuery(mQueries[mIndex].handle);
+    }
+}
+
 void FrameInfoManager::endFrame(DriverApi& driver) noexcept {
     if (mLastBeginFrameSkipped) {
         // if we had to skip the last beginFrame(), endFrame() needs to be skipped too
@@ -232,11 +239,6 @@ void FrameInfoManager::endFrame(DriverApi& driver) noexcept {
         // create a Fence to capture the GPU complete time
         FenceHandle const fence = driver.createFence();
         front.fence = fence;
-    }
-
-    if (mHasTimerQueries) {
-        // close the timer query
-        driver.endTimerQuery(mQueries[mIndex].handle);
     }
 
     // queue custom backend command to query the current time

@@ -217,33 +217,45 @@ void VulkanCmdFence::refreshStatus(VkDevice device) {
 }
 
 FenceStatus VulkanCmdFence::wait(VkDevice device, uint64_t const timeout,
-    std::chrono::steady_clock::time_point const until) {
+        std::chrono::steady_clock::time_point const until) {
+    return waitImpl(device, timeout, until, /*respectCancel=*/true);
+}
+
+FenceStatus VulkanCmdFence::waitForCompletion(VkDevice device) {
+    return waitImpl(device, UINT64_MAX, std::chrono::steady_clock::time_point::max(),
+            /*respectCancel=*/false);
+}
+
+FenceStatus VulkanCmdFence::waitImpl(VkDevice device, uint64_t const timeout,
+        std::chrono::steady_clock::time_point const until, bool const respectCancel) {
     {
         // Hold the fence until we've determined we've checked the status, and
         // want to wait on the fence.
         std::shared_lock rl(mLock);
 
         // If the vulkan fence has not been submitted yet, we need to wait for that before we
-        // can use vkWaitForFences()
+        // can use vkWaitForFences().
         if (mStatus == VK_INCOMPLETE) {
-            bool const success = mCond.wait_until(rl, until, [this] {
+            auto const ready = [this, respectCancel] {
                 // Internally we use the VK_INCOMPLETE status to mean "not yet submitted".
                 // When this fence gets submitted, its status changes to VK_NOT_READY.
-                return mStatus != VK_INCOMPLETE || mCanceled;
-            });
-            if (!success) {
-                // !success indicates a timeout or cancel
-                return mCanceled ? FenceStatus::ERROR : FenceStatus::TIMEOUT_EXPIRED;
+                return mStatus != VK_INCOMPLETE || (respectCancel && mCanceled);
+            };
+            if (until == std::chrono::steady_clock::time_point::max()) {
+                mCond.wait(rl, ready);
+            } else if (!mCond.wait_until(rl, until, ready)) {
+                return (respectCancel && mCanceled) ? FenceStatus::ERROR
+                                                    : FenceStatus::TIMEOUT_EXPIRED;
             }
         }
 
-        // The fence could have already signaled, avoid calling into vkWaitForFences()
+        // The fence could have already signaled, avoid calling into vkWaitForFences().
         if (mStatus == VK_SUCCESS) {
             return FenceStatus::CONDITION_SATISFIED;
         }
 
-        // Or it could have been canceled, return immediately
-        if (mCanceled) {
+        // Or it could have failed (or been canceled for callers that respect cancellation).
+        if (mStatus < 0 || (respectCancel && mCanceled)) {
             return FenceStatus::ERROR;
         }
     }

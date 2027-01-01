@@ -465,13 +465,87 @@ uint8_t VulkanRenderTarget::getColorTargetCount(const VulkanRenderPassContext& p
 void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& commands) {
     auto& attachments = mInfo->attachments;
     auto samples = mInfo->baseRpKey.samples;
-    auto barrier = [&commands](VulkanAttachment& attachment, VulkanLayout const layout) {
+
+    // Attachments that remain in their attachment layout across passes or frames (such as the
+    // shared swapchain depth image, headless swapchain color images, MSAA color sidecars, and
+    // non-sampleable offscreen color targets) still need an explicit same-layout execution and
+    // memory dependency because render passes declare no external subpass dependencies and
+    // intra-queue submissions do not chain via binary semaphores.
+    auto emitSameLayoutBarrier = [&commands](fvkmemory::resource_ptr<VulkanTexture> const& tex,
+            VkImageSubresourceRange const& range, VulkanLayout const layout) {
+        bool const isDepth = (layout == VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
+        VkImageLayout const vkLayout = fvkutils::getVkLayout(layout);
+        VkPipelineStageFlags const srcStage = isDepth
+                ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
+                : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkPipelineStageFlags const dstStage = srcStage;
+        VkAccessFlags const access = isDepth
+                ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+                : (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        VkImageMemoryBarrier const imb = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = access,
+            .dstAccessMask = access,
+            .oldLayout = vkLayout,
+            .newLayout = vkLayout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = tex->getVkImage(),
+            .subresourceRange = range,
+        };
+        vkCmdPipelineBarrier(commands.buffer(), srcStage, dstStage, 0,
+                0, nullptr, 0, nullptr, 1, &imb);
+        commands.acquire(tex);
+    };
+
+    auto barrier = [&commands, &emitSameLayoutBarrier](
+            VulkanAttachment& attachment, VulkanLayout const layout) {
         auto tex = attachment.texture;
-        auto const& range = attachment.getSubresourceRange();
-        if (tex->getLayout(range.baseMipLevel, range.baseArrayLayer) != layout &&
-                !tex->transitionLayout(&commands, range, layout)) {
-            // If the layout transition did not emit a barrier, we do it manually here.
-            tex->samplerToAttachmentBarrier(&commands, range);
+        VkImageSubresourceRange const range = attachment.getSubresourceRange();
+        uint32_t const firstLayer = range.baseArrayLayer;
+        uint32_t const lastLayer = firstLayer + range.layerCount;
+        uint32_t const firstLevel = range.baseMipLevel;
+        uint32_t const lastLevel = firstLevel + range.levelCount;
+
+        VulkanLayout const firstLayout = tex->getLayout(firstLayer, firstLevel);
+        bool uniform = true;
+        for (uint32_t layer = firstLayer; layer < lastLayer && uniform; ++layer) {
+            for (uint32_t level = firstLevel; level < lastLevel; ++level) {
+                if (tex->getLayout(layer, level) != firstLayout) {
+                    uniform = false;
+                    break;
+                }
+            }
+        }
+
+        if (uniform) {
+            if (firstLayout == layout) {
+                emitSameLayoutBarrier(tex, range, layout);
+            } else if (!tex->transitionLayout(&commands, range, layout)) {
+                // If the layout transition did not emit a barrier, we do it manually here.
+                tex->samplerToAttachmentBarrier(&commands, range);
+            }
+            return;
+        }
+
+        for (uint32_t layer = firstLayer; layer < lastLayer; ++layer) {
+            for (uint32_t level = firstLevel; level < lastLevel; ++level) {
+                VkImageSubresourceRange const slice = {
+                    .aspectMask = range.aspectMask,
+                    .baseMipLevel = level,
+                    .levelCount = 1,
+                    .baseArrayLayer = layer,
+                    .layerCount = 1,
+                };
+                if (tex->getLayout(layer, level) == layout) {
+                    emitSameLayoutBarrier(tex, slice, layout);
+                } else if (!tex->transitionLayout(&commands, slice, layout)) {
+                    tex->samplerToAttachmentBarrier(&commands, slice);
+                }
+            }
         }
     };
 

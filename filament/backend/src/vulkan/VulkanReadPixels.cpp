@@ -25,25 +25,26 @@
 #include "vulkan/utils/Conversion.h"  // getComponentType()
 #include "vulkan/utils/Image.h"
 
+#include <backend/DriverEnums.h>
+
 #include <utils/compiler.h>
 #include <utils/Log.h>
 #include <utils/Mutex.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <memory>
+#include <utility>
 
 using namespace bluevk;
 
 namespace filament::backend {
 
 VulkanReadPixels::VulkanReadPixels(VkDevice device, VulkanContext const& context,
-        VkQueue graphicsQueue, uint32_t const graphicsQueueFamilyIndex,
         CleanUpPbdFunction&& cleanUpPbdFunc)
         : mDevice(device),
           mContext(context),
-          mQueue(graphicsQueue),
-          mGraphicsQueueFamilyIndex(graphicsQueueFamilyIndex),
           mCleanUpPbd(std::move(cleanUpPbdFunc)) {}
 
 void VulkanReadPixels::terminate() noexcept {
@@ -52,25 +53,20 @@ void VulkanReadPixels::terminate() noexcept {
         return;
     }
 
-    // The handler thread must be done with the requests' resources before we can destroy them and
-    // the pool the command buffers were allocated from.
-    if (mTaskHandler) {
-        mTaskHandler->shutdown();
-        mTaskHandler.reset();
-    }
+    // The handler thread must finish waiting and retiring every request (and drop its shared
+    // VulkanCmdFence references) before we destroy staging resources and before VulkanCommands
+    // terminates its fence pools. Call gc() before resetting mTaskHandler so isActive() is true.
+    mTaskHandler->shutdown();
     gc();
-    // Every task retired its request above, so gc() collected all of them. Anything left would
-    // outlive the ResourceManager and release its image reference far too late.
+    mTaskHandler.reset();
     assert_invariant(mInFlightRequests.empty());
 
-    vkDestroyCommandPool(mDevice, mCommandPool, VKALLOC);
-    mCommandPool = VK_NULL_HANDLE;
     mDevice = VK_NULL_HANDLE;
 }
 
-void VulkanReadPixels::retire(VkFence const fence) {
-    utils::LockGuard const lock(mRetiredFencesMutex);
-    mRetiredFences.push_back(fence);
+void VulkanReadPixels::retire(uint64_t const requestId) {
+    utils::LockGuard const lock(mRetiredRequestsMutex);
+    mRetiredRequests.push_back(requestId);
 }
 
 void VulkanReadPixels::gc() {
@@ -79,71 +75,57 @@ void VulkanReadPixels::gc() {
         return;
     }
 
-    std::vector<VkFence> retired;
+    std::vector<uint64_t> retired;
     {
-        utils::LockGuard const lock(mRetiredFencesMutex);
-        if (mRetiredFences.empty()) {
+        utils::LockGuard const lock(mRetiredRequestsMutex);
+        if (mRetiredRequests.empty()) {
             return;
         }
-        std::swap(retired, mRetiredFences);
+        std::swap(retired, mRetiredRequests);
     }
     // Collect without the lock held; the handler thread must not have to wait on us.
-    for (VkFence const fence: retired) {
+    for (uint64_t const requestId : retired) {
         auto const pos = std::find_if(mInFlightRequests.begin(), mInFlightRequests.end(),
-                [fence](Request const& request) { return request.fence == fence; });
-        // A retired fence always belongs to a request we are still holding.
+                [requestId](Request const& request) { return request.requestId == requestId; });
+        // A retired id always belongs to a request we are still holding.
         assert_invariant(pos != mInFlightRequests.end());
         if (UTILS_UNLIKELY(pos == mInFlightRequests.end())) {
             continue;
         }
         vkDestroyBuffer(mDevice, pos->stagingBuffer, VKALLOC);
         vkFreeMemory(mDevice, pos->stagingMemory, VKALLOC);
-        vkDestroyFence(mDevice, pos->fence, VKALLOC);
-        vkFreeCommandBuffers(mDevice, mCommandPool, 1, &pos->cmdbuffer);
-        // This releases our reference to the source image, possibly destroying the VkImage. It is
-        // only safe here because the handler thread waited on the fence before retiring, so the
-        // copy we recorded is known to have completed.
         mInFlightRequests.erase(pos);
     }
 }
 
-void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanRenderTarget> srcTarget, uint32_t const x,
-        uint32_t const y, uint32_t const width, uint32_t const height,
-        PixelBufferDescriptor&& pbd) {
+void VulkanReadPixels::run(VulkanCommandBuffer& commands,
+        fvkmemory::resource_ptr<VulkanRenderTarget> srcTarget, uint32_t const x, uint32_t const y,
+        uint32_t const width, uint32_t const height, PixelBufferDescriptor&& pbd) {
     bool const isDepthStencil = pbd.format == PixelDataFormat::DEPTH_COMPONENT ||
                          pbd.format == PixelDataFormat::DEPTH_STENCIL;
-    VulkanAttachment const srcAttachment = isDepthStencil ? srcTarget->getDepthStencil() : srcTarget->getColor(0);
-    run(srcAttachment.texture, srcAttachment.level, srcAttachment.layer, x, y, width, height,
-            std::move(pbd));
+    VulkanAttachment const srcAttachment =
+            isDepthStencil ? srcTarget->getDepthStencil() : srcTarget->getColor(0);
+    run(commands, srcAttachment.texture, srcAttachment.level, srcAttachment.layer, x, y, width,
+            height, std::move(pbd));
 }
 
-void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, uint8_t level,
-        uint16_t layer, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-        PixelBufferDescriptor&& pbd) {
+void VulkanReadPixels::run(VulkanCommandBuffer& commands,
+        fvkmemory::resource_ptr<VulkanTexture> srcTexture, uint8_t level, uint16_t layer,
+        uint32_t x, uint32_t y, uint32_t width, uint32_t height, PixelBufferDescriptor&& pbd) {
     assert_invariant(mDevice != VK_NULL_HANDLE);
     assert_invariant(srcTexture);
 
-    // We always submit to the non-protected graphics queue (see mQueue), so the submission-order
-    // guarantee we rely on below would not cover work recorded into VulkanCommands' protected pool,
-    // which goes to a different queue. Reading back protected content is not something we support
-    // (and defeats the purpose of protected memory), so we simply assume it never happens.
+    // Reading back protected content is not supported, so readbacks always record into the
+    // non-protected graphics pool.
+    assert_invariant(!commands.isProtected());
     assert_invariant(!srcTexture->getIsProtected());
 
-    // We're about to allocate from the command pool, which is a good time to release the command
-    // buffers (and the other resources) of the requests that completed since the last call.
+    // Release staging resources of any requests that completed since the last call.
     gc();
 
-    VkDevice device = mDevice;
+    VkDevice const device = mDevice;
 
     if (!isActive()) {
-        // First readPixels: create the command pool and start the handler thread.
-        VkCommandPoolCreateInfo createInfo = {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT |
-                     VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-            .queueFamilyIndex = mGraphicsQueueFamilyIndex,
-        };
-        vkCreateCommandPool(device, &createInfo, VKALLOC, &mCommandPool);
         mTaskHandler = std::make_unique<fvkutils::TaskHandler>();
     }
     assert_invariant(mTaskHandler);
@@ -235,7 +217,7 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
 #if FVK_ENABLED(FVK_DEBUG_READ_PIXELS)
     FVK_LOGD << "readPixels created staging area buffer"
              << " to copy from image=" << srcTexture->getVkImage()
-             << " src-layout=" << srcTexture->getLayout(level, layer);
+             << " src-layout=" << srcTexture->getLayout(layer, level);
 #endif
 
     VkDeviceMemory stagingMemory;
@@ -267,20 +249,9 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
     vkAllocateMemory(device, &allocInfo, VKALLOC, &stagingMemory);
     vkBindBufferMemory(device, stagingBuffer, stagingMemory, 0);
 
-    VkCommandBuffer cmdbuffer;
-    VkCommandBufferAllocateInfo const allocateInfo = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = mCommandPool,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1,
-    };
-    vkAllocateCommandBuffers(device, &allocateInfo, &cmdbuffer);
-
-    VkCommandBufferBeginInfo const binfo{
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-    vkBeginCommandBuffer(cmdbuffer, &binfo);
+    // Keep the source image alive until this command buffer finishes executing on the GPU.
+    commands.acquire(srcTexture);
+    VkCommandBuffer const cmdbuffer = commands.buffer();
 
     VkImageSubresourceRange const srcRange = {
         .aspectMask = aspectMask,
@@ -289,26 +260,29 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
         .baseArrayLayer = layer,
         .layerCount = 1,
     };
-    // This is what orders the copy below against the rendering that produced the image. We submit
-    // to the same queue as the renderer (see mQueue), and a pipeline barrier recorded outside a
-    // render pass has a first synchronization scope covering "all commands that occur earlier in
-    // submission order" - an order that spans vkQueueSubmit boundaries on a single queue. So the
-    // barrier reaches back into the previously submitted frame commands, and no semaphore is
-    // needed: those are for ordering across queues.
-    //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-pipeline-barriers
-    //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-submission-order
-    VulkanLayout const srcLayout = srcTexture->getLayout(level, layer);
+    VulkanLayout const srcLayout = srcTexture->getLayout(layer, level);
     if (!srcTexture->transitionLayout(cmdbuffer, srcRange, VulkanLayout::TRANSFER_SRC)) {
-        // transitionLayout() emits nothing when the image is already in TRANSFER_SRC, which would
-        // leave this command buffer with no barrier at all, and therefore nothing tying the copy to
-        // the earlier submissions. Emit the dependency explicitly.
-        VkMemoryBarrier const barrier = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        // The image is already in TRANSFER_SRC, so emit a narrowed subresource barrier ordering any
+        // prior attachment or transfer writes before the copy reads from it.
+        VkPipelineStageFlags const preSrcStage = VK_PIPELINE_STAGE_TRANSFER_BIT |
+                (isDepth ? VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                         : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        VkAccessFlags const preSrcAccess = VK_ACCESS_TRANSFER_WRITE_BIT |
+                (isDepth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                         : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        VkImageMemoryBarrier const barrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = preSrcAccess,
             .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = srcTexture->getVkImage(),
+            .subresourceRange = srcRange,
         };
-        vkCmdPipelineBarrier(cmdbuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        vkCmdPipelineBarrier(cmdbuffer, preSrcStage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                0, nullptr, 0, nullptr, 1, &barrier);
     }
 
     uint32_t const mipHeight = std::max(1u, srcTexture->height >> level);
@@ -339,16 +313,23 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
     vkCmdCopyImageToBuffer(cmdbuffer, srcTexture->getVkImage(),
             fvkutils::getVkLayout(VulkanLayout::TRANSFER_SRC), stagingBuffer, 1, &region);
 
-    // Restore the source image layout.
-    srcTexture->transitionLayout(cmdbuffer, srcRange, srcLayout);
+    // Combine the source image layout restore (never transitioning back to UNDEFINED) with the
+    // TRANSFER_WRITE -> HOST_READ barrier making the staging writes visible to the handler thread
+    // (a fence only orders device accesses; with HOST_COHERENT, host availability also makes the
+    // writes visible).
+    VulkanLayout const restoreLayout =
+            srcLayout == VulkanLayout::UNDEFINED ? srcTexture->getDefaultLayout() : srcLayout;
+    VkImageMemoryBarrier imageBarrier{};
+    VkPipelineStageFlags imgSrcStage = 0;
+    VkPipelineStageFlags imgDstStage = 0;
+    bool const hasImageBarrier = fvkutils::getTransitionBarrier({
+        .image = srcTexture->getVkImage(),
+        .oldLayout = VulkanLayout::TRANSFER_SRC,
+        .newLayout = restoreLayout,
+        .subresources = srcRange,
+    }, imageBarrier, imgSrcStage, imgDstStage);
+    srcTexture->setLayout(srcRange, restoreLayout);
 
-    // Make the copy's writes visible to the host mapping read by the handler thread. Signaling a
-    // fence and waiting on the host does not guarantee host visibility, because "the access scope
-    // of a memory dependency defined by a fence only includes device access", so an explicit
-    // memory barrier is required (with HOST_COHERENT, making writes available to the host domain
-    // automatically makes them visible to host reads).
-    //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-fences-waiting
-    //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-host-access-types
     VkBufferMemoryBarrier const hostBarrier = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -359,51 +340,39 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
         .offset = 0,
         .size = stagingSize,
     };
-    vkCmdPipelineBarrier(cmdbuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
-            0, nullptr, 1, &hostBarrier, 0, nullptr);
+    VkPipelineStageFlags const postSrcStage =
+            VK_PIPELINE_STAGE_TRANSFER_BIT | (hasImageBarrier ? imgSrcStage : 0u);
+    VkPipelineStageFlags const postDstStage =
+            VK_PIPELINE_STAGE_HOST_BIT | (hasImageBarrier ? imgDstStage : 0u);
+    vkCmdPipelineBarrier(cmdbuffer, postSrcStage, postDstStage, 0,
+            0, nullptr, 1, &hostBarrier,
+            hasImageBarrier ? 1u : 0u, hasImageBarrier ? &imageBarrier : nullptr);
 
-    vkEndCommandBuffer(cmdbuffer);
+    std::shared_ptr<VulkanCmdFence> fence = commands.getFenceStatus();
+    uint64_t const requestId = mNextRequestId++;
 
-    VkFence readCompleteFence;
-    VkFenceCreateInfo const fenceCreateInfo{
-            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-    };
-    vkCreateFence(device, &fenceCreateInfo, VKALLOC, &readCompleteFence);
-    VkSubmitInfo const submitInfo{
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .waitSemaphoreCount = 0,
-            .pWaitSemaphores = VK_NULL_HANDLE,
-            .pWaitDstStageMask = VK_NULL_HANDLE,
-            .commandBufferCount = 1,
-            .pCommandBuffers = &cmdbuffer,
-            .signalSemaphoreCount = 0,
-            .pSignalSemaphores = VK_NULL_HANDLE,
-    };
-    vkQueueSubmit(mQueue, 1, &submitInfo, readCompleteFence);
-
-    // The request keeps the source image alive until `gc()` collects it. It must be recorded before
-    // the task is posted: the handler thread can retire the fence as soon as it picks the task up.
+    // Record the request before posting the task: the handler thread may retire it immediately.
     mInFlightRequests.push_back(Request{
+        .requestId = requestId,
         .stagingBuffer = stagingBuffer,
         .stagingMemory = stagingMemory,
-        .fence = readCompleteFence,
-        .cmdbuffer = cmdbuffer,
-        .srcTexture = std::move(srcTexture),
     });
 
     // Note that the task owns `pbd` and the right to retire the request: whether or not it gets to
     // run, it must give both back (to the client, and to us respectively).
     mTaskHandler->post([this, device, width, height, swizzle, bpp, componentType, componentCount,
-                               hostCachedStaging, stagingMemory, fence = readCompleteFence,
+                               hostCachedStaging, stagingMemory, requestId,
+                               fence = std::move(fence),
                                pbd = std::move(pbd)](bool const executed) mutable {
-        // The command buffer was submitted before this task was posted, so the GPU may still be
-        // using the request's resources. We must wait for the fence even when the task was
-        // cancelled (`executed == false`): otherwise we would hand the resources back to gc() while
-        // they are still in flight, and it would destroy a command buffer in the pending state (and
-        // release the last reference to the image being copied). The wait is bounded since the work
-        // has already been submitted.
-        VkResult const status = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-        if (UTILS_LIKELY(executed && status == VK_SUCCESS)) {
+        // The command buffer may still be recording (VK_INCOMPLETE) or executing on the GPU. Use
+        // waitForCompletion() even when cancelled (`executed == false`) so gc() never destroys
+        // staging memory while the copy is still in flight, and so cancelling an unrelated
+        // DriverApi fence sharing this command fence cannot abort the readback. It still wakes on
+        // submit failure (FenceStatus::ERROR). Callers flush pending command buffers before
+        // draining or shutting down this handler.
+        FenceStatus const status = fence->waitForCompletion(device);
+        fence.reset();
+        if (UTILS_LIKELY(executed && status == FenceStatus::CONDITION_SATISFIED)) {
             // Map memory so that we can start copying from it.
             uint8_t const* srcPixels;
             vkMapMemory(device, stagingMemory, 0, VK_WHOLE_SIZE, 0, (void**) &srcPixels);
@@ -431,15 +400,15 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
             }
 
             vkUnmapMemory(device, stagingMemory);
-        } else if (status != VK_SUCCESS) {
+        } else if (status != FenceStatus::CONDITION_SATISFIED) {
             FVK_LOGE << "Failed to wait for readPixels fence";
         } else {
             // The handler was shut down before it got to us, so we skip the readback: all that is
             // left to do is to release what the task owns (see below).
         }
 
-        // We're done with the request's resources; the backend thread will release them in gc().
-        retire(fence);
+        // We're done with the request's staging resources; the backend thread frees them in gc().
+        retire(requestId);
 
         mCleanUpPbd(std::move(pbd));
     });

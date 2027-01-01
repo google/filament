@@ -16,6 +16,13 @@
 
 #include "BackendTest.h"
 
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+#include <bluevk/BlueVK.h>
+
+#include <mutex>
+#include <vector>
+#endif
+
 using namespace filament;
 using namespace filament::backend;
 
@@ -281,5 +288,144 @@ TEST_F(BackendTest, TimerQueryPairExhaustionRecovers) {
     api.destroyTimerQuery(q);
     flushAndWait();
 }
+
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+namespace {
+
+struct SubmitRecord {
+    uint32_t waitSemaphoreCount = 0;
+    uint32_t signalSemaphoreCount = 0;
+};
+
+struct ScopedSubmitCounter {
+    inline static std::mutex sMutex;
+    inline static PFN_vkQueueSubmit sOrigSubmit = nullptr;
+    inline static std::vector<SubmitRecord> sRecords;
+
+    ScopedSubmitCounter() {
+        std::lock_guard const lock(sMutex);
+        sRecords.clear();
+        sOrigSubmit = bluevk::vkQueueSubmit;
+        bluevk::vkQueueSubmit = &hook;
+    }
+
+    ~ScopedSubmitCounter() {
+        std::lock_guard const lock(sMutex);
+        bluevk::vkQueueSubmit = sOrigSubmit;
+        sOrigSubmit = nullptr;
+    }
+
+    static std::vector<SubmitRecord> takeRecords() {
+        std::lock_guard const lock(sMutex);
+        std::vector<SubmitRecord> out;
+        out.swap(sRecords);
+        return out;
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL hook(VkQueue queue, uint32_t submitCount,
+            VkSubmitInfo const* pSubmits, VkFence fence) {
+        PFN_vkQueueSubmit orig = nullptr;
+        {
+            std::lock_guard const lock(sMutex);
+            orig = sOrigSubmit;
+            for (uint32_t i = 0; i < submitCount; ++i) {
+                sRecords.push_back({
+                    .waitSemaphoreCount = pSubmits[i].waitSemaphoreCount,
+                    .signalSemaphoreCount = pSubmits[i].signalSemaphoreCount,
+                });
+            }
+        }
+        return orig(queue, submitCount, pSubmits, fence);
+    }
+};
+
+} // namespace
+
+TEST_F(BackendTest, CreateFenceBeforeFirstSubmitDoesNotSubmit) {
+    if (!matchesEnvironment(Backend::VULKAN)) {
+        GTEST_SKIP() << "Vulkan-specific fence submission test.";
+    }
+    auto& api = getDriverApi();
+
+    ScopedSubmitCounter counter;
+    Handle<HwFence> const fence = api.createFence();
+    api.flush();
+    executeCommands();
+
+    auto const records = ScopedSubmitCounter::takeRecords();
+    EXPECT_TRUE(records.empty());
+    EXPECT_EQ(api.getFenceStatus(fence), FenceStatus::CONDITION_SATISFIED);
+    EXPECT_EQ(api.fenceWait(fence, FENCE_WAIT_FOR_EVER), FenceStatus::CONDITION_SATISFIED);
+
+    api.destroyFence(fence);
+    flushAndWait();
+}
+
+TEST_F(BackendTest, SingleSubmitFrameAndCreateFenceAfterCommit) {
+    if (!matchesEnvironment(Backend::VULKAN)) {
+        GTEST_SKIP() << "Vulkan-specific single-submit frame test.";
+    }
+    auto& api = getDriverApi();
+    auto swapChain = addCleanup(createSwapChain());
+    auto defaultRt = addCleanup(api.createDefaultRenderTarget());
+    Handle<HwTimerQuery> const q = api.createTimerQuery();
+    ASSERT_TRUE(bool(q));
+    flushAndWait();
+
+    ScopedSubmitCounter counter;
+    constexpr uint32_t kFrameCount = 3;
+    for (uint32_t frame = 1; frame <= kFrameCount; ++frame) {
+        (void) ScopedSubmitCounter::takeRecords();
+
+        api.makeCurrent(swapChain, swapChain);
+        api.beginFrame(0, 0, frame);
+        api.beginTimerQuery(q);
+
+        RenderPassParams params = getClearColorDepthRenderPass();
+        params.viewport = getFullViewport();
+        api.beginRenderPass(defaultRt, params);
+        api.endRenderPass();
+
+        // A fence created while the command buffer is still recording must attach to the active
+        // command buffer rather than the already-completed previous submission.
+        Handle<HwFence> const midFence = api.createFence();
+        api.endTimerQuery(q);
+        executeCommands();
+        EXPECT_TRUE(ScopedSubmitCounter::takeRecords().empty());
+        EXPECT_EQ(api.getFenceStatus(midFence), FenceStatus::TIMEOUT_EXPIRED);
+
+        api.commit(swapChain);
+        // Mirror FRenderer::endFrame(): create fences after commit for frame info, skipper, UBOs.
+        Handle<HwFence> const postFence1 = api.createFence();
+        Handle<HwFence> const postFence2 = api.createFence();
+        Handle<HwFence> const postFence3 = api.createFence();
+        api.endFrame(frame);
+        api.tick();
+        executeCommands();
+
+        auto const records = ScopedSubmitCounter::takeRecords();
+        ASSERT_EQ(records.size(), 1u) << "frame " << frame;
+        EXPECT_EQ(records[0].waitSemaphoreCount, 0u) << "frame " << frame;
+        EXPECT_EQ(records[0].signalSemaphoreCount, 0u) << "frame " << frame;
+
+        EXPECT_EQ(api.fenceWait(midFence, FENCE_WAIT_FOR_EVER), FenceStatus::CONDITION_SATISFIED);
+        EXPECT_EQ(api.fenceWait(postFence1, FENCE_WAIT_FOR_EVER), FenceStatus::CONDITION_SATISFIED);
+        EXPECT_EQ(api.fenceWait(postFence2, FENCE_WAIT_FOR_EVER), FenceStatus::CONDITION_SATISFIED);
+        EXPECT_EQ(api.fenceWait(postFence3, FENCE_WAIT_FOR_EVER), FenceStatus::CONDITION_SATISFIED);
+
+        api.destroyFence(midFence);
+        api.destroyFence(postFence1);
+        api.destroyFence(postFence2);
+        api.destroyFence(postFence3);
+        flushAndWait();
+
+        uint64_t elapsed = 0;
+        EXPECT_NE(api.getTimerQueryValue(q, &elapsed), TimerQueryResult::NOT_READY);
+    }
+
+    api.destroyTimerQuery(q);
+    flushAndWait();
+}
+#endif // FILAMENT_DRIVER_SUPPORTS_VULKAN
 
 } // namespace test

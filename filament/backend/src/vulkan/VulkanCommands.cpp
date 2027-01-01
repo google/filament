@@ -104,7 +104,6 @@ VulkanCommandBuffer::VulkanCommandBuffer(VulkanContext const& context,
       mQueue(queue),
       mSemaphoreManager(semaphoreManager),
       mBuffer(createCommandBuffer(device, pool)),
-      mSubmission(semaphoreManager->acquire()),
       mAge(0) {
     mFenceStatus = mFencePool.acquireFenceStatus();
 }
@@ -115,7 +114,6 @@ void VulkanCommandBuffer::reset() noexcept {
     mWaitSemaphores.clear();
     mWaitSemaphoreStages.clear();
     mAge = 0; // 0 is an invalid age
-    mSubmission = mSemaphoreManager->acquire();
 
     // Internally we use the VK_INCOMPLETE status to mean "not yet submitted". When this fence
     // gets, gets submitted, its status changes to VK_NOT_READY. Finally, when the GPU actually
@@ -182,14 +180,25 @@ void VulkanCommandBuffer::begin(uint64_t age) noexcept {
     vkBeginCommandBuffer(mBuffer, &binfo);
 }
 
-fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
+VulkanCommandBuffer::SubmitResult VulkanCommandBuffer::submit(bool signalChain,
+        bool signalPresent) {
     while (mMarkerCount > 0) {
         popMarker();
     }
 
     vkEndCommandBuffer(mBuffer);
 
-    VkSemaphore submissionSemaphore = mSubmission->getVkSemaphore();
+    SubmitResult submitResult{};
+    VkSemaphore signalSemaphores[2] = {};
+    uint32_t signalCount = 0;
+    if (signalChain) {
+        submitResult.chainSemaphore = mSemaphoreManager->acquire();
+        signalSemaphores[signalCount++] = submitResult.chainSemaphore->getVkSemaphore();
+    }
+    if (signalPresent) {
+        submitResult.presentSemaphore = mSemaphoreManager->acquire();
+        signalSemaphores[signalCount++] = submitResult.presentSemaphore->getVkSemaphore();
+    }
     VkSubmitInfo submitInfo{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .waitSemaphoreCount = mWaitSemaphores.size(),
@@ -197,8 +206,8 @@ fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
         .pWaitDstStageMask = mWaitSemaphoreStages.data(),
         .commandBufferCount = 1u,
         .pCommandBuffers = &mBuffer,
-        .signalSemaphoreCount = 1u,
-        .pSignalSemaphores = &submissionSemaphore,
+        .signalSemaphoreCount = signalCount,
+        .pSignalSemaphores = signalCount ? signalSemaphores : nullptr,
     };
     // add submit protection if needed
     VkProtectedSubmitInfo protectedSubmitInfo{
@@ -218,9 +227,11 @@ fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
                  << mWaitSemaphoreStages[s]
                  << (s <  mWaitSemaphores.size() - 1 ? "\n" : "");
     }
-    FVK_LOGI << ") "
-             << " signal=" << submissionSemaphore
-             << " fence=" << getVkFence();
+    FVK_LOGI << ") signal=(";
+    for (uint32_t s = 0; s < signalCount; ++s) {
+        FVK_LOGI << (s > 0 ? ", " : "") << signalSemaphores[s];
+    }
+    FVK_LOGI << ") fence=" << getVkFence();
 #endif
 
     VkResult const result =
@@ -245,7 +256,8 @@ fvkmemory::resource_ptr<VulkanSemaphore> VulkanCommandBuffer::submit() {
         return {};
     }
     mFenceStatus->markSubmitted();
-    return mSubmission;
+    submitResult.submitted = true;
+    return submitResult;
 }
 
 CommandBufferPool::CommandBufferPool(VulkanContext const& context, VkDevice device, VkQueue queue,
@@ -346,20 +358,23 @@ void CommandBufferPool::update() {
     });
 }
 
-fvkmemory::resource_ptr<VulkanSemaphore> CommandBufferPool::flush() {
+VulkanCommandBuffer::SubmitResult CommandBufferPool::flush(bool signalChain,
+        bool signalPresent) {
     // We're not recording right now.
     if (!isRecording()) {
         return {};
     }
     int8_t const recordingIndex = mRecording;
     mRecording = INVALID;
-    auto submitSemaphore = mBuffers[recordingIndex]->submit();
-    if (UTILS_LIKELY(submitSemaphore)) {
+    VulkanCommandBuffer::SubmitResult result =
+            mBuffers[recordingIndex]->submit(signalChain, signalPresent);
+    if (UTILS_LIKELY(result.submitted)) {
         mSubmitted.set(recordingIndex, true);
     } else {
+        mCounter.release(mBuffers[recordingIndex]->age());
         mBuffers[recordingIndex]->reset();
     }
-    return submitSemaphore;
+    return result;
 }
 
 void CommandBufferPool::wait() {
@@ -446,7 +461,12 @@ void VulkanCommands::terminate() {
     mPool.reset();
     mProtectedPool.reset();
     mLastSubmit = {};
+    mPresentSemaphore = {};
+    mLastSubmitProtected = false;
     mLastFenceStatus = {};
+    mInjectedDependency = VK_NULL_HANDLE;
+    mInjectedDependencyWaitStage = 0;
+    mInjectedDependencyIsProtected = false;
 }
 
 VulkanCommandBuffer& VulkanCommands::get() {
@@ -458,6 +478,12 @@ VulkanCommandBuffer& VulkanCommands::getProtected() {
     assert_invariant(mProtectedQueue != VK_NULL_HANDLE);
 
     if (!mProtectedPool) {
+        // Earlier submissions on mPool did not signal a semaphore while mProtectedPool was absent;
+        // wait once for any in-flight regular work before the first protected submission can race
+        // with it on a separate queue.
+        if (mPool) {
+            mPool->wait();
+        }
         mProtectedPool = std::make_unique<CommandBufferPool>(mContext, mDevice, mProtectedQueue,
                 mProtectedQueueFamilyIndex, mSemaphoreManager, true, mAgeCounter,
                 [this] { drainAllPools(); });
@@ -466,45 +492,86 @@ VulkanCommandBuffer& VulkanCommands::getProtected() {
     return ret;
 }
 
-bool VulkanCommands::flush() {
+std::shared_ptr<VulkanCmdFence> VulkanCommands::getActiveOrMostRecentFenceStatus() const {
+    if (mProtectedPool && mProtectedPool->isRecording()) {
+        return mProtectedPool->getRecordingFenceStatus();
+    }
+    if (mPool && mPool->isRecording()) {
+        return mPool->getRecordingFenceStatus();
+    }
+    return mLastFenceStatus ? mLastFenceStatus : VulkanCmdFence::completed();
+}
+
+bool VulkanCommands::flush(bool needPresentSemaphore, bool presentIsProtected) {
+    if (needPresentSemaphore) {
+        assert_invariant(!mPresentSemaphore);
+        mPresentSemaphore = {};
+    }
     // It's possible to call flush and wait at "terminate", in which case, we'll just return.
     if (!mPool && !mProtectedPool) {
         return false;
     }
 
-    VkSemaphore injectedDependency = mInjectedDependency;
+    constexpr VkPipelineStageFlags kCrossQueueWaitStages =
+            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+
+    // When only the regular queue is active, no chaining semaphore is needed. Once a protected
+    // pool exists, every submission signals a dedicated chaining semaphore (separate from any
+    // presentation semaphore) so the next flush on the other queue still synchronizes even after
+    // acquireFinishedSignal() consumes the present semaphore. Same-queue flushes drain it at
+    // BOTTOM_OF_PIPE_BIT without stalling earlier stages.
+    bool const signalChain = mProtectedPool != nullptr;
     bool hasSubmitted = false;
+    bool allEarlierSucceeded = true;
 
     std::shared_ptr<VulkanCmdFence> flushedFenceStatus;
 
     // Note that we've ordered it so that the non-protected commands are followed by the protected
-    // commands.  This assumes that the protected commands will be that one doing the rendering into
+    // commands.  This assumes that the protected commands will be the ones doing the rendering into
     // the protected memory (i.e. protected render target).
-    for (auto pool: {mPool.get(), mProtectedPool.get()}) {
+    CommandBufferPool* const pools[2] = { mPool.get(), mProtectedPool.get() };
+    for (size_t i = 0; i < 2; ++i) {
+        CommandBufferPool* const pool = pools[i];
+        bool const poolIsProtected = (i == 1);
         if (!pool || !pool->isRecording()) {
             continue;
         }
-        if (injectedDependency != VK_NULL_HANDLE) {
-            pool->waitFor(injectedDependency, mInjectedDependencyWaitStage);
+        bool waitedOnInjected = false;
+        if (mInjectedDependency != VK_NULL_HANDLE &&
+                mInjectedDependencyIsProtected == poolIsProtected) {
+            pool->waitFor(mInjectedDependency, mInjectedDependencyWaitStage);
+            waitedOnInjected = true;
         }
         if (mLastSubmit) {
-            // Note that the stage we're waiting on is the fragment shader stage.  This assumes
-            // that the subsequent command buffer will only depend on
-            //    1) fragment output of the previous command buffer
-            //    2) reading/writing of buffers (i.e. UBO) of the previous command buffer
-            // Restricting the wait stages will allow for vertex work to proceed (more overlapping
-            // vertex/fragment work).
+            // Across queues, wait at all stages that may consume resources written by the previous
+            // queue (vertex/index/UBO transfers, shader reads, and subsequent transfers). On the
+            // same queue, submission order already guarantees ordering via pipeline barriers, so
+            // drain the binary semaphore at BOTTOM_OF_PIPE_BIT without stalling earlier stages.
+            VkPipelineStageFlags const waitStage = (poolIsProtected != mLastSubmitProtected)
+                    ? kCrossQueueWaitStages
+                    : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
             pool->getRecording().acquire(mLastSubmit);
-            pool->waitFor(mLastSubmit->getVkSemaphore(),
-                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+            pool->waitFor(mLastSubmit->getVkSemaphore(), waitStage);
         }
-        flushedFenceStatus = pool->getRecording().getFenceStatus();
-        auto dependency = pool->flush();
-        if (UTILS_LIKELY(dependency)) {
-            injectedDependency = VK_NULL_HANDLE;
-            mInjectedDependency = VK_NULL_HANDLE;
-            mLastSubmit = dependency;
+        bool const signalPresent = needPresentSemaphore && allEarlierSucceeded &&
+                (poolIsProtected == presentIsProtected);
+        flushedFenceStatus = pool->getRecordingFenceStatus();
+        VulkanCommandBuffer::SubmitResult result = pool->flush(signalChain, signalPresent);
+        if (UTILS_LIKELY(result.submitted)) {
+            if (waitedOnInjected) {
+                mInjectedDependency = VK_NULL_HANDLE;
+                mInjectedDependencyWaitStage = 0;
+                mInjectedDependencyIsProtected = false;
+            }
+            mLastSubmit = std::move(result.chainSemaphore);
+            mLastSubmitProtected = poolIsProtected;
+            if (signalPresent) {
+                mPresentSemaphore = std::move(result.presentSemaphore);
+            }
             hasSubmitted = true;
+        } else {
+            allEarlierSucceeded = false;
         }
         mLastFenceStatus = flushedFenceStatus;
     }

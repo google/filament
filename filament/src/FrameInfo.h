@@ -294,6 +294,9 @@ public:
             std::chrono::steady_clock::time_point frameScheduleTime = {}) noexcept;
 
     // call this immediately before "swap buffers"
+    void endTimerQuery(backend::DriverApi& driver) noexcept;
+
+    // call this immediately after "swap buffers"
     void endFrame(backend::DriverApi& driver) noexcept;
 
     details::FrameInfo getLastFrameInfo() const noexcept {

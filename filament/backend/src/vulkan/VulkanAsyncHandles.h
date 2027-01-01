@@ -30,6 +30,7 @@
 
 #include <utils/compiler.h>
 #include <utils/CString.h>
+#include <utils/debug.h>
 #include <utils/Mutex.h>
 
 #include <chrono>
@@ -204,6 +205,11 @@ struct VulkanCmdFence {
     FenceStatus wait(VkDevice device, uint64_t timeout,
         std::chrono::steady_clock::time_point until);
 
+    // Waits until the command buffer finishes executing on the GPU or fails via fail(). Unlike
+    // wait(), this ignores cancel() so cancelling a DriverApi fence that shares this command fence
+    // cannot abort an unrelated owner (such as VulkanReadPixels) while GPU commands are pending.
+    FenceStatus waitForCompletion(VkDevice device);
+
     void cancel() {
         std::lock_guard const l(mLock);
         mCanceled = true;
@@ -211,6 +217,7 @@ struct VulkanCmdFence {
     }
 
     void fail(VkResult const error) {
+        assert_invariant(error < 0);
         std::lock_guard const l(mLock);
         mStatus = error;
         mCanceled = true;
@@ -222,6 +229,9 @@ private:
     // VulkanFencePool. This allows it to update the recycle function
     // when the pool is being terminated.
     friend class VulkanFencePool;
+
+    FenceStatus waitImpl(VkDevice device, uint64_t timeout,
+        std::chrono::steady_clock::time_point until, bool respectCancel);
 
     // Updates the status of the fence, notifying all listeners of
     // mCond.
