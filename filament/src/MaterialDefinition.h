@@ -17,7 +17,6 @@
 #define TNT_FILAMENT_MATERIALDEFINITION_H
 
 #include "DynamicSpecConstKey.h"
-#include "ProgramSlotMap.h"
 #include "ProgramSpecialization.h"
 
 #include "ds/DescriptorSetLayout.h"
@@ -48,6 +47,7 @@ namespace filament {
 
 class FEngine;
 class MaterialParser;
+class ProgramSlotMap;
 
 /** A MaterialDefinition is a parsed, unmarshalled material file, containing no state.
  *
@@ -110,7 +110,10 @@ struct MaterialDefinition {
             bool isVariantLit) noexcept;
     static utils::Slice<const Variant> getDepthVariantsFor(MaterialDomain materialDomain) noexcept;
 
-    ProgramSlotMap const& getProgramSlotMap() const noexcept { return mProgramSlotMap; }
+    ProgramSlotMap const& getProgramSlotMap() const noexcept {
+        assert_invariant(mProgramSlotMap);
+        return *mProgramSlotMap;
+    }
 
     // Checks whether a given combination of Variant and DynamicSpecConstKey produces a valid and
     // compiled shader program for this material under the specified shader model and platform
@@ -368,7 +371,8 @@ private:
             Variant fragmentVariant) const;
 
     std::unique_ptr<MaterialParser> mMaterialParser;
-    ProgramSlotMap mProgramSlotMap;
+    // Non-owning; owned by FEngine's MaterialCache and set in the constructor.
+    ProgramSlotMap const* UTILS_NULLABLE mProgramSlotMap = nullptr;
     mutable std::once_flag mSourceOnce;
     mutable utils::CString mSource;
 };

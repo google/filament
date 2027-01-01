@@ -17,10 +17,12 @@
 #include "DynamicSpecConstKey.h"
 #include "filament_test_resources.h"
 #include "LocalProgramCache.h"
+#include "MaterialCache.h"
 #include "MaterialDefinition.h"
 #include "MaterialParser.h"
 #include "ProgramSlotMap.h"
 
+#include "details/Engine.h"
 #include "details/Material.h"
 
 #include <private/filament/EngineEnums.h>
@@ -114,7 +116,7 @@ std::vector<Program> getRequestablePrograms(MaterialDomain const domain, bool co
     return programs;
 }
 
-// Builds the slot map MaterialDefinition would build for a material of this kind.
+// Builds the slot map MaterialCache builds for a material of this kind.
 ProgramSlotMap makeSlotMap(MaterialDomain const domain, bool const isLit) {
     if (domain == MaterialDomain::COMPUTE) {
         Variant const computeVariants[] = { Variant{ 0 } };
@@ -237,6 +239,18 @@ TEST(ProgramSlotMapDeathTest, RejectsProgramsWithoutSlot) {
     EXPECT_DEATH(mapWithoutSlot(MaterialDomain::POST_PROCESS, false, Variant::DEP, 0), "");
     EXPECT_DEATH(mapWithoutSlot(MaterialDomain::SURFACE, false, 0,
             DynamicSpecConstKey::DYNAMIC_LIGHTING), "");
+}
+
+TEST(ProgramSlotMapDeathTest, RejectsInvalidMaterialDomain) {
+    auto const lookupInvalid = [](bool const populateLitSlot) {
+        MaterialCache cache(0, 0);
+        if (populateLitSlot) {
+            (void) cache.getProgramSlotMap(MaterialDomain::SURFACE, true);
+        }
+        (void) cache.getProgramSlotMap(static_cast<MaterialDomain>(255), false);
+    };
+    EXPECT_DEATH(lookupInvalid(false), "");
+    EXPECT_DEATH(lookupInvalid(true), "");
 }
 
 TEST(MaterialDomainValidation, RejectsInvalidAndMissingDomain) {
@@ -391,6 +405,150 @@ TEST(MaterialDomainValidation, FeatureLevel0IncludesBothPostProcessVariants) {
                     << ", stage " << int(stage);
         }
     }
+}
+
+TEST(ProgramSlotMap, SharedPerEngineByDomainAndLighting) {
+    Engine::Config noCacheConfig{};
+    noCacheConfig.materialCacheCapacity = 0;
+    Engine::Config lruConfig{};
+    lruConfig.materialCacheCapacity = 4;
+
+    Engine* engine1 = Engine::Builder()
+            .backend(Engine::Backend::NOOP)
+            .config(&noCacheConfig)
+            .build();
+    Engine* engine2 = Engine::Builder()
+            .backend(Engine::Backend::NOOP)
+            .config(&lruConfig)
+            .build();
+    ASSERT_NE(engine1, nullptr);
+    ASSERT_NE(engine2, nullptr);
+
+    auto& jobSystem = downcast(engine1)->getJobSystem();
+    filamat::MaterialBuilder::init();
+    auto const buildSurface = [&](char const* name, filamat::MaterialBuilder::Shading shading,
+            bool shadowMultiplier = false) {
+        filamat::MaterialBuilder builder;
+        builder.name(name)
+                .shading(shading)
+                .shadowMultiplier(shadowMultiplier);
+        return builder.build(jobSystem);
+    };
+    auto const buildPostProcess = [&](char const* name) {
+        filamat::MaterialBuilder builder;
+        builder.name(name)
+                .materialDomain(filamat::MaterialBuilder::MaterialDomain::POST_PROCESS);
+        return builder.build(jobSystem);
+    };
+
+    filamat::Package const litAPkg = buildSurface("slot_map_lit_a",
+            filamat::MaterialBuilder::Shading::LIT);
+    filamat::Package const litBPkg = buildSurface("slot_map_lit_b",
+            filamat::MaterialBuilder::Shading::LIT);
+    filamat::Package const unlitPkg = buildSurface("slot_map_unlit",
+            filamat::MaterialBuilder::Shading::UNLIT);
+    filamat::Package const unlitShadowPkg = buildSurface("slot_map_unlit_shadow",
+            filamat::MaterialBuilder::Shading::UNLIT, /* shadowMultiplier */ true);
+    filamat::Package const postAPkg = buildPostProcess("slot_map_post_a");
+    filamat::Package const postBPkg = buildPostProcess("slot_map_post_b");
+    filamat::MaterialBuilder::shutdown();
+
+    ASSERT_TRUE(litAPkg.isValid());
+    ASSERT_TRUE(litBPkg.isValid());
+    ASSERT_TRUE(unlitPkg.isValid());
+    ASSERT_TRUE(unlitShadowPkg.isValid());
+    ASSERT_TRUE(postAPkg.isValid());
+    ASSERT_TRUE(postBPkg.isValid());
+
+    auto const create = [](Engine* engine, filamat::Package const& pkg) {
+        return Material::Builder().package(pkg.getData(), pkg.getSize()).build(*engine);
+    };
+    Material* litA = create(engine1, litAPkg);
+    Material* litB = create(engine1, litBPkg);
+    Material* unlit = create(engine1, unlitPkg);
+    Material* unlitShadow = create(engine1, unlitShadowPkg);
+    Material* postA = create(engine1, postAPkg);
+    Material* postB = create(engine1, postBPkg);
+    Material* litAEngine2 = create(engine2, litAPkg);
+    ASSERT_NE(litA, nullptr);
+    ASSERT_NE(litB, nullptr);
+    ASSERT_NE(unlit, nullptr);
+    ASSERT_NE(unlitShadow, nullptr);
+    ASSERT_NE(postA, nullptr);
+    ASSERT_NE(postB, nullptr);
+    ASSERT_NE(litAEngine2, nullptr);
+
+    auto const& litADef = downcast(litA)->getDefinition();
+    auto const& litBDef = downcast(litB)->getDefinition();
+    auto const& unlitDef = downcast(unlit)->getDefinition();
+    auto const& unlitShadowDef = downcast(unlitShadow)->getDefinition();
+    auto const& postADef = downcast(postA)->getDefinition();
+    auto const& postBDef = downcast(postB)->getDefinition();
+    auto const& litAEngine2Def = downcast(litAEngine2)->getDefinition();
+
+    ProgramSlotMap const* const litMap = &litADef.getProgramSlotMap();
+    ProgramSlotMap const* const unlitMap = &unlitDef.getProgramSlotMap();
+    ProgramSlotMap const* const postMap = &postADef.getProgramSlotMap();
+    ProgramSlotMap const* const engine2LitMap = &litAEngine2Def.getProgramSlotMap();
+
+    uint32_t const expectedLitSize = makeSlotMap(MaterialDomain::SURFACE, true).size();
+    uint32_t const expectedUnlitSize = makeSlotMap(MaterialDomain::SURFACE, false).size();
+    uint32_t const expectedPostSize = makeSlotMap(MaterialDomain::POST_PROCESS, false).size();
+    uint32_t const expectedComputeSize = makeSlotMap(MaterialDomain::COMPUTE, false).size();
+
+    EXPECT_NE(&litADef, &litBDef);
+    EXPECT_EQ(litMap, &litBDef.getProgramSlotMap());
+    EXPECT_EQ(litMap, &unlitShadowDef.getProgramSlotMap());
+    EXPECT_NE(litMap, unlitMap);
+    EXPECT_NE(litMap, postMap);
+    EXPECT_NE(unlitMap, postMap);
+    EXPECT_NE(&postADef, &postBDef);
+    EXPECT_EQ(postMap, &postBDef.getProgramSlotMap());
+
+    EXPECT_EQ(litMap->size(), expectedLitSize);
+    EXPECT_EQ(unlitMap->size(), expectedUnlitSize);
+    EXPECT_EQ(postMap->size(), expectedPostSize);
+
+    // Non-SURFACE domains ignore isVariantLit (MaterialBuilder always forces POST_PROCESS unlit).
+    MaterialCache& cache1 = downcast(engine1)->getMaterialCache();
+    EXPECT_EQ(&cache1.getProgramSlotMap(MaterialDomain::POST_PROCESS, true), postMap);
+    EXPECT_EQ(&cache1.getProgramSlotMap(MaterialDomain::POST_PROCESS, false), postMap);
+    ProgramSlotMap const* const computeMap =
+            &cache1.getProgramSlotMap(MaterialDomain::COMPUTE, false);
+    EXPECT_EQ(&cache1.getProgramSlotMap(MaterialDomain::COMPUTE, true), computeMap);
+    EXPECT_NE(computeMap, litMap);
+    EXPECT_NE(computeMap, unlitMap);
+    EXPECT_NE(computeMap, postMap);
+    EXPECT_EQ(computeMap->size(), expectedComputeSize);
+
+    // Separate engines own separate slot maps.
+    EXPECT_NE(litMap, engine2LitMap);
+
+    // Destroying litA (with no LRU) frees its definition without invalidating litB's shared map.
+    engine1->destroy(litA);
+    EXPECT_EQ(&downcast(litB)->getDefinition().getProgramSlotMap(), litMap);
+    EXPECT_EQ(litMap->size(), expectedLitSize);
+    EXPECT_TRUE(litMap->hasSlot(Variant{}, DynamicSpecConstKey{}));
+
+    engine1->destroy(litB);
+    engine1->destroy(unlit);
+    engine1->destroy(unlitShadow);
+    engine1->destroy(postA);
+    engine1->destroy(postB);
+    Engine::destroy(engine1);
+
+    // engine2's slot map remains valid after engine1 is destroyed, including across LRU reuse.
+    EXPECT_EQ(engine2LitMap->size(), expectedLitSize);
+    EXPECT_TRUE(engine2LitMap->hasSlot(Variant{}, DynamicSpecConstKey{}));
+    MaterialDefinition const* const engine2DefPtr = &downcast(litAEngine2)->getDefinition();
+    engine2->destroy(litAEngine2);
+    Material* litAEngine2Reloaded = create(engine2, litAPkg);
+    ASSERT_NE(litAEngine2Reloaded, nullptr);
+    EXPECT_EQ(&downcast(litAEngine2Reloaded)->getDefinition(), engine2DefPtr);
+    EXPECT_EQ(&downcast(litAEngine2Reloaded)->getDefinition().getProgramSlotMap(), engine2LitMap);
+
+    engine2->destroy(litAEngine2Reloaded);
+    Engine::destroy(engine2);
 }
 
 TEST(LocalProgramCache, SetConstants) {
