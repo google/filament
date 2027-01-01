@@ -286,6 +286,9 @@ VulkanDescriptorSetCache::VulkanDescriptorSetCache(VkDevice device,
 VulkanDescriptorSetCache::~VulkanDescriptorSetCache() = default;
 
 void VulkanDescriptorSetCache::terminate() noexcept{
+    // Discard pending writes without calling Vulkan since mDescriptorPool is about to be destroyed.
+    mPendingWrites.clear();
+    mScratchWrites.clear();
     mDescriptorPool.reset();
     mStashedSets = {};
     mLastBoundInfo = {};
@@ -310,6 +313,7 @@ void VulkanDescriptorSetCache::unbind(uint8_t setIndex) {
 
 void VulkanDescriptorSetCache::commit(VulkanCommandBuffer* commands,
         VkPipelineLayout pipelineLayout, fvkutils::DescriptorSetMask const& setMask) {
+    flushPendingWrites();
     auto& last = mLastBoundInfo;
 
     // Bindings do not carry over to another command buffer. Rather than relying on every caller
@@ -420,23 +424,20 @@ void VulkanDescriptorSetCache::updateBuffer(fvkmemory::resource_ptr<VulkanDescri
         return;
     }
 
-    VkDescriptorBufferInfo const info = {
+    VkDescriptorType const type = isDynamic
+            ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+            : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    PendingWrite pw = {
+        .dstSet = set->getVkSet(),
+        .type = type,
+        .dstBinding = binding,
+    };
+    pw.buffer = {
         .buffer = bufferObject->getVkBuffer(),
         .offset = offset,
         .range = size,
     };
-    VkDescriptorType const type = isDynamic
-            ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
-            : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    VkWriteDescriptorSet descriptorWrite = {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = set->getVkSet(),
-        .dstBinding = binding,
-        .descriptorCount = 1,
-        .descriptorType = type,
-        .pBufferInfo = &info,
-    };
-    vkUpdateDescriptorSets(mDevice, 1, &descriptorWrite, 0, nullptr);
+    mPendingWrites.push_back(pw);
     set->acquire(bufferObject);
 }
 
@@ -450,23 +451,17 @@ void VulkanDescriptorSetCache::updateSampler(fvkmemory::resource_ptr<VulkanDescr
         return;
     }
 
-    VkDescriptorSet const vkset = set->getVkSet();
-    VkImageSubresourceRange const range = texture->getPrimaryViewRange();
-    VkDescriptorImageInfo info = {
+    PendingWrite pw = {
+        .dstSet = set->getVkSet(),
+        .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .dstBinding = binding,
+    };
+    pw.image = {
         .sampler = sampler,
-        .imageView = texture->getView(range),
+        .imageView = texture->getPrimaryImageView(),
         .imageLayout = fvkutils::getVkLayout(texture->getSamplerLayout()),
     };
-    VkWriteDescriptorSet descriptorWrite = {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .pNext = nullptr,
-        .dstSet = vkset,
-        .dstBinding = binding,
-        .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .pImageInfo = &info,
-    };
-    vkUpdateDescriptorSets(mDevice, 1, &descriptorWrite, 0, nullptr);
+    mPendingWrites.push_back(pw);
     set->acquire(texture);
 }
 
@@ -492,6 +487,7 @@ fvkmemory::resource_ptr<VulkanDescriptorSet> VulkanDescriptorSetCache::createSet
 
 void VulkanDescriptorSetCache::cloneSet(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
         fvkutils::SamplerBitmask samplerMask) noexcept {
+    flushPendingWrites();
     auto const& layout = set->getLayout();
     // Build a new descriptor set from layout
     VkDescriptorSetLayout const genLayout = set->boundLayout;
@@ -527,7 +523,40 @@ void VulkanDescriptorSetCache::manualRecycle(VulkanDescriptorSetLayout::Count co
     }
 }
 
-void VulkanDescriptorSetCache::gc() { mStashedSets = {}; }
+void VulkanDescriptorSetCache::gc() {
+    flushPendingWrites();
+    mStashedSets = {};
+}
+
+void VulkanDescriptorSetCache::flushPendingWrites() noexcept {
+    if (mPendingWrites.empty()) {
+        return;
+    }
+    size_t const count = mPendingWrites.size();
+    mScratchWrites.clear();
+    mScratchWrites.reserve(count);
+    for (PendingWrite const& pw : mPendingWrites) {
+        bool const isBuffer =
+                pw.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                pw.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        assert_invariant(isBuffer || pw.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        mScratchWrites.push_back({
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .pNext = nullptr,
+            .dstSet = pw.dstSet,
+            .dstBinding = pw.dstBinding,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = pw.type,
+            .pImageInfo = isBuffer ? nullptr : &pw.image,
+            .pBufferInfo = isBuffer ? &pw.buffer : nullptr,
+            .pTexelBufferView = nullptr,
+        });
+    }
+    vkUpdateDescriptorSets(mDevice, uint32_t(count),
+            mScratchWrites.data(), 0, nullptr);
+    mPendingWrites.clear();
+}
 
 void VulkanDescriptorSetCache::copySet(VkDescriptorSet srcSet, VkDescriptorSet dstSet,
         fvkutils::SamplerBitmask bindings) const {

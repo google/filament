@@ -52,6 +52,7 @@
 #include <utils/compiler.h>
 
 namespace test {
+struct DescriptorSetTestPeer;
 struct SkipFrameTestPeer;
 } // namespace test
 
@@ -69,6 +70,7 @@ public:
             Platform::DriverConfig const& driverConfig);
 
 private:
+    friend struct ::test::DescriptorSetTestPeer;
     friend struct ::test::SkipFrameTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;
