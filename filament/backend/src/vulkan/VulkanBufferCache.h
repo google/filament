@@ -25,9 +25,11 @@
 #include "memory/ResourceManager.h"
 
 #include <map>
+#include <vector>
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VulkanBufferCacheTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -58,12 +60,13 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VulkanBufferCacheTestPeer;
     struct UnusedGpuBuffer {
         uint64_t lastAccessed;
         VulkanGpuBuffer const* gpuBuffer;
     };
 
-    using BufferPool = std::multimap<uint32_t, UnusedGpuBuffer>;
+    using BufferPool = std::map<uint32_t, std::vector<UnusedGpuBuffer>>;
 
     // Return a `VulkanGpuBuffer` back to its corresponding pool
     void release(VulkanGpuBuffer const* gpuBuffer) noexcept;

@@ -103,7 +103,9 @@ struct SkipFrameTestPeer {
     static size_t bufferCachePoolCount(VulkanDriver const& driver) noexcept {
         size_t total = 0;
         for (auto const& pool : driver.mBufferCache.mGpuBufferPools) {
-            total += pool.size();
+            for (auto const& [numBytes, bucket] : pool) {
+                total += bucket.size();
+            }
         }
         return total;
     }
