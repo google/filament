@@ -2571,6 +2571,11 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
             mFramebufferCache.getRenderPass(rpkey, &mResourceManager);
 
     mPipelineCache.bindRenderPass(renderPass, 0);
+    if (rpkey.base.viewCount > 1) {
+        // With multiview, the pipeline and the dynamic state are undefined at the start of every
+        // subpass.
+        mPipelineCache.resetBoundPipeline();
+    }
 
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
@@ -2719,7 +2724,6 @@ void VulkanDriver::endRenderPass(int) {
     mCurrentRenderPass.renderPass = {};
     mCurrentRenderPass.commandBuffer = nullptr;
 
-    mPipelineCache.resetBoundDynamicState();
     mPipelineCache.unbindRenderPass();
 }
 
@@ -2740,6 +2744,10 @@ void VulkanDriver::nextSubpass(int) {
 
     mPipelineCache.bindRenderPass(mCurrentRenderPass.renderPass,
             ++mCurrentRenderPass.currentSubpass);
+    if (renderTarget->getBaseRenderPassKey(mCurrentRenderPass.params.subpassMask).viewCount > 1) {
+        // See beginRenderPass().
+        mPipelineCache.resetBoundPipeline();
+    }
 
     if (mCurrentRenderPass.params.subpassMask & 0x1) {
         VulkanAttachment& subpassInput = renderTarget->getColor(0);

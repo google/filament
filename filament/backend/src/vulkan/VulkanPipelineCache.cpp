@@ -130,6 +130,18 @@ constexpr VkPrimitiveTopology getCanonicalPrimitiveTopology(VkPrimitiveTopology 
     }
 }
 
+// Compares field by field because the padding bits may hold anything.
+constexpr bool isSameStencilOperation(StencilState::StencilOperations const& a,
+        StencilState::StencilOperations const& b) noexcept {
+    return a.stencilFunc == b.stencilFunc &&
+           a.stencilOpStencilFail == b.stencilOpStencilFail &&
+           a.stencilOpDepthFail == b.stencilOpDepthFail &&
+           a.stencilOpDepthStencilPass == b.stencilOpDepthStencilPass &&
+           a.ref == b.ref &&
+           a.readMask == b.readMask &&
+           a.writeMask == b.writeMask;
+}
+
 void setStencilOperation(VkCommandBuffer cmdbuffer, VkStencilFaceFlagBits faceMask, bool stencilWrite, StencilState::StencilOperations const& op) noexcept {
     vkCmdSetStencilOpEXT(cmdbuffer, faceMask, fvkutils::getStencilOp(op.stencilOpStencilFail),
             fvkutils::getStencilOp(op.stencilOpDepthStencilPass),
@@ -393,6 +405,12 @@ void VulkanPipelineCache::bindPipeline(VulkanCommandBuffer* commands) {
         assert_invariant(cacheEntry != nullptr && "Failed to create/find pipeline");
         mBoundPipeline = mStaticPipelineKey;
         vkCmdBindPipeline(cmdbuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, cacheEntry->handle);
+        if (mBoundPipeline.rasterState.colorTargetCount == 0) {
+            // A pipeline without color targets doesn't use VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT
+            // (see createPipeline()), so binding it invalidates the values that were set before.
+            // All the other dynamic states are used either by every pipeline or by none.
+            mBoundDynamicState.rasterState.colorTargetCount = 0;
+        }
     }
 
     uint16_t const dirtyMask = computeDirtyDynamicState();
@@ -879,14 +897,6 @@ void VulkanPipelineCache::bindVertexArray(VkVertexInputAttributeDescription cons
             targetKey.vertexBuffers[i] = VertexInputBindingDescription{};
         }
     }
-
-    if (mHasVertexInputDynamicState) {
-        // TODO: Hash only once in VulkanVertexBufferInfo to avoid recomputing every bind call.
-        mDynamicVertexHash = utils::hash::murmur3(
-            reinterpret_cast<const uint32_t*>(targetKey.vertexAttributes),
-            (sizeof(targetKey.vertexAttributes) + sizeof(targetKey.vertexBuffers)) / 4,
-            0);
-    }
 }
 
 void VulkanPipelineCache::addCachePrewarmCallback(CallbackHandler* handler,
@@ -897,15 +907,12 @@ void VulkanPipelineCache::addCachePrewarmCallback(CallbackHandler* handler,
     }
 }
 
-void VulkanPipelineCache::resetBoundDynamicState() noexcept {
-    mForceDirtyDynamicState = true;
-}
-
 void VulkanPipelineCache::resetBoundPipeline() {
     mBoundPipeline = {};
     mBoundDynamicState = {};
+    mBoundStencilTestEnabled = false;
+    mBoundStencilStateValid = false;
     mForceDirtyDynamicState = true;
-    mBoundVertexHash = 0;
 }
 
 void VulkanPipelineCache::terminate() noexcept {
@@ -1112,7 +1119,10 @@ uint16_t VulkanPipelineCache::computeDirtyDynamicState() noexcept {
         if (mHasDynamicState) {
             mask |= DIRTY_DEPTH_BIAS | DIRTY_CULL_MODE | DIRTY_FRONT_FACE | DIRTY_PRIMITIVE_TOPOLOGY |
                     DIRTY_DEPTH_TEST_ENABLE | DIRTY_DEPTH_WRITE_ENABLE | DIRTY_DEPTH_COMPARE_OP |
-                    DIRTY_STENCIL_TEST_ENABLE | DIRTY_STENCIL_STATE;
+                    DIRTY_STENCIL_TEST_ENABLE;
+            if (isStencilTestEnabled(mDynamicPipelineKey.stencilState)) {
+                mask |= DIRTY_STENCIL_STATE;
+            }
         }
         if (mHasDynamicState2) {
             mask |= DIRTY_DEPTH_BIAS_ENABLE;
@@ -1126,7 +1136,10 @@ uint16_t VulkanPipelineCache::computeDirtyDynamicState() noexcept {
     uint16_t dirty = DIRTY_NONE;
 
     if (mHasVertexInputDynamicState) {
-        if (mDynamicVertexHash != mBoundVertexHash) {
+        if (memcmp(mDynamicPipelineKey.vertexAttributes, mBoundDynamicState.vertexAttributes,
+                    sizeof(mBoundDynamicState.vertexAttributes)) != 0 ||
+                memcmp(mDynamicPipelineKey.vertexBuffers, mBoundDynamicState.vertexBuffers,
+                    sizeof(mBoundDynamicState.vertexBuffers)) != 0) {
             dirty |= DIRTY_VERTEX_INPUT;
         }
     }
@@ -1150,10 +1163,14 @@ uint16_t VulkanPipelineCache::computeDirtyDynamicState() noexcept {
         if (dyn.depthCompareOp != bound.depthCompareOp) dirty |= DIRTY_DEPTH_COMPARE_OP;
 
         bool const enableStencil = isStencilTestEnabled(mDynamicPipelineKey.stencilState);
-        bool const prevEnableStencil = isStencilTestEnabled(mBoundDynamicState.stencilState);
-        if (enableStencil != prevEnableStencil) dirty |= DIRTY_STENCIL_TEST_ENABLE;
-        if (memcmp(&mDynamicPipelineKey.stencilState, &mBoundDynamicState.stencilState,
-                   sizeof(mDynamicPipelineKey.stencilState)) != 0) {
+        if (enableStencil != mBoundStencilTestEnabled) dirty |= DIRTY_STENCIL_TEST_ENABLE;
+        // The rest of the stencil state isn't used by draws that have the stencil test disabled.
+        StencilState const& dynStencil = mDynamicPipelineKey.stencilState;
+        StencilState const& boundStencil = mBoundDynamicState.stencilState;
+        if (enableStencil && (!mBoundStencilStateValid ||
+                dynStencil.stencilWrite != boundStencil.stencilWrite ||
+                !isSameStencilOperation(dynStencil.front, boundStencil.front) ||
+                !isSameStencilOperation(dynStencil.back, boundStencil.back))) {
             dirty |= DIRTY_STENCIL_STATE;
         }
     }
@@ -1168,7 +1185,7 @@ uint16_t VulkanPipelineCache::computeDirtyDynamicState() noexcept {
         bool const isMaskDirty = mDynamicPipelineKey.rasterState.colorWriteMask !=
                                  mBoundDynamicState.rasterState.colorWriteMask;
         bool const isTargetCountDirty = mStaticPipelineKey.rasterState.colorTargetCount !=
-                                        mBoundPipeline.rasterState.colorTargetCount;
+                                        mBoundDynamicState.rasterState.colorTargetCount;
         if (isMaskDirty || isTargetCountDirty) {
             dirty |= DIRTY_COLOR_WRITE_ENABLE;
         }
@@ -1203,7 +1220,10 @@ void VulkanPipelineCache::bindDynamicState(VkCommandBuffer cmdbuffer, uint16_t d
                 };
             }
         }
-        mBoundVertexHash = mDynamicVertexHash;
+        memcpy(mBoundDynamicState.vertexAttributes, mDynamicPipelineKey.vertexAttributes,
+                sizeof(mBoundDynamicState.vertexAttributes));
+        memcpy(mBoundDynamicState.vertexBuffers, mDynamicPipelineKey.vertexBuffers,
+                sizeof(mBoundDynamicState.vertexBuffers));
         vkCmdSetVertexInputEXT(cmdbuffer, numVertexBuffers, vertexBuffers, numVertexAttribs, vertexAttributes);
     }
 
@@ -1248,14 +1268,23 @@ void VulkanPipelineCache::bindDynamicState(VkCommandBuffer cmdbuffer, uint16_t d
 
     if (dirtyMask & DIRTY_STENCIL_TEST_ENABLE) {
         bool const enableStencilTest = isStencilTestEnabled(mDynamicPipelineKey.stencilState);
+        mBoundStencilTestEnabled = enableStencilTest;
         vkCmdSetStencilTestEnableEXT(cmdbuffer, enableStencilTest ? VK_TRUE : VK_FALSE);
     }
 
     if (dirtyMask & DIRTY_STENCIL_STATE) {
         mBoundDynamicState.stencilState = mDynamicPipelineKey.stencilState;
+        mBoundStencilStateValid = true;
         StencilState const& stencil = mDynamicPipelineKey.stencilState;
-        setStencilOperation(cmdbuffer, VK_STENCIL_FACE_FRONT_BIT, stencil.stencilWrite, stencil.front);
-        setStencilOperation(cmdbuffer, VK_STENCIL_FACE_BACK_BIT, stencil.stencilWrite, stencil.back);
+        if (isSameStencilOperation(stencil.front, stencil.back)) {
+            setStencilOperation(cmdbuffer, VK_STENCIL_FACE_FRONT_AND_BACK, stencil.stencilWrite,
+                    stencil.front);
+        } else {
+            setStencilOperation(cmdbuffer, VK_STENCIL_FACE_FRONT_BIT, stencil.stencilWrite,
+                    stencil.front);
+            setStencilOperation(cmdbuffer, VK_STENCIL_FACE_BACK_BIT, stencil.stencilWrite,
+                    stencil.back);
+        }
     }
 
     if (dirtyMask & DIRTY_DEPTH_BIAS_ENABLE) {
@@ -1266,6 +1295,8 @@ void VulkanPipelineCache::bindDynamicState(VkCommandBuffer cmdbuffer, uint16_t d
     if (dirtyMask & DIRTY_COLOR_WRITE_ENABLE) {
         mBoundDynamicState.rasterState.colorWriteMask =
                 mDynamicPipelineKey.rasterState.colorWriteMask;
+        mBoundDynamicState.rasterState.colorTargetCount =
+                mStaticPipelineKey.rasterState.colorTargetCount;
         VkBool32 const enableWrite =
                 mDynamicPipelineKey.rasterState.colorWriteMask ? VK_TRUE : VK_FALSE;
         VkBool32 writeEnables[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT];
