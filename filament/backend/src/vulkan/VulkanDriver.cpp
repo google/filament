@@ -391,8 +391,10 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mIsMSAASwapChainSupported(false), // TODO: support MSAA swapchain
           mAcquireSwapChainInMakeCurrent(
                   driverConfig.featureFlagManager
-                          ? driverConfig.featureFlagManager->features.backend.vulkan
-                                    .enable_acquire_swapchain_in_make_current
+                          ? (driverConfig.featureFlagManager->features.backend.vulkan
+                                            .enable_acquire_swapchain_in_make_current ||
+                                    driverConfig.featureFlagManager->features.backend.vulkan
+                                            .enable_swapchain_pre_transform)
                           : false),
           mStereoscopicType(driverConfig.stereoscopicType),
           mStereoscopicEyeCount(driverConfig.stereoscopicEyeCount),
@@ -1457,8 +1459,11 @@ void VulkanDriver::createSwapChainR(Handle<HwSwapChain> sch, void* nativeWindow,
     swapChain.inc();
     mResourceManager.associateHandle(sch.getId(), std::move(tag));
 
-    utils::LockGuard const lock(mTiming.lock);
-    mTiming.nativeSwapchains.emplace(sch.getId(), swapChain->swapChain);
+    {
+        utils::LockGuard const lock(mTiming.lock);
+        mTiming.nativeSwapchains.emplace(sch.getId(), swapChain->swapChain);
+    }
+    updateSwapChainPreTransform(sch.getId(), swapChain->getPreTransform());
 }
 
 void VulkanDriver::createSwapChainHeadlessR(Handle<HwSwapChain> sch, uint32_t width,
@@ -1473,6 +1478,7 @@ void VulkanDriver::createSwapChainHeadlessR(Handle<HwSwapChain> sch, uint32_t wi
             VkExtent2D{width, height});
     swapChain.inc();
     mResourceManager.associateHandle(sch.getId(), std::move(tag));
+    updateSwapChainPreTransform(sch.getId(), swapChain->getPreTransform());
 }
 
 void VulkanDriver::createTimerQueryR(Handle<HwTimerQuery> tqh, utils::ImmutableCString&& tag) {
@@ -1686,6 +1692,13 @@ void VulkanDriver::destroySwapChain(Handle<HwSwapChain> sch) {
 
     utils::LockGuard const lock(mTiming.lock);
     mTiming.nativeSwapchains.erase(sch.getId());
+    auto& preTransforms = mTiming.swapChainPreTransforms;
+    for (auto it = preTransforms.begin(); it != preTransforms.end(); ++it) {
+        if (it->id == sch.getId()) {
+            preTransforms.erase(it);
+            break;
+        }
+    }
 }
 
 void VulkanDriver::setFrameRate(Handle<HwSwapChain> const sch, float const frameRate,
@@ -2619,7 +2632,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
         // The renderArea field constrains the LoadOp, but scissoring does not.
         // Therefore, we do not set the scissor rect here, we only need it in draw().
-        .renderArea = { .offset = {}, .extent = extent }
+        .renderArea = { .offset = {}, .extent = rt->getLogicalExtent() }
     };
 
     rt->transformClientRectToPlatform(&renderPassInfo.renderArea);
@@ -2782,6 +2795,49 @@ bool VulkanDriver::queryFrameTimestamps(Handle<HwSwapChain> const swapChain, uin
         return mPlatform->queryFrameTimestamps(itr->second, frameId, outFrameTimestamps);
     }
     return false;
+}
+
+SurfaceTransform VulkanDriver::getSwapChainPreTransform(Handle<HwSwapChain> const swapChain) {
+    // this is a synchronous call
+    if (!swapChain || UTILS_LIKELY(!mHasNonIdentityPreTransform.load(std::memory_order_relaxed))) {
+        return SurfaceTransform::IDENTITY;
+    }
+    utils::LockGuard const lock(mTiming.lock);
+    for (auto const& entry : mTiming.swapChainPreTransforms) {
+        if (entry.id == swapChain.getId()) {
+            return entry.preTransform;
+        }
+    }
+    return SurfaceTransform::IDENTITY;
+}
+
+void VulkanDriver::updateSwapChainPreTransform(
+        HandleId const id, VkSurfaceTransformFlagBitsKHR const preTransform) {
+    SurfaceTransform transform = SurfaceTransform::IDENTITY;
+    switch (preTransform) {
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
+            transform = SurfaceTransform::ROTATE_90;
+            break;
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
+            transform = SurfaceTransform::ROTATE_180;
+            break;
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
+            transform = SurfaceTransform::ROTATE_270;
+            break;
+        default:
+            break;
+    }
+    if (transform != SurfaceTransform::IDENTITY) {
+        mHasNonIdentityPreTransform.store(true, std::memory_order_relaxed);
+    }
+    utils::LockGuard const lock(mTiming.lock);
+    for (auto& entry : mTiming.swapChainPreTransforms) {
+        if (entry.id == id) {
+            entry.preTransform = transform;
+            return;
+        }
+    }
+    mTiming.swapChainPreTransforms.push_back({ id, transform });
 }
 
 void VulkanDriver::makeCurrent(Handle<HwSwapChain> drawSch, Handle<HwSwapChain> readSch) {
@@ -2976,30 +3032,83 @@ void VulkanDriver::blitDEPRECATED(TargetBufferFlags buffers,
     // acquireNextSwapchainImage() even if a swapchain image has already been bound to the default
     // render target.
     if (dstTarget == mDefaultRenderTarget) {
-        acquireNextSwapchainImage();
+        if (UTILS_UNLIKELY(!acquireNextSwapchainImage())) {
+            FVK_LOGE << "blitDEPRECATED() skipped: failed to acquire destination SwapChain image.";
+            return;
+        }
+    }
+
+    if (UTILS_UNLIKELY((srcTarget->isSwapChain() && !srcTarget->isSwapchainBound()) ||
+            (dstTarget->isSwapChain() && !dstTarget->isSwapchainBound()))) {
+        FVK_LOGE << "blitDEPRECATED() called with an unbound SwapChain RenderTarget.";
+        return;
+    }
+
+    auto const& dstAttachment = dstTarget->getColor(0);
+    auto const& srcAttachment = srcTarget->getColor(0);
+
+    if (UTILS_UNLIKELY(!srcAttachment.texture || !dstAttachment.texture)) {
+        FVK_LOGE << "blitDEPRECATED() called with an unbound render target attachment.";
+        return;
+    }
+
+    if (UTILS_UNLIKELY(srcTarget->isSwapChain() &&
+            !any(srcAttachment.texture->usage & TextureUsage::BLIT_SRC))) {
+        FVK_LOGE << "blitDEPRECATED() called with a source SwapChain without TRANSFER_SRC support "
+                    "(missing SWAP_CHAIN_CONFIG_READABLE or unsupported by surface).";
+        return;
+    }
+
+    if (UTILS_UNLIKELY(dstTarget->isSwapChain() &&
+            !any(dstAttachment.texture->usage & TextureUsage::BLIT_DST))) {
+        FVK_LOGE << "blitDEPRECATED() called with a destination SwapChain without TRANSFER_DST "
+                    "support.";
+        return;
+    }
+
+    VkSurfaceTransformFlagBitsKHR const srcTransform = srcTarget->getPreTransform();
+    VkSurfaceTransformFlagBitsKHR const dstTransform = dstTarget->getPreTransform();
+    bool const isSrc90Or270 = srcTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+            srcTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    bool const isDst90Or270 = dstTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+            dstTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    if (UTILS_UNLIKELY((isSrc90Or270 || isDst90Or270) && srcTransform != dstTransform)) {
+        FVK_LOGE << "blitDEPRECATED() does not support 90/270-degree rotation between "
+                    "render targets with mismatched pre-transforms.";
+        return;
     }
 
     VkFilter const vkfilter = (filter == SamplerMagFilter::NEAREST) ?
             VK_FILTER_NEAREST : VK_FILTER_LINEAR;
 
-    // The Y inversion below makes it so that Vk matches GL and Metal.
+    // Transform logical client rects to physical platform coordinates (Y-flip and any swapchain
+    // pre-transform rotation).
+    VkRect2D srcVkRect {
+        .offset = { srcRect.left, srcRect.bottom },
+        .extent = { srcRect.width, srcRect.height },
+    };
+    VkRect2D dstVkRect {
+        .offset = { dstRect.left, dstRect.bottom },
+        .extent = { dstRect.width, dstRect.height },
+    };
+    srcTarget->transformClientRectToPlatform(&srcVkRect);
+    dstTarget->transformClientRectToPlatform(&dstVkRect);
 
-    VkExtent2D const srcExtent = srcTarget->getExtent();
-    VkExtent2D const dstExtent = dstTarget->getExtent();
-
-    auto const dstLeft   = int32_t(dstRect.left);
-    auto const srcLeft   = int32_t(srcRect.left);
-    auto const dstTop    = int32_t(dstExtent.height - (dstRect.bottom + dstRect.height));
-    auto const srcTop    = int32_t(srcExtent.height - (srcRect.bottom + srcRect.height));
-    auto const dstRight  = int32_t(dstRect.left + dstRect.width);
-    auto const srcRight  = int32_t(srcRect.left + srcRect.width);
-    auto const dstBottom = int32_t(dstTop + dstRect.height);
-    auto const srcBottom = int32_t(srcTop + srcRect.height);
-    VkOffset3D const srcOffsets[2] = { { srcLeft, srcTop, 0 }, { srcRight, srcBottom, 1 }};
-    VkOffset3D const dstOffsets[2] = { { dstLeft, dstTop, 0 }, { dstRight, dstBottom, 1 }};
-
-    auto const& dstAttachment = dstTarget->getColor(0);
-    auto const& srcAttachment = srcTarget->getColor(0);
+    VkOffset3D srcOffsets[2] = {
+        { srcVkRect.offset.x, srcVkRect.offset.y, 0 },
+        { srcVkRect.offset.x + int32_t(srcVkRect.extent.width),
+          srcVkRect.offset.y + int32_t(srcVkRect.extent.height), 1 }
+    };
+    VkOffset3D dstOffsets[2] = {
+        { dstVkRect.offset.x, dstVkRect.offset.y, 0 },
+        { dstVkRect.offset.x + int32_t(dstVkRect.extent.width),
+          dstVkRect.offset.y + int32_t(dstVkRect.extent.height), 1 }
+    };
+    if ((srcTransform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) !=
+            (dstTransform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR)) {
+        std::swap(dstOffsets[0].x, dstOffsets[1].x);
+        std::swap(dstOffsets[0].y, dstOffsets[1].y);
+    }
 
     if (srcAttachment.texture->samples > 1) {
         mBlitter.resolve(dstAttachment, srcAttachment);
@@ -3414,6 +3523,7 @@ bool VulkanDriver::acquireNextSwapchainImage() {
     // Note that the swapchain releases its own framebuffers when its backing images change, so
     // the FBO cache does not need to be reset here.
     if (backingChanged) {
+        updateSwapChainPreTransform(mCurrentSwapChain.id(), mCurrentSwapChain->getPreTransform());
         if (mPlatform->getCustomization().flushAndWaitOnWindowResize) {
             // In this scenario the command buffer was flushed, so we need
             // to set again the pipeline state and descriptor set state.

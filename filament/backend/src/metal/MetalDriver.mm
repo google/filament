@@ -2029,6 +2029,10 @@ bool MetalDriver::queryFrameTimestamps(SwapChainHandle swapChain, uint64_t frame
     return false;
 }
 
+SurfaceTransform MetalDriver::getSwapChainPreTransform(SwapChainHandle) {
+    return SurfaceTransform::IDENTITY;
+}
+
 void MetalDriver::makeCurrent(Handle<HwSwapChain> schDraw, Handle<HwSwapChain> schRead) {
     ASSERT_PRECONDITION_NON_FATAL(schDraw, "A draw SwapChain must be set.");
     auto* drawSwapChain = handle_cast<MetalSwapChain>(schDraw);

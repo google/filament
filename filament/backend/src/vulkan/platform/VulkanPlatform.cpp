@@ -1321,6 +1321,10 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
             (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend
                                                        .vulkan.enable_pipeline_cache_persistence
                                              : false);
+    context.mSwapChainPreTransformEnabled =
+            (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend
+                                                       .vulkan.enable_swapchain_pre_transform
+                                             : false);
 
     {
         // http://b/208458772. ARM proprietary driver supports this protected memory extension but

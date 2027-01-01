@@ -509,6 +509,18 @@ bool FRenderer::beginFrame(FSwapChain* swapChain, uint64_t vsyncSteadyClockTimeN
     mSwapChain = swapChain;
     swapChain->makeCurrent(driver);
 
+    if (UTILS_UNLIKELY(engine.getBackend() == Backend::VULKAN &&
+            engine.features.backend.vulkan.enable_swapchain_pre_transform &&
+            !engine.isPaused())) {
+        // Synchronize with the backend thread (CPU-only, no GPU wait) so makeCurrent()'s swapchain
+        // acquire and any rotation/resize recreate finish before renderJob() reads preTransform.
+        if constexpr (UTILS_HAS_THREADING) {
+            FFence::waitAndDestroy(engine.createFence(), FFence::Mode::FLUSH);
+        } else {
+            engine.flush();
+        }
+    }
+
     // NOTE: this makes synchronous calls to the driver
     driver.updateStreams(&driver);
 
@@ -1479,6 +1491,13 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
 
     hasScreenSpaceRefraction = firstRefractionCommand != nullptr;
 
+    const bool isRenderingToSwapChain = (customRenderTarget == nullptr) && (mSwapChain != nullptr);
+    const backend::SurfaceTransform swapChainPreTransform =
+            (isRenderingToSwapChain && !isRenderingMultiview)
+                    ? driver.getSwapChainPreTransform(mSwapChain->getHwHandle())
+                    : backend::SurfaceTransform::IDENTITY;
+    const bool needsPreTransform = swapChainPreTransform != backend::SurfaceTransform::IDENTITY;
+
     // this makes the viewport relative to xvp
     // FIXME: we should use 'vp' when rendering directly into the swapchain, but that's hard to
     //        know at this point. This will usually be the case when post-process is disabled.
@@ -1487,6 +1506,7 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
     // "!hasPostProcess" doesn't guarantee rendering into the swapchain.
     const bool useIntermediateBuffer = hasPostProcess || msaaOptions.enabled ||
             ssReflectionsOptions.enabled || hasScreenSpaceRefraction ||
+            needsPreTransform ||
             (isRenderingMultiview && engine.debug.stereo.
             combine_multiview_images);
 
@@ -1652,6 +1672,19 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
     assert_invariant(inputDesc.width == svp.width);
     assert_invariant(inputDesc.height == svp.height);
 
+    const bool hasDebugOverlay =
+            (engine.debug.renderer.display_motion_vectors && view.isMotionVectorsActive()) ||
+            engine.debug.shadowmap.display_shadow_texture;
+    const bool colorGradingHandlesPreTransform = needsPreTransform && hasPostProcess &&
+            hasColorGrading && !colorGradingConfig.asSubpass &&
+            !hasFXAA && !scaled && !blendModeTranslucent && !hasDebugOverlay &&
+            !(isRenderingMultiview && engine.debug.stereo.combine_multiview_images);
+    const bool fxaaHandlesPreTransform = needsPreTransform && hasPostProcess &&
+            hasFXAA && !scaled && !blendModeTranslucent && !hasDebugOverlay &&
+            !(isRenderingMultiview && engine.debug.stereo.combine_multiview_images);
+    const bool needsFinalPreTransformBlit = needsPreTransform &&
+            !colorGradingHandlesPreTransform && !fxaaHandlesPreTransform;
+
     bool mightNeedFinalBlit = true;
     if (hasPostProcess) {
         if (dofOptions.enabled) {
@@ -1682,7 +1715,9 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
                 input = ppm.colorGrading(fg, input, xvp,
                         bloom, flare,
                         colorGrading, colorGradingConfig,
-                        bloomOptions, vignetteOptions);
+                        bloomOptions, vignetteOptions,
+                        colorGradingHandlesPreTransform ? swapChainPreTransform
+                                                        : backend::SurfaceTransform::IDENTITY);
                 // the padded buffer is resolved now
                 xvp.left = xvp.bottom = 0;
                 svp = xvp;
@@ -1695,7 +1730,9 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
                     needsAlphaChannel ||
                     // the color-grading pass outputted the luminance channel, and we have an upscaling pass
                     (hasColorGrading && colorGradingConfig.outputLuminance && scaled);
-            input = ppm.fxaa(fg, input, xvp, colorGradingConfig.ldrFormat, preserveAlphaChannel);
+            input = ppm.fxaa(fg, input, xvp, colorGradingConfig.ldrFormat, preserveAlphaChannel,
+                    fxaaHandlesPreTransform ? swapChainPreTransform
+                                            : backend::SurfaceTransform::IDENTITY);
             // the padded buffer is resolved now
             xvp.left = xvp.bottom = 0;
             svp = xvp;
@@ -1703,12 +1740,17 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
 
         if (scaled) {
             // upscale() below always performs the final blending if needed (View in `TRANSLUCENT`
-            // mode). So we can set `mightNeedFinalBlit` to `false` to avoid an extra copy.
-            mightNeedFinalBlit = false;
+            // mode), unless a final pre-transform blit will perform both blending and rotation.
+            mightNeedFinalBlit = needsFinalPreTransformBlit;
             auto viewport = DEBUG_DYNAMIC_SCALING ? xvp : vp;
             bool const sourceHasLuminance = !needsAlphaChannel &&
                     (hasColorGrading && colorGradingConfig.outputLuminance);
-            input = ppm.upscale(fg, needsAlphaChannel, sourceHasLuminance, dsrOptions, input, xvp, {
+            // When a final pre-transform blit follows, upscale renders into an uncleared
+            // intermediate texture; preserve alpha without blending so stale texture contents do
+            // not ghost, and let the final blit blend into the swapchain if needed.
+            bool const upscaleBlend = needsAlphaChannel && !needsFinalPreTransformBlit;
+            input = ppm.upscale(fg, needsAlphaChannel, upscaleBlend, sourceHasLuminance, dsrOptions,
+                    input, xvp, {
                 .width = viewport.width, .height = viewport.height,
                 .format = colorGradingConfig.ldrFormat }, SamplerMagFilter::LINEAR);
             // scaling has been applied, and offset removed
@@ -1768,12 +1810,15 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
      */
 
     if (mightNeedFinalBlit) {
-        assert_invariant(!scaled);
+        assert_invariant(!scaled || needsFinalPreTransformBlit);
         // Determine if our `input` is in fact the output of the color pass, in which case
         // many of the caveat above apply.
         bool const inputIsColorPass = (input == postProcessInput);
-        if (blendModeTranslucent ||
+        bool const applyPreTransformHere = needsFinalPreTransformBlit && !hasDebugOverlay;
+        bool const blendHere = blendModeTranslucent && !(needsFinalPreTransformBlit && hasDebugOverlay);
+        if (blendHere ||
             xvp != svp ||
+            applyPreTransformHere ||
             (inputIsColorPass &&
                     (msaaSampleCount > 1 ||
                     colorGradingConfig.asSubpass ||
@@ -1793,10 +1838,12 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
             } else
 #endif
             {
-                input = ppm.blit(fg, blendModeTranslucent, input, xvp, {
+                input = ppm.blit(fg, blendHere, input, xvp, {
                                 .width = vp.width, .height = vp.height,
                                 .format = colorGradingConfig.ldrFormat },
-                        SamplerMagFilter::NEAREST, SamplerMinFilter::NEAREST);
+                        SamplerMagFilter::NEAREST, SamplerMinFilter::NEAREST,
+                        applyPreTransformHere ? swapChainPreTransform
+                                              : backend::SurfaceTransform::IDENTITY);
             }
         }
     }
@@ -1819,6 +1866,13 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
                 engine.debug.shadowmap.display_shadow_texture_level,
                 engine.debug.shadowmap.display_shadow_texture_channel,
                 engine.debug.shadowmap.display_shadow_texture_power);
+    }
+
+    if (UTILS_UNLIKELY(needsFinalPreTransformBlit && hasDebugOverlay)) {
+        input = ppm.blit(fg, blendModeTranslucent, input, { 0, 0, vp.width, vp.height }, {
+                        .width = vp.width, .height = vp.height,
+                        .format = colorGradingConfig.ldrFormat },
+                SamplerMagFilter::NEAREST, SamplerMinFilter::NEAREST, swapChainPreTransform);
     }
 
 //    auto debug = structure

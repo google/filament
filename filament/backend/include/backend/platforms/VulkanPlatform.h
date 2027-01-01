@@ -109,6 +109,8 @@ public:
         VkExtent2D extent = {0, 0};
         uint32_t layerCount = 1;
         bool isProtected = false;
+        VkSurfaceTransformFlagBitsKHR preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        VkImageUsageFlags colorUsage = 0;
     };
 
     struct ImageSyncData {

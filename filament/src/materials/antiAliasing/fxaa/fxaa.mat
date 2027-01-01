@@ -15,6 +15,11 @@ material {
             type : float2,
             name : texelSize,
             precision : high
+        },
+        {
+            type : float4,
+            name : preTransform,
+            precision : high
         }
     ],
     depthWrite : false,
@@ -30,6 +35,9 @@ vertex {
     void postProcessVertex(inout PostProcessVertexInputs postProcess) {
         postProcess.vertex.xy = materialParams.viewport.xy + postProcess.normalizedUV * materialParams.viewport.zw;
         postProcess.vertex.xy = uvToRenderTargetUV(postProcess.vertex.xy);
+        postProcess.position.xy = vec2(
+                dot(materialParams.preTransform.xy, postProcess.position.xy),
+                dot(materialParams.preTransform.zw, postProcess.position.xy));
     }
 
 }

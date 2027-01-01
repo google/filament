@@ -41,6 +41,7 @@ VulkanSwapChain::VulkanSwapChain(VulkanPlatform* platform, VulkanContext const& 
       mAllocator(allocator),
       mStagePool(stagePool),
       mHeadless(extent.width != 0 && extent.height != 0 && !nativeWindow),
+      mIsReadable((flags & backend::SWAP_CHAIN_CONFIG_READABLE) != 0 || mHeadless),
       mFlushAndWaitOnResize(platform->getCustomization().flushAndWaitOnWindowResize),
       mTransitionSwapChainImageLayoutForPresent(
               platform->getCustomization().transitionSwapChainImageLayoutForPresent),
@@ -97,6 +98,20 @@ void VulkanSwapChain::update() {
 
     TextureUsage depthUsage = TextureUsage::DEPTH_ATTACHMENT;
     TextureUsage colorUsage = TextureUsage::COLOR_ATTACHMENT;
+    if (bundle.colorUsage != 0) {
+        if (bundle.colorUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+            colorUsage |= TextureUsage::BLIT_SRC;
+        }
+        if (bundle.colorUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+            colorUsage |= TextureUsage::BLIT_DST;
+        }
+    } else {
+        // Fallback for external VulkanPlatform subclasses that leave colorUsage unset.
+        if (mIsReadable) {
+            colorUsage |= TextureUsage::BLIT_SRC;
+        }
+        colorUsage |= TextureUsage::BLIT_DST;
+    }
     if (bundle.isProtected) {
         depthUsage |= TextureUsage::PROTECTED;
         colorUsage |= TextureUsage::PROTECTED;
@@ -123,6 +138,9 @@ void VulkanSwapChain::update() {
     }
 
     mExtent = bundle.extent;
+    mPreTransform = bundle.layerCount > 1
+            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+            : bundle.preTransform;
     mLayerCount = bundle.layerCount;
 }
 
@@ -212,14 +230,18 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
     // Following is written as a loop to cover a few cases:
     //   - If resize is true from hasResized() above, then result == VK_ERROR_OUT_OF_DATE_KHR.
     //     And we will first recreate the swapchain before acquiring (on tryCount == 0).
-    //   - If resize is not true, then just try to acquire (on tryCount == 0)
-    //       - If the acquire succeeds, then result == VK_SUCCESS, break loop
-    //       - if acquire fails and result = VK_SUBOPTIMAL_KHR or VK_ERROR_OUT_OF_DATE_KHR
-    //         (on tryCount == 1), then
-    //           - recreate swapchain and try to acquire again (on tryCount == 1).
+    //   - If resize is not true, then just try to acquire (on tryCount == 0):
+    //       - If acquire returns VK_SUCCESS, break loop.
+    //       - If acquire returns VK_SUBOPTIMAL_KHR, an image WAS acquired and its semaphore WAS
+    //         signaled. Only recreate once if hasResized() reports a genuine extent/transform
+    //         change; otherwise accept and present the acquired image without looping or dropping.
+    //       - If acquire returns VK_ERROR_OUT_OF_DATE_KHR, recreate and try to acquire again.
+    //   - If acquire still returns VK_SUBOPTIMAL_KHR after recreating, present the acquired image
+    //     rather than dropping the frame.
 
-    for (uint8_t tryCount = 0; result != VK_SUCCESS && tryCount < 2; tryCount++) {
-        if (result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR) {
+    for (uint8_t tryCount = 0;
+            result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR && tryCount < 2; tryCount++) {
+        if (result == VK_ERROR_OUT_OF_DATE_KHR) {
             // Following recreates the swapchain
 
             // Calling flush multiple times is ok, since it's no-op if not recording.
@@ -241,10 +263,58 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
                 break;
             }
         }
+        imageSyncData = {};
         result = mPlatform->acquire(swapChain, &imageSyncData);
+        if (UTILS_UNLIKELY(result == VK_SUBOPTIMAL_KHR && !swapchainRecreated &&
+                mPlatform->hasResized(swapChain))) {
+            // An image was acquired and imageReadySemaphore was signaled. Wait on it before
+            // recreating so custom VulkanPlatform subclasses that retain semaphores across
+            // recreate() never pass an already-signaled binary semaphore to vkAcquireNextImageKHR.
+            bool canRecreate = true;
+            if (imageSyncData.imageReadySemaphore != VK_NULL_HANDLE) {
+                VkQueue const queue = mPlatform->getGraphicsQueue();
+                if (UTILS_LIKELY(queue != VK_NULL_HANDLE)) {
+                    VkPipelineStageFlags const waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+                    VkSubmitInfo const waitSubmit = {
+                        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                        .waitSemaphoreCount = 1,
+                        .pWaitSemaphores = &imageSyncData.imageReadySemaphore,
+                        .pWaitDstStageMask = &waitStage,
+                    };
+                    VkResult const submitResult =
+                            vkQueueSubmit(queue, 1, &waitSubmit, VK_NULL_HANDLE);
+                    if (UTILS_UNLIKELY(submitResult != VK_SUCCESS)) {
+                        canRecreate = false;
+                        if (submitResult == VK_ERROR_DEVICE_LOST) {
+                            result = VK_ERROR_DEVICE_LOST;
+                        }
+                        // On recoverable wait-submit failure (e.g. OOM), leave result as
+                        // VK_SUBOPTIMAL_KHR so we do not recreate/reuse a still-signaled
+                        // semaphore; the acquired image proceeds via normal injectDependency().
+                    } else {
+                        VkResult const idleResult = vkQueueWaitIdle(queue);
+                        if (UTILS_UNLIKELY(idleResult != VK_SUCCESS)) {
+                            // The wait was already submitted so the semaphore cannot be waited on
+                            // a second time via injectDependency(), nor safely reused in recreate.
+                            canRecreate = false;
+                            result = idleResult;
+                        }
+                    }
+                } else {
+                    canRecreate = false;
+                }
+            }
+            if (!canRecreate) {
+                break;
+            }
+            result = VK_ERROR_OUT_OF_DATE_KHR;
+        }
+        if (result != VK_ERROR_OUT_OF_DATE_KHR) {
+            break;
+        }
     }
 
-    if (result != VK_SUCCESS) {
+    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
         // We just don't set mAcquired here so the next present will just skip.
         FVK_LOGD << "Failed to acquire next image in the swapchain result=" << (int) result;
         return { false, swapchainRecreated };

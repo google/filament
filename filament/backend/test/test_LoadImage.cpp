@@ -320,7 +320,7 @@ TEST_F(LoadImageTest, UpdateImage2D) {
     auto defaultRenderTarget = addCleanup(api.createDefaultRenderTarget());
     for (const auto& t : testCases) {
         // Create a platform-specific SwapChain and make it current.
-        auto swapChain = addCleanup(createSwapChain());
+        auto swapChain = addCleanup(createSwapChain(SWAP_CHAIN_CONFIG_READABLE));
         api.makeCurrent(swapChain, swapChain);
 
         // Create a program.
@@ -398,7 +398,7 @@ TEST_F(LoadImageTest, UpdateImageSRGB) {
     TextureFormat const textureFormat = TextureFormat::SRGB8_A8;
 
     // Create a platform-specific SwapChain and make it current.
-    auto swapChain = addCleanup(createSwapChain());
+    auto swapChain = addCleanup(createSwapChain(SWAP_CHAIN_CONFIG_READABLE));
     api.makeCurrent(swapChain, swapChain);
     auto defaultRenderTarget = addCleanup(api.createDefaultRenderTarget());
 
@@ -481,7 +481,7 @@ TEST_F(LoadImageTest, UpdateImageMipLevel) {
     TextureFormat textureFormat = TextureFormat::RGBA32F;
 
     // Create a platform-specific SwapChain and make it current.
-    auto swapChain = addCleanup(createSwapChain());
+    auto swapChain = addCleanup(createSwapChain(SWAP_CHAIN_CONFIG_READABLE));
     api.makeCurrent(swapChain, swapChain);
     auto defaultRenderTarget = addCleanup(api.createDefaultRenderTarget());
 
@@ -551,7 +551,7 @@ TEST_F(LoadImageTest, UpdateImage3D) {
     TextureUsage usage = TextureUsage::SAMPLEABLE | TextureUsage::UPLOADABLE | TextureUsage::COLOR_ATTACHMENT;
 
     // Create a platform-specific SwapChain and make it current.
-    auto swapChain = addCleanup(createSwapChain());
+    auto swapChain = addCleanup(createSwapChain(SWAP_CHAIN_CONFIG_READABLE));
     api.makeCurrent(swapChain, swapChain);
     auto defaultRenderTarget = addCleanup(api.createDefaultRenderTarget());
 

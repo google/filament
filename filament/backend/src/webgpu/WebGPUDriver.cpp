@@ -1791,6 +1791,10 @@ bool WebGPUDriver::queryFrameTimestamps(SwapChainHandle swapChain, uint64_t fram
     return false;
 }
 
+SurfaceTransform WebGPUDriver::getSwapChainPreTransform(SwapChainHandle) {
+    return SurfaceTransform::IDENTITY;
+}
+
 void WebGPUDriver::makeCurrent(Handle<HwSwapChain> drawSwapChain,
         Handle<HwSwapChain> readSwapChain) {
     FWGPU_SYSTRACE_SCOPE();

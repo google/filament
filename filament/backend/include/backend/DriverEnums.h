@@ -111,6 +111,19 @@ static constexpr uint64_t SWAP_CHAIN_CONFIG_PROTECTED_CONTENT   = 0x40;
  */
 static constexpr uint64_t SWAP_CHAIN_CONFIG_MSAA_4_SAMPLES      = 0x80;
 
+/**
+ * Pre-rotation applied by the renderer when drawing into a SwapChain image, matching
+ * VkSwapchainCreateInfoKHR::preTransform (e.g. ROTATE_90 means the renderer rotates content
+ * 90 degrees clockwise in the swapchain buffer, and the presentation engine rotates 90 degrees
+ * counter-clockwise for display).
+ */
+enum class SurfaceTransform : uint8_t {
+    IDENTITY = 0,
+    ROTATE_90 = 1,
+    ROTATE_180 = 2,
+    ROTATE_270 = 3,
+};
+
 static constexpr size_t MAX_VERTEX_ATTRIBUTE_COUNT  = 16;   // This is guaranteed by OpenGL ES.
 static constexpr size_t MAX_SAMPLER_COUNT           = 62;   // Maximum needed at feature level 3.
 static constexpr size_t MAX_VERTEX_BUFFER_COUNT     = 16;   // Max number of bound buffer objects.

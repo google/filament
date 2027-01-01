@@ -516,6 +516,10 @@ bool NoopDriver::queryFrameTimestamps(SwapChainHandle swapChain, uint64_t frameI
     return false;
 }
 
+SurfaceTransform NoopDriver::getSwapChainPreTransform(SwapChainHandle) {
+    return SurfaceTransform::IDENTITY;
+}
+
 bool NoopDriver::cancelAsyncJob(AsyncCallId jobId) {
     return false;
 }

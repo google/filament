@@ -51,6 +51,8 @@
 #include <utils/Allocator.h>
 #include <utils/compiler.h>
 
+#include <atomic>
+
 namespace test {
 struct SkipFrameTestPeer;
 } // namespace test
@@ -154,6 +156,8 @@ private:
     // Returns whether the acquire was successful
     bool acquireNextSwapchainImage();
 
+    void updateSwapChainPreTransform(HandleId id, VkSurfaceTransformFlagBitsKHR preTransform);
+
     bool skipDueToEmptyRenderPass() const {
         return !bool(mCurrentRenderPass.renderTarget);
     }
@@ -200,7 +204,13 @@ private:
     struct {
         utils::Mutex lock;
         std::unordered_map<HandleId, Platform::SwapChain*> nativeSwapchains UTILS_GUARDED_BY(lock);
+        struct SwapChainPreTransform {
+            HandleId id;
+            SurfaceTransform preTransform;
+        };
+        std::vector<SwapChainPreTransform> swapChainPreTransforms UTILS_GUARDED_BY(lock);
     } mTiming;
+    std::atomic<bool> mHasNonIdentityPreTransform{ false };
 
     // This is necessary for us to write to push constants after binding a pipeline.
     using DescriptorSetLayoutHandleList = std::array<resource_ptr<VulkanDescriptorSetLayout>,

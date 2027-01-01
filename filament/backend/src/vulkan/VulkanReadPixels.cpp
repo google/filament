@@ -110,18 +110,86 @@ void VulkanReadPixels::gc() {
 void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanRenderTarget> srcTarget, uint32_t const x,
         uint32_t const y, uint32_t const width, uint32_t const height,
         PixelBufferDescriptor&& pbd) {
+    if (UTILS_UNLIKELY(!srcTarget || (srcTarget->isSwapChain() && !srcTarget->isSwapchainBound()))) {
+        FVK_LOGE << "readPixels() called on an unbound SwapChain RenderTarget.";
+        mCleanUpPbd(std::move(pbd));
+        return;
+    }
     bool const isDepthStencil = pbd.format == PixelDataFormat::DEPTH_COMPONENT ||
                          pbd.format == PixelDataFormat::DEPTH_STENCIL;
-    VulkanAttachment const srcAttachment = isDepthStencil ? srcTarget->getDepthStencil() : srcTarget->getColor(0);
+    if (UTILS_UNLIKELY(isDepthStencil && !srcTarget->hasDepthStencil())) {
+        FVK_LOGE << "readPixels() called for depth/stencil on a RenderTarget without a depth "
+                    "attachment.";
+        mCleanUpPbd(std::move(pbd));
+        return;
+    }
+    VulkanAttachment const srcAttachment =
+            isDepthStencil ? srcTarget->getDepthStencil() : srcTarget->getColor(0);
+    if (UTILS_UNLIKELY(!srcAttachment.texture)) {
+        FVK_LOGE << "readPixels() called on a RenderTarget with no bound attachment.";
+        mCleanUpPbd(std::move(pbd));
+        return;
+    }
+    if (UTILS_UNLIKELY(!isDepthStencil && srcTarget->isSwapChain() &&
+            !any(srcAttachment.texture->usage & TextureUsage::BLIT_SRC))) {
+        FVK_LOGE << "readPixels() called on a SwapChain without TRANSFER_SRC support "
+                    "(missing SWAP_CHAIN_CONFIG_READABLE or unsupported by surface).";
+        mCleanUpPbd(std::move(pbd));
+        return;
+    }
     run(srcAttachment.texture, srcAttachment.level, srcAttachment.layer, x, y, width, height,
-            std::move(pbd));
+            std::move(pbd), srcTarget->getPreTransform());
 }
 
 void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, uint8_t level,
         uint16_t layer, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-        PixelBufferDescriptor&& pbd) {
+        PixelBufferDescriptor&& pbd, VkSurfaceTransformFlagBitsKHR const preTransform) {
     assert_invariant(mDevice != VK_NULL_HANDLE);
     assert_invariant(srcTexture);
+
+    uint32_t const mipWidth = std::max(1u, srcTexture->width >> level);
+    uint32_t const mipHeight = std::max(1u, srcTexture->height >> level);
+    bool const isSwap90Or270 = preTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+            preTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    uint32_t const logicalWidth = isSwap90Or270 ? mipHeight : mipWidth;
+    uint32_t const logicalHeight = isSwap90Or270 ? mipWidth : mipHeight;
+
+    if (UTILS_UNLIKELY(width == 0 || height == 0 ||
+            uint64_t(x) + width > logicalWidth || uint64_t(y) + height > logicalHeight)) {
+        FVK_LOGE << "readPixels() region (" << x << ", " << y << ", " << width << "x" << height
+                 << ") out of bounds for logical extent " << logicalWidth << "x" << logicalHeight
+                 << ".";
+        mCleanUpPbd(std::move(pbd));
+        return;
+    }
+
+    int32_t copyX = 0;
+    int32_t copyY = 0;
+    uint32_t copyW = width;
+    uint32_t copyH = height;
+    switch (preTransform) {
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
+            copyX = static_cast<int32_t>(y);
+            copyY = static_cast<int32_t>(x);
+            copyW = height;
+            copyH = width;
+            break;
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
+            copyX = static_cast<int32_t>(logicalWidth - (x + width));
+            copyY = static_cast<int32_t>(y);
+            break;
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
+            copyX = static_cast<int32_t>(logicalHeight - (y + height));
+            copyY = static_cast<int32_t>(logicalWidth - (x + width));
+            copyW = height;
+            copyH = width;
+            break;
+        case VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR:
+        default:
+            copyX = static_cast<int32_t>(x);
+            copyY = static_cast<int32_t>(logicalHeight - (y + height));
+            break;
+    }
 
     // We always submit to the non-protected graphics queue (see mQueue), so the submission-order
     // guarantee we rely on below would not cover work recorded into VulkanCommands' protected pool,
@@ -311,12 +379,10 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     }
 
-    uint32_t const mipHeight = std::max(1u, srcTexture->height >> level);
-
     VkBufferImageCopy const region = {
         .bufferOffset = 0,
-        .bufferRowLength = width,
-        .bufferImageHeight = height,
+        .bufferRowLength = copyW,
+        .bufferImageHeight = copyH,
         .imageSubresource = {
             .aspectMask = copyAspect,
             .mipLevel = level,
@@ -324,13 +390,13 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
             .layerCount = 1,
         },
         .imageOffset = {
-            .x = (int32_t)x,
-            .y = (int32_t)(mipHeight - (height + y)),
+            .x = copyX,
+            .y = copyY,
             .z = 0,
         },
         .imageExtent = {
-            .width = width,
-            .height = height,
+            .width = copyW,
+            .height = copyH,
             .depth = 1,
         },
     };
@@ -393,8 +459,9 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
 
     // Note that the task owns `pbd` and the right to retire the request: whether or not it gets to
     // run, it must give both back (to the client, and to us respectively).
-    mTaskHandler->post([this, device, width, height, swizzle, bpp, componentType, componentCount,
-                               hostCachedStaging, stagingMemory, fence = readCompleteFence,
+    mTaskHandler->post([this, device, width, height, copyW, copyH, preTransform, swizzle, bpp,
+                               componentType, componentCount, hostCachedStaging, stagingMemory,
+                               fence = readCompleteFence,
                                pbd = std::move(pbd)](bool const executed) mutable {
         // The command buffer was submitted before this task was posted, so the GPU may still be
         // using the request's resources. We must wait for the fence even when the task was
@@ -425,6 +492,42 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
                 memcpy(cachedCopy.get(), srcPixels, size);
                 reshapeSrc = cachedCopy.get();
             }
+
+            // Un-rotate pre-transformed swapchain pixels back into upright logical order before
+            // DataReshaper so sub-rects, left/top/stride/alignment, swizzle, and format conversions
+            // behave identically to an IDENTITY swapchain.
+            std::unique_ptr<uint8_t[]> unrotated;
+            if (UTILS_UNLIKELY(preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)) {
+                size_t const size = size_t(rowPitch) * height;
+                unrotated = std::make_unique_for_overwrite<uint8_t[]>(size);
+                uint8_t* const dst = unrotated.get();
+                for (uint32_t dy = 0; dy < copyH; ++dy) {
+                    for (uint32_t dx = 0; dx < copyW; ++dx) {
+                        uint32_t lx = dx;
+                        uint32_t ly = dy;
+                        switch (preTransform) {
+                            case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
+                                lx = dy;
+                                ly = (height - 1) - dx;
+                                break;
+                            case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
+                                lx = (width - 1) - dx;
+                                ly = (height - 1) - dy;
+                                break;
+                            case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
+                                lx = (width - 1) - dy;
+                                ly = dx;
+                                break;
+                            default:
+                                break;
+                        }
+                        memcpy(dst + (size_t(ly) * width + lx) * bpp,
+                                reshapeSrc + (size_t(dy) * copyW + dx) * bpp, bpp);
+                    }
+                }
+                reshapeSrc = dst;
+            }
+
             if (!DataReshaper::reshapeImage(&pbd, componentType, componentCount, reshapeSrc,
                         rowPitch, static_cast<int>(width), static_cast<int>(height), swizzle)) {
                 FVK_LOGE << "Unsupported PixelDataFormat or PixelDataType";

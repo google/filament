@@ -303,6 +303,10 @@ public:
         return mPipelineCachePersistenceEnabled;
     }
 
+    inline bool isSwapChainPreTransformEnabled() const noexcept {
+        return mSwapChainPreTransformEnabled;
+    }
+
     inline bool isGlobalPrioritySupported() const noexcept {
         return mGlobalPrioritySupported;
     }
@@ -383,6 +387,7 @@ private:
     bool mStagingBufferBypassEnabled = false;
     bool mPipelineDynamicStateEnabled = false;
     bool mPipelineCachePersistenceEnabled = false;
+    bool mSwapChainPreTransformEnabled = false;
     PipelineCacheEvictionPolicy mPipelineCacheEvictionPolicy 
         = PipelineCacheEvictionPolicy::TTL_ONLY;
 

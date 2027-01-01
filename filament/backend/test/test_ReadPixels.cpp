@@ -293,7 +293,7 @@ TEST_F(ReadPixelsTest, ReadPixels) {
         // Create a platform-specific SwapChain and make it current.
         Handle<HwSwapChain> swapChain;
         if (t.useDefaultRT) {
-            swapChain = addCleanup(createSwapChain());
+            swapChain = addCleanup(createSwapChain(SWAP_CHAIN_CONFIG_READABLE));
         } else {
             swapChain = addCleanup(api.createSwapChainHeadless(t.getRenderTargetSize(),
                     t.getRenderTargetSize(), 0));

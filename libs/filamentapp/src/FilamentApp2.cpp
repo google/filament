@@ -347,8 +347,9 @@ void FilamentApp2::onSurfaceCreated() {
     if (mHeadless) {
         mSwapChain = mEngine->createSwapChain((uint32_t) mWidth, (uint32_t) mHeight);
     } else if (nativeWindow) {
-        mSwapChain = mEngine->createSwapChain(nativeWindow,
-                filament::SwapChain::CONFIG_HAS_STENCIL_BUFFER);
+        uint64_t const flags = filament::SwapChain::CONFIG_HAS_STENCIL_BUFFER |
+                filament::SwapChain::CONFIG_READABLE;
+        mSwapChain = mEngine->createSwapChain(nativeWindow, flags);
     }
 
     if (mSurfaceCreatedCallback && mEngine) {

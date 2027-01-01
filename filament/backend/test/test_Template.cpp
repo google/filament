@@ -31,7 +31,7 @@ TEST_F(BackendTest, TestTemplate) {
     constexpr int kRenderTargetSize = 512;
 
     auto& api = getDriverApi();
-    auto swapChain = addCleanup(createSwapChain());
+    auto swapChain = addCleanup(createSwapChain(SWAP_CHAIN_CONFIG_READABLE));
     api.makeCurrent(swapChain, swapChain);
     RenderTargetHandle renderTarget = addCleanup(api.createDefaultRenderTarget());
 

@@ -291,6 +291,18 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return {width, height};
     }
 
+    inline VkExtent2D getLogicalExtent() const noexcept {
+        if (mPreTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+                mPreTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) {
+            return { height, width };
+        }
+        return { width, height };
+    }
+
+    inline VkSurfaceTransformFlagBitsKHR getPreTransform() const noexcept {
+        return mPreTransform;
+    }
+
     // Cached classification of each color attachment's clear semantics. Computed once when the
     // attachment is bound to the render target and used on the clear path.
     enum class ColorClearKind : uint8_t { Float, SignedInt, UnsignedInt };
@@ -359,6 +371,7 @@ private:
         std::swap(height, target.height);
         std::swap(mOffscreen, target.mOffscreen);
         std::swap(mProtected, target.mProtected);
+        std::swap(mPreTransform, target.mPreTransform);
         std::swap(mInfo, target.mInfo);
     }
 
@@ -380,6 +393,7 @@ private:
     };
     bool mOffscreen;
     bool mProtected;
+    VkSurfaceTransformFlagBitsKHR mPreTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 
     std::unique_ptr<Auxiliary> mInfo;
 };
