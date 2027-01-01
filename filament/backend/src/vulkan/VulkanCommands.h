@@ -39,27 +39,35 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
-#include <list>
 #include <type_traits>
-#include <utility>
 #include <variant>
+#include <vector>
 
 namespace filament::backend {
 
 using namespace fvkmemory;
 
+// The stack of debug groups that are currently open.
 class VulkanGroupMarkers {
 public:
     using Timestamp = std::chrono::time_point<std::chrono::high_resolution_clock>;
 
-    void push(utils::CString const& marker, Timestamp start = {}) noexcept;
-    std::pair<utils::CString, Timestamp> pop() noexcept;
-    std::pair<utils::CString, Timestamp> pop_bottom() noexcept;
-    std::pair<utils::CString, Timestamp> const& top() const;
+    struct Entry {
+        utils::CString marker;
+        Timestamp timestamp;
+    };
+
+    // If `start` is not set, the group starts now.
+    void push(char const* marker, Timestamp start = {}) noexcept;
+    Entry pop() noexcept;
+    Entry const& top() const;
     bool empty() const noexcept;
 
+    // The open groups, from the outermost to the innermost.
+    std::vector<Entry> const& entries() const noexcept { return mEntries; }
+
 private:
-    std::list<std::pair<utils::CString, Timestamp>> mMarkers;
+    std::vector<Entry> mEntries;
 };
 
 // The submission fence has shared ownership semantics because it is potentially wrapped by a
@@ -130,7 +138,7 @@ private:
 
     VulkanContext const& mContext;
     VulkanFencePool& mFencePool;
-    uint8_t mMarkerCount;
+    uint32_t mMarkerCount;
     bool const mIsProtected;
     VkQueue mQueue;
     VulkanSemaphoreManager* mSemaphoreManager;
@@ -150,9 +158,11 @@ struct CommandBufferPool {
     // `ageCounter` is shared with the other pool (see VulkanCommands) and must outlive this pool.
     // `drainAllPools` must wait for and reclaim the completed command buffers of every pool that
     // shares `ageCounter`; it is invoked when the counter has no room for a new age.
+    // `groupMarkers` is also shared with the other pool and must outlive this pool.
     CommandBufferPool(VulkanContext const& context, VkDevice device, VkQueue queue,
             uint8_t queueFamilyIndex, VulkanSemaphoreManager* semaphoreManager, bool isProtected,
-            fvkutils::CommandBufferAgeCounter& ageCounter, std::function<void()> drainAllPools);
+            fvkutils::CommandBufferAgeCounter& ageCounter, VulkanGroupMarkers const& groupMarkers,
+            std::function<void()> drainAllPools);
     ~CommandBufferPool();
 
     VulkanCommandBuffer& getRecording();
@@ -163,9 +173,11 @@ struct CommandBufferPool {
     void wait();
     void waitFor(VkSemaphore previousAction, VkPipelineStageFlags waitStage);
 
-    utils::CString topMarker() const;
-    void pushMarker(char const* marker, VulkanGroupMarkers::Timestamp timestamp);
-    std::pair<utils::CString, VulkanGroupMarkers::Timestamp> popMarker();
+    // Markers are only recorded in a command buffer that is already recording. They never start
+    // one, because that would cause a submission that contains nothing but markers. A new command
+    // buffer begins with all the groups that are open at that time.
+    void pushMarker(char const* marker);
+    void popMarker();
     void insertEvent(char const* marker);
 
     inline bool isRecording() const { return mRecording != INVALID; }
@@ -187,9 +199,8 @@ private:
     int8_t mRecording;
     VulkanFencePool mFencePool;
     fvkutils::CommandBufferAgeCounter& mCounter;
+    VulkanGroupMarkers const& mGroupMarkers;
     std::function<void()> mDrainAllPools;
-
-    std::unique_ptr<VulkanGroupMarkers> mGroupMarkers;
 };
 
 // Manages a set of command buffers and semaphores, exposing an API that is significantly simpler
@@ -272,6 +283,7 @@ public:
 
     void pushGroupMarker(char const* str, VulkanGroupMarkers::Timestamp timestamp = {});
     void popGroupMarker();
+    // The event is dropped by the pools that have no current command buffer.
     void insertEventMarker(char const* string, uint32_t len);
     utils::CString getTopGroupMarker() const;
 
@@ -287,8 +299,9 @@ private:
     VulkanContext const& mContext;
     VulkanSemaphoreManager* mSemaphoreManager;
 
-    // Shared by both pools, so it must be declared (constructed) before and destroyed after them.
+    // Shared by both pools, so they must be declared (constructed) before and destroyed after them.
     fvkutils::CommandBufferAgeCounter mAgeCounter;
+    VulkanGroupMarkers mGroupMarkers;
 
     std::unique_ptr<CommandBufferPool> mPool;
     std::unique_ptr<CommandBufferPool> mProtectedPool;
