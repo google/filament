@@ -59,6 +59,44 @@ std::vector<std::unique_ptr<char[]>> churnHeapForMaterialParser() {
     return churn;
 }
 
+class SimpleMockDriver : public MockDriver {
+public:
+    SimpleMockDriver() {
+        using ::testing::_;
+        using ::testing::Return;
+        ON_CALL(*this, getFeatureLevel())
+                .WillByDefault(Return(backend::FeatureLevel::FEATURE_LEVEL_1));
+        ON_CALL(*this, isTextureFormatSupported(_)).WillByDefault(Return(true));
+        ON_CALL(*this, isRenderTargetFormatSupported(_)).WillByDefault(Return(true));
+        ON_CALL(*this, isTextureFormatMipmappable(_)).WillByDefault(Return(true));
+        ON_CALL(*this, isTextureFormatFilterable(_)).WillByDefault(Return(true));
+        ON_CALL(*this, getMaxTextureSize(_)).WillByDefault(Return(size_t(2048)));
+        ON_CALL(*this, getMaxUniformBufferSize()).WillByDefault(Return(size_t(65536)));
+        ON_CALL(*this, getUniformBufferOffsetAlignment()).WillByDefault(Return(size_t(256)));
+        ON_CALL(*this, getMaxDrawBuffers()).WillByDefault(Return(uint8_t(4)));
+    }
+    backend::Dispatcher getDispatcher() const noexcept override {
+        return backend::ConcreteDispatcher<SimpleMockDriver>::make();
+    }
+};
+
+class SimpleMockPlatform : public backend::Platform {
+public:
+    int getOSVersion() const noexcept override { return 0; }
+    utils::CString getDeviceInfo(DeviceInfoType, backend::Driver*) const override { return {}; }
+    backend::Driver* createDriver(void*, const DriverConfig&) override {
+        return new ::testing::NiceMock<SimpleMockDriver>();
+    }
+};
+
+struct EngineDestroyer {
+    void operator()(Engine* e) const noexcept {
+        if (e) {
+            Engine::destroy(&e);
+        }
+    }
+};
+
 #if defined(FILAMENT_SUPPORTS_MOTION_VECTORS)
 // Returns the motion vectors variants that FEngine::compile() would prepare for this view.
 std::vector<Variant> getMotionVectorsCompileVariants(View const* view, Material const* material,
@@ -2026,42 +2064,6 @@ TEST(Material, BuiltInMaterialsAreAlignedAndParseZeroCopy) {
 }
 
 TEST(Material, MisalignedStaticMaterialBufferAndDuplicatePendingSpecConstants) {
-    class SimpleMockDriver : public MockDriver {
-    public:
-        SimpleMockDriver() {
-            using ::testing::_;
-            using ::testing::Return;
-            ON_CALL(*this, getFeatureLevel())
-                    .WillByDefault(Return(backend::FeatureLevel::FEATURE_LEVEL_1));
-            ON_CALL(*this, isTextureFormatSupported(_)).WillByDefault(Return(true));
-            ON_CALL(*this, isRenderTargetFormatSupported(_)).WillByDefault(Return(true));
-            ON_CALL(*this, isTextureFormatMipmappable(_)).WillByDefault(Return(true));
-            ON_CALL(*this, isTextureFormatFilterable(_)).WillByDefault(Return(true));
-            ON_CALL(*this, getMaxTextureSize(_)).WillByDefault(Return(size_t(2048)));
-            ON_CALL(*this, getMaxUniformBufferSize()).WillByDefault(Return(size_t(65536)));
-            ON_CALL(*this, getUniformBufferOffsetAlignment()).WillByDefault(Return(size_t(256)));
-            ON_CALL(*this, getMaxDrawBuffers()).WillByDefault(Return(uint8_t(4)));
-        }
-        backend::Dispatcher getDispatcher() const noexcept override {
-            return backend::ConcreteDispatcher<SimpleMockDriver>::make();
-        }
-    };
-    class SimpleMockPlatform : public backend::Platform {
-    public:
-        int getOSVersion() const noexcept override { return 0; }
-        utils::CString getDeviceInfo(DeviceInfoType, backend::Driver*) const override { return {}; }
-        backend::Driver* createDriver(void*, const DriverConfig&) override {
-            return new ::testing::NiceMock<SimpleMockDriver>();
-        }
-    };
-    struct EngineDestroyer {
-        void operator()(Engine* e) const noexcept {
-            if (e) {
-                Engine::destroy(&e);
-            }
-        }
-    };
-
 #if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
     SimpleMockPlatform mockPlatform;
     std::unique_ptr<Engine, EngineDestroyer> vulkanEngine(Engine::Builder()
@@ -2157,6 +2159,111 @@ TEST(Material, MultiviewConfigFollowsBuildOption) {
 #endif
     Engine::destroy(&engine);
 }
+
+// The subpass input of a material is part of its descriptor set layout, after the samplers.
+TEST(Material, SubpassInputIsInDescriptorSetLayout) {
+    using namespace backend;
+    Engine* engine = Engine::create(Engine::Backend::NOOP);
+    ASSERT_NE(engine, nullptr);
+
+    filamat::MaterialBuilder::init();
+    filamat::MaterialBuilder builder;
+    builder.name("SubpassInput")
+            .materialDomain(MaterialDomain::POST_PROCESS)
+            .parameter("lut", SamplerType::SAMPLER_3D)
+            .subpass(SubpassType::SUBPASS_INPUT, Precision::MEDIUM, "colorBuffer")
+            .enableFramebufferFetch()
+            .targetApi(filamat::MaterialBuilder::TargetApi::VULKAN)
+            .material(R"(
+                void postProcess(inout PostProcessInputs postProcess) {
+                    postProcess.color = subpassLoad(materialParams_colorBuffer) +
+                            textureLod(materialParams_lut, vec3(0.5), 0.0);
+                }
+            )");
+    filamat::Package const package = builder.build(engine->getJobSystem());
+    filamat::MaterialBuilder::shutdown();
+    ASSERT_TRUE(package.isValid());
+
+    MaterialParser parser({ ShaderLanguage::SPIRV }, package.getData(), package.getSize());
+    ASSERT_EQ(parser.parse(), MaterialParser::ParseResult::SUCCESS);
+
+    MaterialParser::DescriptorSetLayoutContainer layout;
+    ASSERT_TRUE(parser.getDescriptorSetLayout(&layout));
+    ASSERT_EQ(layout.descriptors.size(), 3);
+    EXPECT_EQ(layout.descriptors[0].type, DescriptorType::UNIFORM_BUFFER);
+    EXPECT_EQ(layout.descriptors[0].binding, 0);
+    EXPECT_EQ(layout.descriptors[1].type, DescriptorType::SAMPLER_3D_FLOAT);
+    EXPECT_EQ(layout.descriptors[1].binding, 1);
+    EXPECT_EQ(layout.descriptors[2].type, DescriptorType::INPUT_ATTACHMENT);
+    EXPECT_EQ(layout.descriptors[2].binding, 2);
+    EXPECT_EQ(layout.descriptors[2].stageFlags, ShaderStageFlags::FRAGMENT);
+
+    MaterialParser::DescriptorBindingsContainer bindings;
+    ASSERT_TRUE(parser.getDescriptorBindings(&bindings));
+    auto const& perMaterial = bindings[+DescriptorSetBindingPoints::PER_MATERIAL];
+    ASSERT_EQ(perMaterial.size(), 3);
+    EXPECT_EQ(perMaterial[2].type, DescriptorType::INPUT_ATTACHMENT);
+    EXPECT_EQ(perMaterial[2].binding, 2);
+    EXPECT_STREQ(perMaterial[2].name.c_str(), "materialParams_colorBuffer");
+
+    // The layout and the bindings are also cross-checked when a material is created.
+    Material* const material = FMaterial::DefaultMaterialBuilder()
+            .package(package.getData(), package.getSize())
+            .build(*engine);
+    EXPECT_NE(material, nullptr);
+    engine->destroy(material);
+    Engine::destroy(&engine);
+}
+
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+// Vulkan materials used to have no descriptor for their subpass input, without a change of version.
+TEST(Material, RejectVulkanSubpassInputWithoutDescriptor) {
+    SimpleMockPlatform mockPlatform;
+    std::unique_ptr<Engine, EngineDestroyer> engine(Engine::Builder()
+            .backend(Engine::Backend::VULKAN)
+            .platform(&mockPlatform)
+            .build());
+    ASSERT_NE(engine, nullptr);
+
+    filamat::MaterialBuilder::init();
+    filamat::MaterialBuilder builder;
+    builder.name("SubpassInputWithoutDescriptor")
+            .materialDomain(MaterialDomain::POST_PROCESS)
+            .subpass(backend::SubpassType::SUBPASS_INPUT, backend::Precision::MEDIUM, "colorBuffer")
+            .enableFramebufferFetch()
+            .targetApi(filamat::MaterialBuilder::TargetApi::VULKAN)
+            .material(R"(
+                void postProcess(inout PostProcessInputs postProcess) {
+                    postProcess.color = subpassLoad(materialParams_colorBuffer);
+                }
+            )");
+    filamat::Package const package = builder.build(engine->getJobSystem());
+    filamat::MaterialBuilder::shutdown();
+    ASSERT_TRUE(package.isValid());
+
+    Material* const material = FMaterial::DefaultMaterialBuilder()
+            .package(package.getData(), package.getSize())
+            .build(*engine);
+    EXPECT_NE(material, nullptr);
+    engine->destroy(material);
+
+    // Remove the last descriptor, which is the one of the subpass input.
+    std::vector<uint8_t> legacy(package.getData(), package.getData() + package.getSize());
+    for (auto const type : { filamat::MaterialDescriptorSetLayoutInfo,
+                 filamat::MaterialDescriptorBindingsInfo }) {
+        filaflat::ChunkContainer container(legacy.data(), legacy.size());
+        ASSERT_TRUE(container.parse());
+        ASSERT_TRUE(container.hasChunk(type));
+        uint8_t& descriptorCount =
+                legacy[container.getChunkRange(type).first - legacy.data()];
+        ASSERT_EQ(descriptorCount, 2);
+        descriptorCount = 1;
+    }
+    EXPECT_EQ(FMaterial::DefaultMaterialBuilder()
+            .package(legacy.data(), legacy.size())
+            .build(*engine), nullptr);
+}
+#endif
 
 INSTANTIATE_TEST_SUITE_P(MaterialInstanceTest, SpecializedInstanceLifetimeTest,
         testing::Combine(testing::Bool(), testing::Bool()),

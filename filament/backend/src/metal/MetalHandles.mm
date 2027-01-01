@@ -1613,8 +1613,8 @@ id<MTLArgumentEncoder> MetalDescriptorSetLayout::getArgumentEncoderSlow(id<MTLDe
                 break;
             }
             case DescriptorType::INPUT_ATTACHMENT:
-                // TODO: support INPUT_ATTACHMENT
-                assert_invariant(false);
+                // Subpass inputs are read with programmable blending, they don't have an entry in
+                // the argument buffer.
                 break;
         }
     }
@@ -1783,7 +1783,7 @@ id<MTLBuffer> MetalDescriptorSet::finalizeAndGetBuffer(MetalDriver* driver, Shad
                 break;
             }
             case DescriptorType::INPUT_ATTACHMENT:
-                assert_invariant(false);
+                // Not part of the argument buffer, see getArgumentEncoderSlow().
                 break;
         }
     }

@@ -1167,8 +1167,9 @@ uint16_t VulkanPipelineCache::computeDirtyDynamicState() noexcept {
     if (mHasColorWriteEnable && mStaticPipelineKey.rasterState.colorTargetCount > 0) {
         bool const isMaskDirty = mDynamicPipelineKey.rasterState.colorWriteMask !=
                                  mBoundDynamicState.rasterState.colorWriteMask;
+        // The next subpass can have more color attachments than the current one.
         bool const isTargetCountDirty = mStaticPipelineKey.rasterState.colorTargetCount !=
-                                        mBoundPipeline.rasterState.colorTargetCount;
+                                        mBoundDynamicState.rasterState.colorTargetCount;
         if (isMaskDirty || isTargetCountDirty) {
             dirty |= DIRTY_COLOR_WRITE_ENABLE;
         }
@@ -1266,6 +1267,8 @@ void VulkanPipelineCache::bindDynamicState(VkCommandBuffer cmdbuffer, uint16_t d
     if (dirtyMask & DIRTY_COLOR_WRITE_ENABLE) {
         mBoundDynamicState.rasterState.colorWriteMask =
                 mDynamicPipelineKey.rasterState.colorWriteMask;
+        mBoundDynamicState.rasterState.colorTargetCount =
+                mStaticPipelineKey.rasterState.colorTargetCount;
         VkBool32 const enableWrite =
                 mDynamicPipelineKey.rasterState.colorWriteMask ? VK_TRUE : VK_FALSE;
         VkBool32 writeEnables[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT];

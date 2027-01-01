@@ -67,6 +67,7 @@ if (FILAMENT_BUILD_TESTING)
                 test_BufferPoolAllocator.cpp
                 test_BufferStuffingDetector.cpp
                 test_CircularQueue.cpp
+                test_ColorGradingSubpass.cpp
                 test_compact.cpp
                 test_DeformationAndViewMemory.cpp
                 test_EngineAndPostProcessMemory.cpp

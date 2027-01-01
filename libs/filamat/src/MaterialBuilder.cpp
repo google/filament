@@ -691,10 +691,14 @@ void MaterialBuilder::prepareToBuild(MaterialInfo& info) noexcept {
     for (size_t i = 0, c = mSubpassCount; i < c; i++) {
         auto const& param = mSubpasses[i];
         assert_invariant(param.isSubpass());
+        FILAMENT_CHECK_PRECONDITION(binding < filament::backend::MAX_DESCRIPTOR_COUNT)
+                << "Exceeded maximum number of descriptor bindings ("
+                << filament::backend::MAX_DESCRIPTOR_COUNT << ").";
         // For now, we only support a single subpass for attachment 0.
-        // Subpasses belong to the "MaterialParams" block.
+        // Subpasses belong to the "MaterialParams" block. Their bindings come after the samplers'.
         info.subpass = { CString("MaterialParams"), param.name, param.subpassType,
-                         param.format, param.precision, 0, 0 };
+                         param.format, param.precision, 0, uint8_t(binding) };
+        binding++;
     }
 
     for (auto const& buffer : mBuffers) {
@@ -1761,8 +1765,8 @@ void MaterialBuilder::writeCommonChunks(ChunkContainer& container, MaterialInfo&
     container.push<MaterialSamplerInterfaceBlockChunk>(info.sib);
 
     // Descriptor layout and descriptor name/binding mapping
-    container.push<MaterialDescriptorBindingsChuck>(info.sib);
-    container.push<MaterialDescriptorSetLayoutChunk>(info.sib);
+    container.push<MaterialDescriptorBindingsChuck>(info.sib, info.subpass);
+    container.push<MaterialDescriptorSetLayoutChunk>(info.sib, info.subpass);
 
     // User constant parameters
     FixedCapacityVector<MaterialConstant> constantsEntry(mConstants.size());

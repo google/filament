@@ -163,6 +163,9 @@ private:
     VkImageUsageFlags const mUsage;
     bool const mIsProtected;
 
+    // See VulkanTexture::getStorageId().
+    uint64_t const mStorageId;
+
     // Track the image layout of each subresource using a sparse range map.
     utils::RangeMap<uint32_t, VulkanLayout> mSubresourceLayouts;
     using ImageViewHash = utils::hash::MurmurHashFn<ImageViewKey>;
@@ -237,6 +240,13 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
     }
     VkImage getVkImage() const {
         return mState->mTextureImage;
+    }
+
+    // Identifies the VkImage of this texture and its VkImageViews. Unlike Vulkan handles, which a
+    // driver may reuse for a new object once the previous one is destroyed, this is never reused
+    // (and it is never 0). Textures that are views of one another share the same id.
+    uint64_t getStorageId() const {
+        return mState->mStorageId;
     }
 
     VulkanLayout getLayout(uint32_t layer, uint32_t level) const;

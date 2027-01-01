@@ -65,6 +65,9 @@ struct VulkanRenderPassContext {
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass {};
     RenderPassParams params = {};
     int currentSubpass = 0;
+    // The dynamic state that is currently set.
+    VkViewport viewport = {};
+    VkRect2D scissor = {};
 };
 
 /** 

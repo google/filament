@@ -450,12 +450,14 @@ uint8_t VulkanRenderTarget::getColorTargetCount(const VulkanRenderPassContext& p
     if (!mOffscreen) {
         return 1;
     }
-    if (pass.currentSubpass == 1) {
+    if (pass.params.subpassMask == 0 || pass.currentSubpass == 1) {
         return mInfo->colors.count();
     }
+    // The first subpass only writes to the attachments that the second subpass reads as inputs.
+    // This must match the render pass created by VulkanFboCache::getRenderPass().
     uint8_t count = 0;
     mInfo->colors.forEachSetBit([&count, &pass](size_t index) {
-        if (!(pass.params.subpassMask & (1 << index))) {
+        if (pass.params.subpassMask & (1u << index)) {
             count++;
         }
     });

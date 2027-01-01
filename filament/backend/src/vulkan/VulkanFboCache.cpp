@@ -155,19 +155,21 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
     const bool hasDepth = fvkutils::isVkDepthFormat(config.base.depthStencilFormat);
     const bool hasStencil = fvkutils::isVkStencilFormat(config.base.depthStencilFormat);
     const bool hasDepthOrStencil = hasDepth || hasStencil;
+    const bool needsResolve = config.base.needsResolveMask != 0;
 
     VkSubpassDescription subpasses[2] = {{
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
         .pInputAttachments = nullptr,
         .pColorAttachments = colorAttachmentRefs[0],
-        .pResolveAttachments = resolveAttachmentRef,
+        // The attachments are resolved once, at the end of the last subpass.
+        .pResolveAttachments = needsResolve && !hasSubpasses ? resolveAttachmentRef : nullptr,
         .pDepthStencilAttachment = hasDepthOrStencil ? &depthStencilAttachmentRef : nullptr
     },
     {
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
         .pInputAttachments = inputAttachmentRef,
         .pColorAttachments = colorAttachmentRefs[1],
-        .pResolveAttachments = resolveAttachmentRef,
+        .pResolveAttachments = needsResolve ? resolveAttachmentRef : nullptr,
         .pDepthStencilAttachment = hasDepthOrStencil ? &depthStencilAttachmentRef : nullptr
     }};
 
@@ -176,16 +178,54 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
     // Note that this needs to have the same ordering as the corollary array in getFramebuffer.
     VkAttachmentDescription attachments[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT + MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT + 1] = {};
 
-    // We support 2 subpasses, which means we need to supply 1 dependency struct.
-    VkSubpassDependency dependencies[1] = {{
+    // We support 2 subpasses, the second one reads the output of the first one as an input
+    // attachment. All the dependencies between them are framebuffer-local, so that tile-based GPUs
+    // can keep the attachments in tile memory.
+    constexpr VkPipelineStageFlags DEPTH_STENCIL_STAGES =
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    VkDependencyFlags const localDependencyFlags = VK_DEPENDENCY_BY_REGION_BIT |
+            (config.base.viewCount > 1 ? VK_DEPENDENCY_VIEW_LOCAL_BIT : 0);
+    VkSubpassDependency dependencies[3] = {{
         .srcSubpass = 0,
+        .dstSubpass = 1,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dependencyFlags = localDependencyFlags,
+    },
+    // The input attachment is also a color attachment of the second subpass.
+    {
+        .srcSubpass = 1,
         .dstSubpass = 1,
         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+        .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+        .dependencyFlags = localDependencyFlags,
+    },
+    // The input attachment goes back from GENERAL to its final layout at the end of the render
+    // pass. The implicit dependency doesn't make that transition visible to later commands. This
+    // also covers the next render pass that writes to the same attachment: if it isn't sampleable,
+    // there is no barrier in between (see VulkanRenderTarget::emitBarriersEndRenderPass()).
+    {
+        .srcSubpass = 1,
+        .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
     }};
+    if (hasDepthOrStencil) {
+        // Both subpasses use the same depth/stencil attachment.
+        dependencies[0].srcStageMask |= DEPTH_STENCIL_STAGES;
+        dependencies[0].dstStageMask |= DEPTH_STENCIL_STAGES;
+        dependencies[0].srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dependencies[0].dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
 
     VkRenderPassCreateInfo renderPassInfo {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
@@ -193,7 +233,7 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
         .pAttachments = attachments,
         .subpassCount = hasSubpasses ? 2u : 1u,
         .pSubpasses = subpasses,
-        .dependencyCount = hasSubpasses ? 1u : 0u,
+        .dependencyCount = hasSubpasses ? 3u : 0u,
         .pDependencies = dependencies
     };
 
@@ -242,18 +282,23 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
             // to supply Vulkan with all the information needed.
             assert_invariant(config.base.subpassMask == 1);
 
+            VkImageLayout secondSubpassLayout = subpassLayout;
             if (config.base.subpassMask & (1 << i)) {
                 index = subpasses[0].colorAttachmentCount++;
                 colorAttachmentRefs[0][index].layout = subpassLayout;
                 colorAttachmentRefs[0][index].attachment = attachmentIndex;
 
+                // GENERAL is the only layout that allows an attachment to be both read as an input
+                // and written as a color attachment in the same subpass.
+                secondSubpassLayout = VK_IMAGE_LAYOUT_GENERAL;
+
                 index = subpasses[1].inputAttachmentCount++;
-                inputAttachmentRef[index].layout = subpassLayout;
+                inputAttachmentRef[index].layout = secondSubpassLayout;
                 inputAttachmentRef[index].attachment = attachmentIndex;
             }
 
             index = subpasses[1].colorAttachmentCount++;
-            colorAttachmentRefs[1][index].layout = subpassLayout;
+            colorAttachmentRefs[1][index].layout = secondSubpassLayout;
             colorAttachmentRefs[1][index].attachment = attachmentIndex;
         }
 

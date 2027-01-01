@@ -38,6 +38,7 @@
 #include <gtest/gtest.h>
 #include <spirv/unified1/spirv.hpp>
 
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -2053,6 +2054,125 @@ TEST_F(MaterialCompiler, MetalSkipsStereoVariants) {
         EXPECT_FALSE(filament::Variant::isStereoVariant(variant));
     });
     EXPECT_TRUE(sawVertex);
+}
+
+static MaterialBuilder createSubpassPostProcessBuilder() {
+    static const std::string postProcessCode = R"(
+        void postProcess(inout PostProcessInputs postProcess) {
+            vec4 color = subpassLoad(materialParams_colorBuffer) * materialParams.scale;
+            postProcess.color = color + textureLod(materialParams_first, vec2(0.5), 0.0) +
+                    textureLod(materialParams_second, vec2(0.5), 0.0);
+        }
+    )";
+    MaterialBuilder builder;
+    builder.materialDomain(MaterialBuilder::MaterialDomain::POST_PROCESS);
+    builder.material(postProcessCode.c_str());
+    builder.parameter("first", MaterialBuilder::SamplerType::SAMPLER_2D);
+    builder.parameter("scale", MaterialBuilder::UniformType::FLOAT4);
+    builder.parameter("second", MaterialBuilder::SamplerType::SAMPLER_2D);
+    builder.subpass(MaterialBuilder::SubpassType::SUBPASS_INPUT,
+            MaterialBuilder::ParameterPrecision::MEDIUM, "colorBuffer");
+    builder.enableFramebufferFetch();
+    builder.platform(MaterialBuilder::Platform::MOBILE);
+    return builder;
+}
+
+// The subpass input must not share its binding with another descriptor of the material.
+TEST_F(MaterialCompiler, VulkanSubpassInputHasItsOwnBinding) {
+    MaterialBuilder builder = createSubpassPostProcessBuilder();
+    builder.targetApi(MaterialBuilder::TargetApi::VULKAN);
+    Package const pkg = builder.build(*jobSystem);
+    ASSERT_TRUE(pkg.isValid());
+
+    filaflat::ShaderContent content;
+    ASSERT_TRUE(extractFragmentShader(pkg, filamat::ChunkType::MaterialSpirv,
+            filamat::ChunkType::DictionarySpirv, content));
+
+    struct Descriptor {
+        uint32_t set = UINT32_MAX;
+        uint32_t binding = UINT32_MAX;
+        bool isSubpassInput = false;
+    };
+    std::map<uint32_t, Descriptor> descriptors;
+    constexpr size_t HEADER_SIZE = 5;
+    uint32_t const* const words = reinterpret_cast<uint32_t const*>(content.data());
+    size_t const wordCount = content.size() / sizeof(uint32_t);
+    for (size_t i = HEADER_SIZE; i < wordCount;) {
+        uint32_t const instLen = words[i] >> 16;
+        ASSERT_GT(instLen, 0);
+        if ((words[i] & 0xFFFF) == spv::Op::OpDecorate && instLen >= 4) {
+            uint32_t const id = words[i + 1];
+            switch (words[i + 2]) {
+                case spv::Decoration::DecorationDescriptorSet:
+                    descriptors[id].set = words[i + 3];
+                    break;
+                case spv::Decoration::DecorationBinding:
+                    descriptors[id].binding = words[i + 3];
+                    break;
+                case spv::Decoration::DecorationInputAttachmentIndex:
+                    EXPECT_EQ(words[i + 3], 0);
+                    descriptors[id].isSubpassInput = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+        i += instLen;
+    }
+
+    // The uniform buffer, the two samplers, then the subpass input.
+    constexpr uint32_t PER_MATERIAL_SET = 2;
+    std::map<uint32_t, bool> perMaterial; // binding -> isSubpassInput
+    for (auto const& [id, descriptor] : descriptors) {
+        if (descriptor.set == PER_MATERIAL_SET) {
+            auto const [pos, inserted] =
+                    perMaterial.emplace(descriptor.binding, descriptor.isSubpassInput);
+            EXPECT_TRUE(inserted) << "binding " << descriptor.binding << " is used twice";
+        } else {
+            EXPECT_FALSE(descriptor.isSubpassInput);
+        }
+    }
+    std::map<uint32_t, bool> const expected = {
+        { 0, false }, { 1, false }, { 2, false }, { 3, true } };
+    EXPECT_EQ(perMaterial, expected);
+}
+
+// Metal reads subpass inputs with programmable blending. They must not be added to the argument
+// buffer, whose layout must match the one created by the Metal backend.
+TEST_F(MaterialCompiler, MetalSubpassInputIsNotInArgumentBuffer) {
+    for (auto const optimization : { MaterialBuilder::Optimization::NONE,
+                 MaterialBuilder::Optimization::PERFORMANCE }) {
+        MaterialBuilder builder = createSubpassPostProcessBuilder();
+        builder.targetApi(MaterialBuilder::TargetApi::METAL);
+        builder.optimization(optimization);
+        Package const pkg = builder.build(*jobSystem);
+        ASSERT_TRUE(pkg.isValid());
+
+        filaflat::ShaderContent content;
+        ASSERT_TRUE(extractFragmentShader(pkg, filamat::ChunkType::MaterialMetal,
+                filamat::ChunkType::DictionaryText, content));
+        std::string const msl(reinterpret_cast<char const*>(content.data()), content.size());
+
+        EXPECT_NE(msl.find("materialParams_colorBuffer [[color(0)]]"), std::string::npos);
+        // Two entries for each of the samplers, and one for the uniform buffer.
+        EXPECT_NE(msl.find("[[id(0)]]"), std::string::npos);
+        EXPECT_NE(msl.find("[[id(5)]]"), std::string::npos);
+        EXPECT_EQ(msl.find("[[id(6)]]"), std::string::npos);
+    }
+}
+
+TEST_F(MaterialCompiler, OpenGLSubpassInputUsesFramebufferFetch) {
+    MaterialBuilder builder = createSubpassPostProcessBuilder();
+    builder.targetApi(MaterialBuilder::TargetApi::OPENGL);
+    Package const pkg = builder.build(*jobSystem);
+    ASSERT_TRUE(pkg.isValid());
+
+    filaflat::ShaderContent content;
+    ASSERT_TRUE(extractFragmentShader(pkg, filamat::ChunkType::MaterialGlsl,
+            filamat::ChunkType::DictionaryText, content));
+    std::string const glsl(reinterpret_cast<char const*>(content.data()), content.size());
+    EXPECT_NE(glsl.find("GL_EXT_shader_framebuffer_fetch"), std::string::npos);
+    EXPECT_EQ(glsl.find("subpassInput"), std::string::npos);
 }
 
 int main(int argc, char** argv) {

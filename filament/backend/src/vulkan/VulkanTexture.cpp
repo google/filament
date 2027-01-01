@@ -32,6 +32,8 @@
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>
 
+#include <atomic>
+
 using namespace bluevk;
 
 namespace filament::backend {
@@ -308,6 +310,12 @@ uint8_t getAlignmentForBufferToImageCopy(VkFormat format) {
     return fvkutils::getTexelBlockSize(format);
 }
 
+uint64_t generateStorageId() noexcept {
+    // There can be several engines, each with its own backend thread.
+    static std::atomic<uint64_t> sNextId{ 1 };
+    return sNextId.fetch_add(1, std::memory_order_relaxed);
+}
+
 } // anonymous namespace
 
 VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommands* commands,
@@ -332,7 +340,8 @@ VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommand
               stagingLogicalHeight, std::move(ahBuffer) },
       mDefaultLayout(getDefaultLayoutImpl(usage)),
       mUsage(usage),
-      mIsProtected(isProtected) {
+      mIsProtected(isProtected),
+      mStorageId(generateStorageId()) {
     assert_invariant(mTextureImageMemory == VK_NULL_HANDLE ||
                      mTextureImageAllocation == VK_NULL_HANDLE);
 }
