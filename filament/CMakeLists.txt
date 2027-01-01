@@ -278,6 +278,7 @@ set(PRIVATE_HDRS
 set(MATERIAL_SRCS
         src/materials/antiAliasing/fxaa/fxaa.mat
         src/materials/antiAliasing/taa/taa.mat
+        src/materials/antiAliasing/taa/taaDebugCopy.mat
         src/materials/blitArray.mat
         src/materials/blitDepth.mat
         src/materials/blitLow.mat

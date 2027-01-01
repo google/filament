@@ -1,0 +1,35 @@
+material {
+    name : taaDebugCopy,
+    parameters : [
+        {
+            type : sampler2d,
+            name : source,
+            precision : high,
+            filterable : false
+        },
+        {
+            type : float2,
+            name : uvScale,
+            precision : high
+        }
+    ],
+    variables : [
+        vertex
+    ],
+    domain : postprocess,
+    depthWrite : false,
+    depthCulling : false
+}
+
+vertex {
+    void postProcessVertex(inout PostProcessVertexInputs postProcess) {
+        highp vec2 uv = postProcess.normalizedUV * materialParams.uvScale;
+        postProcess.vertex.xy = uvToRenderTargetUV(uv);
+    }
+}
+
+fragment {
+    void postProcess(inout PostProcessInputs postProcess) {
+        postProcess.color = textureLod(materialParams_source, variable_vertex.xy, 0.0);
+    }
+}

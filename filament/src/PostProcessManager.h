@@ -44,6 +44,7 @@
 #include <backend/PipelineState.h>
 
 #include <utils/Slice.h>
+#include <utils/StaticString.h>
 
 #include <math/vec2.h>
 #include <math/vec4.h>
@@ -70,6 +71,7 @@ class FrameGraph;
 class RenderPass;
 class RenderPassBuilder;
 class ShadowMapManager;
+class Texture;
 class UboManager;
 struct CameraInfo;
 
@@ -140,6 +142,12 @@ public:
     void readbackMotionVectors(FrameGraph& fg, FrameGraphId<FrameGraphTexture> input,
             bool hasData, Viewport const& xvp, backend::Handle<backend::HwTexture> output,
             math::uint2 outputSize) noexcept;
+
+    // Zero-perturbation side-tap for DebugRegistry::setTaaDebugCapture(): samples `src` using
+    // SAMPLEABLE only (never adding BLIT_SRC) into a caller-owned COLOR_ATTACHMENT texture.
+    void copyTextureForTaaDebug(FrameGraph& fg, utils::StaticString passName,
+            FrameGraphId<FrameGraphTexture> src, Texture* dstTexture,
+            uint32_t materialTag) noexcept;
 
     // reflections pass
     FrameGraphId<FrameGraphTexture> ssr(FrameGraph& fg,
@@ -277,6 +285,8 @@ public:
             FrameGraphId<FrameGraphTexture> objectMotionVectors,
             Viewport const& xvp,
             Viewport const& vp,
+            CameraInfo const& cameraInfo,
+            math::mat4f const& unpaddedProjection,
             FrameHistory& frameHistory,
             FrameHistoryEntry::TemporalAA FrameHistoryEntry::*pTaa,
             TemporalAntiAliasingOptions const& taaOptions,

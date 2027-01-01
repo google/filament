@@ -55,6 +55,7 @@ ALLOWED_STATIC_FILES: dict[str, tuple[str, str]] = {
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 SAFE_RUN_ID_RE = re.compile(r"^run_[0-9]+$")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+NPY_MAGIC = b"\x93NUMPY"
 
 FRAME_SERIES_PREFIXES: dict[str, str] = {
     "rmse_frame_": "rmse",
@@ -162,6 +163,12 @@ class ScenarioAssets:
     perf_capture: str | None = None
     perf_aliased_reference: str | None = None
     perf_aliased_diff: str | None = None
+    dev_manifest_url: str | None = None
+    dev_tensor_url_prefix: str | None = None
+    dev_preview_url_prefix: str | None = None
+    dev_buffers: list[str] = field(default_factory=list)
+    dev_warmup_count: int = 0
+    dev_capture_count: int = 0
 
 
 @dataclass
@@ -245,6 +252,23 @@ def _scan_scenario_dir(run_id: str, subdir: Path) -> ScenarioAssets | None:
             assets.perf_aliased_diff = url_for(name)
             has_any = True
 
+    dev_manifest_path = subdir / "dev" / "dev_frames.json"
+    if dev_manifest_path.is_file():
+        try:
+            dev_raw = json.loads(dev_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            dev_raw = None
+        if isinstance(dev_raw, dict):
+            assets.dev_manifest_url = f"/api/runs/{run_id}/dev/{dir_name}/frames.json"
+            assets.dev_tensor_url_prefix = f"/api/runs/{run_id}/dev/{dir_name}/tensor/"
+            assets.dev_preview_url_prefix = f"/api/runs/{run_id}/dev/{dir_name}/preview/"
+            raw_bufs = dev_raw.get("buffers")
+            if isinstance(raw_bufs, list):
+                assets.dev_buffers = [str(b) for b in raw_bufs if isinstance(b, str)]
+            assets.dev_warmup_count = int(dev_raw.get("warmup_frames_captured", 0))
+            assets.dev_capture_count = int(dev_raw.get("capture_frames_captured", 0))
+            has_any = True
+
     return assets if has_any else None
 
 
@@ -255,7 +279,11 @@ def _looks_like_dump_dir(directory: Path) -> bool:
         return True
     for child in directory.iterdir():
         if child.is_dir() and "_x" in child.name:
-            if (child / "capture_00.png").is_file() or (child / "perf_capture.png").is_file():
+            if (
+                (child / "capture_00.png").is_file()
+                or (child / "perf_capture.png").is_file()
+                or (child / "dev" / "dev_frames.json").is_file()
+            ):
                 return True
     return False
 
@@ -659,6 +687,18 @@ def build_manifest(runs: Sequence[LoadedRun]) -> dict[str, Any]:
                     "perf_capture": sc.assets.perf_capture,
                     "perf_aliased_reference": sc.assets.perf_aliased_reference,
                     "perf_aliased_diff": sc.assets.perf_aliased_diff,
+                    "dev": (
+                        {
+                            "manifest_url": sc.assets.dev_manifest_url,
+                            "tensor_url_prefix": sc.assets.dev_tensor_url_prefix,
+                            "preview_url_prefix": sc.assets.dev_preview_url_prefix,
+                            "buffers": sc.assets.dev_buffers,
+                            "warmup_count": sc.assets.dev_warmup_count,
+                            "capture_count": sc.assets.dev_capture_count,
+                        }
+                        if sc.assets.dev_manifest_url
+                        else None
+                    ),
                 }
             sc_payload[s_key] = {
                 "regime": sc.regime,
@@ -680,7 +720,14 @@ def build_manifest(runs: Sequence[LoadedRun]) -> dict[str, Any]:
             }
         )
 
+    has_dev = any(
+        sc.assets is not None and sc.assets.dev_manifest_url is not None
+        for r in runs
+        for sc in r.scenarios.values()
+    )
+
     return {
+        "has_dev": has_dev,
         "scenarios": ordered_scenarios,
         "runs": runs_payload,
         "schedule_warnings": schedule_warnings,
@@ -823,7 +870,148 @@ def create_request_handler(state: ViewerState) -> type[BaseHTTPRequestHandler]:
                 self._serve_run_image(run_id, raw_scenario, raw_filename, send_body=send_body)
                 return
 
+            # Route: /api/runs/<run_id>/dev/<scenario_dir>/frames.json
+            if (
+                len(parts) == 7
+                and parts[0] == ""
+                and parts[1] == "api"
+                and parts[2] == "runs"
+                and parts[4] == "dev"
+                and parts[6] == "frames.json"
+            ):
+                run_id = urllib.parse.unquote(parts[3])
+                raw_scenario = urllib.parse.unquote(parts[5])
+                self._serve_dev_manifest(run_id, raw_scenario, send_body=send_body)
+                return
+
+            # Route: /api/runs/<run_id>/dev/<scenario_dir>/(tensor|preview)/<filename>
+            if (
+                len(parts) == 8
+                and parts[0] == ""
+                and parts[1] == "api"
+                and parts[2] == "runs"
+                and parts[4] == "dev"
+                and parts[6] in ("tensor", "preview")
+            ):
+                run_id = urllib.parse.unquote(parts[3])
+                raw_scenario = urllib.parse.unquote(parts[5])
+                kind = parts[6]
+                raw_filename = urllib.parse.unquote(parts[7])
+                self._serve_dev_file(run_id, raw_scenario, kind, raw_filename, send_body=send_body)
+                return
+
             self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
+
+        def _resolve_dev_dir(self, run_id: str, raw_scenario: str) -> Path | None:
+            if not SAFE_RUN_ID_RE.match(run_id):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid run identifier")
+                return None
+
+            run = state.runs_by_id.get(run_id)
+            if run is None or run.dump_dir is None:
+                self._send_error_json(HTTPStatus.NOT_FOUND, "Run or dump directory not found")
+                return None
+
+            if "/" in raw_scenario or "\\" in raw_scenario or ".." in raw_scenario:
+                self._send_error_json(HTTPStatus.FORBIDDEN, "Invalid path segment")
+                return None
+
+            scenario_seg = os.path.basename(raw_scenario)
+            if scenario_seg != raw_scenario or not SAFE_SEGMENT_RE.match(scenario_seg):
+                self._send_error_json(HTTPStatus.FORBIDDEN, "Disallowed scenario segment")
+                return None
+
+            dump_root = run.dump_dir.resolve()
+            dev_dir = (dump_root / scenario_seg / "dev").resolve()
+            if not str(dev_dir).startswith(str(dump_root) + os.sep) or not dev_dir.is_dir():
+                self._send_error_json(HTTPStatus.NOT_FOUND, "Dev capture directory not found")
+                return None
+            return dev_dir
+
+        def _serve_dev_manifest(
+            self, run_id: str, raw_scenario: str, *, send_body: bool
+        ) -> None:
+            dev_dir = self._resolve_dev_dir(run_id, raw_scenario)
+            if dev_dir is None:
+                return
+            candidate = (dev_dir / "dev_frames.json").resolve()
+            if not str(candidate).startswith(str(dev_dir) + os.sep) or not candidate.is_file():
+                self._send_error_json(HTTPStatus.NOT_FOUND, "Dev manifest not found")
+                return
+            try:
+                raw_bytes = candidate.read_bytes()
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    self._send_error_json(HTTPStatus.FORBIDDEN, "Invalid dev manifest format")
+                    return
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "Unable to read dev manifest")
+                return
+
+            self.send_response(int(HTTPStatus.OK))
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self._send_security_headers("no-store")
+            self.end_headers()
+            if send_body:
+                self.wfile.write(raw_bytes)
+
+        def _serve_dev_file(
+            self,
+            run_id: str,
+            raw_scenario: str,
+            kind: str,
+            raw_filename: str,
+            *,
+            send_body: bool,
+        ) -> None:
+            dev_dir = self._resolve_dev_dir(run_id, raw_scenario)
+            if dev_dir is None:
+                return
+
+            if "/" in raw_filename or "\\" in raw_filename or ".." in raw_filename:
+                self._send_error_json(HTTPStatus.FORBIDDEN, "Invalid path segment")
+                return
+
+            expected_ext = ".npy" if kind == "tensor" else ".png"
+            file_seg = os.path.basename(raw_filename)
+            if (
+                file_seg != raw_filename
+                or not SAFE_SEGMENT_RE.match(file_seg)
+                or not file_seg.lower().endswith(expected_ext)
+            ):
+                self._send_error_json(HTTPStatus.FORBIDDEN, "Disallowed dev filename")
+                return
+
+            candidate = (dev_dir / file_seg).resolve()
+            if not str(candidate).startswith(str(dev_dir) + os.sep) or not candidate.is_file():
+                self._send_error_json(HTTPStatus.NOT_FOUND, "Dev asset not found")
+                return
+
+            try:
+                data = candidate.read_bytes()
+            except OSError:
+                self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "Unable to read dev asset")
+                return
+
+            if kind == "tensor":
+                if len(data) < len(NPY_MAGIC) or data[: len(NPY_MAGIC)] != NPY_MAGIC:
+                    self._send_error_json(HTTPStatus.FORBIDDEN, "Invalid NPY file header")
+                    return
+                content_type = "application/octet-stream"
+            else:
+                if len(data) < len(PNG_MAGIC) or data[: len(PNG_MAGIC)] != PNG_MAGIC:
+                    self._send_error_json(HTTPStatus.FORBIDDEN, "Invalid PNG file header")
+                    return
+                content_type = "image/png"
+
+            self.send_response(int(HTTPStatus.OK))
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self._send_security_headers("private, max-age=300")
+            self.end_headers()
+            if send_body:
+                self.wfile.write(data)
 
         def _serve_run_image(
             self, run_id: str, raw_scenario: str, raw_filename: str, *, send_body: bool
@@ -960,7 +1148,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"  Runs : {len(runs)}")
     for idx, r in enumerate(runs, start=1):
         dump_status = f"dumps: {r.dump_dir}" if r.dump_dir else "metrics-only (no -d dump dir)"
-        print(f"    [{idx}] {r.label}  ({len(r.scenarios)} scenarios, {dump_status})")
+        dev_count = sum(
+            1 for sc in r.scenarios.values() if sc.assets is not None and sc.assets.dev_manifest_url
+        )
+        dev_tag = f", {dev_count} dev" if dev_count > 0 else ""
+        print(f"    [{idx}] {r.label}  ({len(r.scenarios)} scenarios{dev_tag}, {dump_status})")
     print("  Press Ctrl+C to stop.")
     print("========================================================================")
 

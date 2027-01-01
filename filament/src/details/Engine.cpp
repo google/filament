@@ -360,6 +360,10 @@ FEngine::FEngine(Builder const& builder, Config const& validatedConfig) :
     // Renderer debug flags
     mDebugRegistry.registerProperty("d.renderer.disable_set_presentation_time",
             &debug.renderer.disable_set_presentation_time);
+    mDebugRegistry.registerDataSource("d.taa.last_frame_metadata",
+            [this]() noexcept -> utils::InternalDebugRegistry::DataSource {
+                return { &debug.taa.lastFrameMetadata, 1 };
+            });
 }
 
 uint32_t FEngine::getJobSystemThreadPoolSize(Config const& config) noexcept {

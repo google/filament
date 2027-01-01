@@ -600,10 +600,17 @@ def build_harness_flags(
     resolution: str | None = None,
     run_perf: bool = True,
     run_quality: bool = False,
+    benchmark_filter: str | None = None,
+    dev: bool = False,
+    dev_all_frames: bool = False,
     dump_dirname: str | None = None,
     settings_arg: str | None = None,
 ) -> list[str]:
     flags = [f"-a {api}"]
+    if dev_all_frames:
+        flags.append("--dev-all-frames")
+    elif dev:
+        flags.append("--dev")
     if resolution:
         flags.append(f"--resolution {resolution}")
     if run_perf:
@@ -615,8 +622,10 @@ def build_harness_flags(
                 f"--perf-frames {perf_frames}",
             ]
         )
-    if run_quality or dump_dirname:
+    if run_quality or dump_dirname or dev or dev_all_frames:
         flags.append("-b")
+        if benchmark_filter:
+            flags.append(f"--benchmark-filter {benchmark_filter}")
     flags.extend([f"-u {upscaling}", f"-o {json_filename}"])
     if dump_dirname:
         flags.append(f"-d {dump_dirname}")
@@ -698,14 +707,30 @@ def main() -> int:
         help="Also run the 11-scenario quality benchmark (-b) alongside --perf",
     )
     parser.add_argument(
+        "--benchmark-filter",
+        default="",
+        help="Comma-separated case-insensitive substring filter for --benchmark scenarios",
+    )
+    parser.add_argument(
         "--dump",
         action="store_true",
         help="Capture and adb-pull per-frame PNG sequences (implies --quality) for taa_viewer.py",
     )
     parser.add_argument(
+        "--dev",
+        action="store_true",
+        help="Capture and adb-pull lossless .npy + preview .png TAA inputs, pre-tonemap output, "
+        "and per-frame dispatch metadata (implies --dump)",
+    )
+    parser.add_argument(
+        "--dev-all-frames",
+        action="store_true",
+        help="Implies --dev and also captures every warmup frame (0..W-1)",
+    )
+    parser.add_argument(
         "--no-perf",
         action="store_true",
-        help="Skip timed --perf windows (requires --quality or --dump)",
+        help="Skip timed --perf windows (requires --quality, --dump, or --dev)",
     )
     parser.add_argument(
         "--resolution",
@@ -740,10 +765,13 @@ def main() -> int:
     parser.add_argument("--tolerance-ms", type=float, default=0.15)
     parser.add_argument("--tolerance-pct", type=float, default=0.05)
     args = parser.parse_args()
+    effective_dev = args.dev or args.dev_all_frames
+    effective_dump = args.dump or effective_dev
 
-    if args.no_perf and not (args.quality or args.dump):
+    if args.no_perf and not (args.quality or effective_dump):
         print(
-            "ERROR: --no-perf requires --quality or --dump so at least one schedule executes.",
+            "ERROR: --no-perf requires --quality, --dump, or --dev so at least one schedule "
+            "executes.",
             file=sys.stderr,
         )
         return 1
@@ -835,7 +863,7 @@ def main() -> int:
             base_remote_dir = APP_INTERNAL_FILES_DIR if use_run_as else APP_FILES_DIR
             remote_json = f"{base_remote_dir}/{json_filename}"
             local_json = out_dir / json_filename
-            dump_dirname = f"dump_{tag}" if args.dump else None
+            dump_dirname = f"dump_{tag}" if effective_dump else None
             remote_dump = f"{base_remote_dir}/{dump_dirname}" if dump_dirname else None
             local_dump = (out_dir / dump_dirname) if dump_dirname else None
 
@@ -849,6 +877,9 @@ def main() -> int:
                 resolution=args.resolution,
                 run_perf=not args.no_perf,
                 run_quality=args.quality,
+                benchmark_filter=args.benchmark_filter or None,
+                dev=effective_dev,
+                dev_all_frames=args.dev_all_frames,
                 dump_dirname=remote_dump if (use_run_as and remote_dump) else dump_dirname,
                 settings_arg=settings_arg,
             )
@@ -865,7 +896,7 @@ def main() -> int:
             timeout_sec = (
                 args.timeout
                 if args.timeout > 0
-                else (3600 if (args.quality or args.dump) else 180)
+                else (3600 if (args.quality or effective_dump) else 180)
             )
             remote_trace = f"/data/misc/perfetto-traces/taa_{tag}.perfetto-trace"
             local_trace = out_dir / f"taa_{tag}.perfetto-trace"
@@ -941,7 +972,7 @@ def main() -> int:
 
         suite_elapsed = time.monotonic() - suite_t0
         print(f"\nTotal benchmark suite wall time: {suite_elapsed:.2f}s")
-        if args.dump:
+        if effective_dump:
             print(f"\nInspect captured frames interactively:\n  python3 tools/taa/taa_viewer.py {out_dir}")
 
         if len(pulled_jsons) > 1 and args.host_harness and Path(args.host_harness).is_file():

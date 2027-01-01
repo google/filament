@@ -28,8 +28,11 @@
 #include <atomic>
 
 #include <stddef.h>
+#include <stdint.h>
 
 namespace filament {
+
+class Texture;
 
 /**
  * A registry of runtime properties used exclusively for debugging
@@ -145,6 +148,67 @@ public:
         float pid_i = 0.0f;
         float pid_d = 0.0f;
     };
+
+    /**
+     * Caller-owned render-target textures populated by a zero-perturbation side-tap pass inside
+     * PostProcessManager::taa() when enabled. Each texture must be a 2D texture created with
+     * Texture::Usage::COLOR_ATTACHMENT | Texture::Usage::BLIT_SRC so the caller can read it back
+     * via Renderer::readPixels(). Null targets are skipped.
+     */
+    struct TaaDebugCaptureTargets {
+        Texture* UTILS_NULLABLE colorInput = nullptr;
+        Texture* UTILS_NULLABLE depthInput = nullptr;
+        Texture* UTILS_NULLABLE motionVectorsInput = nullptr;
+        Texture* UTILS_NULLABLE colorOutput = nullptr;
+        bool enabled = false;
+    };
+
+    /**
+     * Per-frame TAA dispatch metadata published through the "d.taa.last_frame_metadata" data
+     * source on the main thread when TAA debug capture is enabled.
+     */
+    struct TaaDebugFrameMetadata {
+        uint32_t valid = 0;
+        uint32_t sequenceIndex = 0;
+        uint32_t sourceTextureWidth = 0;
+        uint32_t sourceTextureHeight = 0;
+        uint32_t outputTextureWidth = 0;
+        uint32_t outputTextureHeight = 0;
+        uint32_t colorFormat = 0;
+        uint32_t depthFormat = 0;
+        uint32_t motionVectorsFormat = 0;
+        uint32_t outputFormat = 0;
+        uint32_t hasMotionVectors = 0;
+        uint32_t hasDepthHistory = 0;
+        int32_t sourceViewport[4] = {};     // left, bottom, width, height
+        int32_t targetViewport[4] = {};     // left, bottom, width, height
+        int32_t vkSourceViewOffset[2] = {}; // top-left x, y inside source texture
+        int32_t vkTargetViewOffset[2] = {}; // top-left x, y inside output texture
+        float jitter[2] = {};               // sample jitter offset (-current.jitter)
+        float previousJitter[2] = {};
+        float motionVectorScale[2] = {};
+        float motionVectorOffset[2] = {};
+        float upscaling = 1.0f;
+        float sharpness = 0.0f;
+        float feedback = 0.0f;
+        float varianceGamma = 0.0f;
+        float motionHoldAmount = 0.0f;
+        float ev100 = 0.0f;
+        float rawExposure = 1.0f;
+        float minDepth = 0.0f;
+        float maxDepth = 1.0f;
+        float projection[16] = {};          // OpenGL/Filament unpadded clip-from-view (column-major)
+        float vulkanProjection[16] = {};    // Vulkan Y-flipped clip-from-view (column-major)
+        float view[16] = {};                // view-from-world (column-major)
+        float reprojection[16] = {};        // built-in taa.mat reprojection matrix (column-major)
+    };
+
+    /**
+     * Configures the optional zero-perturbation TAA debug capture targets. Pass a
+     * default-constructed struct to disable and clear all texture references before destroying
+     * the textures.
+     */
+    void setTaaDebugCapture(TaaDebugCaptureTargets const& targets) noexcept;
 
 protected:
     // prevent heap allocation

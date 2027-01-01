@@ -60,6 +60,7 @@ function print_help {
     echo "    -k sample1,sample2,..."
     echo "        When building for Android, also build select sample APKs."
     echo "        sampleN is an Android sample, e.g., sample-gltf-viewer."
+    echo "        An optional product flavor can be appended as sampleN:flavor."
     echo "        This automatically performs a partial desktop build and install."
     echo "    -b"
     echo "        Enable Address and Undefined Behavior Sanitizers (asan/ubsan) for debugging."
@@ -284,6 +285,7 @@ function build_tools_for_split_build {
         -G "${BUILD_GENERATOR}" \
         -DFILAMENT_EXPORT_PREBUILT_EXECUTABLES_DIR=${PREBUILT_TOOLS_DIR} \
         -DCMAKE_BUILD_TYPE="${build_type_arg}" \
+        ${EGL_ON_LINUX_OPTION} \
         ${WEBGPU_OPTION} \
         ${architectures} \
         -DFILAMENT_ENABLE_EXCEPTIONS=ON \
@@ -588,6 +590,52 @@ function ensure_android_build {
     fi
 }
 
+function android_sample_gradle_task {
+    local entry=$1
+    local build_type=$2
+    local sample=${entry%%:*}
+    if [[ "${entry}" == *:* ]]; then
+        local flavor=${entry#*:}
+        if [[ -z "${sample}" || -z "${flavor}" || "${flavor}" == *:* ]]; then
+            echo "Error: Invalid Android sample specification '${entry}' (expected <sample> or <sample>:<flavor>)." >&2
+            exit 1
+        fi
+        local flavor_cap
+        flavor_cap="$(echo "${flavor:0:1}" | tr '[:lower:]' '[:upper:]')${flavor:1}"
+        echo ":samples:${sample}:assemble${flavor_cap}${build_type}"
+    else
+        echo ":samples:${sample}:assemble${build_type}"
+    fi
+}
+
+function install_android_sample_apk {
+    local entry=$1
+    local lc_build_type=$2
+    local sample=${entry%%:*}
+    local flavor=""
+    if [[ "${entry}" == *:* ]]; then
+        flavor=${entry#*:}
+    fi
+
+    local suffix=""
+    if [[ "${lc_build_type}" == "release" ]]; then
+        suffix="-unsigned"
+    fi
+
+    local apk_src
+    local apk_dst
+    if [[ -n "${flavor}" ]]; then
+        apk_src="samples/${sample}/build/outputs/apk/${flavor}/${lc_build_type}/${sample}-${flavor}-${lc_build_type}${suffix}.apk"
+        apk_dst="../out/${sample}-${flavor}-${lc_build_type}.apk"
+    else
+        apk_src="samples/${sample}/build/outputs/apk/${lc_build_type}/${sample}-${lc_build_type}${suffix}.apk"
+        apk_dst="../out/${sample}-${lc_build_type}.apk"
+    fi
+
+    echo "Installing ${apk_dst#../}"
+    cp "${apk_src}" "${apk_dst}"
+}
+
 function build_android {
     ensure_android_build
 
@@ -647,8 +695,10 @@ function build_android {
         local skip_samples_option="-Pcom.google.android.filament.skip-samples"
         if [[ "${BUILD_ANDROID_SAMPLES}" == "true" ]]; then
             skip_samples_option=""
+            local task
             for sample in ${ANDROID_SAMPLES}; do
-                sample_targets+=(":samples:${sample}:assembleDebug")
+                task=$(android_sample_gradle_task "${sample}" "Debug")
+                sample_targets+=("${task}")
             done
         fi
 
@@ -684,9 +734,7 @@ function build_android {
 
             if [[ "${BUILD_ANDROID_SAMPLES}" == "true" ]]; then
                 for sample in ${ANDROID_SAMPLES}; do
-                    echo "Installing out/${sample}-debug.apk"
-                    cp samples/${sample}/build/outputs/apk/debug/${sample}-debug.apk \
-                        ../out/${sample}-debug.apk
+                    install_android_sample_apk "${sample}" "debug"
                 done
             fi
         fi
@@ -697,8 +745,10 @@ function build_android {
         local skip_samples_option="-Pcom.google.android.filament.skip-samples"
         if [[ "${BUILD_ANDROID_SAMPLES}" == "true" ]]; then
             skip_samples_option=""
+            local task
             for sample in ${ANDROID_SAMPLES}; do
-                sample_targets+=(":samples:${sample}:assembleRelease")
+                task=$(android_sample_gradle_task "${sample}" "Release")
+                sample_targets+=("${task}")
             done
         fi
 
@@ -734,9 +784,7 @@ function build_android {
 
             if [[ "${BUILD_ANDROID_SAMPLES}" == "true" ]]; then
                 for sample in ${ANDROID_SAMPLES}; do
-                    echo "Installing out/${sample}-release.apk"
-                    cp samples/${sample}/build/outputs/apk/release/${sample}-release-unsigned.apk \
-                        ../out/${sample}-release.apk
+                    install_android_sample_apk "${sample}" "release"
                 done
             fi
         fi
@@ -1162,6 +1210,16 @@ while getopts ":hacCfgDimp:q:vWslwedtk:bVx:S:X:Py:ETu" opt; do
         k)
             BUILD_ANDROID_SAMPLES=true
             ANDROID_SAMPLES=$(echo "${OPTARG}" | tr ',' '\n')
+            for entry in ${ANDROID_SAMPLES}; do
+                if [[ "${entry}" == *:* ]]; then
+                    sample_name=${entry%%:*}
+                    sample_flavor=${entry#*:}
+                    if [[ -z "${sample_name}" || -z "${sample_flavor}" || "${sample_flavor}" == *:* ]]; then
+                        echo "Invalid Android sample specification '${entry}' (expected <sample> or <sample>:<flavor>)." >&2
+                        exit 1
+                    fi
+                fi
+            done
             ;;
         b)  ASAN_UBSAN_OPTION="-DFILAMENT_ENABLE_ASAN_UBSAN=ON"
             echo "Enabled ASAN/UBSAN"

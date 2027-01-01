@@ -4,6 +4,7 @@ plugins {
 }
 
 val generatedAssetsDir = layout.buildDirectory.dir("generated/assets/filament")
+val generatedModelsDir = layout.buildDirectory.dir("generated/assets/models")
 val generatedJniLibsDir = layout.buildDirectory.dir("generated/jniLibs")
 
 filament {
@@ -19,7 +20,7 @@ filament {
     )
 }
 
-val stageHarnessModels = tasks.register<Copy>("stageHarnessModels") {
+val stageHarnessModels = tasks.register<Sync>("stageHarnessModels") {
     from("../../../") {
         include("third_party/models/Fox/Fox.glb")
         include("third_party/models/BoomBox/BoomBox.glb")
@@ -27,7 +28,7 @@ val stageHarnessModels = tasks.register<Copy>("stageHarnessModels") {
         include("tools/taa/models/SubpixelStar/SubpixelStar.glb")
         include("tools/taa/models/SSRReflection/SSRReflection.glb")
     }
-    into(generatedAssetsDir)
+    into(generatedModelsDir)
 }
 
 tasks.named("filamentGenerateAssets") {
@@ -40,9 +41,22 @@ val distFile = File(distDirProp).let {
 }
 val filamentPath = distFile.canonicalFile.absolutePath.replace(File.separator, "/")
 
-val copyNativeLibs = tasks.register<Copy>("copyNativeLibs") {
+val configuredAbis = providers.gradleProperty("com.google.android.filament.abis")
+    .getOrElse("all")
+    .split(",")
+    .map { it.trim() }
+    .filter { it.isNotEmpty() }
+val abis = if (configuredAbis.isEmpty() || configuredAbis.contains("all")) {
+    listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+} else {
+    configuredAbis
+}
+
+val copyNativeLibs = tasks.register<Sync>("copyNativeLibs") {
     from("$filamentPath/lib") {
-        include("*/libtaa_harness.so")
+        for (abi in abis) {
+            include("$abi/libtaa_harness.so")
+        }
     }
     into(generatedJniLibsDir)
 }
@@ -53,16 +67,22 @@ tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders"
 
 android {
     namespace = "com.google.android.filament.taaharness"
+    ndkVersion = libs.versions.ndk.get()
 
     defaultConfig {
         applicationId = "com.google.android.filament.taaharness"
         versionCode = 1
         versionName = "1.0"
         testInstrumentationRunner = "com.google.android.filament.taaharness.TaaHarnessInstrumentation"
+
+        ndk {
+            abiFilters.addAll(abis)
+        }
     }
 
     sourceSets {
         getByName("main") {
+            assets.directories.add(generatedModelsDir.get().asFile.path)
             jniLibs.directories.add(generatedJniLibsDir.get().asFile.path)
         }
     }
