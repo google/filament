@@ -53,6 +53,7 @@
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VulkanBindPipelineTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -70,6 +71,7 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VulkanBindPipelineTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;
 
@@ -109,6 +111,10 @@ private:
 
 private:
     void collectGarbage();
+    // Updates the set layouts of mLastPipelineLayout.
+    void resolveSetLayouts(PipelineLayout::SetLayout const& setLayouts);
+
+    // Expects mPipelineState.program to be the program of `pipelineState`.
     void bindPipelineImpl(PipelineState const& pipelineState, VkPipelineLayout pipelineLayout,
             fvkutils::DescriptorSetMask descriptorSetMask);
 
@@ -203,13 +209,9 @@ private:
     } mTiming;
 
     // This is necessary for us to write to push constants after binding a pipeline.
-    using DescriptorSetLayoutHandleList = std::array<resource_ptr<VulkanDescriptorSetLayout>,
-            VulkanDescriptorSetLayout::UNIQUE_DESCRIPTOR_SET_COUNT>;
-
     struct BindInDrawBundle {
         PipelineState pipelineState = {};
         fvkutils::DescriptorSetMask descriptorSetMask = {};
-        resource_ptr<VulkanProgram> program = {};
     };
 
     struct {
@@ -221,6 +223,22 @@ private:
 
         std::pair<bool, BindInDrawBundle> bindInDraw = {false, {}};
     } mPipelineState {};
+
+    // What the last bindPipeline() resolved from its PipelineLayout and program. Consecutive calls
+    // often share them, in which case we don't need to look anything up. This is keyed on handles,
+    // so it must be reset when a descriptor set layout or a program is destroyed: the handle could
+    // be recycled, and using it must go through the use-after-free checks.
+    // The default value is the valid result for a PipelineLayout without any set layout.
+    struct {
+        PipelineLayout::SetLayout setLayouts = {};
+        VulkanPipelineLayoutCache::DescriptorSetLayoutArray vkLayouts = {};
+        fvkutils::DescriptorSetMask descriptorSetMask = {};
+        bool hasExternalSamplers = false;
+
+        // Null if `pipelineLayout` hasn't been resolved for `vkLayouts`.
+        Handle<HwProgram> program = {};
+        VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+    } mLastPipelineLayout {};
 
     struct {
         // This tracks whether the app has seen external samplers bound to a the descriptor set.

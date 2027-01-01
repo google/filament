@@ -60,17 +60,34 @@ public:
     template<typename B>
     static enabled_resource_ptr<B> cast(ResourceManager* resManager,
             Handle<B> const& handle) noexcept {
-        D* ptr = resManager->handle_cast<D*, B>(handle);
-        FILAMENT_CHECK_PRECONDITION(!ptr->isHandleConsideredDestroyed())
-                << "Handle id=" << ptr->id << " (" << getTypeStr(ptr->restype)
-                << ") is being used after it has been freed";
+        return {peek(resManager, handle)};
+    }
 
-        return {ptr};
+    // Same as cast(), use-after-free checks included, but returns a pointer that does not hold a
+    // reference. This is meant for short-lived lookups on the backend thread: the pointer must not
+    // outlive the current driver command, and this must not be used from synchronous driver calls.
+    template<typename B, typename = typename std::enable_if<std::is_base_of<B, D>::value>::type>
+    static D* peek(ResourceManager* resManager, Handle<B> const& handle) noexcept {
+        D* ptr = resManager->handle_cast<D*, B>(handle);
+        checkNotDestroyed(ptr);
+        return ptr;
     }
 
     template<typename B>
     static enabled_resource_ptr<B> cast(B* ptr) noexcept {
         return {ptr};
+    }
+
+    // Equivalent to `*this = cast(resManager, handle)`, except that the reference count is left
+    // untouched if this already points to the resource designated by `handle`. The reference we
+    // hold prevents the handle from being recycled, so comparing the ids is enough.
+    template<typename B, typename = typename std::enable_if<std::is_base_of<B, D>::value>::type>
+    void rebind(ResourceManager* resManager, Handle<B> const& handle) noexcept {
+        if (mRef && mRef->id == handle.getId() && mRef->resManager == resManager) {
+            checkNotDestroyed(mRef);
+            return;
+        }
+        *this = cast(resManager, handle);
     }
 
     ~resource_ptr() {
@@ -98,9 +115,23 @@ public:
         (*this) = rhs;
     }
 
+    // converting move constructor, this transfers the reference
+    template<typename E, typename = is_supported_t<E>>
+    inline resource_ptr(resource_ptr<E>&& rhs) noexcept
+        : mRef(std::exchange(rhs.mRef, nullptr)) {}
+
     // move operator
     inline resource_ptr<D>& operator=(resource_ptr<D> && rhs) noexcept {
         std::swap(mRef, rhs.mRef);
+        return *this;
+    }
+
+    // converting move operator. The temporary releases the reference we currently hold, which is
+    // also needed when both sides reference the same object.
+    template<typename E, typename = is_supported_t<E>>
+    inline resource_ptr<D>& operator=(resource_ptr<E>&& rhs) noexcept {
+        resource_ptr<D> tmp(std::move(rhs));
+        std::swap(mRef, tmp.mRef);
         return *this;
     }
 
@@ -187,6 +218,12 @@ private:
         return ResourceType::UNDEFINED_TYPE;
     }
 
+    static void checkNotDestroyed(D const* ptr) {
+        FILAMENT_CHECK_PRECONDITION(!ptr->isHandleConsideredDestroyed())
+                << "Handle id=" << ptr->id << " (" << getTypeStr(ptr->restype)
+                << ") is being used after it has been freed";
+    }
+
     resource_ptr(D* ref)
         : mRef(ref) {
         if (mRef) {
@@ -198,8 +235,8 @@ private:
 
     // Allow generic structures to hold resources of different types.  For example,
     //    std::vector<fvkmemory::Resource> resources;
-    friend struct resource_ptr<Resource>;
-    friend struct resource_ptr<ThreadSafeResource>;
+    template<typename E>
+    friend struct resource_ptr;
 
     // This enables access to resource_ptr's private inc() and dec() methods.
     friend class filament::backend::VulkanDriver;

@@ -23,17 +23,16 @@
 
 #include <utils/Hash.h>
 
-#include <unordered_map>
+#include <tsl/robin_map.h>
 
 namespace filament::backend {
 
 class VulkanPipelineLayoutCache {
 public:
     using DescriptorSetLayoutArray = VulkanDescriptorSetLayout::DescriptorSetLayoutArray;
-    
+
     VulkanPipelineLayoutCache(VkDevice device)
-        : mDevice(device),
-          mTimestamp(0) {}
+        : mDevice(device) {}
 
     void terminate() noexcept;
 
@@ -57,15 +56,9 @@ public:
     // A pipeline layout depends on the descriptor set layout and the push constant ranges, which
     // are described in the program.
     VkPipelineLayout getLayout(DescriptorSetLayoutArray const& descriptorSetLayouts,
-            fvkmemory::resource_ptr<VulkanProgram> program);
+            VulkanProgram const& program);
 
 private:
-    using Timestamp = uint64_t;
-    struct PipelineLayoutCacheEntry {
-        VkPipelineLayout handle;
-        Timestamp lastUsed;
-    };
-
     using PipelineLayoutKeyHashFn = utils::hash::MurmurHashFn<PipelineLayoutKey>;
     struct PipelineLayoutKeyEqual {
         bool operator()(PipelineLayoutKey const& k1, PipelineLayoutKey const& k2) const {
@@ -73,11 +66,10 @@ private:
         }
     };
 
-    using PipelineLayoutMap = std::unordered_map<PipelineLayoutKey, PipelineLayoutCacheEntry,
+    using PipelineLayoutMap = tsl::robin_map<PipelineLayoutKey, VkPipelineLayout,
             PipelineLayoutKeyHashFn, PipelineLayoutKeyEqual>;
 
     VkDevice mDevice;
-    Timestamp mTimestamp;
     PipelineLayoutMap mPipelineLayouts;
 };
 

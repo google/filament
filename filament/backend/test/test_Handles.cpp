@@ -119,6 +119,22 @@ TEST(HandlesTest, useAfterFreeHeap) {
     }, utils::PostconditionPanic);
 }
 
+TEST(HandlesTest, useAfterFreeCheckDisabled) {
+    HandleAllocatorTest allocator("Test Handles", POOL_SIZE_BYTES,
+            /*disableUseAfterFreeCheck=*/true, /*disableHeapHandleTags=*/false);
+
+    // A stale pool handle designates its slot, whatever its age.
+    Handle<MyHandle> const poolHandle = allocator.allocate<Concrete>();
+    Concrete* const p = allocator.handle_cast<Concrete*>(poolHandle);
+    Handle<MyHandle> freedPoolHandle = poolHandle;
+    allocator.deallocate<Concrete>(freedPoolHandle);
+    EXPECT_EQ(allocator.handle_cast<Concrete*>(poolHandle), p);
+
+    // An unknown heap handle isn't found.
+    Handle<MyHandle> const heapHandle{ HANDLE_HEAP_FLAG | 0x123456 };
+    EXPECT_EQ(allocator.handle_cast<Concrete*>(heapHandle), nullptr);
+}
+
 TEST(HandlesTest, isValid) {
     HandleAllocatorTest allocator("Test Handles", POOL_SIZE_BYTES);
     Handle<MyHandle> poolHandle = allocator.allocate<Concrete>();

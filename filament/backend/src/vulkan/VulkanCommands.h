@@ -77,8 +77,16 @@ struct VulkanCommandBuffer {
               typename = std::enable_if_t<
                 std::is_base_of_v<fvkmemory::Resource, T> ||
                 std::is_base_of_v<fvkmemory::ThreadSafeResource, T>>>
-    inline void acquire(fvkmemory::resource_ptr<T> resource) {
+    inline void acquire(fvkmemory::resource_ptr<T> const& resource) {
         mResources.push_back(resource);
+    }
+
+    template <typename T,
+              typename = std::enable_if_t<
+                std::is_base_of_v<fvkmemory::Resource, T> ||
+                std::is_base_of_v<fvkmemory::ThreadSafeResource, T>>>
+    inline void acquire(fvkmemory::resource_ptr<T>&& resource) {
+        mResources.push_back(std::move(resource));
     }
 
     void reset() noexcept;

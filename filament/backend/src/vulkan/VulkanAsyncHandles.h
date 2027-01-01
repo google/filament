@@ -96,10 +96,23 @@ struct VulkanProgram : public HwProgram, fvkmemory::ThreadSafeResource {
     /**
      * Writes out any queued push constants using the provided VkPipelineLayout.
      *
+     * @param cmdbuf The command buffer that the next draw call is recorded into.
      * @param layout The layout that is to be used along with these push constants,
      *               in the next draw call.
      */
-    void flushPushConstants(VkPipelineLayout layout);
+    inline void flushPushConstants(VkCommandBuffer cmdbuf, VkPipelineLayout layout) {
+        if (UTILS_UNLIKELY(!mQueuedPushConstants.empty())) {
+            writeQueuedPushConstants(cmdbuf, layout);
+        }
+    }
+
+    /**
+     * Drops the queued push constants. This must be called when the draw they were meant for can no
+     * longer happen.
+     */
+    inline void clearQueuedPushConstants() noexcept {
+        mQueuedPushConstants.clear();
+    }
 
     inline VkShaderModule getVertexShader() const {
         return mInfo->shaders[0];
@@ -135,7 +148,7 @@ struct VulkanProgram : public HwProgram, fvkmemory::ThreadSafeResource {
         if (layout != VK_NULL_HANDLE) {
             mInfo->pushConstantDescription.write(cmdbuf, layout, stage, index, value);
         } else {
-            mQueuedPushConstants.push_back({cmdbuf, stage, index, value});
+            queuePushConstant(stage, index, value);
         }
     }
 
@@ -154,11 +167,14 @@ private:
     };
 
     struct PushConstantInfo {
-        VkCommandBuffer cmdbuf;
         backend::ShaderStage stage;
         uint8_t index;
         backend::PushConstantVariant value;
     };
+
+    void queuePushConstant(backend::ShaderStage stage, uint8_t index,
+            backend::PushConstantVariant const& value);
+    void writeQueuedPushConstants(VkCommandBuffer cmdbuf, VkPipelineLayout layout);
 
     PipelineInfo* mInfo;
     VkDevice mDevice = VK_NULL_HANDLE;
