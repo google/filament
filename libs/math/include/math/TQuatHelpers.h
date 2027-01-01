@@ -282,7 +282,7 @@ public:
 
     friend inline
     constexpr QUATERNION<T> MATH_PURE nlerp(const QUATERNION<T>& p, const QUATERNION<T>& q, T t) {
-        return normalize(lerp(p, q, t));
+        return normalize(lerp(dot(p, q) < 0 ? -p : p, q, t));
     }
 
     friend inline
