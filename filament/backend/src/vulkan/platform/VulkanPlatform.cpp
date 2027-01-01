@@ -976,19 +976,24 @@ SwapChainPtr VulkanPlatform::createSwapChain(void* nativeWindow, uint64_t flags,
     assert_invariant(nativeWindow || (extent.width != 0 && extent.height != 0));
     bool const headless = extent.width != 0 && extent.height != 0;
     if (headless) {
+        if (flags & backend::SWAP_CHAIN_CONFIG_PROTECTED_CONTENT) {
+            FVK_LOGW << "protected swapchain requested, but headless swapchain does not support it";
+            flags &= ~(backend::SWAP_CHAIN_CONFIG_PROTECTED_CONTENT);
+        }
         VulkanPlatformHeadlessSwapChain* swapchain = new VulkanPlatformHeadlessSwapChain(
                 mImpl->mContext, mImpl->mDevice, mImpl->mGraphicsQueueHandle, extent, flags);
         return swapchain;
     }
 
-    if (mImpl->mForceXCBSwapchain) {
-        flags |= SWAP_CHAIN_CONFIG_ENABLE_XCB;
-    }
-
     if (flags & backend::SWAP_CHAIN_CONFIG_PROTECTED_CONTENT) {
         if (!mImpl->mContext.mProtectedMemorySupported) {
-            LOG(WARNING) << "protected swapchain requested, but VulkanPlatform does not support it";
+            FVK_LOGE << "protected swapchain requested, but VulkanPlatform does not support it";
+            return nullptr;
         }
+    }
+
+    if (mImpl->mForceXCBSwapchain) {
+        flags |= SWAP_CHAIN_CONFIG_ENABLE_XCB;
     }
 
     auto [surface, fallbackExtent] = createVkSurfaceKHR(nativeWindow, mImpl->mInstance, flags);
@@ -1333,33 +1338,34 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
         // queues being used as we cannot handle the teardown scenario if PXP termination occurs.
         // http://b/512497379. We cannot handle teardown in Android on Intel either so it is left
         // disabled there to avoid app compat issues until TODO: http://b/540469298
-        uint32_t const vendorId = context.getPhysicalDeviceVendorId();
-        bool const isARM = vendorId == 0x13B5;
-        bool const isIntel = vendorId == 0x8086;
-        bool const isMesaPanVK = context.mDriverProperties.driverID == VK_DRIVER_ID_MESA_PANVK;
-        bool const isARMProprietary = isARM && !isMesaPanVK;
-        bool const hasPipelineProtectedAccess =
-                pipelineProtectedAccessFeatures.pipelineProtectedAccess == VK_TRUE;
+        fvkutils::ProtectedMemorySupportParams const params = {
+            .featureFlagEnabled =
+                    fvkutils::isProtectedMemoryFeatureFlagEnabled(driverConfig.featureFlagManager),
+            .sharedContext = sharedContext != nullptr,
+            .physicalDeviceProtectedMemory =
+                    queryProtectedMemoryFeatures.protectedMemory == VK_TRUE,
+            .physicalDevicePipelineProtectedAccess =
+                    pipelineProtectedAccessFeatures.pipelineProtectedAccess == VK_TRUE,
+            .vendorId = context.getPhysicalDeviceVendorId(),
+            .driverId = context.mDriverProperties.driverID,
+        };
 
-        bool const protectedMemoryPrerequisite =
-                !sharedContext && queryProtectedMemoryFeatures.protectedMemory == VK_TRUE &&
-                (!isARMProprietary || hasPipelineProtectedAccess) && !isIntel;
-
+        bool hasProtectedQueue = false;
         // Here we try to assign the queues (family index and index) given what we know.
-        if (protectedMemoryPrerequisite) {
+        if (fvkutils::shouldRequestProtectedMemory(params)) {
             auto queueAssignment = getQueueAssignment(mImpl->mPhysicalDevice,
                     true /* requestProtected */,
                     driverConfig.asynchronousMode ==
                             AsynchronousMode::THREAD_PREFERRED /* requestAsync */);
-
-            context.mProtectedMemorySupported = protectedMemoryPrerequisite &&
-                                                queueAssignment.prtctd.family != INVALID_VK_INDEX;
+            hasProtectedQueue = queueAssignment.prtctd.family != INVALID_VK_INDEX;
         }
+
         // When available, VK_EXT_pipeline_protected_access is used to mark every pipeline as either
         // protected-only or unprotected-only, which allows the driver to avoid the overhead of
         // supporting protected memory in pipelines that never access it.
-        context.mPipelineProtectedAccessSupported =
-                context.mProtectedMemorySupported && hasPipelineProtectedAccess;
+        auto const support = fvkutils::resolveProtectedMemorySupport(params, hasProtectedQueue);
+        context.mProtectedMemorySupported = support.protectedMemorySupported;
+        context.mPipelineProtectedAccessSupported = support.pipelineProtectedAccessSupported;
     }
 
     if (driverConfig.debugRegistry &&

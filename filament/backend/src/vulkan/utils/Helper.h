@@ -17,15 +17,71 @@
 #ifndef TNT_FILAMENT_BACKEND_VULKAN_UTILS_HELPER_H
 #define TNT_FILAMENT_BACKEND_VULKAN_UTILS_HELPER_H
 
+#include "vulkan/VulkanConstants.h"
+
 #include <backend/DriverEnums.h>
 
 #include <bluevk/BlueVK.h>
+
+#include <private/utils/FeatureFlagManager.h>
 
 #include <utils/bitset.h>
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>
 
+#include <cstdint>
+
 namespace filament::backend::fvkutils {
+
+struct ProtectedMemorySupportParams {
+    bool featureFlagEnabled = true;
+    bool sharedContext = false;
+    bool physicalDeviceProtectedMemory = false;
+    bool physicalDevicePipelineProtectedAccess = false;
+    uint32_t vendorId = 0;
+    VkDriverId driverId = VK_DRIVER_ID_MAX_ENUM;
+};
+
+struct ProtectedMemorySupportResult {
+    bool protectedMemorySupported = false;
+    bool pipelineProtectedAccessSupported = false;
+};
+
+// Returns whether protected memory is enabled by the feature flag manager, defaulting to true
+// when no FeatureFlagManager is provided.
+inline bool isProtectedMemoryFeatureFlagEnabled(
+        utils::FeatureFlagManager const* featureFlagManager) noexcept {
+    return featureFlagManager
+            ? featureFlagManager->features.backend.vulkan.enable_protected_memory
+            : true;
+}
+
+// Evaluates whether protected memory prerequisites (feature flag, device capability, and
+// vendor/driver workarounds) are met before requesting a protected graphics queue.
+inline bool shouldRequestProtectedMemory(ProtectedMemorySupportParams const& params) noexcept {
+    constexpr uint32_t kVendorArm = 0x13B5;
+    constexpr uint32_t kVendorIntel = 0x8086;
+    bool const isARM = params.vendorId == kVendorArm;
+    bool const isIntel = params.vendorId == kVendorIntel;
+    bool const isMesaPanVK = params.driverId == VK_DRIVER_ID_MESA_PANVK;
+    bool const isARMProprietary = isARM && !isMesaPanVK;
+
+    return params.featureFlagEnabled && !params.sharedContext &&
+           params.physicalDeviceProtectedMemory &&
+           (!isARMProprietary || params.physicalDevicePipelineProtectedAccess) && !isIntel;
+}
+
+// Computes final protected memory and VK_EXT_pipeline_protected_access enablement given
+// device/flag prerequisites and whether a protected graphics queue family was found.
+inline ProtectedMemorySupportResult resolveProtectedMemorySupport(
+        ProtectedMemorySupportParams const& params, bool hasProtectedQueue) noexcept {
+    bool const protectedMemorySupported = shouldRequestProtectedMemory(params) && hasProtectedQueue;
+    return {
+        .protectedMemorySupported = protectedMemorySupported,
+        .pipelineProtectedAccessSupported =
+                protectedMemorySupported && params.physicalDevicePipelineProtectedAccess,
+    };
+}
 
 inline bool equivalent(const VkRect2D& a, const VkRect2D& b) {
     // These are all integers so there's no need for an epsilon.

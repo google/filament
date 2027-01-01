@@ -1440,17 +1440,16 @@ void VulkanDriver::createSwapChainR(Handle<HwSwapChain> sch, void* nativeWindow,
 
     if ((flags & backend::SWAP_CHAIN_CONFIG_SRGB_COLORSPACE) != 0 && !isSRGBSwapChainSupported()) {
         FVK_LOGW << "sRGB swapchain requested, but Platform does not support it";
-        flags = flags | ~(backend::SWAP_CHAIN_CONFIG_SRGB_COLORSPACE);
+        flags &= ~(backend::SWAP_CHAIN_CONFIG_SRGB_COLORSPACE);
     }
     if ((flags & backend::SWAP_CHAIN_CONFIG_MSAA_4_SAMPLES) != 0 && !isMSAASwapChainSupported(4)) {
         FVK_LOGW << "MSAAx4 swapchain requested, but Platform does not support it";
-        flags = flags | ~(backend::SWAP_CHAIN_CONFIG_MSAA_4_SAMPLES);
+        flags &= ~(backend::SWAP_CHAIN_CONFIG_MSAA_4_SAMPLES);
     }
-    if (flags & backend::SWAP_CHAIN_CONFIG_PROTECTED_CONTENT) {
-        if (!isProtectedContentSupported()) {
-            FVK_LOGW << "protected swapchain requested, but Platform does not support it";
-        }
-    }
+    FILAMENT_CHECK_PRECONDITION(
+            (flags & backend::SWAP_CHAIN_CONFIG_PROTECTED_CONTENT) == 0 ||
+            isProtectedContentSupported())
+            << "protected swapchain requested, but Platform does not support it";
 
     auto swapChain = resource_ptr<VulkanSwapChain>::make(&mResourceManager, sch, mPlatform,
             mContext, &mResourceManager, mAllocator, &mCommands, mStagePool, nativeWindow, flags);
@@ -1465,7 +1464,12 @@ void VulkanDriver::createSwapChainHeadlessR(Handle<HwSwapChain> sch, uint32_t wi
         uint32_t height, uint64_t flags, utils::ImmutableCString&& tag) {
     if ((flags & backend::SWAP_CHAIN_CONFIG_SRGB_COLORSPACE) != 0 && !isSRGBSwapChainSupported()) {
         FVK_LOGW << "sRGB swapchain requested, but Platform does not support it";
-        flags = flags | ~(backend::SWAP_CHAIN_CONFIG_SRGB_COLORSPACE);
+        flags &= ~(backend::SWAP_CHAIN_CONFIG_SRGB_COLORSPACE);
+    }
+    if ((flags & backend::SWAP_CHAIN_CONFIG_PROTECTED_CONTENT) != 0 &&
+            !isProtectedContentSupported()) {
+        FVK_LOGW << "protected swapchain requested, but Platform does not support it";
+        flags &= ~(backend::SWAP_CHAIN_CONFIG_PROTECTED_CONTENT);
     }
     assert_invariant(width > 0 && height > 0 && "Vulkan requires non-zero swap chain dimensions.");
     auto swapChain = resource_ptr<VulkanSwapChain>::make(&mResourceManager, sch, mPlatform,
