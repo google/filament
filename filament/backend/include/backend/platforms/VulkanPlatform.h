@@ -150,6 +150,18 @@ public:
             int8_t index = -1;
         } gpu;
 
+        /** 
+         * For pipeline cache eviction policy.
+         */
+        enum class PipelineCacheEvictionPolicy : uint8_t {
+            // Default: time to live
+            TTL_ONLY,
+            // Evict oldest expired pipelines when count > FVK_MAX_PIPELINE_COUNT
+            COUNT,
+            // Evict oldest expired pipelines when total binary size > FVK_MAX_PIPELINE_CACHE_SIZE
+            SIZE,
+        };
+
         /**
          * Whether the platform supports sRGB swapchain. Default is true.
          */

@@ -1652,10 +1652,10 @@ void VulkanPlatform::createLogicalDeviceAndQueues(
     if (false) {
         if (context.isPipelineBinarySupported()) {
             context.mPipelineCacheEvictionPolicy = 
-                PipelineCacheEvictionPolicy::SIZE;
+                Customization::PipelineCacheEvictionPolicy::SIZE;
         } else {
             context.mPipelineCacheEvictionPolicy = 
-                PipelineCacheEvictionPolicy::COUNT;
+                Customization::PipelineCacheEvictionPolicy::COUNT;
         }
     }
 

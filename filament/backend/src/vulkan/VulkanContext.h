@@ -67,21 +67,12 @@ struct VulkanRenderPassContext {
     int currentSubpass = 0;
 };
 
-/** 
- * For pipeline cache eviction policy.
- */
-enum class PipelineCacheEvictionPolicy : uint8_t {
-    // Default: time to live
-    TTL_ONLY,
-    // Evict oldest expired pipelines when count > FVK_MAX_PIPELINE_COUNT
-    COUNT,
-    // Evict oldest expired pipelines when total binary size > FVK_MAX_PIPELINE_CACHE_SIZE
-    SIZE,
-};
-
 // This is a collection of immutable data about the vulkan context. This actual handles to the
 // context are stored in VulkanPlatform.
 struct VulkanContext {
+
+using PipelineCacheEvictionPolicy = VulkanPlatform::Customization::PipelineCacheEvictionPolicy;
+
 public:
     class DebugUtils {
     public:
