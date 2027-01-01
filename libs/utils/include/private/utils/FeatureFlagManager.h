@@ -91,6 +91,14 @@ public:
                 bool enable_pipeline_dynamic_state = false;
                 // Persist the VkPipelineCache across runs through the Platform's blob cache.
                 bool enable_pipeline_cache_persistence = false;
+                // Match VkSwapchainCreateInfoKHR::preTransform to surface currentTransform and
+                // fold pre-rotation into the final swapchain pass so compositors can promote
+                // rotated surfaces to hardware overlays. Note: enabling this flag currently
+                // synchronizes the main thread with makeCurrent()'s swapchain acquire at
+                // beginFrame() (reducing main/backend thread overlap during acquire; a skipped
+                // frame immediately before rotation can still render one frame at the prior
+                // transform). Profile on target Android hardware before enabling by default.
+                bool enable_swapchain_pre_transform = false;
             } vulkan;
             bool disable_parallel_shader_compile = false;
             bool disable_amortized_shader_compile = true;

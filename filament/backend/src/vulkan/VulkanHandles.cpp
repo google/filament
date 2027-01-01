@@ -56,20 +56,85 @@ inline VulkanBufferBinding getBufferObjectBinding(BufferObjectBinding bindingTyp
     return VulkanBufferBinding::UNKNOWN;
 }
 
-void flipVertically(VkViewport* rect, uint32_t framebufferHeight) {
-    rect->y = framebufferHeight - rect->y - rect->height;
+void transformViewport(VkViewport* rect, uint32_t logicalWidth, uint32_t logicalHeight,
+        VkSurfaceTransformFlagBitsKHR preTransform) noexcept {
+    float const x = rect->x;
+    float const y = rect->y;
+    float const w = rect->width;
+    float const h = rect->height;
+    switch (preTransform) {
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
+            rect->x = y;
+            rect->y = x;
+            rect->width = h;
+            rect->height = w;
+            break;
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
+            rect->x = float(logicalWidth) - x - w;
+            rect->y = y;
+            rect->width = w;
+            rect->height = h;
+            break;
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
+            rect->x = float(logicalHeight) - y - h;
+            rect->y = float(logicalWidth) - x - w;
+            rect->width = h;
+            rect->height = w;
+            break;
+        case VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR:
+        default:
+            rect->y = float(logicalHeight) - y - h;
+            break;
+    }
 }
 
-void clampToFramebuffer(VkRect2D* rect, uint32_t fbWidth, uint32_t fbHeight) {
-    rect->offset.y = fbHeight - rect->offset.y - rect->extent.height;
-    int32_t x = std::max(rect->offset.x, 0);
-    int32_t y = std::max(rect->offset.y, 0);
-    int32_t right = std::min(rect->offset.x + (int32_t) rect->extent.width, (int32_t) fbWidth);
-    int32_t top = std::min(rect->offset.y + (int32_t) rect->extent.height, (int32_t) fbHeight);
-    rect->offset.x = std::min(x, (int32_t) fbWidth);
-    rect->offset.y = std::min(y, (int32_t) fbHeight);
-    rect->extent.width = std::max(right - x, 0);
-    rect->extent.height = std::max(top - y, 0);
+void clampAndTransformToFramebuffer(VkRect2D* rect, uint32_t logicalWidth, uint32_t logicalHeight,
+        VkSurfaceTransformFlagBitsKHR preTransform) noexcept {
+    // Clamp in logical (OpenGL bottom-left origin) coordinates using int64_t before rotating so
+    // large client extents (e.g. INT32_MAX full-screen scissor) cannot overflow before rotation.
+    int64_t const lw = static_cast<int64_t>(logicalWidth);
+    int64_t const lh = static_cast<int64_t>(logicalHeight);
+    int64_t const left = std::clamp<int64_t>(rect->offset.x, 0, lw);
+    int64_t const bottom = std::clamp<int64_t>(rect->offset.y, 0, lh);
+    int64_t const right = std::clamp<int64_t>(
+            static_cast<int64_t>(rect->offset.x) + static_cast<int64_t>(rect->extent.width),
+            left, lw);
+    int64_t const top = std::clamp<int64_t>(
+            static_cast<int64_t>(rect->offset.y) + static_cast<int64_t>(rect->extent.height),
+            bottom, lh);
+
+    int32_t const l = static_cast<int32_t>(left);
+    int32_t const b = static_cast<int32_t>(bottom);
+    uint32_t const w = static_cast<uint32_t>(right - left);
+    uint32_t const h = static_cast<uint32_t>(top - bottom);
+
+    switch (preTransform) {
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
+            rect->offset.x = b;
+            rect->offset.y = l;
+            rect->extent.width = h;
+            rect->extent.height = w;
+            break;
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
+            rect->offset.x = static_cast<int32_t>(logicalWidth) - l - static_cast<int32_t>(w);
+            rect->offset.y = b;
+            rect->extent.width = w;
+            rect->extent.height = h;
+            break;
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
+            rect->offset.x = static_cast<int32_t>(logicalHeight) - b - static_cast<int32_t>(h);
+            rect->offset.y = static_cast<int32_t>(logicalWidth) - l - static_cast<int32_t>(w);
+            rect->extent.width = h;
+            rect->extent.height = w;
+            break;
+        case VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR:
+        default:
+            rect->offset.x = l;
+            rect->offset.y = static_cast<int32_t>(logicalHeight) - b - static_cast<int32_t>(h);
+            rect->extent.width = w;
+            rect->extent.height = h;
+            break;
+    }
 }
 
 template<typename Bitmask>
@@ -285,6 +350,7 @@ void VulkanRenderTarget::bindSwapChain(fvkmemory::resource_ptr<VulkanSwapChain> 
     width = extent.width;
     height = extent.height;
     mProtected = swapchain->isProtected();
+    mPreTransform = swapchain->getPreTransform();
 
     VulkanAttachment color = createSwapchainAttachment(swapchain->getCurrentColor());
     assert_invariant(mInfo->attachments.size() == 0);
@@ -315,6 +381,7 @@ void VulkanRenderTarget::bindSwapChain(fvkmemory::resource_ptr<VulkanSwapChain> 
 }
 
 void VulkanRenderTarget::releaseSwapchain() {
+    mPreTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     mInfo->colors = {};
     mInfo->attachments.clear();
 }
@@ -438,12 +505,13 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
 }
 
 void VulkanRenderTarget::transformClientRectToPlatform(VkRect2D* bounds) const {
-    auto const& extent = getExtent();
-    clampToFramebuffer(bounds, extent.width, extent.height);
+    auto const extent = getLogicalExtent();
+    clampAndTransformToFramebuffer(bounds, extent.width, extent.height, mPreTransform);
 }
 
 void VulkanRenderTarget::transformViewportToPlatform(VkViewport* bounds) const {
-    flipVertically(bounds, getExtent().height);
+    auto const extent = getLogicalExtent();
+    transformViewport(bounds, extent.width, extent.height, mPreTransform);
 }
 
 uint8_t VulkanRenderTarget::getColorTargetCount(const VulkanRenderPassContext& pass) const {

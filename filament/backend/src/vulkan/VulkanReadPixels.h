@@ -69,7 +69,8 @@ public:
 
     // Must be called from the backend thread.
     void run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, uint8_t level, uint16_t layer,
-            uint32_t x, uint32_t y, uint32_t width, uint32_t height, PixelBufferDescriptor&& pbd);
+            uint32_t x, uint32_t y, uint32_t width, uint32_t height, PixelBufferDescriptor&& pbd,
+            VkSurfaceTransformFlagBitsKHR preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
 
     // Releases the resources of the requests that the handler thread has retired: the Vulkan
     // objects are destroyed and the reference to the source image is dropped. Must be called from

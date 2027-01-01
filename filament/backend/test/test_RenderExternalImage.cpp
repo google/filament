@@ -53,7 +53,7 @@ TEST_F(BackendTest, RenderExternalImage) {
 
     TrianglePrimitive triangle(api);
 
-    auto swapChain = addCleanup(createSwapChain());
+    auto swapChain = addCleanup(createSwapChain(SWAP_CHAIN_CONFIG_READABLE));
 
     Shader shader = createShader(api, *mCleanup, sBackend);
     DescriptorSetHandle descriptorSet = shader.createDescriptorSet(api);
@@ -156,7 +156,7 @@ TEST_F(BackendTest, RenderExternalImageHandle) {
 
     TrianglePrimitive triangle(api);
 
-    auto swapChain = addCleanup(createSwapChain());
+    auto swapChain = addCleanup(createSwapChain(SWAP_CHAIN_CONFIG_READABLE));
 
     Shader shader = createShader(api, *mCleanup, sBackend);
     DescriptorSetHandle descriptorSet = shader.createDescriptorSet(api);

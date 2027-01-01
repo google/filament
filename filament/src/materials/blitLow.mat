@@ -14,6 +14,11 @@ material {
         {
             type : float,
             name : levelOfDetail,
+        },
+        {
+            type : float4,
+            name : preTransform,
+            precision: high
         }
     ],
     variables : [
@@ -29,6 +34,9 @@ vertex {
     void postProcessVertex(inout PostProcessVertexInputs postProcess) {
         postProcess.vertex.xy = materialParams.viewport.xy + postProcess.normalizedUV * materialParams.viewport.zw;
         postProcess.vertex.xy = uvToRenderTargetUV(postProcess.vertex.xy);
+        postProcess.position.xy = vec2(
+                dot(materialParams.preTransform.xy, postProcess.position.xy),
+                dot(materialParams.preTransform.zw, postProcess.position.xy));
     }
 }
 

@@ -2897,6 +2897,21 @@ void PostProcessManager::fog(DriverApi& driver) noexcept {
     driver.draw(pipeline, mFullScreenQuadRph, 0, 3, 1);
 }
 
+static math::float4 surfaceTransformToClipMatrix(
+        backend::SurfaceTransform const preTransform) noexcept {
+    switch (preTransform) {
+        case backend::SurfaceTransform::ROTATE_90:
+            return { 0.0f, 1.0f, -1.0f, 0.0f };
+        case backend::SurfaceTransform::ROTATE_180:
+            return { -1.0f, 0.0f, 0.0f, -1.0f };
+        case backend::SurfaceTransform::ROTATE_270:
+            return { 0.0f, -1.0f, 1.0f, 0.0f };
+        case backend::SurfaceTransform::IDENTITY:
+        default:
+            return { 1.0f, 0.0f, 0.0f, 1.0f };
+    }
+}
+
 FrameGraphId<FrameGraphTexture> PostProcessManager::colorGrading(FrameGraph& fg,
         FrameGraphId<FrameGraphTexture> const input, filament::Viewport const& vp,
         FrameGraphId<FrameGraphTexture> const bloom,
@@ -2904,7 +2919,8 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::colorGrading(FrameGraph& fg,
         FColorGrading const* colorGrading,
         ColorGradingConfig const& colorGradingConfig,
         BloomOptions const& bloomOptions,
-        VignetteOptions const& vignetteOptions) noexcept
+        VignetteOptions const& vignetteOptions,
+        backend::SurfaceTransform const preTransform) noexcept
 {
     FrameGraphId<FrameGraphTexture> bloomDirt;
     FrameGraphId<FrameGraphTexture> starburst;
@@ -3027,6 +3043,7 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::colorGrading(FrameGraph& fg,
                         float(vp.width)  / input.width,
                         float(vp.height) / input.height
                 });
+                mi->setParameter("preTransform", surfaceTransformToClipMatrix(preTransform));
 
                 commitAndRenderFullScreenQuad(driver, out, mi,
                         colorGradingConfig.translucent
@@ -3041,7 +3058,8 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::colorGrading(FrameGraph& fg,
 
 FrameGraphId<FrameGraphTexture> PostProcessManager::fxaa(FrameGraph& fg,
         FrameGraphId<FrameGraphTexture> const input, filament::Viewport const& vp,
-        TextureFormat const outFormat, bool const preserveAlphaChannel) noexcept {
+        TextureFormat const outFormat, bool const preserveAlphaChannel,
+        backend::SurfaceTransform const preTransform) noexcept {
 
     struct PostProcessFXAA {
         FrameGraphId<FrameGraphTexture> input;
@@ -3084,6 +3102,7 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::fxaa(FrameGraph& fg,
                         float(vp.height) / inDesc.height
                 });
                 mi->setParameter("texelSize", 1.0f / float2{ inDesc.width, inDesc.height });
+                mi->setParameter("preTransform", surfaceTransformToClipMatrix(preTransform));
 
                 commitAndRenderFullScreenQuad(driver, out, mi, variant);
                 unbindAllDescriptorSets(driver);
@@ -3573,7 +3592,8 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::rcas(
     return ppFsrRcas->output;
 }
 
-FrameGraphId<FrameGraphTexture> PostProcessManager::upscale(FrameGraph& fg, bool const translucent,
+FrameGraphId<FrameGraphTexture> PostProcessManager::upscale(FrameGraph& fg,
+    bool const preserveAlpha, bool const blend,
     bool sourceHasLuminance, DynamicResolutionOptions dsrOptions,
     FrameGraphId<FrameGraphTexture> const input, filament::Viewport const& vp,
     FrameGraphTexture::Descriptor const& outDesc, SamplerMagFilter filter) noexcept {
@@ -3581,13 +3601,13 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::upscale(FrameGraph& fg, bool
     assert_invariant(fg.getSubResourceDescriptor(input).layer == 0);
     assert_invariant(fg.getSubResourceDescriptor(input).level == 0);
 
-    if (const bool lowQualityFallback = translucent; lowQualityFallback) {
+    if (const bool lowQualityFallback = preserveAlpha; lowQualityFallback) {
         // FidelityFX-FSR nor SGSR support the source alpha channel currently
         dsrOptions.quality = QualityLevel::LOW;
     }
 
     if (dsrOptions.quality == QualityLevel::LOW) {
-        return upscaleBilinear(fg, translucent, dsrOptions, input, vp, outDesc, filter);
+        return upscaleBilinear(fg, preserveAlpha, blend, dsrOptions, input, vp, outDesc, filter);
     }
     if (dsrOptions.quality == QualityLevel::MEDIUM) {
         return upscaleSGSR1(fg, sourceHasLuminance, dsrOptions, input, vp, outDesc);
@@ -3596,7 +3616,7 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::upscale(FrameGraph& fg, bool
 }
 
 FrameGraphId<FrameGraphTexture> PostProcessManager::upscaleBilinear(FrameGraph& fg,
-        bool const translucent,
+        bool const preserveAlpha, bool const blend,
         DynamicResolutionOptions dsrOptions, FrameGraphId<FrameGraphTexture> const input,
         filament::Viewport const& vp, FrameGraphTexture::Descriptor const& outDesc,
         SamplerMagFilter filter) noexcept {
@@ -3607,10 +3627,10 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::upscaleBilinear(FrameGraph& 
     };
 
     // upscaleBilinear is responsible for upscaling AND blending the result (so we don't
-    // have to do it with an extra pass). Blending must then happen either during the upsacling
-    // or during the RCAS pass, whichever is last
+    // have to do it with an extra pass). Blending must then happen either during the upscaling
+    // or during the RCAS pass, whichever is last.
 
-    bool const blended = translucent && (dsrOptions.sharpness == 0.0f);
+    bool const blended = blend && (dsrOptions.sharpness == 0.0f);
 
     auto const& ppQuadBlit = fg.addPass<QuadBlitData>(dsrOptions.enabled ? "upscaling" : "compositing",
             [&](FrameGraph::Builder& builder, auto& data) {
@@ -3647,6 +3667,8 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::upscaleBilinear(FrameGraph& 
                         float(vp.width)  / inputDesc.width,
                         float(vp.height) / inputDesc.height
                 });
+                mi->setParameter("preTransform",
+                        surfaceTransformToClipMatrix(backend::SurfaceTransform::IDENTITY));
                 mi->commit(driver, getUboManager());
                 mi->use(driver);
 
@@ -3668,8 +3690,10 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::upscaleBilinear(FrameGraph& 
 
     // if we had to take the low quality fallback, we still do the "sharpen pass"
     if (dsrOptions.sharpness > 0.0f) {
-        output = rcas(fg, dsrOptions.sharpness, output, outDesc,
-                translucent ? RcasMode::BLENDED : RcasMode::OPAQUE);
+        RcasMode const rcasMode = blend
+                ? RcasMode::BLENDED
+                : (preserveAlpha ? RcasMode::ALPHA_PASSTHROUGH : RcasMode::OPAQUE);
+        output = rcas(fg, dsrOptions.sharpness, output, outDesc, rcasMode);
     }
 
     // we rely on automatic culling of unused render passes
@@ -3893,7 +3917,8 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::blit(FrameGraph& fg, bool co
         FrameGraphId<FrameGraphTexture> const input,
         filament::Viewport const& vp, FrameGraphTexture::Descriptor const& outDesc,
         SamplerMagFilter filterMag,
-        SamplerMinFilter filterMin) noexcept {
+        SamplerMinFilter filterMin,
+        backend::SurfaceTransform const preTransform) noexcept {
 
     uint32_t const layer = fg.getSubResourceDescriptor(input).layer;
     float const levelOfDetail = fg.getSubResourceDescriptor(input).level;
@@ -3941,6 +3966,8 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::blit(FrameGraph& fg, bool co
                 mi->setParameter("levelOfDetail", levelOfDetail);
                 if (layer) {
                     mi->setParameter("layerIndex", layer);
+                } else {
+                    mi->setParameter("preTransform", surfaceTransformToClipMatrix(preTransform));
                 }
                 mi->commit(driver, getUboManager());
                 mi->use(driver);

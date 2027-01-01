@@ -113,6 +113,7 @@ public:
     MOCK_METHOD(bool, isPresentationTimeSupported, (), (override));
     MOCK_METHOD(bool, queryFrameTimestamps, (SwapChainHandle, uint64_t, FrameTimestamps*), (override));
     MOCK_METHOD(bool, queryCompositorTiming, (SwapChainHandle, CompositorTiming*), (override));
+    MOCK_METHOD(backend::SurfaceTransform, getSwapChainPreTransform, (SwapChainHandle), (override));
     MOCK_METHOD(void, fenceCancel, (backend::FenceHandle), (override));
     MOCK_METHOD(bool, cancelAsyncJob, (backend::AsyncCallId), (override));
 

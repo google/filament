@@ -104,7 +104,7 @@ TEST_F(BackendTest, SpecializationConstants) {
     // executeCommands().
     {
         // Create a SwapChain and make it current.
-        auto swapChain = addCleanup(createSwapChain());
+        auto swapChain = addCleanup(createSwapChain(SWAP_CHAIN_CONFIG_READABLE));
         api.makeCurrent(swapChain, swapChain);
 
         ShaderGenerator shaderGen(triangleVs, triangleFs, sBackend, sIsMobilePlatform);

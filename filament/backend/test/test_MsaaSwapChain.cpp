@@ -48,7 +48,7 @@ TEST_P(MsaaSwapChainTest, Basic) {
     Cleanup cleanup(api);
 
     auto swapChain = [&]() {
-        auto flags = CONFIG_MSAA_4_SAMPLES;
+        auto flags = CONFIG_MSAA_4_SAMPLES | SWAP_CHAIN_CONFIG_READABLE;
         if (useHeadlessSwapChain) {
             return cleanup.add(
                     api.createSwapChainHeadless(kRenderTargetSize, kRenderTargetSize, flags));

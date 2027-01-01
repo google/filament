@@ -228,7 +228,8 @@ public:
             const FColorGrading* colorGrading,
             ColorGradingConfig const& colorGradingConfig,
             BloomOptions const& bloomOptions,
-            VignetteOptions const& vignetteOptions) noexcept;
+            VignetteOptions const& vignetteOptions,
+            backend::SurfaceTransform preTransform = backend::SurfaceTransform::IDENTITY) noexcept;
 
     void colorGradingPrepareSubpass(backend::DriverApi& driver, const FColorGrading* colorGrading,
             ColorGradingConfig const& colorGradingConfig,
@@ -259,7 +260,8 @@ public:
     // Anti-aliasing
     FrameGraphId<FrameGraphTexture> fxaa(FrameGraph& fg,
             FrameGraphId<FrameGraphTexture> input, Viewport const& vp,
-            backend::TextureFormat outFormat, bool preserveAlphaChannel) noexcept;
+            backend::TextureFormat outFormat, bool preserveAlphaChannel,
+            backend::SurfaceTransform preTransform = backend::SurfaceTransform::IDENTITY) noexcept;
 
     // Temporal Anti-aliasing
     void TaaJitterCamera(
@@ -287,14 +289,15 @@ public:
      */
 
     // high quality upscaler
-    //  - when translucent, reverts to LINEAR
-    //  - doesn't handle sub-resouces
-    FrameGraphId<FrameGraphTexture> upscale(FrameGraph& fg, bool translucent,
+    //  - when preserveAlpha is true, reverts to LINEAR to retain the source alpha channel
+    //  - when blend is true, hardware alpha-blends into the destination target
+    //  - doesn't handle sub-resources
+    FrameGraphId<FrameGraphTexture> upscale(FrameGraph& fg, bool preserveAlpha, bool blend,
             bool sourceHasLuminance, DynamicResolutionOptions dsrOptions,
             FrameGraphId<FrameGraphTexture> input, Viewport const& vp,
             FrameGraphTexture::Descriptor const& outDesc, backend::SamplerMagFilter filter) noexcept;
 
-    FrameGraphId<FrameGraphTexture> upscaleBilinear(FrameGraph& fg, bool translucent,
+    FrameGraphId<FrameGraphTexture> upscaleBilinear(FrameGraph& fg, bool preserveAlpha, bool blend,
             DynamicResolutionOptions dsrOptions, FrameGraphId<FrameGraphTexture> input,
             Viewport const& vp, FrameGraphTexture::Descriptor const& outDesc,
             backend::SamplerMagFilter filter) noexcept;
@@ -325,7 +328,8 @@ public:
             FrameGraphId<FrameGraphTexture> input,
             Viewport const& vp, FrameGraphTexture::Descriptor const& outDesc,
             backend::SamplerMagFilter filterMag,
-            backend::SamplerMinFilter filterMin) noexcept;
+            backend::SamplerMinFilter filterMin,
+            backend::SurfaceTransform preTransform = backend::SurfaceTransform::IDENTITY) noexcept;
 
 #ifdef FILAMENT_ENABLE_MULTIVIEW
     // Multiview color blitter. Copies each layer of `input` into the same layer of a layered

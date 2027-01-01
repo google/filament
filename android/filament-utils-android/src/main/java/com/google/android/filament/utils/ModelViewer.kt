@@ -613,7 +613,7 @@ class ModelViewer(
     inner class SurfaceCallback : UiHelper.RendererCallback {
         override fun onNativeWindowChanged(surface: Surface) {
             swapChain?.let { engine.destroySwapChain(it) }
-            swapChain = engine.createSwapChain(surface)
+            swapChain = engine.createSwapChain(surface, SwapChainFlags.CONFIG_READABLE)
             surfaceView?.let { displayHelper.attach(renderer, it.display) }
             textureView?.let { displayHelper.attach(renderer, it.display) }
         }

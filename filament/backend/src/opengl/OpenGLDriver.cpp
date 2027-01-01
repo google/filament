@@ -3327,6 +3327,10 @@ bool OpenGLDriver::queryFrameTimestamps(SwapChainHandle swapChain, uint64_t cons
     return mPlatform.queryFrameTimestamps(sc->swapChain, frameId, outFrameTimestamps);
 }
 
+SurfaceTransform OpenGLDriver::getSwapChainPreTransform(SwapChainHandle) {
+    return SurfaceTransform::IDENTITY;
+}
+
 void OpenGLDriver::makeCurrent(Handle<HwSwapChain> schDraw, Handle<HwSwapChain> schRead) {
     DEBUG_MARKER()
 

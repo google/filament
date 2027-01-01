@@ -125,7 +125,7 @@ TEST_F(BackendTest, PushConstants) {
     // executeCommands().
     {
         // Create a SwapChain and make it current.
-        auto swapChain = addCleanup(createSwapChain());
+        auto swapChain = addCleanup(createSwapChain(SWAP_CHAIN_CONFIG_READABLE));
         api.makeCurrent(swapChain, swapChain);
 
         // Create a program.

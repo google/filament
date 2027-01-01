@@ -78,6 +78,10 @@ struct VulkanSwapChain : public HwSwapChain, fvkmemory::Resource {
         return mExtent;
     }
 
+    inline VkSurfaceTransformFlagBitsKHR getPreTransform() const noexcept {
+        return mPreTransform;
+    }
+
     inline bool isProtected() noexcept {
         return mPlatform->isProtected(swapChain);
     }
@@ -113,6 +117,7 @@ private:
     VmaAllocator mAllocator;
     VulkanStagePool& mStagePool;
     bool const mHeadless;
+    bool const mIsReadable;
     bool const mFlushAndWaitOnResize;
     bool const mTransitionSwapChainImageLayoutForPresent;
 
@@ -134,6 +139,7 @@ private:
     utils::FixedCapacityVector<fvkmemory::resource_ptr<VulkanFramebuffer>> mFramebuffers;
     fvkmemory::resource_ptr<VulkanTexture> mDepth;
     VkExtent2D mExtent;
+    VkSurfaceTransformFlagBitsKHR mPreTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     uint32_t mLayerCount;
     uint32_t mCurrentSwapIndex;
     bool mAcquired;

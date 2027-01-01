@@ -127,13 +127,16 @@ private:
     VkSurfaceKHR mSurface;
     VkSwapchainKHR mSwapchain = VK_NULL_HANDLE;
     VkExtent2D const mFallbackExtent;
-    VkSemaphore mImageReady[IMAGE_READY_SEMAPHORE_COUNT];
-    uint32_t mCurrentImageReadyIndex;
+    VkExtent2D mLogicalExtent = { 0, 0 };
+    VkSemaphore mImageReady[IMAGE_READY_SEMAPHORE_COUNT] = {};
+    uint32_t mCurrentImageReadyIndex = 0;
 
     bool const mUsesRGB = false;
     bool const mHasStencil = false;
     bool const mIsProtected = false;
-    bool mSuboptimal;
+    bool const mIsReadable = false;
+    bool const mPreTransformEnabled = false;
+    bool mSuboptimal = false;
     UTILS_UNUSED void* mNativeWindow = nullptr;
 
     uint32_t mArbitraryFrameId = 0;

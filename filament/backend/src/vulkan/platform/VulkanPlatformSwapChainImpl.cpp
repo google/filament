@@ -99,6 +99,39 @@ VkFormat selectDepthFormat(fvkutils::VkFormatList const& depthFormats, bool hasS
     return *formatItr;
 }
 
+bool isSupportedPreTransform(VkSurfaceTransformFlagBitsKHR const transform) noexcept {
+    switch (transform) {
+        case VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR:
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+VkSurfaceTransformFlagBitsKHR selectPreTransform(
+        VkSurfaceCapabilitiesKHR const& caps, bool const preTransformEnabled) noexcept {
+    if (!preTransformEnabled) {
+        return VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    }
+    VkSurfaceTransformFlagBitsKHR const current = caps.currentTransform;
+    if (isSupportedPreTransform(current) && (caps.supportedTransforms & current) != 0) {
+        return current;
+    }
+    return VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+}
+
+VkExtent2D getPerceivedExtent(
+        VkSurfaceCapabilitiesKHR const& caps, VkExtent2D const fallbackExtent) noexcept {
+    if (caps.currentExtent.width == VULKAN_UNDEFINED_EXTENT ||
+            caps.currentExtent.height == VULKAN_UNDEFINED_EXTENT) {
+        return fallbackExtent;
+    }
+    return caps.currentExtent;
+}
+
 }// anonymous namespace
 
 VulkanPlatformSwapChainBase::VulkanPlatformSwapChainBase(VulkanContext const& context,
@@ -160,6 +193,8 @@ VulkanPlatformSurfaceSwapChain::VulkanPlatformSurfaceSwapChain(VulkanContext con
       mUsesRGB((flags & backend::SWAP_CHAIN_CONFIG_SRGB_COLORSPACE) != 0),
       mHasStencil((flags & backend::SWAP_CHAIN_HAS_STENCIL_BUFFER) != 0),
       mIsProtected((flags & backend::SWAP_CHAIN_CONFIG_PROTECTED_CONTENT) != 0),
+      mIsReadable((flags & backend::SWAP_CHAIN_CONFIG_READABLE) != 0),
+      mPreTransformEnabled(context.isSwapChainPreTransformEnabled()),
       mNativeWindow(nativeWindow) {
     assert_invariant(surface);
     create();
@@ -190,8 +225,17 @@ VkResult VulkanPlatformSurfaceSwapChain::create() {
 #endif
 
     VkSurfaceFormatKHR surfaceFormat = {};
-    VkSurfaceCapabilitiesKHR caps;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(mPhysicalDevice, mSurface, &caps);
+    VkSurfaceCapabilitiesKHR caps{};
+    VkResult const capsResult =
+            vkGetPhysicalDeviceSurfaceCapabilitiesKHR(mPhysicalDevice, mSurface, &caps);
+    if (UTILS_VERY_UNLIKELY(capsResult != VK_SUCCESS)) {
+        if (capsResult == VK_ERROR_SURFACE_LOST_KHR) {
+            mSurfaceLost = true;
+        }
+        LOG(ERROR) << "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed. error="
+                   << static_cast<int32_t>(capsResult);
+        return capsResult;
+    }
 
     // The general advice is to require one more than the minimum swap chain length, since the
     // absolute minimum could easily require waiting for a driver or presentation layer to release
@@ -258,12 +302,40 @@ VkResult VulkanPlatformSurfaceSwapChain::create() {
             << "Desired present mode is not supported by this device.";
 
     // Create the low-level swap chain.
-    if (caps.currentExtent.width == VULKAN_UNDEFINED_EXTENT
-            || caps.currentExtent.height == VULKAN_UNDEFINED_EXTENT) {
-        mSwapChainBundle.extent = mFallbackExtent;
-    } else {
-        mSwapChainBundle.extent = caps.currentExtent;
+    // On Android, caps.currentExtent is in the surface's logical orientation (swapped on rotation),
+    // while VkSwapchainCreateInfoKHR::imageExtent is in the pre-transformed native coordinate space.
+    mLogicalExtent = getPerceivedExtent(caps, mFallbackExtent);
+    VkSurfaceTransformFlagBitsKHR const preTransform =
+            selectPreTransform(caps, mPreTransformEnabled);
+    VkExtent2D imageExtent = mLogicalExtent;
+    if (preTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+            preTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) {
+        std::swap(imageExtent.width, imageExtent.height);
     }
+    if (caps.maxImageExtent.width >= caps.minImageExtent.width && caps.maxImageExtent.width > 0) {
+        imageExtent.width = std::clamp(
+                imageExtent.width, caps.minImageExtent.width, caps.maxImageExtent.width);
+    }
+    if (caps.maxImageExtent.height >= caps.minImageExtent.height && caps.maxImageExtent.height > 0) {
+        imageExtent.height = std::clamp(
+                imageExtent.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+    }
+    mSwapChainBundle.extent = imageExtent;
+    mSwapChainBundle.preTransform = preTransform;
+
+    VkImageUsageFlags imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (mIsReadable) {
+        if (UTILS_UNLIKELY(!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) {
+            FVK_LOGW << "SwapChain requested SWAP_CHAIN_CONFIG_READABLE, but surface does not "
+                        "support VK_IMAGE_USAGE_TRANSFER_SRC_BIT.";
+        }
+        imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+        imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
+    imageUsage &= caps.supportedUsageFlags;
+    mSwapChainBundle.colorUsage = imageUsage;
 
     VkCompositeAlphaFlagBitsKHR const compositeAlpha
             = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
@@ -280,18 +352,8 @@ VkResult VulkanPlatformSurfaceSwapChain::create() {
             .imageColorSpace = surfaceFormat.colorSpace,
             .imageExtent = mSwapChainBundle.extent,
             .imageArrayLayers = 1,
-            .imageUsage
-            = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-              | VK_IMAGE_USAGE_TRANSFER_DST_BIT // Allows use as a blit destination (for copyFrame)
-              | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,// Allows use as a blit source (for readPixels)
-
-            // TODO: Setting the preTransform to IDENTITY means we are letting the Android
-            // Compositor handle the rotation. In some situations it might be more efficient to
-            // handle this ourselves by setting this field to be equal to the currentTransform mask
-            // in the caps, but this would involve adjusting the MVP, derivatives in GLSL, and
-            // possibly more.
-            // https://android-developers.googleblog.com/2020/02/handling-device-orientation-efficiently.html
-            .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+            .imageUsage = imageUsage,
+            .preTransform = preTransform,
 
             .compositeAlpha = compositeAlpha,
             .presentMode = desiredPresentMode,
@@ -314,12 +376,15 @@ VkResult VulkanPlatformSurfaceSwapChain::create() {
     mSwapChainBundle.depth = createImage(mSwapChainBundle.extent,
             mSwapChainBundle.depthFormat, mIsProtected);
     mSwapChainBundle.isProtected = mIsProtected;
+    mSuboptimal = false;
+    mCurrentImageReadyIndex = 0;
 
     FVK_LOGI << "vkCreateSwapchain"
            << ": " << mSwapChainBundle.extent.width << "x" << mSwapChainBundle.extent.height << ", "
            << surfaceFormat.format << ", " << surfaceFormat.colorSpace << ", "
            << "swapchain-size=" << mSwapChainBundle.colors.size() << ", "
            << "identity-transform=" << (caps.currentTransform == 1) << ", "
+           << "pre-transform=" << static_cast<uint32_t>(preTransform) << ", "
            << "depth=" << mSwapChainBundle.depthFormat << ", "
            << "protected=" << mSwapChainBundle.isProtected;
 
@@ -342,6 +407,9 @@ VkResult VulkanPlatformSurfaceSwapChain::acquire(VulkanPlatform::ImageSyncData* 
     if (UTILS_VERY_UNLIKELY(mSurfaceLost)) {
         return VK_ERROR_SURFACE_LOST_KHR;
     }
+    if (UTILS_VERY_UNLIKELY(mSwapchain == VK_NULL_HANDLE)) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
 
     mCurrentImageReadyIndex = (mCurrentImageReadyIndex + 1) % IMAGE_READY_SEMAPHORE_COUNT;
     outImageSyncData->imageReadySemaphore = mImageReady[mCurrentImageReadyIndex];
@@ -349,10 +417,37 @@ VkResult VulkanPlatformSurfaceSwapChain::acquire(VulkanPlatform::ImageSyncData* 
             outImageSyncData->imageReadySemaphore, VK_NULL_HANDLE, &outImageSyncData->imageIndex);
 
     // Users should be notified of a suboptimal surface, but it should not cause a cascade of
-    // log messages or a loop of re-creations.
-    if (result == VK_SUBOPTIMAL_KHR && !mSuboptimal) {
-        FVK_LOGW << "Vulkan Driver: Suboptimal swap chain.";
-        mSuboptimal = true;
+    // log messages or a loop of re-creations. On Android, VK_SUBOPTIMAL_KHR is returned on every
+    // frame when preTransform == IDENTITY != currentTransform. Only propagate VK_SUBOPTIMAL_KHR
+    // when the surface extent or desired preTransform actually changed so the caller recreates on
+    // genuine resizes/rotations without looping or dropping frames.
+    if (UTILS_UNLIKELY(result == VK_SUBOPTIMAL_KHR)) {
+        VkSurfaceCapabilitiesKHR caps{};
+        VkResult const capsResult =
+                vkGetPhysicalDeviceSurfaceCapabilitiesKHR(mPhysicalDevice, mSurface, &caps);
+        if (UTILS_VERY_UNLIKELY(capsResult != VK_SUCCESS)) {
+            if (capsResult == VK_ERROR_SURFACE_LOST_KHR) {
+                mSurfaceLost = true;
+                return VK_ERROR_SURFACE_LOST_KHR;
+            }
+            if (!mSuboptimal) {
+                FVK_LOGW << "Vulkan Driver: Suboptimal swap chain.";
+                mSuboptimal = true;
+            }
+            return VK_SUCCESS;
+        }
+        VkExtent2D const perceivedExtent = getPerceivedExtent(caps, mFallbackExtent);
+        VkSurfaceTransformFlagBitsKHR const desiredPreTransform =
+                selectPreTransform(caps, mPreTransformEnabled);
+        bool const needsRecreate = !fvkutils::equivalent(mLogicalExtent, perceivedExtent) ||
+                desiredPreTransform != mSwapChainBundle.preTransform;
+        if (!needsRecreate) {
+            if (!mSuboptimal) {
+                FVK_LOGW << "Vulkan Driver: Suboptimal swap chain.";
+                mSuboptimal = true;
+            }
+            return VK_SUCCESS;
+        }
     }
 
     if (UTILS_VERY_UNLIKELY(result == VK_ERROR_SURFACE_LOST_KHR)) {
@@ -365,6 +460,9 @@ VkResult VulkanPlatformSurfaceSwapChain::acquire(VulkanPlatform::ImageSyncData* 
 VkResult VulkanPlatformSurfaceSwapChain::present(uint32_t index, VkSemaphore finished) {
     if (UTILS_VERY_UNLIKELY(mSurfaceLost)) {
         return VK_ERROR_SURFACE_LOST_KHR;
+    }
+    if (UTILS_VERY_UNLIKELY(mSwapchain == VK_NULL_HANDLE)) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
     }
 
     uint32_t currentIndex = index;
@@ -415,22 +513,31 @@ bool VulkanPlatformSurfaceSwapChain::hasResized() const {
         // recreate path.
         return false;
     }
+    if (UTILS_VERY_UNLIKELY(mSwapchain == VK_NULL_HANDLE)) {
+        // Initial create() or a prior recreate() failed with a transient error; trigger recreate.
+        return true;
+    }
 
-    VkSurfaceCapabilitiesKHR caps;
-    VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(mPhysicalDevice, mSurface, &caps);
+    VkSurfaceCapabilitiesKHR caps{};
+    VkResult const result =
+            vkGetPhysicalDeviceSurfaceCapabilitiesKHR(mPhysicalDevice, mSurface, &caps);
 
-    if (UTILS_VERY_UNLIKELY(result == VK_ERROR_SURFACE_LOST_KHR)) {
-        mSurfaceLost = true;
+    if (UTILS_VERY_UNLIKELY(result != VK_SUCCESS)) {
+        if (result == VK_ERROR_SURFACE_LOST_KHR) {
+            mSurfaceLost = true;
+        }
         return false;
     }
 
-    VkExtent2D perceivedExtent = caps.currentExtent;
-    // Create the low-level swap chain.
-    if (perceivedExtent.width == VULKAN_UNDEFINED_EXTENT
-            || perceivedExtent.height == VULKAN_UNDEFINED_EXTENT) {
-        perceivedExtent = mFallbackExtent;
+    VkExtent2D const perceivedExtent = getPerceivedExtent(caps, mFallbackExtent);
+    if (!fvkutils::equivalent(mLogicalExtent, perceivedExtent)) {
+        return true;
     }
-    return !fvkutils::equivalent(mSwapChainBundle.extent, perceivedExtent);
+    if (mPreTransformEnabled &&
+            selectPreTransform(caps, mPreTransformEnabled) != mSwapChainBundle.preTransform) {
+        return true;
+    }
+    return false;
 }
 
 bool VulkanPlatformSurfaceSwapChain::isProtected() const {
@@ -529,16 +636,17 @@ void VulkanPlatformSurfaceSwapChain::destroy() {
 
     VulkanPlatformSwapChainBase::destroy();
 
+    if (mSwapchain) {
+        vkDestroySwapchainKHR(mDevice, mSwapchain, VKALLOC);
+        mSwapchain = VK_NULL_HANDLE;
+    }
     for (uint32_t i = 0; i < IMAGE_READY_SEMAPHORE_COUNT; ++i) {
         if (mImageReady[i] != VK_NULL_HANDLE) {
             vkDestroySemaphore(mDevice, mImageReady[i], VKALLOC);
             mImageReady[i] = VK_NULL_HANDLE;
         }
     }
-    if (mSwapchain) {
-        vkDestroySwapchainKHR(mDevice, mSwapchain, VKALLOC);
-        mSwapchain = VK_NULL_HANDLE;
-    }
+    mCurrentImageReadyIndex = 0;
 }
 
 VulkanPlatformHeadlessSwapChain::VulkanPlatformHeadlessSwapChain(VulkanContext const& context,
@@ -549,6 +657,8 @@ VulkanPlatformHeadlessSwapChain::VulkanPlatformHeadlessSwapChain(VulkanContext c
     mSwapChainBundle.colorFormat = (flags & backend::SWAP_CHAIN_CONFIG_SRGB_COLORSPACE) != 0
                                            ? VK_FORMAT_R8G8B8A8_SRGB
                                            : VK_FORMAT_R8G8B8A8_UNORM;
+    mSwapChainBundle.colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
     auto& images = mSwapChainBundle.colors;
     images.reserve(HEADLESS_SWAPCHAIN_SIZE);
