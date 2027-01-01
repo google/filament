@@ -1156,7 +1156,9 @@ io::sstream& CodeGenerator::generateSurfaceUnlit(io::sstream& out, ShaderStage c
     if (stage == ShaderStage::FRAGMENT) {
         if (hasShadowMultiplier) {
             if (hasShadowing) {
+                out << SHADERS_SURFACE_LIGHTING_FS_DATA;
                 out << SHADERS_SURFACE_SHADOWING_FS_DATA;
+                out << SHADERS_SURFACE_LIGHT_PUNCTUAL_FS_DATA;
             }
         }
         out << SHADERS_SURFACE_SHADING_UNLIT_FS_DATA;

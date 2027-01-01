@@ -98,14 +98,19 @@ float getSquareFalloffAttenuation(float distanceSquare, float falloff) {
     return smoothFactor * smoothFactor;
 }
 
+float getLightFarAttenuation() {
+    highp vec3 v = getWorldPosition() - getWorldCameraPosition();
+    return saturate(frameUniforms.lightFarAttenuationParams.x -
+            dot(v, v) * frameUniforms.lightFarAttenuationParams.y);
+}
+
 float getDistanceAttenuation(const highp vec3 posToLight, float falloff) {
     float distanceSquare = dot(posToLight, posToLight);
-    float attenuation = getSquareFalloffAttenuation(distanceSquare, falloff);
+    float factor = getSquareFalloffAttenuation(distanceSquare, falloff);
     // light far attenuation
-    highp vec3 v = getWorldPosition() - getWorldCameraPosition();
-    attenuation *= saturate(frameUniforms.lightFarAttenuationParams.x - dot(v, v) * frameUniforms.lightFarAttenuationParams.y);
+    factor *= getLightFarAttenuation();
     // Assume a punctual light occupies a volume of 1cm to avoid a division by 0
-    return attenuation / max(distanceSquare, 1e-4);
+    return factor / max(distanceSquare, 1e-4);
 }
 
 float getAngleAttenuation(const highp vec3 lightDir, const highp vec3 l, const highp vec2 scaleOffset) {
@@ -130,12 +135,14 @@ Light getLight(const uint lightIndex) {
 
     highp vec4 positionFalloff = data[0];
     highp vec3 direction = data[1].xyz;
+#if !defined(SHADING_MODEL_UNLIT)
     vec4 colorIES = vec4(
         unpackHalf2x16(floatBitsToUint(data[2][0])),
         unpackHalf2x16(floatBitsToUint(data[2][1]))
     );
-    highp vec2 scaleOffset = data[2].zw;
     highp float intensity = data[3][1];
+#endif
+    highp vec2 scaleOffset = data[2].zw;
     highp uint typeShadow = floatBitsToUint(data[3][2]);
     highp uint channels = floatBitsToUint(data[3][3]);
 
@@ -145,10 +152,20 @@ Light getLight(const uint lightIndex) {
 
     // and populate the Light structure
     Light light;
+#if !defined(SHADING_MODEL_UNLIT)
     light.colorIntensity.rgb = colorIES.rgb;
     light.colorIntensity.w = computePreExposedIntensity(intensity, frameUniforms.exposure);
+#endif
     light.l = normalize(posToLight);
+#if defined(SHADING_MODEL_UNLIT)
+    // Unlit shadowMultiplier materials use the normalized [0, 1] distance and cone envelope
+    // rather than physical inverse-square irradiance.
+    float distanceSquare = dot(posToLight, posToLight);
+    light.attenuation = getSquareFalloffAttenuation(distanceSquare, positionFalloff.w) *
+            getLightFarAttenuation();
+#else
     light.attenuation = getDistanceAttenuation(posToLight, positionFalloff.w);
+#endif
     light.direction = direction;
     light.NoL = saturate(dot(shading_normal, light.l));
     light.worldPosition = positionFalloff.xyz;
@@ -174,6 +191,71 @@ Light getLight(const uint lightIndex) {
     return light;
 }
 
+#if defined(MATERIAL_HAS_SHADOWING)
+float evaluatePunctualLightVisibility(const MaterialInputs material, Light light) {
+    float visibility = 1.0;
+    if (light.castsShadows) {
+        int shadowIndex = light.shadowIndex;
+        if (light.lightType == LIGHT_TYPE_POINT) {
+            // point-light shadows are sampled from a direction
+            highp vec3 r = getWorldPosition() - light.worldPosition;
+            int face = getPointLightFace(r);
+            shadowIndex += face;
+            light.zLight = dot(shadowUniforms.shadows[shadowIndex].lightFromWorldZ,
+                    vec4(getWorldPosition(), 1.0));
+        }
+        highp vec4 shadowPosition = getShadowPosition(shadowIndex, light.direction, light.zLight);
+        visibility = shadow(false, sampler0_shadowMap, shadowIndex,
+                shadowPosition, light.zLight);
+#if defined(MATERIAL_HAS_SHADOW_STRENGTH)
+        applyShadowStrength(visibility, material.shadowStrength);
+#endif
+    }
+    if (light.contactShadows && visibility > 0.0) {
+        if ((object_uniforms_flagsChannels & FILAMENT_OBJECT_CONTACT_SHADOWS_BIT) != 0) {
+            visibility *= 1.0 - screenSpaceContactShadow(light.l);
+        }
+    }
+    return visibility;
+}
+#endif
+
+#if defined(SHADING_MODEL_UNLIT)
+#if defined(MATERIAL_HAS_SHADOWING)
+/**
+ * Evaluates the combined shadow visibility of all punctual lights affecting the
+ * current fragment for unlit shadowMultiplier materials.
+ */
+float evaluatePunctualLightShadows(const MaterialInputs material) {
+    FroxelParams froxel = getFroxelParams(getFroxelIndex(getNormalizedPhysicalViewportCoord()));
+    uint index = froxel.recordOffset;
+    uint end = index + froxel.count;
+    int channels = object_uniforms_flagsChannels & 0xFF;
+
+    float visibility = 1.0;
+    for ( ; index < end; index++) {
+        uint lightIndex = getLightIndex(index);
+        Light light = getLight(lightIndex);
+        if ((light.channels & channels) == 0) {
+            continue;
+        }
+        if (light.NoL <= 0.0 || light.attenuation <= 0.0) {
+            continue;
+        }
+        if (!light.castsShadows && !light.contactShadows) {
+            continue;
+        }
+
+        float lightVisibility = evaluatePunctualLightVisibility(material, light);
+        visibility *= mix(1.0, lightVisibility, light.attenuation);
+        if (visibility <= 0.0) {
+            break;
+        }
+    }
+    return visibility;
+}
+#endif
+#else // !defined(SHADING_MODEL_UNLIT)
 /**
  * Evaluates all punctual lights that may affect the current fragment.
  * The result of the lighting computations is accumulated in the color
@@ -213,28 +295,7 @@ void evaluatePunctualLights(const MaterialInputs material,
         float visibility = 1.0;
 #if defined(MATERIAL_HAS_SHADOWING)
         if (RUNTIME_CONFIG_HAS_SHADOWING && light.NoL > 0.0) {
-            if (light.castsShadows) {
-                int shadowIndex = light.shadowIndex;
-                if (light.lightType == LIGHT_TYPE_POINT) {
-                    // point-light shadows are sampled from a direction
-                    highp vec3 r = getWorldPosition() - light.worldPosition;
-                    int face = getPointLightFace(r);
-                    shadowIndex += face;
-                    light.zLight = dot(shadowUniforms.shadows[shadowIndex].lightFromWorldZ,
-                            vec4(getWorldPosition(), 1.0));
-                }
-                highp vec4 shadowPosition = getShadowPosition(shadowIndex, light.direction, light.zLight);
-                visibility = shadow(false, sampler0_shadowMap, shadowIndex,
-                        shadowPosition, light.zLight);
-#if defined(MATERIAL_HAS_SHADOW_STRENGTH)
-                applyShadowStrength(visibility, material.shadowStrength);
-#endif
-            }
-            if (light.contactShadows && visibility > 0.0) {
-                if ((object_uniforms_flagsChannels & FILAMENT_OBJECT_CONTACT_SHADOWS_BIT) != 0) {
-                    visibility *= 1.0 - screenSpaceContactShadow(light.l);
-                }
-            }
+            visibility = evaluatePunctualLightVisibility(material, light);
 #if defined(MATERIAL_CAN_SKIP_LIGHTING)
             if (visibility <= 0.0) {
                 continue;
@@ -275,3 +336,4 @@ void evaluatePunctualLights(const MaterialInputs material,
         }
     }
 }
+#endif // SHADING_MODEL_UNLIT

@@ -6,5 +6,6 @@
 appropriate header in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
 
 ## Release notes for next branch cut
+- engine: support spot and point light shadows on unlit `shadowMultiplier` materials (#6178)
 - android: the Filament AARs no longer require apps to compile against API 37 (`minCompileSdk` is
   now 21 in their AAR metadata) (#10929)
