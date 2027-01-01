@@ -388,6 +388,11 @@ public:
      */
     template<typename Predicate>
     FenceStatus waitForFence(Predicate predicate, std::chrono::steady_clock::time_point const until) {
+        // libstdc++ overflows this deadline if it was built against glibc older than 2.30, and the
+        // loop below spins while holding the mutex.
+        if (until == std::chrono::steady_clock::time_point::max()) {
+            return waitForFence(predicate);
+        }
         utils::UniqueLock lock(mFenceMutex);
         bool errorObserved = false;
         bool timeout = false;
