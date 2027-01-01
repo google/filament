@@ -40,11 +40,12 @@ namespace {
 using Bitmask = fvkutils::UniformBufferBitmask;
 static_assert(sizeof(Bitmask) * 8 == fvkutils::MAX_DESCRIPTOR_SET_BITMASK_BITS);
 
-Bitmask foldBitsInHalf(Bitmask bitset) {
-    Bitmask outBitset;
+utils::bitset64 foldBitsInHalf(fvkutils::SamplerBitmask bitset) noexcept {
+    constexpr size_t SHIFT = fvkutils::getFragmentStageShift<fvkutils::SamplerBitmask>();
+    static_assert(SHIFT <= 64);
+    utils::bitset64 outBitset;
     bitset.forEachSetBit([&](size_t index) {
-        constexpr size_t BITMASK_LOWER_BITS_LEN = sizeof(outBitset) * 4;
-        outBitset.set(index % BITMASK_LOWER_BITS_LEN);
+        outBitset.set(index % SHIFT);
     });
     return outBitset;
 }
@@ -420,6 +421,12 @@ void VulkanDescriptorSetCache::updateBuffer(fvkmemory::resource_ptr<VulkanDescri
         return;
     }
 
+    if (mAgeCounter.isInFlight(set->getCurrentAges())) {
+        utils::bitset64 copyBindings = set->getBoundMask();
+        copyBindings.unset(binding);
+        cloneSetWithMask(set, copyBindings);
+    }
+
     VkDescriptorBufferInfo const info = {
         .buffer = bufferObject->getVkBuffer(),
         .offset = offset,
@@ -437,7 +444,7 @@ void VulkanDescriptorSetCache::updateBuffer(fvkmemory::resource_ptr<VulkanDescri
         .pBufferInfo = &info,
     };
     vkUpdateDescriptorSets(mDevice, 1, &descriptorWrite, 0, nullptr);
-    set->acquire(bufferObject);
+    set->acquire(binding, bufferObject);
 }
 
 void VulkanDescriptorSetCache::updateSampler(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
@@ -448,6 +455,12 @@ void VulkanDescriptorSetCache::updateSampler(fvkmemory::resource_ptr<VulkanDescr
     size_t const fbit = binding + fvkutils::getFragmentStageShift<fvkutils::SamplerBitmask>();
     if (UTILS_VERY_UNLIKELY(!samplerMask.test(vbit) && !samplerMask.test(fbit))) {
         return;
+    }
+
+    if (mAgeCounter.isInFlight(set->getCurrentAges())) {
+        utils::bitset64 copyBindings = set->getBoundMask();
+        copyBindings.unset(binding);
+        cloneSetWithMask(set, copyBindings);
     }
 
     VkDescriptorSet const vkset = set->getVkSet();
@@ -467,7 +480,7 @@ void VulkanDescriptorSetCache::updateSampler(fvkmemory::resource_ptr<VulkanDescr
         .pImageInfo = &info,
     };
     vkUpdateDescriptorSets(mDevice, 1, &descriptorWrite, 0, nullptr);
-    set->acquire(texture);
+    set->acquire(binding, texture);
 }
 
 void VulkanDescriptorSetCache::updateInputAttachment(
@@ -492,19 +505,17 @@ fvkmemory::resource_ptr<VulkanDescriptorSet> VulkanDescriptorSetCache::createSet
 
 void VulkanDescriptorSetCache::cloneSet(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
         fvkutils::SamplerBitmask samplerMask) noexcept {
+    // Only copy bindings that have actually been written, excluding samplers replaced by
+    // immutable samplers in the target layout.
+    utils::bitset64 const copyBindings = set->getBoundMask() & ~foldBitsInHalf(samplerMask);
+    cloneSetWithMask(set, copyBindings);
+}
+
+void VulkanDescriptorSetCache::cloneSetWithMask(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
+        utils::bitset64 copyBindings) noexcept {
     auto const& layout = set->getLayout();
-    // Build a new descriptor set from layout
     VkDescriptorSetLayout const genLayout = set->boundLayout;
     VkDescriptorSet const newSet = getVkSet(layout->count, genLayout);
-
-    // Each bitmask denotes a binding index, and separated into two stages - vertex and buffer
-    // We fold the two stages into just the lower half of the bits to denote a combined set of
-    // bindings.
-    Bitmask const ubo = layout->bitmask.ubo | layout->bitmask.dynamicUbo;
-    // Don't copy the samplers in the mask
-    Bitmask samplers = layout->bitmask.sampler ^ samplerMask;
-    Bitmask const copyBindings = foldBitsInHalf(ubo | samplers);
-
     VkDescriptorSet const srcSet = set->getVkSet();
     copySet(srcSet, newSet, copyBindings);
     set->addNewSet(newSet,
@@ -530,9 +541,13 @@ void VulkanDescriptorSetCache::manualRecycle(VulkanDescriptorSetLayout::Count co
 void VulkanDescriptorSetCache::gc() { mStashedSets = {}; }
 
 void VulkanDescriptorSetCache::copySet(VkDescriptorSet srcSet, VkDescriptorSet dstSet,
-        fvkutils::SamplerBitmask bindings) const {
+        utils::bitset64 bindings) const {
+    if (bindings.none()) {
+        return;
+    }
     // TODO: fix the size for better memory management
     std::vector<VkCopyDescriptorSet> copies;
+    copies.reserve(bindings.count());
     bindings.forEachSetBit([&](size_t index) {
         copies.push_back({
             .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,

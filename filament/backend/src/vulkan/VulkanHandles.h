@@ -39,6 +39,10 @@
 
 #include <array>
 
+namespace test {
+struct VulkanDescriptorRetentionTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 namespace {
@@ -60,6 +64,7 @@ struct VulkanBufferObject;
 struct VulkanDescriptorSetLayout : public HwDescriptorSetLayout, fvkmemory::Resource {
     static constexpr uint8_t UNIQUE_DESCRIPTOR_SET_COUNT = 4;
     static constexpr uint8_t MAX_BINDINGS = filament::backend::MAX_DESCRIPTOR_COUNT;
+    static_assert(MAX_BINDINGS <= 64);
 
     using DescriptorSetLayoutArray = std::array<VkDescriptorSetLayout,
             VulkanDescriptorSetLayout::UNIQUE_DESCRIPTOR_SET_COUNT>;
@@ -176,11 +181,15 @@ public:
     }
 
     template<typename Resource>
-    void acquire(fvkmemory::resource_ptr<Resource> res) {
-        if (res->template isType<VulkanBufferObject>()) {
-            mUboMask.set(mResources.size());
+    void acquire(uint8_t binding, fvkmemory::resource_ptr<Resource> res) {
+        assert_invariant(binding < VulkanDescriptorSetLayout::MAX_BINDINGS);
+        if (binding >= mResources.size()) {
+            mResources.resize(size_t(binding) + 1);
         }
-        mResources.push_back(res);
+        bool const isUbo = res && res->template isType<VulkanBufferObject>();
+        mUboMask.set(binding, isUbo);
+        mBoundMask.set(binding, bool(res));
+        mResources[binding] = std::move(res);
     }
 
     // Records that `commands` binds the current VkDescriptorSet, and reads from its uniform
@@ -202,9 +211,19 @@ public:
     // This should only set to `true` when a external sampler image is bound to the descriptor set.
     bool isLayoutDirty = false;
     bool isAnExternalSamplerBound = false;
+    bool isStreamedTextureBound = false;
 
 private:
     friend class VulkanDescriptorSetCache;
+    friend struct ::test::VulkanDescriptorRetentionTestPeer;
+
+    fvkutils::AgeSet const& getCurrentAges() const noexcept {
+        return mSets[mCurrentSetIndex].ages;
+    }
+
+    utils::bitset64 getBoundMask() const noexcept {
+        return mBoundMask;
+    }
 
     // Makes `vkSet` the current VkDescriptorSet. Every previous set, including the one that was
     // current until now, is retired and recycled once no command buffer can use it anymore.
@@ -220,6 +239,11 @@ private:
     // any other time would recycle the VkDescriptorSet that getVkSet() still hands out.
     void recycleRetiredSets(fvkutils::CommandBufferAgeCounter const& ageCounter);
 
+    // Recycles any retired set (skipping mCurrentSetIndex) whose command buffer ages have all
+    // completed, releasing its retainedResources immediately. When enough empty slots accumulate,
+    // compacts mSets and updates mCurrentSetIndex to match.
+    void recycleCompletedRetiredSets(fvkutils::CommandBufferAgeCounter const& ageCounter);
+
     struct InternalVkSet {
         VkDescriptorSet vkSet = {};
         OnRecycle onRecycleFn;
@@ -227,6 +251,9 @@ private:
         // have completed before the VkDescriptorSet can be recycled. A single fence would not do,
         // because the regular and the protected queues may complete out of order.
         fvkutils::AgeSet ages;
+        // Resources that were bound to this VkDescriptorSet when it was retired while still in
+        // flight; cleared as soon as all ages complete.
+        std::vector<fvkmemory::resource_ptr<fvkmemory::Resource>> retainedResources;
     };
 
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> mLayout;
@@ -235,7 +262,9 @@ private:
     size_t mCurrentSetIndex;
     std::vector<InternalVkSet> mSets;
     // Bit `i` is set if mResources[i] is a uniform buffer.
-    fvkutils::UniformBufferBitmask mUboMask;
+    utils::bitset64 mUboMask;
+    // Bit `i` is set if mResources[i] holds a non-null resource.
+    utils::bitset64 mBoundMask;
 };
 
 struct VulkanMemoryMappedBuffer : public HwMemoryMappedBuffer, Resource {

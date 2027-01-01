@@ -532,6 +532,10 @@ void VulkanDriver::terminate() {
     // Before terminating ResourceManager, we must make sure all of the resource_ptrs have been unset.
     mResourceManager.terminate();
 
+    // Must come after mSamplerCache, mDescriptorSetLayoutCache, and mResourceManager so all
+    // samplers, immutable-sampler layouts, and image views referencing conversions are gone.
+    mYcbcrConversionCache.terminate();
+
     // Must come after `mResourceManager`.
     // Before terminating the memory pool, we must make sure all the VulkanBufferMemory are yielded
     // back to the pool.
@@ -735,6 +739,9 @@ void VulkanDriver::updateDescriptorSetTexture(
     auto texture = resource_ptr<VulkanTexture>::cast(&mResourceManager, th);
 
     if (UTILS_UNLIKELY(texture->isExternallySampled())) {
+        if (set->isStreamedTextureBound) {
+            mStreamedImageManager.unbindStreamedTexture(set, binding);
+        }
         mExternalImageManager.bindExternallySampledTexture(set, binding, texture, params);
         mAppState.hasBoundExternalImages = true;
         set->isAnExternalSamplerBound = true;
@@ -748,11 +755,36 @@ void VulkanDriver::updateDescriptorSetTexture(
         }
 
     } else if (bool(texture->getStream())) {
-        mStreamedImageManager.bindStreamedTexture(set, binding, texture, params);
+        bool const sameStream =
+                mStreamedImageManager.bindStreamedTexture(set, binding, texture, params);
+        set->isStreamedTextureBound = true;
+        if (!sameStream && set->isAnExternalSamplerBound &&
+                mExternalImageManager.clearTextureBinding(set, binding)) {
+            utils::bitset64 excludeBindings;
+            excludeBindings.set(binding);
+            mExternalImageManager.updateSetAndLayout(set, excludeBindings);
+            set->isLayoutDirty = false;
+            VkSampler const vksampler = mSamplerCache.getSampler({ .sampler = {} });
+            mDescriptorSetCache.updateSampler(
+                    set, binding, getOrCreateFallbackExternalTexture(), vksampler);
+        }
         // TODO: Fix the stream flow!! In this case the binded image doesnt have to be one
         // with an external sampler.
         mAppState.hasBoundExternalImages = true;
     } else {
+        if (set->isStreamedTextureBound) {
+            mStreamedImageManager.unbindStreamedTexture(set, binding);
+        }
+        if (set->isAnExternalSamplerBound &&
+                mExternalImageManager.clearTextureBinding(set, binding)) {
+            set->isLayoutDirty = true;
+        }
+        if (set->isLayoutDirty) {
+            utils::bitset64 excludeBindings;
+            excludeBindings.set(binding);
+            mExternalImageManager.updateSetAndLayout(set, excludeBindings);
+            set->isLayoutDirty = false;
+        }
         VulkanSamplerCache::Params cacheParams = {
             .sampler = params,
         };
@@ -1748,6 +1780,9 @@ void VulkanDriver::destroyDescriptorSet(Handle<HwDescriptorSet> dsh) {
 
     if (set->isAnExternalSamplerBound) {
         mExternalImageManager.removeDescriptorSet(set);
+    }
+    if (set->isStreamedTextureBound) {
+        mStreamedImageManager.removeDescriptorSet(set);
     }
 }
 
