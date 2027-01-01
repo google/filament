@@ -77,6 +77,7 @@ if (FILAMENT_BUILD_TESTING)
                 test_LocalProgramCache.cpp
                 test_RenderPassAutoInstancing.cpp
                 test_TextureCache.cpp
+                test_RenderPassSorting.cpp
                 test_UboManager.cpp
                 test_VertexBuffer.cpp
                 filament_test_exposure.cpp

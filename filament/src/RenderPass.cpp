@@ -461,7 +461,9 @@ void RenderPass::setupColorCommand(Command& cmdDraw, Variant variant, DynamicSpe
     // Below, we evaluate both commands to avoid a branch
 
     uint64_t keyBlending = cmdDraw.key;
-    keyBlending &= ~(PASS_MASK | BLENDING_MASK);
+    // A preceding opaque primitive can leave its material instance ID in
+    // this key. Its low bit overlaps the blended front/back pass index.
+    keyBlending &= ~(PASS_MASK | BLENDING_MASK | BLEND_TWO_PASS_MASK);
     keyBlending |= uint64_t(Pass::BLENDED);
     keyBlending |= uint64_t(CustomCommand::PASS);
 
