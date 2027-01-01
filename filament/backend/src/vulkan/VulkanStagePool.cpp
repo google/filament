@@ -346,9 +346,9 @@ void VulkanStagePool::reclaimCompleted() noexcept {
 }
 
 // Unlike gc(), which retains up to MAX_EMPTY_STAGES_TO_RETAIN empty stages and only evicts
-// mFreeImages older than TIME_BEFORE_EVICTION frames, evictAll() immediately destroys every empty
-// stage and every unused image regardless of age. Unlike terminate(), stages with in-flight
-// segments (!isSafeToReset()) are preserved so GPU work can finish safely.
+// mFreeImages and mFreeLargeStages older than TIME_BEFORE_EVICTION frames, evictAll() immediately
+// destroys every empty stage and every unused image regardless of age. Unlike terminate(), stages
+// with in-flight segments (!isSafeToReset()) are preserved so GPU work can finish safely.
 void VulkanStagePool::evictAll() noexcept {
     FVK_SYSTRACE_CONTEXT();
     FVK_SYSTRACE_START("stagepool::evictAll");
@@ -368,6 +368,12 @@ void VulkanStagePool::evictAll() noexcept {
         delete image;
     }
     mFreeImages.clear();
+
+    // Large stages are only in this map while they are not in use.
+    for (auto& pair : mFreeLargeStages) {
+        destroyStage(pair.second.stage);
+    }
+    mFreeLargeStages.clear();
 
     FVK_SYSTRACE_END();
 }
