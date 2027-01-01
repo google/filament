@@ -42,6 +42,10 @@ struct VulkanTexture;
 class VulkanStagePool;
 struct VulkanTimerQuery;
 
+namespace fvkutils {
+enum class ClearColorKind : uint8_t;
+}  // namespace fvkutils
+
 struct VulkanAttachment {
     fvkmemory::resource_ptr<VulkanTexture> texture;
     uint8_t level = 0;
@@ -51,6 +55,8 @@ struct VulkanAttachment {
     bool isDepth() const;
     VkImage getImage() const;
     VkFormat getFormat() const;
+    // How a clear color for this attachment must be interpreted, based on the texture format.
+    fvkutils::ClearColorKind getClearColorKind() const;
     VulkanLayout getLayout() const;
     VkExtent2D getExtent2D() const;
     VkImageView getImageView();

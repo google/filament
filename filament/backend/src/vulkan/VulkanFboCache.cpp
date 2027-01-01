@@ -129,7 +129,8 @@ fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::createFramebuffer(
 }
 
 fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
-        RenderPassKey const& config, fvkmemory::ResourceManager* resManager) noexcept {
+        RenderPassKey const& config, RenderPassAttachmentOps const& ops,
+        fvkmemory::ResourceManager* resManager) noexcept {
     auto iter = mRenderPassCache.find(config);
     if (UTILS_LIKELY(iter != mRenderPassCache.end())) {
         iter.value().timestamp = mRenderPassTime;
@@ -138,9 +139,7 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
     const bool hasSubpasses = config.base.subpassMask != 0;
 
     // Set up some const aliases for terseness.
-    const VkAttachmentLoadOp kClear = VK_ATTACHMENT_LOAD_OP_CLEAR;
     const VkAttachmentLoadOp kDontCare = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    const VkAttachmentLoadOp kKeep = VK_ATTACHMENT_LOAD_OP_LOAD;
     const VkAttachmentStoreOp kDisableStore = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     const VkAttachmentStoreOp kEnableStore = VK_ATTACHMENT_STORE_OP_STORE;
 
@@ -257,17 +256,11 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
             colorAttachmentRefs[1][index].attachment = attachmentIndex;
         }
 
-        TargetBufferFlags const flag = TargetBufferFlags(int(TargetBufferFlags::COLOR0) << i);
-        bool const clear = any(config.clear & flag);
-        bool const discardStart = any(config.discardStart & flag);
-        bool const discardEnd = any(config.discardEnd & flag);
-
         attachments[attachmentIndex++] = {
             .format = config.base.colorFormat[i],
             .samples = (VkSampleCountFlagBits) config.base.samples,
-            .loadOp = clear ? kClear : (discardStart ? kDontCare : kKeep),
-            .storeOp = (discardEnd || (config.usesLazilyAllocatedMemory & (1 << i))) ? kDisableStore
-                                                                                     : kEnableStore,
+            .loadOp = ops.color[i].load,
+            .storeOp = ops.color[i].store,
             .stencilLoadOp = kDontCare,
             .stencilStoreOp = kDisableStore,
             .initialLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
@@ -315,22 +308,15 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
 
     // Populate the Depth/Stencil Attachment.
     if (hasDepthOrStencil) {
-        const bool clearDepth = any(config.clear & TargetBufferFlags::DEPTH);
-        const bool discardStartDepth = any(config.discardStart & TargetBufferFlags::DEPTH);
-        const bool discardEndDepth = any(config.discardEnd & TargetBufferFlags::DEPTH);
-        const bool clearStencil = any(config.clear & TargetBufferFlags::STENCIL);
-        const bool discardStartStencil = any(config.discardStart & TargetBufferFlags::STENCIL);
-        const bool discardEndStencil = any(config.discardEnd & TargetBufferFlags::STENCIL);
-
         depthStencilAttachmentRef.layout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
         depthStencilAttachmentRef.attachment = attachmentIndex;
         attachments[attachmentIndex++] = {
             .format = config.base.depthStencilFormat,
             .samples = (VkSampleCountFlagBits) config.base.samples,
-            .loadOp = hasDepth ? (clearDepth ? kClear : (discardStartDepth ? kDontCare : kKeep)) : kDontCare,
-            .storeOp = hasDepth ? (discardEndDepth ? kDisableStore : kEnableStore) : kDisableStore,
-            .stencilLoadOp = hasStencil ? (clearStencil ? kClear : (discardStartStencil ? kDontCare : kKeep)) : kDontCare,
-            .stencilStoreOp = hasStencil ? (discardEndStencil ? kDisableStore : kEnableStore) : kDisableStore,
+            .loadOp = hasDepth ? ops.depth.load : kDontCare,
+            .storeOp = hasDepth ? ops.depth.store : kDisableStore,
+            .stencilLoadOp = hasStencil ? ops.stencil.load : kDontCare,
+            .stencilStoreOp = hasStencil ? ops.stencil.store : kDisableStore,
             .initialLayout = fvkutils::getVkLayout(config.initialDepthStencilLayout),
             .finalLayout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT),
         };

@@ -148,6 +148,22 @@ public:
         uint32_t timestamp;
     };
 
+    // Encapsulates information about how an image attachment should be loaded
+    // (i.e. clear? don't care? from memory?) or stored (store? don't care?)
+    struct RenderingAttachmentOps {
+        VkAttachmentLoadOp load;
+        VkAttachmentStoreOp store;
+    };
+
+    // Load / store ops for every attachment slot of a render pass, derived from a RenderPassKey
+    // (see VulkanRenderTarget::getRenderPassAttachmentOps). Shared by static render passes and
+    // dynamic rendering so that both agree.
+    struct RenderPassAttachmentOps {
+        RenderingAttachmentOps color[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT];
+        RenderingAttachmentOps depth;
+        RenderingAttachmentOps stencil;
+    };
+
     explicit VulkanFboCache(VkDevice device, uint32_t timeBeforeEvictionFbo);
     ~VulkanFboCache();
 
@@ -170,8 +186,10 @@ public:
             fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget) const;
 
     // Retrieves or creates a VkRenderPass handle.
-    fvkmemory::resource_ptr<VulkanRenderPass> getRenderPass(
-        RenderPassKey const& config, fvkmemory::ResourceManager* resManager) noexcept;
+    // - ops: must be derived from `config`. They are not part of the cache key; they are only
+    //   used when a new VkRenderPass needs to be created.
+    fvkmemory::resource_ptr<VulkanRenderPass> getRenderPass(RenderPassKey const& config,
+            RenderPassAttachmentOps const& ops, fvkmemory::ResourceManager* resManager) noexcept;
 
     // Evicts old unused Vulkan objects. Call this once per frame.
     void gc() noexcept;
