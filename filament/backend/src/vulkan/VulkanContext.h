@@ -21,16 +21,24 @@
 #include "vulkan/utils/Definitions.h"
 #include "vulkan/utils/Image.h"
 
+#include <backend/DriverEnums.h>
+
 #include <bluevk/BlueVK.h>
 
 #include <utils/bitset.h>
 #include <utils/Mutex.h>
 #include <utils/Slice.h>
 
+#include <array>
+#include <cstddef>
 #include <vector>
 
 VK_DEFINE_HANDLE(VmaAllocator)
 VK_DEFINE_HANDLE(VmaPool)
+
+namespace test {
+struct VulkanContextTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
@@ -143,6 +151,13 @@ public:
 
     inline fvkutils::VkFormatList const& getBlittableDepthStencilFormats() const {
         return mBlittableDepthStencilFormats;
+    }
+
+    // The properties are all zeros if there is no equivalent Vulkan format.
+    inline VkFormatProperties const& getFormatProperties(TextureFormat format) const noexcept {
+        static constexpr VkFormatProperties EMPTY = {};
+        size_t const index = size_t(format);
+        return index < mFormatProperties.size() ? mFormatProperties[index] : EMPTY;
     }
 
     inline VkPhysicalDeviceLimits const& getPhysicalDeviceLimits() const noexcept {
@@ -389,12 +404,18 @@ private:
     fvkutils::VkFormatList mDepthStencilFormats;
     fvkutils::VkFormatList mBlittableDepthStencilFormats;
 
+    // Indexed by TextureFormat. When adding formats, LAST_TEXTURE_FORMAT must be updated.
+    static constexpr TextureFormat LAST_TEXTURE_FORMAT = TextureFormat::RGBA16_SNORM;
+    static_assert(size_t(LAST_TEXTURE_FORMAT) == 116, "TextureFormat has changed");
+    std::array<VkFormatProperties, size_t(LAST_TEXTURE_FORMAT) + 1> mFormatProperties = {};
+
     std::vector<VulkanPlatform::ExternalYcbcrFormat> mPipelineCachePrewarmExternalFormats;
 
     DebugUtils mDebugUtils;
 
     // For convenience so that VulkanPlatform can initialize the private fields.
     friend class VulkanPlatform;
+    friend struct ::test::VulkanContextTestPeer;
 };
 
 }// namespace filament::backend

@@ -16,6 +16,11 @@
 
 #include "BackendTest.h"
 
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+#include "vulkan/utils/Conversion.h"
+#include "vulkan/VulkanContext.h"
+#endif
+
 #include <private/backend/Driver.h>
 #include <private/backend/PlatformFactory.h>
 
@@ -29,6 +34,8 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
+#include <utility>
 
 namespace test {
 
@@ -128,6 +135,66 @@ TEST_F(PlatformTest, VulkanRenderTargetFormatSupport) {
         EXPECT_EQ(expected, getDriver().isRenderTargetFormatSupported(format.textureFormat));
     }
     EXPECT_FALSE(getDriver().isTextureFormatMipmappable(TextureFormat::STENCIL8));
+}
+
+namespace {
+
+int sFormatPropertiesCalls = 0;
+
+VKAPI_ATTR void VKAPI_CALL countFormatProperties(VkPhysicalDevice, VkFormat,
+        VkFormatProperties*) {
+    sFormatPropertiesCalls++;
+}
+
+} // namespace
+
+// Verifies the format support of all the texture formats, and that it doesn't query the device.
+TEST_F(PlatformTest, VulkanFormatSupportIsCached) {
+    if (BackendTest::sBackend != Backend::VULKAN) {
+        GTEST_SKIP() << "This test verifies Vulkan format feature queries.";
+    }
+
+    VkPhysicalDevice const physicalDevice =
+            static_cast<VulkanPlatform*>(getPlatform())->getPhysicalDevice();
+    constexpr uint16_t FORMAT_COUNT = uint16_t(TextureFormat::RGBA16_SNORM) + 1;
+    std::array<VkFormatFeatureFlags, FORMAT_COUNT> expected = {};
+    for (uint16_t i = 0; i < FORMAT_COUNT; ++i) {
+        VkFormat const format = fvkutils::getVkFormat(TextureFormat(i));
+        if (format != VK_FORMAT_UNDEFINED) {
+            VkFormatProperties properties;
+            bluevk::vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &properties);
+            expected[i] = properties.optimalTilingFeatures;
+        }
+    }
+
+    sFormatPropertiesCalls = 0;
+    PFN_vkGetPhysicalDeviceFormatProperties const getFormatProperties =
+            std::exchange(bluevk::vkGetPhysicalDeviceFormatProperties, countFormatProperties);
+    Driver& driver = getDriver();
+    for (uint16_t i = 0; i < FORMAT_COUNT; ++i) {
+        TextureFormat const format = TextureFormat(i);
+        SCOPED_TRACE(i);
+        EXPECT_EQ(driver.isTextureFormatSupported(format), expected[i] != 0);
+        EXPECT_EQ(driver.isTextureFormatFilterable(format),
+                (expected[i] & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0);
+        VkFormatFeatureFlags const attachmentFeature =
+                isDepthFormat(format) || isStencilFormat(format)
+                        ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
+                        : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        EXPECT_EQ(driver.isRenderTargetFormatSupported(format),
+                (expected[i] & attachmentFeature) != 0);
+    }
+    bluevk::vkGetPhysicalDeviceFormatProperties = getFormatProperties;
+    EXPECT_EQ(sFormatPropertiesCalls, 0);
+
+    // If this fails, then RGBA16_SNORM isn't the last format anymore. Update
+    // VulkanContext::LAST_TEXTURE_FORMAT, and FORMAT_COUNT above.
+    EXPECT_EQ(fvkutils::getVkFormat(TextureFormat(FORMAT_COUNT)), VK_FORMAT_UNDEFINED);
+    for (uint16_t const format : { FORMAT_COUNT, uint16_t(0xFFFF) }) {
+        EXPECT_FALSE(driver.isTextureFormatSupported(TextureFormat(format)));
+        EXPECT_EQ(VulkanContext{}.getFormatProperties(TextureFormat(format)).optimalTilingFeatures,
+                0u);
+    }
 }
 
 namespace {

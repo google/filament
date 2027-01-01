@@ -648,10 +648,12 @@ if (FILAMENT_BUILD_TESTING)
         if (FILAMENT_SUPPORTS_VULKAN)
             list(APPEND BACKEND_TEST_SRC
                     test/test_VulkanCommandBufferAgeCounter.cpp
+                    test/test_VulkanDeviceBinding.cpp
                     test/test_VulkanExternalImageFallback.cpp
                     test/test_VulkanFboCache.cpp
                     test/test_VulkanSpirvUtils.cpp
                     test/test_VulkanStagingBufferBypass.cpp
+                    test/test_VulkanSwapChain.cpp
                     test/test_VulkanYuvStaging.cpp
             )
         endif()

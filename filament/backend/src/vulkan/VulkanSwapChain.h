@@ -31,6 +31,7 @@
 #include <utils/FixedCapacityVector.h>
 
 #include <memory>
+#include <vector>
 
 using namespace bluevk;
 
@@ -106,6 +107,9 @@ private:
 
     void update();
 
+    // Returns the command buffer that renders to the swapchain.
+    VulkanCommandBuffer& getCommandBuffer();
+
     VulkanPlatform* mPlatform;
     VulkanContext const& mContext;
     fvkmemory::ResourceManager* mResourceManager;
@@ -127,6 +131,10 @@ private:
     utils::FixedCapacityVector<fvkmemory::resource_ptr<VulkanTexture>> mColors;
     utils::FixedCapacityVector<fvkmemory::resource_ptr<VulkanSemaphore>> mFinishedDrawing;
 
+    // Semaphores of the images presented before the last recreation. The presentation engine may
+    // still be waiting on them, so they can't be recycled yet.
+    std::vector<fvkmemory::resource_ptr<VulkanSemaphore>> mRetiredFinishedDrawing;
+
     // One framebuffer per swapchain image, created lazily. These are owned by the swapchain rather
     // than VulkanFboCache so that they are never evicted. A single framebuffer is reused for every
     // render pass on its image, which is valid because those render passes are all compatible:
@@ -138,6 +146,8 @@ private:
     uint32_t mCurrentSwapIndex;
     bool mAcquired;
     bool mIsFirstRenderPass;
+    // The last present reported that the swapchain can't be used anymore.
+    bool mNeedsRecreate = false;
 };
 
 

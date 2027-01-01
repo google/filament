@@ -67,6 +67,27 @@ std::pair<int, bool> NativeWindow::isValid(ANativeWindow* const anw) noexcept {
     return { -EINVAL, false };
 }
 
+bool NativeWindow::getDefaultSize(ANativeWindow* const anw, uint32_t* const width,
+        uint32_t* const height) noexcept {
+    if (!anw) {
+        return false;
+    }
+    NativeWindow const* pWindow = reinterpret_cast<NativeWindow const*>(anw);
+    int w = 0;
+    int h = 0;
+    if (UTILS_UNLIKELY(!pWindow->query || pWindow->query(anw, DEFAULT_WIDTH, &w) != 0 ||
+                pWindow->query(anw, DEFAULT_HEIGHT, &h) != 0)) {
+        return false;
+    }
+    // -1 means that the size is undefined.
+    if (UTILS_UNLIKELY(w < 0 || h < 0)) {
+        return false;
+    }
+    *width = uint32_t(w);
+    *height = uint32_t(h);
+    return true;
+}
+
 int NativeWindow::getNextFrameId(ANativeWindow* anw, uint64_t* frameId) {
     NativeWindow const* pWindow = reinterpret_cast<NativeWindow const*>(anw);
     return pWindow->perform(anw, GET_NEXT_FRAME_ID, frameId);

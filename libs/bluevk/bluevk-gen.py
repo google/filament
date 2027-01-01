@@ -127,6 +127,30 @@ namespace bluevk {
 
     UTILS_SHARED_LINKING void bindInstance(VkInstance instance);
 
+    // Must be called before destroying an instance that was bound, if none of its devices was ever
+    // bound. Otherwise, unbindDevice() is enough and this does nothing.
+    UTILS_SHARED_LINKING void unbindInstance(VkInstance instance);
+
+    // Lets device functions skip the loader and call the driver of `device` directly. This only
+    // happens while `device` is the only bound device. Otherwise, device functions go through the
+    // loader.
+    //
+    // A device can be bound several times, and must be unbound as many times. `instance` must
+    // outlive the binding. While a device is bound, device functions must not be used with a device
+    // that isn't.
+    //
+    // The function pointers are shared by the whole process and they are not atomic. So no other
+    // thread can be calling Vulkan functions while this, bindInstance() or unbindDevice() changes
+    // them. They don't change when binding an instance or a device that is already in use, which is
+    // the case when sharing a context.
+    //
+    // When using devices of different instances at the same time, the instances must have the same
+    // extensions and layers, because all the devices use the functions of one of the instances.
+    UTILS_SHARED_LINKING void bindDevice(VkInstance instance, VkDevice device);
+
+    // Must be called before destroying a bound device. Does nothing if `device` isn't bound.
+    UTILS_SHARED_LINKING void unbindDevice(VkDevice device);
+
 %(FUNCTION_POINTERS)s
 
 } // namespace bluevk
@@ -142,39 +166,180 @@ namespace bluevk {
 CPP_FILE_TEMPLATE = COPYRIGHT_HEADER + '''
 #include <bluevk/BlueVK.h>
 
+#include <utils/compiler.h>
+#include <utils/debug.h>
+#include <utils/Mutex.h>
+
+#include <algorithm>
+#include <vector>
+
+#include <stddef.h>
+
 namespace bluevk {
+
+namespace {
+
+// Where the device functions come from.
+struct DeviceContext {
+    VkInstance instance;
+    // If this is null, the functions come from the loader.
+    VkDevice device;
+};
+
+struct BoundDevice {
+    DeviceContext context;
+    size_t count;
+};
+
+struct Dispatch {
+    // Guards the function pointers as well.
+    utils::Mutex lock;
+    bool initialized UTILS_GUARDED_BY(lock) = false;
+    // Where the current functions come from.
+    DeviceContext current UTILS_GUARDED_BY(lock) = {};
+    std::vector<BoundDevice> devices UTILS_GUARDED_BY(lock);
+};
+
+// This is never destroyed, because devices can be unbound while the process exits.
+Dispatch& getDispatch() {
+    static Dispatch& dispatch = *new Dispatch();
+    return dispatch;
+}
+
+} // anonymous namespace
 
 static void loadLoaderFunctions(void* context, PFN_vkVoidFunction (*loadcb)(void*, const char*));
 static void loadInstanceFunctions(void* context, PFN_vkVoidFunction (*loadcb)(void*, const char*));
 static void loadDeviceFunctions(void* context, PFN_vkVoidFunction (*loadcb)(void*, const char*));
 static PFN_vkVoidFunction vkGetInstanceProcAddrWrapper(void* context, const char* name);
-static PFN_vkVoidFunction vkGetDeviceProcAddrWrapper(void* context, const char* name);
+static PFN_vkVoidFunction getDeviceFunction(void* context, const char* name);
 
 // OS Dependent.
 extern bool loadLibrary();
 extern void* getInstanceProcAddr();
 
 bool initialize() {
+    Dispatch& dispatch = getDispatch();
+    utils::LockGuard const lock(dispatch.lock);
+    if (dispatch.initialized) {
+        return true;
+    }
     if (!loadLibrary()) {
         return false;
     }
 
     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr) getInstanceProcAddr();
     loadLoaderFunctions(nullptr, vkGetInstanceProcAddrWrapper);
+    dispatch.initialized = true;
     return true;
 }
 
+// Loads the functions of an instance, and those of a device if it's not null. loadDeviceFunctions()
+// is large. This is its only caller and it is not inlined, so that there is a single copy of it.
+UTILS_NOINLINE
+static void load(Dispatch& dispatch, DeviceContext context) UTILS_REQUIRES(dispatch.lock) {
+    if (dispatch.current.instance != context.instance) {
+        loadInstanceFunctions(context.instance, vkGetInstanceProcAddrWrapper);
+    }
+    loadDeviceFunctions(&context, getDeviceFunction);
+    dispatch.current = context;
+}
+
+static bool isInstanceInUse(Dispatch const& dispatch, VkInstance instance)
+        UTILS_REQUIRES(dispatch.lock) {
+    return std::any_of(dispatch.devices.begin(), dispatch.devices.end(),
+            [instance](BoundDevice const& bound) { return bound.context.instance == instance; });
+}
+
+// Must be called when the list of devices changes, and when it isn't empty. `instance` must be the
+// instance of one of them.
+static void update(Dispatch& dispatch, VkInstance instance) UTILS_REQUIRES(dispatch.lock) {
+    if (dispatch.devices.size() == 1) {
+        load(dispatch, dispatch.devices.front().context);
+        return;
+    }
+    // Nothing to do if the functions already come from the loader, unless their instance is gone.
+    if (dispatch.current.device || !isInstanceInUse(dispatch, dispatch.current.instance)) {
+        load(dispatch, { instance, VK_NULL_HANDLE });
+    }
+}
+
 void bindInstance(VkInstance instance) {
-    loadInstanceFunctions(instance, vkGetInstanceProcAddrWrapper);
-    loadDeviceFunctions(instance, vkGetInstanceProcAddrWrapper);
+    Dispatch& dispatch = getDispatch();
+    utils::LockGuard const lock(dispatch.lock);
+    if (isInstanceInUse(dispatch, instance)) {
+        return;
+    }
+    // The current instance might be gone, and this could be a new one with the same handle.
+    dispatch.current = {};
+    load(dispatch, { instance, VK_NULL_HANDLE });
+}
+
+void unbindInstance(VkInstance instance) {
+    Dispatch& dispatch = getDispatch();
+    utils::LockGuard const lock(dispatch.lock);
+    if (dispatch.current.instance != instance || isInstanceInUse(dispatch, instance)) {
+        return;
+    }
+    if (dispatch.devices.empty()) {
+        dispatch.current = {};
+        return;
+    }
+    update(dispatch, dispatch.devices.front().context.instance);
+}
+
+void bindDevice(VkInstance instance, VkDevice device) {
+    assert_invariant(instance != VK_NULL_HANDLE && device != VK_NULL_HANDLE);
+    if (instance == VK_NULL_HANDLE || device == VK_NULL_HANDLE) {
+        return;
+    }
+    Dispatch& dispatch = getDispatch();
+    utils::LockGuard const lock(dispatch.lock);
+    auto const pos = std::find_if(dispatch.devices.begin(), dispatch.devices.end(),
+            [device](BoundDevice const& bound) { return bound.context.device == device; });
+    if (pos != dispatch.devices.end()) {
+        // The functions must not change here, other threads can be using them with this device.
+        pos->count++;
+        return;
+    }
+    dispatch.devices.push_back({{ instance, device }, 1 });
+    update(dispatch, instance);
+}
+
+void unbindDevice(VkDevice device) {
+    Dispatch& dispatch = getDispatch();
+    utils::LockGuard const lock(dispatch.lock);
+    auto const pos = std::find_if(dispatch.devices.begin(), dispatch.devices.end(),
+            [device](BoundDevice const& bound) { return bound.context.device == device; });
+    if (pos == dispatch.devices.end() || --pos->count > 0) {
+        return;
+    }
+    VkInstance const instance = pos->context.instance;
+    dispatch.devices.erase(pos);
+    if (dispatch.devices.empty()) {
+        load(dispatch, { instance, VK_NULL_HANDLE });
+        // The instance is likely to be destroyed after this.
+        dispatch.current = {};
+        return;
+    }
+    update(dispatch, dispatch.devices.front().context.instance);
 }
 
 static PFN_vkVoidFunction vkGetInstanceProcAddrWrapper(void* context, const char* name) {
     return vkGetInstanceProcAddr((VkInstance) context, name);
 }
 
-static PFN_vkVoidFunction vkGetDeviceProcAddrWrapper(void* context, const char* name) {
-    return vkGetDeviceProcAddr((VkDevice) context, name);
+// This is not inlined because it is called hundreds of times by loadDeviceFunctions().
+UTILS_NOINLINE
+static PFN_vkVoidFunction getDeviceFunction(void* context, const char* name) {
+    DeviceContext const* const c = (DeviceContext const*) context;
+    PFN_vkVoidFunction function = nullptr;
+    if (c->device && vkGetDeviceProcAddr) {
+        function = vkGetDeviceProcAddr(c->device, name);
+    }
+    // vkGetDeviceProcAddr() returns null for the functions that are not enabled on the device. Keep
+    // these non-null, so that the set of available functions does not depend on the dispatch.
+    return function ? function : vkGetInstanceProcAddr(c->instance, name);
 }
 
 static void loadLoaderFunctions(void* context, PFN_vkVoidFunction (*loadcb)(void*, const char*)) {

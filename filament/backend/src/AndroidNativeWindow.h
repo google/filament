@@ -37,6 +37,8 @@ struct NativeWindow {
     // is valid query enum value
     enum {
         QUEUES_TO_WINDOW_COMPOSER = 4,
+        DEFAULT_WIDTH           = 6,
+        DEFAULT_HEIGHT          = 7,
         IS_VALID                = 17,
         FRAME_TIMESTAMPS_SUPPORTS_PRESENT = 18,
         GET_NEXT_FRAME_ID       = 24,
@@ -57,6 +59,10 @@ struct NativeWindow {
 
     // return whether the ANativeWindow is valid
     static std::pair<int, bool> isValid(ANativeWindow* anw) noexcept;
+
+    // Gets the size of the window, which is what the Vulkan surface capabilities report. This
+    // doesn't do any IPC. Returns false on failure.
+    static bool getDefaultSize(ANativeWindow* anw, uint32_t* width, uint32_t* height) noexcept;
 
     static int getNextFrameId(ANativeWindow* anw, uint64_t* frameId);
     static int enableFrameTimestamps(ANativeWindow* anw, bool enable);

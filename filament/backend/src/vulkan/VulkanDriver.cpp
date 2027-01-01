@@ -1979,13 +1979,7 @@ void VulkanDriver::getPlatformSync(Handle<HwSync> sh, CallbackHandler* handler,
 // We create all textures using VK_IMAGE_TILING_OPTIMAL, so our definition of "supported" is that
 // the GPU supports the given texture format with non-zero optimal tiling features.
 bool VulkanDriver::isTextureFormatSupported(TextureFormat format) {
-    VkFormat vkformat = fvkutils::getVkFormat(format);
-    if (vkformat == VK_FORMAT_UNDEFINED) {
-        return false;
-    }
-    VkFormatProperties info;
-    vkGetPhysicalDeviceFormatProperties(mPlatform->getPhysicalDevice(), vkformat, &info);
-    return info.optimalTilingFeatures != 0;
+    return mContext.getFormatProperties(format).optimalTilingFeatures != 0;
 }
 
 bool VulkanDriver::isTextureSwizzleSupported() {
@@ -2007,26 +2001,15 @@ bool VulkanDriver::isTextureFormatMipmappable(TextureFormat format) {
 }
 
 bool VulkanDriver::isTextureFormatFilterable(TextureFormat format) {
-    VkFormat vkformat = fvkutils::getVkFormat(format);
-    if (vkformat == VK_FORMAT_UNDEFINED) {
-        return false;
-    }
-    VkFormatProperties info;
-    vkGetPhysicalDeviceFormatProperties(mPlatform->getPhysicalDevice(), vkformat, &info);
-    return (info.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    return (mContext.getFormatProperties(format).optimalTilingFeatures &
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
 }
 
 bool VulkanDriver::isRenderTargetFormatSupported(TextureFormat format) {
-    VkFormat vkformat = fvkutils::getVkFormat(format);
-    if (vkformat == VK_FORMAT_UNDEFINED) {
-        return false;
-    }
-    VkFormatProperties info;
-    vkGetPhysicalDeviceFormatProperties(mPlatform->getPhysicalDevice(), vkformat, &info);
     VkFormatFeatureFlags const requiredFeature = isDepthFormat(format) || isStencilFormat(format)
             ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
             : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
-    return (info.optimalTilingFeatures & requiredFeature) != 0;
+    return (mContext.getFormatProperties(format).optimalTilingFeatures & requiredFeature) != 0;
 }
 
 bool VulkanDriver::isFrameBufferFetchSupported() {
