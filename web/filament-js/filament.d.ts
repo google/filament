@@ -842,9 +842,62 @@ export class DecodedImage {
     public data: any;
 }
 
+export enum StereoscopicType {
+    NONE,
+    INSTANCED,
+    MULTIVIEW,
+}
+
+export enum GpuContextPriority {
+    DEFAULT,
+    LOW,
+    MEDIUM,
+    HIGH,
+    REALTIME,
+}
+
+export enum AsynchronousMode {
+    NONE,
+    THREAD_PREFERRED,
+    AMORTIZATION,
+}
+
+export enum ShaderLanguage {
+    DEFAULT,
+    MSL,
+    METAL_LIBRARY,
+}
+
+export interface Engine$Config {
+    commandBufferSizeMB: number;
+    perRenderPassArenaSizeMB: number;
+    driverHandleArenaSizeMB: number;
+    minCommandBufferSizeMB: number;
+    perFrameCommandsSizeMB: number;
+    jobSystemThreadCount: number;
+    metalUploadBufferSizeBytes: number;
+    metalDisablePanicOnDrawableFailure: boolean;
+    disableParallelShaderCompile: boolean;
+    stereoscopicType: StereoscopicType;
+    stereoscopicEyeCount: number;
+    resourceAllocatorCacheSizeMB: number;
+    resourceAllocatorCacheMaxAge: number;
+    disableHandleUseAfterFreeCheck: boolean;
+    preferredShaderLanguage: ShaderLanguage;
+    forceGLES2Context: boolean;
+    assertNativeWindowIsValid: boolean;
+    gpuContextPriority: GpuContextPriority;
+    sharedUboInitialSizeInBytes: number;
+    asynchronousMode: AsynchronousMode;
+    asynchronousFrameBudgetMs: number;
+    enableMultipleDirectionalLights: boolean;
+}
+
 export class Engine {
     public static readonly SINGLE_THREADED: number;
-    public static create(canvas: HTMLCanvasElement, options?: { backend?: Backend }): Engine;
+    public static createDefaultConfig(): Engine$Config;
+    public static create(canvas: HTMLCanvasElement, options?: { backend?: Backend },
+            config?: Partial<Engine$Config>): Engine;
     public static destroy(engine: Engine): void;
     public execute(): void;
     public gc(): void;
