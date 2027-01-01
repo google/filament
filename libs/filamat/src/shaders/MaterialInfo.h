@@ -24,6 +24,7 @@
 #include <filament/MaterialEnums.h>
 
 #include <backend/DriverEnums.h>
+#include <backend/Program.h>
 
 #include <utils/compiler.h>
 #include <utils/FixedCapacityVector.h>
@@ -75,6 +76,8 @@ struct UTILS_PUBLIC MaterialInfo {
 
     using BufferContainer = utils::FixedCapacityVector<filament::BufferInterfaceBlock const*>;
     BufferContainer buffers{ BufferContainer::with_capacity(filament::backend::MAX_SSBO_COUNT) };
+    filament::backend::DescriptorSetLayout descriptorSetLayout;
+    filament::backend::Program::DescriptorBindingsInfo descriptorBindings;
 };
 
 }
