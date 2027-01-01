@@ -188,7 +188,7 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
             uint8_t levels, uint8_t samples, uint32_t width, uint32_t height, uint32_t depth,
             TextureUsage tusage, VulkanStagePool& stagePool,
             VkDeviceSize stagingBufferSize = 0, uint32_t stagingLogicalWidth = 0,
-            uint32_t stagingLogicalHeight = 0);
+            uint32_t stagingLogicalHeight = 0, bool allowTransient = true);
 
     // Constructor for creating a texture view for wrt specific mip range
     VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice, VulkanContext const& context,

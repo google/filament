@@ -47,7 +47,8 @@ VulkanSwapChain::VulkanSwapChain(VulkanPlatform* platform, VulkanContext const& 
       mLayerCount(1),
       mCurrentSwapIndex(0),
       mAcquired(false),
-      mIsFirstRenderPass(true) {
+      mIsFirstRenderPass(true),
+      mIsReadable(false) {
     swapChain = mPlatform->createSwapChain(nativeWindow, flags, extent);
     FILAMENT_CHECK_POSTCONDITION(swapChain) << "Unable to create swapchain";
 
@@ -96,10 +97,15 @@ void VulkanSwapChain::update() {
     }
 
     TextureUsage depthUsage = TextureUsage::DEPTH_ATTACHMENT;
-    TextureUsage colorUsage = TextureUsage::COLOR_ATTACHMENT;
+    // Swapchain color images are never transient and always support blit/readback transfers.
+    TextureUsage colorUsage = TextureUsage::COLOR_ATTACHMENT | TextureUsage::BLIT_SRC |
+            TextureUsage::BLIT_DST;
     if (bundle.isProtected) {
         depthUsage |= TextureUsage::PROTECTED;
         colorUsage |= TextureUsage::PROTECTED;
+    }
+    if (bundle.isReadable) {
+        depthUsage |= TextureUsage::BLIT_SRC;
     }
 
     for (auto const color: bundle.colors) {
@@ -117,13 +123,16 @@ void VulkanSwapChain::update() {
                 device, mAllocator, mResourceManager, mCommands, bundle.depth, VK_NULL_HANDLE,
                 bundle.depthFormat, VK_NULL_HANDLE /*ycrcb */, VK_NULL_HANDLE, VK_NULL_HANDLE,
                 Platform::ExternalImageHandle(), /*levels=*/1, /*samples=*/1, bundle.extent.width,
-                bundle.extent.height, bundle.layerCount, depthUsage, mStagePool);
+                bundle.extent.height, bundle.layerCount, depthUsage, mStagePool,
+                /*stagingBufferSize=*/0, /*stagingLogicalWidth=*/0, /*stagingLogicalHeight=*/0,
+                /*allowTransient=*/bundle.isDepthTransient);
     } else {
         mDepth = {};
     }
 
     mExtent = bundle.extent;
     mLayerCount = bundle.layerCount;
+    mIsReadable = bundle.isReadable;
 }
 
 void VulkanSwapChain::present(DriverBase& driver) {

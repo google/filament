@@ -397,7 +397,7 @@ VulkanTexture::VulkanTexture(VulkanContext const& context, VkDevice device, VmaA
         VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
         uint8_t levels, uint8_t samples, uint32_t width, uint32_t height, uint32_t depth,
         TextureUsage tusage, VulkanStagePool& stagePool, VkDeviceSize stagingBufferSize,
-        uint32_t stagingLogicalWidth, uint32_t stagingLogicalHeight)
+        uint32_t stagingLogicalWidth, uint32_t stagingLogicalHeight, bool allowTransient)
     : HwTexture(getSamplerTypeFromDepth(depth), levels, samples, width, height, depth,
               TextureFormat::UNUSED, tusage, false),
       mState(fvkmemory::resource_ptr<VulkanTextureState>::construct(resourceManager, stagePool,
@@ -405,7 +405,10 @@ VulkanTexture::VulkanTexture(VulkanContext const& context, VkDevice device, VmaA
               stagingMemory, stagingBuffer, std::move(ahBuffer),
               format, fvkutils::getViewType(SamplerType::SAMPLER_2D),
               /*mipLevels=*/levels, getLayerCountFromDepth(depth), conversion,
-              getUsage(context, samples, VK_NULL_HANDLE, format, tusage),
+              allowTransient
+                      ? getUsage(context, samples, VK_NULL_HANDLE, format, tusage)
+                      : (getUsage(context, samples, VK_NULL_HANDLE, format, tusage) &
+                                ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT),
               any(tusage & TextureUsage::PROTECTED),
               stagingBufferSize, stagingLogicalWidth, stagingLogicalHeight)) {
     mPrimaryViewRange = mState->mFullViewRange;

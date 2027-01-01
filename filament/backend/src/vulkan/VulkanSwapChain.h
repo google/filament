@@ -82,6 +82,14 @@ struct VulkanSwapChain : public HwSwapChain, fvkmemory::Resource {
         return mPlatform->isProtected(swapChain);
     }
 
+    inline bool isHeadless() const noexcept {
+        return mHeadless;
+    }
+
+    inline bool isReadable() const noexcept {
+        return mIsReadable;
+    }
+
     inline void setFrameScheduledCallback(CallbackHandler* handler,
             FrameScheduledCallback&& callback) noexcept {
         if (!callback) {
@@ -138,6 +146,7 @@ private:
     uint32_t mCurrentSwapIndex;
     bool mAcquired;
     bool mIsFirstRenderPass;
+    bool mIsReadable;
 };
 
 

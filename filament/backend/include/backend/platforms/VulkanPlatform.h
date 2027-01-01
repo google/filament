@@ -109,6 +109,19 @@ public:
         VkExtent2D extent = {0, 0};
         uint32_t layerCount = 1;
         bool isProtected = false;
+        /**
+         * Whether the swapchain was created with SWAP_CHAIN_CONFIG_READABLE (or otherwise requires
+         * swapchain depth to be preserved after a render pass). When false, the Vulkan backend
+         * discards swapchain depth/stencil at the end of every render pass and omits transfer usage
+         * from the depth image. Custom platforms overriding getSwapChainBundle() that preserve or
+         * read back swapchain depth after a pass must set this to true.
+         */
+        bool isReadable = false;
+        /**
+         * Whether the depth image in this bundle was created with
+         * VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT and backed by lazily allocated memory.
+         */
+        bool isDepthTransient = false;
     };
 
     struct ImageSyncData {
@@ -172,6 +185,14 @@ public:
          * Default is 3.
          */
         uint32_t timeBeforeEvictionFbo = 3;
+
+        /**
+         * Desired swapchain image count. 0 selects the default heuristic: minImageCount + 1, or
+         * minImageCount if that is already 3 or more (avoiding a 4th buffer when minImageCount is
+         * 3). Non-zero values are clamped to [minImageCount, maxImageCount] (with
+         * maxImageCount == 0 meaning no upper limit).
+         */
+        uint32_t swapChainImageCount = 0;
     };
 
     /**

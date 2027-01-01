@@ -71,9 +71,15 @@ struct VulkanPlatformSwapChainBase : public Platform::SwapChain {
 
 
 protected:
+    struct CreatedImage {
+        VkImage image = VK_NULL_HANDLE;
+        bool isTransient = false;
+    };
+
     virtual void destroy();
 
-    VkImage createImage(VkExtent2D extent, VkFormat format, bool isProtected);
+    CreatedImage createImage(VkExtent2D extent, VkFormat format, bool isProtected,
+            bool isReadable = false);
 
     VulkanContext const& mContext;
     VkDevice mDevice;
@@ -86,9 +92,13 @@ protected:
 struct VulkanPlatformSurfaceSwapChain : public VulkanPlatformSwapChainBase {
     VulkanPlatformSurfaceSwapChain(VulkanContext const& context, VkPhysicalDevice physicalDevice,
             VkDevice device, VkQueue queue, VkInstance instance, VkSurfaceKHR surface,
-            VkExtent2D fallbackExtent, void* nativeWindow, uint64_t flags);
+            VkExtent2D fallbackExtent, void* nativeWindow, uint64_t flags,
+            uint32_t desiredImageCount = 0);
 
     ~VulkanPlatformSurfaceSwapChain() override;
+
+    static uint32_t selectSwapChainImageCount(uint32_t requestedImageCount, uint32_t minImageCount,
+            uint32_t maxImageCount) noexcept;
 
     virtual VkResult acquire(VulkanPlatform::ImageSyncData* outImageSyncData) override;
 
@@ -133,6 +143,8 @@ private:
     bool const mUsesRGB = false;
     bool const mHasStencil = false;
     bool const mIsProtected = false;
+    bool const mIsReadable = false;
+    uint32_t const mDesiredImageCount = 0;
     bool mSuboptimal;
     UTILS_UNUSED void* mNativeWindow = nullptr;
 
@@ -146,7 +158,7 @@ private:
 };
 
 struct VulkanPlatformHeadlessSwapChain : public VulkanPlatformSwapChainBase {
-    static constexpr size_t const HEADLESS_SWAPCHAIN_SIZE = 2;
+    static constexpr size_t const HEADLESS_SWAPCHAIN_SIZE = 1;
 
     VulkanPlatformHeadlessSwapChain(VulkanContext const& context, VkDevice device, VkQueue queue,
             VkExtent2D extent, uint64_t flags);

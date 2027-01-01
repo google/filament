@@ -113,6 +113,12 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanRenderTarget> srcTarget
     bool const isDepthStencil = pbd.format == PixelDataFormat::DEPTH_COMPONENT ||
                          pbd.format == PixelDataFormat::DEPTH_STENCIL;
     VulkanAttachment const srcAttachment = isDepthStencil ? srcTarget->getDepthStencil() : srcTarget->getColor(0);
+    if (isDepthStencil && srcTarget->isSwapChain()) {
+        FILAMENT_CHECK_PRECONDITION(srcAttachment.texture &&
+                any(srcAttachment.texture->usage & TextureUsage::BLIT_SRC))
+                << "Cannot readPixels depth/stencil from a non-readable swap chain; create the "
+                   "swap chain with SWAP_CHAIN_CONFIG_READABLE.";
+    }
     run(srcAttachment.texture, srcAttachment.level, srcAttachment.layer, x, y, width, height,
             std::move(pbd));
 }
@@ -128,6 +134,9 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
     // which goes to a different queue. Reading back protected content is not something we support
     // (and defeats the purpose of protected memory), so we simply assume it never happens.
     assert_invariant(!srcTexture->getIsProtected());
+    FILAMENT_CHECK_PRECONDITION(!srcTexture->isTransientAttachment())
+            << "Cannot readPixels from a transient attachment; create the swap chain with "
+               "SWAP_CHAIN_CONFIG_READABLE if reading back swap chain depth.";
 
     // We're about to allocate from the command pool, which is a good time to release the command
     // buffers (and the other resources) of the requests that completed since the last call.
@@ -181,6 +190,10 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
                             : PixelDataType::UINT;
         }
     }
+
+    bool const isDepth24 = isDepth && copyAspect == VK_IMAGE_ASPECT_DEPTH_BIT &&
+            (srcFormat == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+                    srcFormat == VK_FORMAT_D24_UNORM_S8_UINT);
 
     uint32_t bpp = 0;
     switch (componentType) {
@@ -394,7 +407,8 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
     // Note that the task owns `pbd` and the right to retire the request: whether or not it gets to
     // run, it must give both back (to the client, and to us respectively).
     mTaskHandler->post([this, device, width, height, swizzle, bpp, componentType, componentCount,
-                               hostCachedStaging, stagingMemory, fence = readCompleteFence,
+                               isDepth24, hostCachedStaging, stagingMemory,
+                               fence = readCompleteFence,
                                pbd = std::move(pbd)](bool const executed) mutable {
         // The command buffer was submitted before this task was posted, so the GPU may still be
         // using the request's resources. We must wait for the fence even when the task was
@@ -425,8 +439,30 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
                 memcpy(cachedCopy.get(), srcPixels, size);
                 reshapeSrc = cachedCopy.get();
             }
-            if (!DataReshaper::reshapeImage(&pbd, componentType, componentCount, reshapeSrc,
-                        rowPitch, static_cast<int>(width), static_cast<int>(height), swizzle)) {
+            if (isDepth24) {
+                // Per the Vulkan spec, vkCmdCopyImageToBuffer of VK_IMAGE_ASPECT_DEPTH_BIT from
+                // X8_D24_UNORM_PACK32 / D24_UNORM_S8_UINT writes 32-bit words with the 24-bit
+                // UNORM depth in the low 24 bits and undefined upper 8 bits. Mask and normalize
+                // against 2^24 - 1 before handing off to DataReshaper.
+                size_t const pixelCount = size_t(width) * height;
+                auto normalizedDepth = std::make_unique_for_overwrite<float[]>(pixelCount);
+                constexpr double kInvMaxD24 = 1.0 / static_cast<double>(0x00FFFFFFu);
+                for (size_t i = 0; i < pixelCount; ++i) {
+                    uint32_t rawWord = 0;
+                    memcpy(&rawWord, reshapeSrc + i * sizeof(uint32_t), sizeof(uint32_t));
+                    normalizedDepth[i] =
+                            static_cast<float>(static_cast<double>(rawWord & 0x00FFFFFFu) *
+                                    kInvMaxD24);
+                }
+                if (!DataReshaper::reshapeImage(&pbd, PixelDataType::FLOAT, 1,
+                            reinterpret_cast<uint8_t const*>(normalizedDepth.get()),
+                            static_cast<int>(width * sizeof(float)),
+                            static_cast<int>(width), static_cast<int>(height), false)) {
+                    FVK_LOGE << "Unsupported PixelDataFormat or PixelDataType";
+                }
+            } else if (!DataReshaper::reshapeImage(&pbd, componentType, componentCount, reshapeSrc,
+                               rowPitch, static_cast<int>(width), static_cast<int>(height),
+                               swizzle)) {
                 FVK_LOGE << "Unsupported PixelDataFormat or PixelDataType";
             }
 
