@@ -2868,9 +2868,29 @@ void VulkanDriver::readBufferSubData(backend::BufferObjectHandle boh,
     scheduleDestroy(std::move(p));
 }
 
+namespace {
+
+uint32_t getTextureLayerLimit(VulkanTexture const* texture, uint8_t level) noexcept {
+    switch (texture->target) {
+        case SamplerType::SAMPLER_3D:
+            return std::max(1u, texture->depth >> level);
+        case SamplerType::SAMPLER_CUBEMAP:
+            return 6u;
+        case SamplerType::SAMPLER_CUBEMAP_ARRAY:
+            return texture->depth * 6u;
+        case SamplerType::SAMPLER_2D_ARRAY:
+            return texture->depth;
+        case SamplerType::SAMPLER_2D:
+        case SamplerType::SAMPLER_EXTERNAL:
+            return 1u;
+    }
+}
+
+} // anonymous namespace
+
 void VulkanDriver::resolve(
-        Handle<HwTexture> dst, uint8_t srcLevel, uint8_t srcLayer,
-        Handle<HwTexture> src, uint8_t dstLevel, uint8_t dstLayer) {
+        Handle<HwTexture> dst, uint8_t dstLevel, uint8_t dstLayer,
+        Handle<HwTexture> src, uint8_t srcLevel, uint8_t srcLayer) {
     FVK_SYSTRACE_SCOPE();
 
     FILAMENT_CHECK_PRECONDITION(!mCurrentRenderPass.renderPass)
@@ -2882,8 +2902,25 @@ void VulkanDriver::resolve(
     assert_invariant(srcTexture);
     assert_invariant(dstTexture);
 
+    FILAMENT_CHECK_PRECONDITION(srcLevel < srcTexture->levels)
+            << "invalid resolve: srcLevel=" << +srcLevel << " >= levels=" << +srcTexture->levels;
+
+    FILAMENT_CHECK_PRECONDITION(dstLevel < dstTexture->levels)
+            << "invalid resolve: dstLevel=" << +dstLevel << " >= levels=" << +dstTexture->levels;
+
+    FILAMENT_CHECK_PRECONDITION(srcLayer < getTextureLayerLimit(srcTexture.get(), srcLevel))
+            << "invalid resolve: srcLayer=" << +srcLayer << " out of bounds";
+
+    FILAMENT_CHECK_PRECONDITION(dstLayer < getTextureLayerLimit(dstTexture.get(), dstLevel))
+            << "invalid resolve: dstLayer=" << +dstLayer << " out of bounds";
+
+    uint32_t const srcMipWidth = std::max(1u, srcTexture->width >> srcLevel);
+    uint32_t const srcMipHeight = std::max(1u, srcTexture->height >> srcLevel);
+    uint32_t const dstMipWidth = std::max(1u, dstTexture->width >> dstLevel);
+    uint32_t const dstMipHeight = std::max(1u, dstTexture->height >> dstLevel);
+
     FILAMENT_CHECK_PRECONDITION(
-            dstTexture->width == srcTexture->width && dstTexture->height == srcTexture->height)
+            dstMipWidth == srcMipWidth && dstMipHeight == srcMipHeight)
             << "invalid resolve: src and dst sizes don't match";
 
     FILAMENT_CHECK_PRECONDITION(srcTexture->samples > 1 && dstTexture->samples == 1)
@@ -2892,6 +2929,9 @@ void VulkanDriver::resolve(
 
     FILAMENT_CHECK_PRECONDITION(srcTexture->format == dstTexture->format)
             << "src and dst texture format don't match";
+
+    FILAMENT_CHECK_PRECONDITION(srcTexture->getVkFormat() == dstTexture->getVkFormat())
+            << "src and dst texture Vulkan formats don't match";
 
     FILAMENT_CHECK_PRECONDITION(!isDepthFormat(srcTexture->format))
             << "can't resolve depth formats";
@@ -2911,8 +2951,8 @@ void VulkanDriver::resolve(
 }
 
 void VulkanDriver::blit(
-        Handle<HwTexture> dst, uint8_t srcLevel, uint8_t srcLayer, math::uint2 dstOrigin,
-        Handle<HwTexture> src, uint8_t dstLevel, uint8_t dstLayer, math::uint2 srcOrigin,
+        Handle<HwTexture> dst, uint8_t dstLevel, uint8_t dstLayer, math::uint2 dstOrigin,
+        Handle<HwTexture> src, uint8_t srcLevel, uint8_t srcLayer, math::uint2 srcOrigin,
         math::uint2 size) {
     FVK_SYSTRACE_SCOPE();
 
@@ -2931,23 +2971,56 @@ void VulkanDriver::blit(
     FILAMENT_CHECK_PRECONDITION(srcTexture->format == dstTexture->format)
             << "src and dst texture format don't match";
 
+    FILAMENT_CHECK_PRECONDITION(srcTexture->getVkFormat() == dstTexture->getVkFormat())
+            << "src and dst texture Vulkan formats don't match";
+
+    FILAMENT_CHECK_PRECONDITION(!isCompressedFormat(srcTexture->format))
+            << "blit() does not support compressed texture formats";
+
+    FILAMENT_CHECK_PRECONDITION(srcTexture->samples == dstTexture->samples)
+            << "src and dst texture sample counts don't match";
+
+    FILAMENT_CHECK_PRECONDITION(srcLevel < srcTexture->levels)
+            << "invalid blit: srcLevel=" << +srcLevel << " >= levels=" << +srcTexture->levels;
+
+    FILAMENT_CHECK_PRECONDITION(dstLevel < dstTexture->levels)
+            << "invalid blit: dstLevel=" << +dstLevel << " >= levels=" << +dstTexture->levels;
+
+    FILAMENT_CHECK_PRECONDITION(srcLayer < getTextureLayerLimit(srcTexture.get(), srcLevel))
+            << "invalid blit: srcLayer=" << +srcLayer << " out of bounds";
+
+    FILAMENT_CHECK_PRECONDITION(dstLayer < getTextureLayerLimit(dstTexture.get(), dstLevel))
+            << "invalid blit: dstLayer=" << +dstLayer << " out of bounds";
+
+    if (size.x == 0 || size.y == 0) {
+        return;
+    }
+
     // The Y inversion below makes it so that Vk matches GL and Metal.
+    uint32_t const srcMipWidth = std::max(1u, srcTexture->width >> srcLevel);
+    uint32_t const srcMipHeight = std::max(1u, srcTexture->height >> srcLevel);
+    uint32_t const dstMipWidth = std::max(1u, dstTexture->width >> dstLevel);
+    uint32_t const dstMipHeight = std::max(1u, dstTexture->height >> dstLevel);
 
-    auto const srcLeft   = int32_t(srcOrigin.x);
-    auto const dstLeft   = int32_t(dstOrigin.x);
-    auto const srcTop    = int32_t(srcTexture->height - (srcOrigin.y + size.y));
-    auto const dstTop    = int32_t(dstTexture->height - (dstOrigin.y + size.y));
-    auto const srcRight  = int32_t(srcOrigin.x + size.x);
-    auto const dstRight  = int32_t(dstOrigin.x + size.x);
-    auto const srcBottom = int32_t(srcTop + size.y);
-    auto const dstBottom = int32_t(dstTop + size.y);
-    VkOffset3D const srcOffsets[2] = { { srcLeft, srcTop, 0 }, { srcRight, srcBottom, 1 }};
-    VkOffset3D const dstOffsets[2] = { { dstLeft, dstTop, 0 }, { dstRight, dstBottom, 1 }};
+    FILAMENT_CHECK_PRECONDITION(size.x <= srcMipWidth && srcOrigin.x <= srcMipWidth - size.x &&
+            size.y <= srcMipHeight && srcOrigin.y <= srcMipHeight - size.y)
+            << "invalid blit: source region out of bounds";
 
-    // no scaling guaranteed
-    mBlitter.blit(VK_FILTER_NEAREST,
-            { .texture = dstTexture, .level = dstLevel, .layer = dstLayer }, dstOffsets,
-            { .texture = srcTexture, .level = srcLevel, .layer = srcLayer }, srcOffsets);
+    FILAMENT_CHECK_PRECONDITION(size.x <= dstMipWidth && dstOrigin.x <= dstMipWidth - size.x &&
+            size.y <= dstMipHeight && dstOrigin.y <= dstMipHeight - size.y)
+            << "invalid blit: destination region out of bounds";
+
+    int32_t const srcTop = int32_t(srcMipHeight - (srcOrigin.y + size.y));
+    int32_t const dstTop = int32_t(dstMipHeight - (dstOrigin.y + size.y));
+    VkOffset3D const srcOffset = { int32_t(srcOrigin.x), srcTop, 0 };
+    VkOffset3D const dstOffset = { int32_t(dstOrigin.x), dstTop, 0 };
+    VkExtent3D const extent = { size.x, size.y, 1 };
+
+    // No scaling or format conversion: use vkCmdCopyImage.
+    mBlitter.copy(
+            { .texture = dstTexture, .level = dstLevel, .layer = dstLayer }, dstOffset,
+            { .texture = srcTexture, .level = srcLevel, .layer = srcLayer }, srcOffset,
+            extent);
 }
 
 void VulkanDriver::blitDEPRECATED(TargetBufferFlags buffers,
@@ -2968,6 +3041,10 @@ void VulkanDriver::blitDEPRECATED(TargetBufferFlags buffers,
             srcRect.left >= 0 && srcRect.bottom >= 0 && dstRect.left >= 0 && dstRect.bottom >= 0)
             << "Source and destination rects must be positive.";
 
+    if (srcRect.width == 0 || srcRect.height == 0 || dstRect.width == 0 || dstRect.height == 0) {
+        return;
+    }
+
     auto dstTarget = resource_ptr<VulkanRenderTarget>::cast(&mResourceManager, dst);
     auto srcTarget = resource_ptr<VulkanRenderTarget>::cast(&mResourceManager, src);
 
@@ -2975,8 +3052,10 @@ void VulkanDriver::blitDEPRECATED(TargetBufferFlags buffers,
     // acquired and associated with the default render target. It's okay to call
     // acquireNextSwapchainImage() even if a swapchain image has already been bound to the default
     // render target.
-    if (dstTarget == mDefaultRenderTarget) {
-        acquireNextSwapchainImage();
+    if (dstTarget == mDefaultRenderTarget || srcTarget == mDefaultRenderTarget) {
+        if (!acquireNextSwapchainImage()) {
+            return;
+        }
     }
 
     VkFilter const vkfilter = (filter == SamplerMagFilter::NEAREST) ?
@@ -3001,10 +3080,39 @@ void VulkanDriver::blitDEPRECATED(TargetBufferFlags buffers,
     auto const& dstAttachment = dstTarget->getColor(0);
     auto const& srcAttachment = srcTarget->getColor(0);
 
+    FILAMENT_CHECK_PRECONDITION(dstAttachment.texture->samples == 1)
+            << "blitDEPRECATED() destination cannot be multisampled.";
+
     if (srcAttachment.texture->samples > 1) {
+        FILAMENT_CHECK_PRECONDITION(srcAttachment.getFormat() == dstAttachment.getFormat())
+                << "blitDEPRECATED() resolve requires matching src and dst formats.";
         mBlitter.resolve(dstAttachment, srcAttachment);
     } else {
-        mBlitter.blit(vkfilter, dstAttachment, dstOffsets, srcAttachment, srcOffsets);
+        VkExtent2D const srcMipExtent = srcAttachment.getExtent2D();
+        VkExtent2D const dstMipExtent = dstAttachment.getExtent2D();
+        bool const srcInBounds =
+                uint64_t(srcRect.bottom) + uint64_t(srcRect.height) <= srcExtent.height &&
+                srcRect.width <= srcMipExtent.width &&
+                srcRect.height <= srcMipExtent.height &&
+                uint32_t(srcLeft) <= srcMipExtent.width - srcRect.width &&
+                uint32_t(srcTop) <= srcMipExtent.height - srcRect.height;
+        bool const dstInBounds =
+                uint64_t(dstRect.bottom) + uint64_t(dstRect.height) <= dstExtent.height &&
+                dstRect.width <= dstMipExtent.width &&
+                dstRect.height <= dstMipExtent.height &&
+                uint32_t(dstLeft) <= dstMipExtent.width - dstRect.width &&
+                uint32_t(dstTop) <= dstMipExtent.height - dstRect.height;
+        bool const canCopy =
+                srcAttachment.getFormat() == dstAttachment.getFormat() &&
+                srcRect.width == dstRect.width && srcRect.height == dstRect.height &&
+                srcInBounds && dstInBounds;
+        if (canCopy) {
+            mBlitter.copy(dstAttachment, { dstLeft, dstTop, 0 },
+                    srcAttachment, { srcLeft, srcTop, 0 },
+                    { srcRect.width, srcRect.height, 1 });
+        } else {
+            mBlitter.blit(vkfilter, dstAttachment, dstOffsets, srcAttachment, srcOffsets);
+        }
     }
 }
 

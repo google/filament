@@ -92,7 +92,19 @@ constexpr inline VkImageLayout getVkLayout(VulkanLayout layout) {
     }
 }
 
-// Returns true if a transition has been added to the command buffer, false otherwis (where there is
+struct ImageBarrierTransition {
+    VkImageMemoryBarrier barrier;
+    VkPipelineStageFlags srcStage;
+    VkPipelineStageFlags dstStage;
+};
+
+// Computes the VkImageMemoryBarrier and pipeline stage masks for a layout transition.
+// Returns true if a barrier should be emitted (the VkImageLayout changes or forceBarrier is true),
+// false otherwise.
+bool prepareTransition(VulkanLayoutTransition const& transition, ImageBarrierTransition& out,
+        bool forceBarrier = false);
+
+// Returns true if a transition has been added to the command buffer, false otherwise (where there is
 // no transition necessary).
 bool transitionLayout(VkCommandBuffer cmdbuffer, VulkanLayoutTransition transition);
 
