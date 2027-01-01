@@ -55,6 +55,8 @@ public:
         webgpuutils::VertexSlotRepack repack;
     };
 
+    // One entry per slot backed by a source buffer. This is empty for attribute-less vertex
+    // buffers, whose only slot is bound to the driver's placeholder buffer.
     [[nodiscard]] std::vector<WebGPUSlotBindingInfo> const& getWebGPUSlotBindingInfos() const {
         return mWebGPUSlotBindingInfos;
     }

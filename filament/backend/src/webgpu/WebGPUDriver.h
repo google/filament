@@ -119,6 +119,9 @@ private:
     wgpu::Limits mDeviceLimits = {};
     WebGPUQueueManager mQueueManager;
     WebGPUStagePool mStagePool;
+    // Zero-filled buffer bound to the placeholder slot of attribute-less vertex buffers. Created on
+    // first use. See WebGPUVertexBufferInfo.
+    wgpu::Buffer mPlaceholderVertexBuffer = nullptr;
     void* mNativeWindow = nullptr;
     WebGPUSwapChain* mSwapChain = nullptr;
     uint64_t mNextFakeHandle = 1;

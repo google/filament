@@ -651,8 +651,23 @@ void WebGPUDriver::createVertexBufferCommon(Handle<HwVertexBuffer> vertexBufferH
         const uint32_t vertexCount, Handle<HwVertexBufferInfo> vertexBufferInfoHandle,
         const bool asynchronous, utils::ImmutableCString&& tag) {
     const auto vertexBufferInfo = handleCast<WebGPUVertexBufferInfo>(vertexBufferInfoHandle);
-    constructHandle<WebGPUVertexBuffer>(vertexBufferHandle, vertexCount,
+    auto* const vertexBuffer = constructHandle<WebGPUVertexBuffer>(vertexBufferHandle, vertexCount,
             vertexBufferInfo->getVertexBufferLayoutCount(), vertexBufferInfoHandle, asynchronous);
+    if (vertexBufferInfo->attributeCount == 0) {
+        // No buffer object is ever attached to an attribute-less vertex buffer.
+        if (!mPlaceholderVertexBuffer) {
+            // WebGPU zero-initializes buffers. All placeholder attributes are 4 bytes at offset 0.
+            wgpu::BufferDescriptor const descriptor{
+                .label = "placeholder_vertex_buffer",
+                .usage = wgpu::BufferUsage::Vertex,
+                .size = 4,
+            };
+            mPlaceholderVertexBuffer = mDevice.CreateBuffer(&descriptor);
+            FILAMENT_CHECK_POSTCONDITION(mPlaceholderVertexBuffer)
+                    << "Failed to create the placeholder vertex buffer";
+        }
+        vertexBuffer->getSlotBindings()[0] = { .buffer = mPlaceholderVertexBuffer, .offset = 0 };
+    }
     setDebugTag(vertexBufferHandle.getId(), std::move(tag));
 }
 
