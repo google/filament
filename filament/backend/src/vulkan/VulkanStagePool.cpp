@@ -363,6 +363,11 @@ void VulkanStagePool::evictAll() noexcept {
         }
     }
 
+    for (auto& pair : mFreeLargeStages) {
+        destroyStage(pair.second.stage);
+    }
+    mFreeLargeStages.clear();
+
     for (auto image : mFreeImages) {
         vmaDestroyImage(mAllocator, image->image(), image->memory());
         delete image;

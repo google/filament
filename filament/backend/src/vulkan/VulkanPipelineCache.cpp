@@ -18,6 +18,7 @@
 
 #include "VulkanConstants.h"
 #include "VulkanHandles.h"
+#include "VulkanPipelineLayoutCache.h"
 
 #include "vulkan/utils/Conversion.h"
 
@@ -263,9 +264,10 @@ static size_t queryPipelineBinarySize(VkDevice device, VkPipeline pipeline) noex
 } // namespace
 
 VulkanPipelineCache::VulkanPipelineCache(DriverBase& driver, VulkanPlatform& platform,
-        VulkanContext const& context)
+        VulkanContext const& context, VulkanPipelineLayoutCache& pipelineLayoutCache)
         : mDevice(platform.getDevice()),
           mPlatform(platform),
+          mPipelineLayoutCache(pipelineLayoutCache),
           mCallbackManager(driver),
           mHasVertexInputDynamicState(context.isVertexInputDynamicStateSupported() && context.isPipelineDynamicStateEnabled()),
           mHasDynamicState(context.isExtendedDynamicStateSupported() && context.isPipelineDynamicStateEnabled()),
@@ -361,6 +363,7 @@ VulkanPipelineCache::PipelineCacheEntry* VulkanPipelineCache::getOrCreatePipelin
     cacheEntry.handle = createPipeline(mStaticPipelineKey, mBoundRenderPass, &cacheEntry.binarySize);
 
     assert_invariant(cacheEntry.handle != VK_NULL_HANDLE && "Pipeline handle is VK_NULL_HANDLE");
+    mPipelineLayoutCache.acquire(mStaticPipelineKey.layout);
     return &mPipelines.emplace(mStaticPipelineKey, cacheEntry).first.value();
 }
 
@@ -470,11 +473,39 @@ void VulkanPipelineCache::asyncPrewarmCache(
 
     CallbackManager::Handle cmh = mCallbackManager.get();
     auto token = std::make_shared<ProgramToken>();
+    // Retain the pipeline layout (and transitively its descriptor set layouts, immutable samplers,
+    // and YCbCr conversions) until this async prewarm job finishes or is dropped on shutdown.
+    mPipelineLayoutCache.retainForPrewarm(layout);
+    struct PrewarmLayoutGuard {
+        VulkanPipelineLayoutCache* cache;
+        VkPipelineLayout layout;
+        PrewarmLayoutGuard(VulkanPipelineLayoutCache* cache, VkPipelineLayout layout) noexcept
+                : cache(cache), layout(layout) {}
+        PrewarmLayoutGuard(PrewarmLayoutGuard&& other) noexcept
+                : cache(other.cache), layout(other.layout) {
+            other.layout = VK_NULL_HANDLE;
+        }
+        PrewarmLayoutGuard(PrewarmLayoutGuard const&) = delete;
+        PrewarmLayoutGuard& operator=(PrewarmLayoutGuard const&) = delete;
+        PrewarmLayoutGuard& operator=(PrewarmLayoutGuard&&) = delete;
+        void reset() noexcept {
+            if (layout != VK_NULL_HANDLE) {
+                cache->releaseFromPrewarm(layout);
+                layout = VK_NULL_HANDLE;
+            }
+        }
+        ~PrewarmLayoutGuard() {
+            reset();
+        }
+    };
+    PrewarmLayoutGuard layoutGuard(&mPipelineLayoutCache, layout);
     // Note: we keep a ref to vprogram in this lambda so that the shader modules don't get
     // destroyed before we call createPipeline(). We can catch this in some cases, to avoid
     // compiling too many unnecessary already-destroyed-materials.
     mCompilerThreadPool.queue(
-        priority, token, [this, vprogram, key, dynamicOptions, cmh, priority]() mutable {
+        priority, token,
+        [this, vprogram, key, dynamicOptions, cmh, priority,
+                layoutGuard = std::move(layoutGuard)]() mutable {
             UTILS_UNUSED_WITHOUT_TRACING const CompilerPriorityQueue priorityQueue = priority;
             FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
                     "asyncPrewarmCache(Job)",
@@ -482,6 +513,9 @@ void VulkanPipelineCache::asyncPrewarmCache(
                     "priority", static_cast<uint32_t>(priorityQueue));
             if (vprogram->isParallelCompilationCanceled()) {
                 FVK_LOGD << "Skipping prewarm for a program that has been destroyed already.";
+                // Release the layout before completing the callback handle so the release
+                // happens-before notifyWhenAllProgramsAreReady().
+                layoutGuard.reset();
                 // The condition must still be met on this path, otherwise the
                 // notifyWhenAllProgramsAreReady callback never fires. Nothing else submits this
                 // handle. It is captured by value and ProgramToken has no destructor hook.
@@ -490,6 +524,7 @@ void VulkanPipelineCache::asyncPrewarmCache(
             }
 
             VkPipeline pipeline = createPipeline(key, VK_NULL_HANDLE, dynamicOptions, nullptr);
+            layoutGuard.reset();
             mCallbackManager.put(cmh);
             // We don't actually need this pipeline, we just wanted to force the
             // driver to cache the pipeline's information.
@@ -911,6 +946,7 @@ void VulkanPipelineCache::resetBoundPipeline() {
 void VulkanPipelineCache::terminate() noexcept {
     for (auto& iter : mPipelines) {
         vkDestroyPipeline(mDevice, iter.second.handle, VKALLOC);
+        mPipelineLayoutCache.release(iter.first.layout);
     }
     mPipelines.clear();
     resetBoundPipeline();
@@ -1074,6 +1110,7 @@ void VulkanPipelineCache::gc() noexcept {
                     : 0;
 
             vkDestroyPipeline(mDevice, iter.value().handle, VKALLOC);
+            mPipelineLayoutCache.release(iter->first.layout);
             iter = mPipelines.erase(iter);
         }
     } else {
@@ -1088,6 +1125,7 @@ void VulkanPipelineCache::gc() noexcept {
                         : 0;
 
                 vkDestroyPipeline(mDevice, iter->second.handle, VKALLOC);
+                mPipelineLayoutCache.release(iter->first.layout);
                 iter = mPipelines.erase(iter);
             } else {
                 ++iter;

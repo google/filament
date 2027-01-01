@@ -18,6 +18,7 @@
 #define TNT_FILAMENT_BACKEND_VULKANYCBCRCONVERSIONCACHE_H
 
 #include "vulkan/utils/Definitions.h"
+#include "vulkan/utils/RefCountedHandleCache.h"
 
 #include <backend/DriverEnums.h>
 
@@ -27,11 +28,19 @@
 
 #include <tsl/robin_map.h>
 
+#include <cstdint>
+
+namespace test {
+struct MetadataCacheTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
-// Simple manager for VkSamplerYcbcrConversion objects.
+// Manager for VkSamplerYcbcrConversion objects with reference-counted idle eviction.
 class VulkanYcbcrConversionCache {
 public:
+    static constexpr uint32_t TIME_BEFORE_EVICTION = 3;
+
     struct Params {
         fvkutils::SamplerYcbcrConversion conversion = {}; // 4
         VkFormat format;                        // 4
@@ -41,10 +50,22 @@ public:
 
     explicit VulkanYcbcrConversionCache(VkDevice device);
     VkSamplerYcbcrConversion getConversion(Params params);
+
+    void acquire(VkSamplerYcbcrConversion conversion) noexcept {
+        mRefs.acquire(fvkutils::toHandleKey(conversion));
+    }
+    void release(VkSamplerYcbcrConversion conversion) noexcept {
+        mRefs.release(fvkutils::toHandleKey(conversion));
+    }
+
+    void gc() noexcept;
+    void evictAll() noexcept;
     void terminate() noexcept;
 
 private:
-    VkDevice mDevice;
+    friend struct ::test::MetadataCacheTestPeer;
+
+    void evict(bool checkFrameAge) noexcept;
 
     struct ConversionEqualTo {
         bool operator()(Params lhs, Params rhs) const noexcept {
@@ -54,7 +75,10 @@ private:
         }
     };
     using ConversionHashFn = utils::hash::MurmurHashFn<Params>;
+
+    VkDevice mDevice;
     tsl::robin_map<Params, VkSamplerYcbcrConversion, ConversionHashFn, ConversionEqualTo> mCache;
+    fvkutils::HandleRefTable mRefs;
 };
 
 } // namespace filament::backend

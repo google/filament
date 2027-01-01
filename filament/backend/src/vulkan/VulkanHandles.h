@@ -54,6 +54,7 @@ inline uint8_t collapsedCount(Bitmask const& mask) {
 } // anonymous namespace
 
 class VulkanDescriptorSetCache;
+class VulkanDescriptorSetLayoutCache;
 
 struct VulkanBufferObject;
 
@@ -122,20 +123,14 @@ struct VulkanDescriptorSetLayout : public HwDescriptorSetLayout, fvkmemory::Reso
         }
     };
 
-    VulkanDescriptorSetLayout(DescriptorSetLayout&& layout, VkDescriptorSetLayout vkLayout);
+    VulkanDescriptorSetLayout(DescriptorSetLayout&& layout, VkDescriptorSetLayout vkLayout,
+            VulkanDescriptorSetLayoutCache* layoutCache = nullptr);
 
-    // Note that we don't destroy the vklayout. This is done by the layout cache.
-    ~VulkanDescriptorSetLayout() = default;
+    ~VulkanDescriptorSetLayout();
 
     VkDescriptorSetLayout getVkLayout() const noexcept { return mVkLayout; }
 
-    VkDescriptorSetLayout getExternalSamplerVkLayout() const noexcept {
-        return mExternalSamplerVkLayout;
-    }
-
-    void setExternalSamplerVkLayout(VkDescriptorSetLayout vklayout) noexcept {
-        mExternalSamplerVkLayout = vklayout;
-    }
+    VulkanDescriptorSetLayoutCache* getLayoutCache() const noexcept { return mLayoutCache; }
 
     bool hasExternalSamplers() const noexcept { return bitmask.externalSampler.count() > 0; }
 
@@ -146,8 +141,7 @@ private:
     // This is the layout without any immutable samplers.
     VkDescriptorSetLayout const mVkLayout = VK_NULL_HANDLE;
 
-    // This is the layout with immutable samplers, and can be updated.
-    VkDescriptorSetLayout mExternalSamplerVkLayout = VK_NULL_HANDLE;
+    VulkanDescriptorSetLayoutCache* const mLayoutCache = nullptr;
 };
 
 struct VulkanDescriptorSet : public HwDescriptorSet, fvkmemory::Resource {
@@ -158,7 +152,8 @@ public:
 
     VulkanDescriptorSet(
             fvkmemory::resource_ptr<VulkanDescriptorSetLayout> layout,
-            OnRecycle&& onRecycleFn, VkDescriptorSet vkSet);
+            OnRecycle&& onRecycleFn, VkDescriptorSet vkSet,
+            VulkanDescriptorSetCache* setCache = nullptr);
 
     // NOLINTNEXTLINE(bugprone-exception-escape)
     ~VulkanDescriptorSet();
@@ -183,10 +178,17 @@ public:
         mResources.push_back(res);
     }
 
+    // Retains an external/immutable-sampler texture on the active InternalVkSet so it is released
+    // age-safely when that VkDescriptorSet is retired and recycled on rebind.
+    void acquireExternalTexture(fvkmemory::resource_ptr<fvkmemory::Resource> texture);
+
     // Records that `commands` binds the current VkDescriptorSet, and reads from its uniform
     // buffers.
     void referencedBy(VulkanCommandBuffer& commands,
             fvkutils::CommandBufferAgeCounter const& ageCounter);
+
+    // Updates `boundLayout` while keeping layout-cache reference counts balanced.
+    void setBoundLayout(VkDescriptorSetLayout newLayout) noexcept;
 
     // The current layout used by the descriptor set. This one will match the bindings, including
     // external samplers data.
@@ -211,6 +213,12 @@ private:
     void addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn,
             fvkutils::CommandBufferAgeCounter const& ageCounter);
 
+    // Recycles retired sets (all entries except `mCurrentSetIndex`) whose command buffers have
+    // completed, keeping `mCurrentSetIndex` valid. Returns true if any retired sets remain.
+    bool recycleCompletedRetiredSets(fvkutils::CommandBufferAgeCounter const& ageCounter);
+
+    bool hasRetiredSets() const noexcept;
+
     // Recycles the retired sets that are no longer in use, i.e. those that no recording or
     // executing command buffer has bound (including those that were never bound). It also
     // compacts mSets, which invalidates mCurrentSetIndex.
@@ -219,6 +227,8 @@ private:
     // be called from addNewSet(), immediately before the current set is replaced. Calling it at
     // any other time would recycle the VkDescriptorSet that getVkSet() still hands out.
     void recycleRetiredSets(fvkutils::CommandBufferAgeCounter const& ageCounter);
+    bool recycleRetiredSetsImpl(fvkutils::CommandBufferAgeCounter const& ageCounter,
+            bool keepCurrent);
 
     struct InternalVkSet {
         VkDescriptorSet vkSet = {};
@@ -227,9 +237,13 @@ private:
         // have completed before the VkDescriptorSet can be recycled. A single fence would not do,
         // because the regular and the protected queues may complete out of order.
         fvkutils::AgeSet ages;
+        // External/immutable-sampler textures bound specifically to this VkDescriptorSet. Cleared
+        // when this retired set is recycled once all command buffers in `ages` have completed.
+        std::vector<fvkmemory::resource_ptr<fvkmemory::Resource>> externalTextures;
     };
 
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> mLayout;
+    VulkanDescriptorSetCache* const mSetCache = nullptr;
     backend::DescriptorSetOffsetArray mOffsets;
     std::vector<fvkmemory::resource_ptr<fvkmemory::Resource>> mResources;
     size_t mCurrentSetIndex;

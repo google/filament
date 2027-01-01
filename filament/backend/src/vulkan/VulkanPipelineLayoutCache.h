@@ -19,21 +19,41 @@
 
 #include "VulkanHandles.h"
 
+#include "vulkan/utils/CommandBufferAgeCounter.h"
+#include "vulkan/utils/RefCountedHandleCache.h"
+
 #include <bluevk/BlueVK.h>
 
+#include <utils/compiler.h>
 #include <utils/Hash.h>
+#include <utils/Mutex.h>
 
+#include <cstdint>
+#include <cstring>
 #include <unordered_map>
+#include <vector>
+
+namespace test {
+struct MetadataCacheTestPeer;
+} // namespace test
 
 namespace filament::backend {
 
+class VulkanDescriptorSetCache;
+class VulkanDescriptorSetLayoutCache;
+
 class VulkanPipelineLayoutCache {
 public:
+    static constexpr uint32_t TIME_BEFORE_EVICTION = 3;
+
     using DescriptorSetLayoutArray = VulkanDescriptorSetLayout::DescriptorSetLayoutArray;
-    
-    VulkanPipelineLayoutCache(VkDevice device)
+
+    VulkanPipelineLayoutCache(VkDevice device,
+            VulkanDescriptorSetLayoutCache* descriptorSetLayoutCache,
+            fvkutils::CommandBufferAgeCounter const& ageCounter)
         : mDevice(device),
-          mTimestamp(0) {}
+          mDescriptorSetLayoutCache(descriptorSetLayoutCache),
+          mAgeCounter(ageCounter) {}
 
     void terminate() noexcept;
 
@@ -59,12 +79,31 @@ public:
     VkPipelineLayout getLayout(DescriptorSetLayoutArray const& descriptorSetLayouts,
             fvkmemory::resource_ptr<VulkanProgram> program);
 
+    // Backend-thread reference counting and command-buffer age tracking.
+    void acquire(VkPipelineLayout layout) noexcept {
+        mRefs.acquire(fvkutils::toHandleKey(layout));
+    }
+    void release(VkPipelineLayout layout) noexcept {
+        mRefs.release(fvkutils::toHandleKey(layout));
+    }
+    inline void referencedBy(VkPipelineLayout layout, uint64_t commandBufferAge) noexcept {
+        mRefs.markInFlight(fvkutils::toHandleKey(layout), mAgeCounter, commandBufferAge);
+    }
+
+    // Retains a layout on the backend thread for an async pipeline prewarm job; releaseFromPrewarm()
+    // may be called from a compiler worker thread (or the backend thread during shutdown).
+    void retainForPrewarm(VkPipelineLayout layout) noexcept;
+    void releaseFromPrewarm(VkPipelineLayout layout) noexcept;
+
+    void gc(VulkanDescriptorSetCache& setCache) noexcept;
+    void evictAll(VulkanDescriptorSetCache& setCache) noexcept;
+
 private:
-    using Timestamp = uint64_t;
-    struct PipelineLayoutCacheEntry {
-        VkPipelineLayout handle;
-        Timestamp lastUsed;
-    };
+    friend struct ::test::MetadataCacheTestPeer;
+
+    void drainPrewarmReleases() noexcept;
+    void releaseDescriptorSetLayouts(PipelineLayoutKey const& key) noexcept;
+    void evict(bool checkFrameAge, VulkanDescriptorSetCache& setCache) noexcept;
 
     using PipelineLayoutKeyHashFn = utils::hash::MurmurHashFn<PipelineLayoutKey>;
     struct PipelineLayoutKeyEqual {
@@ -73,12 +112,17 @@ private:
         }
     };
 
-    using PipelineLayoutMap = std::unordered_map<PipelineLayoutKey, PipelineLayoutCacheEntry,
+    using PipelineLayoutMap = std::unordered_map<PipelineLayoutKey, VkPipelineLayout,
             PipelineLayoutKeyHashFn, PipelineLayoutKeyEqual>;
 
     VkDevice mDevice;
-    Timestamp mTimestamp;
+    VulkanDescriptorSetLayoutCache* mDescriptorSetLayoutCache;
+    fvkutils::CommandBufferAgeCounter const& mAgeCounter;
     PipelineLayoutMap mPipelineLayouts;
+    fvkutils::HandleRefTable mRefs;
+
+    utils::Mutex mPrewarmReleaseLock;
+    std::vector<VkPipelineLayout> mDeferredPrewarmReleases UTILS_GUARDED_BY(mPrewarmReleaseLock);
 };
 
 } // filament::backend

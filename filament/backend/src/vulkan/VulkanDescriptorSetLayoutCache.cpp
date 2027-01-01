@@ -16,9 +16,16 @@
 
 #include "VulkanDescriptorSetLayoutCache.h"
 
+#include "VulkanDescriptorSetCache.h"
 #include "VulkanHandles.h"
+#include "VulkanSamplerCache.h"
 
+#include <utils/debug.h>
 #include <utils/Hash.h>
+
+#include <algorithm>
+#include <utility>
+#include <vector>
 
 namespace filament::backend {
 
@@ -119,26 +126,41 @@ uint64_t computeImmutableSamplerHash(
 } // anonymous namespace
 
 VulkanDescriptorSetLayoutCache::VulkanDescriptorSetLayoutCache(VkDevice device,
-        fvkmemory::ResourceManager* resourceManager)
+        fvkmemory::ResourceManager* resourceManager, VulkanSamplerCache* samplerCache,
+        fvkutils::CommandBufferAgeCounter const& ageCounter)
     : mDevice(device),
-      mResourceManager(resourceManager) {}
+      mResourceManager(resourceManager),
+      mSamplerCache(samplerCache),
+      mAgeCounter(ageCounter) {}
 
 VulkanDescriptorSetLayoutCache::~VulkanDescriptorSetLayoutCache() = default;
 
 void VulkanDescriptorSetLayoutCache::terminate() noexcept {
-    for (auto& itr: mVkLayouts) {
-        vkDestroyDescriptorSetLayout(mDevice, itr.second, VKALLOC);
+    for (auto const& [key, handle]: mVkLayouts) {
+        vkDestroyDescriptorSetLayout(mDevice, handle, VKALLOC);
     }
+    if (mSamplerCache) {
+        for (auto const& [layout, sampler]: mImmutableSamplers) {
+            mSamplerCache->release(sampler);
+        }
+    }
+    mVkLayouts.clear();
+    mImmutableSamplers.clear();
+    mRefs.clear();
 }
 
 VkDescriptorSetLayout VulkanDescriptorSetLayoutCache::getVkLayout(
         VulkanDescriptorSetLayout::Bitmask const& bitmasks,
         utils::FixedCapacityVector<std::pair<uint64_t, VkSampler>> immutableSamplers) {
-    LayoutKey key = {
-        .bitmask = bitmasks,
+    LayoutKey const key = {
+        .ubo = bitmasks.ubo,
+        .dynamicUbo = bitmasks.dynamicUbo,
+        .sampler = bitmasks.sampler,
+        .inputAttachment = bitmasks.inputAttachment,
         .immutableSamplerHash = computeImmutableSamplerHash(immutableSamplers),
     };
     if (auto itr = mVkLayouts.find(key); itr != mVkLayouts.end()) {
+        mRefs.touch(fvkutils::toHandleKey(itr->second));
         return itr->second;
     }
 
@@ -159,16 +181,91 @@ VkDescriptorSetLayout VulkanDescriptorSetLayoutCache::getVkLayout(
     };
     VkDescriptorSetLayout vklayout;
     vkCreateDescriptorSetLayout(mDevice, &dlinfo, VKALLOC, &vklayout);
-    mVkLayouts[key] = vklayout;
+
+    // Retain every immutable sampler actually referenced by this layout so it cannot be evicted
+    // before the layout itself is destroyed.
+    for (uint32_t i = 0; i < count; ++i) {
+        if (toBind[i].pImmutableSamplers && *toBind[i].pImmutableSamplers != VK_NULL_HANDLE) {
+            VkSampler const sampler = *toBind[i].pImmutableSamplers;
+            mImmutableSamplers.push_back({ vklayout, sampler });
+            if (mSamplerCache) {
+                mSamplerCache->acquire(sampler);
+            }
+        }
+    }
+
+    mVkLayouts.emplace(key, vklayout);
+    mRefs.registerHandle(fvkutils::toHandleKey(vklayout));
     return vklayout;
 }
 
 fvkmemory::resource_ptr<VulkanDescriptorSetLayout> VulkanDescriptorSetLayoutCache::createLayout(
         Handle<HwDescriptorSetLayout> handle, backend::DescriptorSetLayout&& info) {
     BitmaskGroup maskGroup = VulkanDescriptorSetLayout::Bitmask::fromLayoutDescription(info);
+    VkDescriptorSetLayout const vkLayout = getVkLayout(maskGroup);
     auto layout = fvkmemory::resource_ptr<VulkanDescriptorSetLayout>::make(mResourceManager, handle,
-            std::move(info), getVkLayout(maskGroup));
+            std::move(info), vkLayout, this);
     return layout;
+}
+
+void VulkanDescriptorSetLayoutCache::referencedBySlow(VkDescriptorSetLayout layout,
+        uint64_t commandBufferAge) noexcept {
+    if (!mRefs.markInFlightSlow(fvkutils::toHandleKey(layout), mAgeCounter, commandBufferAge)) {
+        return;
+    }
+    if (UTILS_UNLIKELY(!mImmutableSamplers.empty() && mSamplerCache)) {
+        for (auto const& [boundLayout, sampler]: mImmutableSamplers) {
+            if (boundLayout == layout) {
+                mSamplerCache->referencedBy(sampler, commandBufferAge);
+            }
+        }
+    }
+}
+
+void VulkanDescriptorSetLayoutCache::evict(bool checkFrameAge,
+        VulkanDescriptorSetCache& setCache) noexcept {
+    std::vector<uint64_t> evicted;
+    mRefs.collectEvictable(TIME_BEFORE_EVICTION, checkFrameAge, &mAgeCounter, evicted);
+    if (UTILS_LIKELY(evicted.empty())) {
+        return;
+    }
+    for (uint64_t const handleKey: evicted) {
+        setCache.purgeLayout(fvkutils::fromHandleKey<VkDescriptorSetLayout>(handleKey));
+    }
+    for (auto iter = mVkLayouts.begin(); iter != mVkLayouts.end();) {
+        if (fvkutils::HandleRefTable::contains(evicted, fvkutils::toHandleKey(iter->second))) {
+            vkDestroyDescriptorSetLayout(mDevice, iter->second, VKALLOC);
+            iter = mVkLayouts.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+    if (!mImmutableSamplers.empty()) {
+        size_t write = 0;
+        for (size_t read = 0; read < mImmutableSamplers.size(); ++read) {
+            auto const& binding = mImmutableSamplers[read];
+            if (fvkutils::HandleRefTable::contains(evicted,
+                        fvkutils::toHandleKey(binding.first))) {
+                if (mSamplerCache) {
+                    mSamplerCache->release(binding.second);
+                }
+            } else {
+                if (write != read) {
+                    mImmutableSamplers[write] = binding;
+                }
+                ++write;
+            }
+        }
+        mImmutableSamplers.erase(mImmutableSamplers.begin() + write, mImmutableSamplers.end());
+    }
+}
+
+void VulkanDescriptorSetLayoutCache::gc(VulkanDescriptorSetCache& setCache) noexcept {
+    evict(/*checkFrameAge=*/true, setCache);
+}
+
+void VulkanDescriptorSetLayoutCache::evictAll(VulkanDescriptorSetCache& setCache) noexcept {
+    evict(/*checkFrameAge=*/false, setCache);
 }
 
 } // namespace filament::backend

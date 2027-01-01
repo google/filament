@@ -33,6 +33,7 @@
 #include <stddef.h>
 
 namespace test {
+struct MetadataCacheTestPeer;
 struct SkipFrameTestPeer;
 } // namespace test
 
@@ -254,6 +255,7 @@ public:
     void terminate() noexcept;
 
 private:
+    friend struct ::test::MetadataCacheTestPeer;
     friend struct ::test::SkipFrameTestPeer;
     VmaAllocator mAllocator;
     fvkmemory::ResourceManager* mResManager;

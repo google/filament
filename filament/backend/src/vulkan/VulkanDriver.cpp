@@ -136,16 +136,15 @@ bool resolveExternalImageBinding(VkDevice device,
     return true;
 }
 
-bool updateYUVStagingTexture(VulkanPlatform* platform, VulkanCommandBuffer& commands,
+bool updateYUVStagingTexture(VulkanPlatform* platform, VulkanStagePool& stagePool,
+        VmaAllocator allocator, VulkanCommandBuffer& commands,
         resource_ptr<VulkanTexture> texture) {
     if (!texture || !texture->isYUVStaging()) {
         return false;
     }
     Platform::ExternalImageHandle externalHandle = texture->getYUVStagingHandle();
-    VkBuffer const stagingBuffer = texture->getYUVStagingBuffer();
-    VkDeviceMemory const stagingMemory = texture->getYUVStagingMemory();
     VkDeviceSize const stagingSize = texture->getYUVStagingBufferSize();
-    if (!externalHandle || stagingBuffer == VK_NULL_HANDLE || stagingMemory == VK_NULL_HANDLE) {
+    if (!externalHandle) {
         return false;
     }
 
@@ -166,37 +165,23 @@ bool updateYUVStagingTexture(VulkanPlatform* platform, VulkanCommandBuffer& comm
         return false;
     }
 
-    VkDevice const device = platform->getDevice();
-
-    // CPU mapped data
-    void* mappedData = nullptr;
-    VkResult const result =
-            vkMapMemory(device, stagingMemory, 0, layout.totalBufferSize, 0, &mappedData);
-    if (result != VK_SUCCESS || !mappedData) {
-        FVK_LOGE << "vkMapMemory failed YUV staging with error=" << static_cast<int32_t>(result);
+    // Acquire a transient 4-byte-aligned segment from VulkanStagePool so uvPlaneOffset remains
+    // 4-byte aligned and consecutive frames do not overwrite a buffer still being copied by the GPU.
+    auto stage = stagePool.acquireStage(static_cast<size_t>(layout.totalBufferSize), 4);
+    if (!stage || !stage->mapping()) {
+        FVK_LOGE << "Failed to acquire staging segment for YUV staging texture.";
         return false;
     }
 
     // Rely on platform code for the copy from the internal handle.
-    // We use NV12 encoding into the VkBuffer using the validated even-aligned staging layout.
-    bool const copied = platform->copyExternalImageToMemoryYUV(externalHandle, mappedData,
+    // We use NV12 encoding into the staging buffer using the validated even-aligned layout.
+    bool const copied = platform->copyExternalImageToMemoryYUV(externalHandle, stage->mapping(),
             static_cast<size_t>(layout.totalBufferSize), logicalW, logicalH);
-    if (copied) {
-        // Just making sure it has no memory coherency issues
-        VkMappedMemoryRange const flushRange = {
-            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-            .pNext = nullptr,
-            .memory = stagingMemory,
-            .offset = 0,
-            .size = VK_WHOLE_SIZE,
-        };
-        vkFlushMappedMemoryRanges(device, 1, &flushRange);
-    }
-    vkUnmapMemory(device, stagingMemory);
-
     if (!copied) {
         return false;
     }
+
+    vmaFlushAllocation(allocator, stage->memory(), stage->offset(), layout.totalBufferSize);
 
     // Set the barrier to transfer destination
     texture->transitionLayout(&commands, texture->getPrimaryViewRange(), VulkanLayout::TRANSFER_DST);
@@ -205,22 +190,23 @@ bool updateYUVStagingTexture(VulkanPlatform* platform, VulkanCommandBuffer& comm
     VkBufferImageCopy regions[2] = {};
 
     // Offset zero is luma
-    regions[0].bufferOffset = 0;
+    regions[0].bufferOffset = stage->offset();
     regions[0].imageSubresource = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1};
     regions[0].imageExtent = {layout.imageWidth, layout.imageHeight, 1};
 
     // We know the chroma packing (see comments near copyExternalImageToMemoryYUV)
-    regions[1].bufferOffset = layout.uvPlaneOffset;
+    regions[1].bufferOffset = stage->offset() + layout.uvPlaneOffset;
     regions[1].imageSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1};
     regions[1].imageExtent = {layout.chromaWidth, layout.chromaHeight, 1};
 
+    commands.acquire(stage);
     commands.acquire(texture);
 
     // Split copies because of some issue copying both planes at once.
     // @TODO: When this CL gets submitted to github, we need to revisit this
-    vkCmdCopyBufferToImage(cmdbuf, stagingBuffer, texture->getVkImage(),
+    vkCmdCopyBufferToImage(cmdbuf, stage->buffer(), texture->getVkImage(),
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &regions[0]);
-    vkCmdCopyBufferToImage(cmdbuf, stagingBuffer, texture->getVkImage(),
+    vkCmdCopyBufferToImage(cmdbuf, stage->buffer(), texture->getVkImage(),
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &regions[1]);
 
     texture->transitionLayout(&commands, texture->getPrimaryViewRange(), VulkanLayout::FRAG_READ);
@@ -366,23 +352,26 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mCommands(mPlatform->getDevice(), mPlatform->getGraphicsQueue(),
                   mPlatform->getGraphicsQueueFamilyIndex(), mPlatform->getProtectedGraphicsQueue(),
                   mPlatform->getProtectedGraphicsQueueFamilyIndex(), mContext, &mSemaphoreManager),
-          mPipelineLayoutCache(mPlatform->getDevice()),
-          mPipelineCache(*this, *mPlatform, mContext),
+          mYcbcrConversionCache(mPlatform->getDevice()),
+          mSamplerCache(mPlatform->getDevice(), &mYcbcrConversionCache,
+                  mCommands.getAgeCounter()),
+          mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager, &mSamplerCache,
+                  mCommands.getAgeCounter()),
+          mPipelineLayoutCache(mPlatform->getDevice(), &mDescriptorSetLayoutCache,
+                  mCommands.getAgeCounter()),
+          mPipelineCache(*this, *mPlatform, mContext, mPipelineLayoutCache),
           mStagePool(mAllocator, &mResourceManager, &mCommands, mPlatform->getPhysicalDevice(),
                   &mContext.getPhysicalDeviceLimits()),
           mBufferCache(mContext, mResourceManager, mAllocator),
           mSmallImagePool(mAllocator, mContext),
           mFramebufferCache(mPlatform->getDevice(),
                   mPlatform->getCustomization().timeBeforeEvictionFbo),
-          mYcbcrConversionCache(mPlatform->getDevice()),
-          mSamplerCache(mPlatform->getDevice()),
           mBlitter(mPlatform->getPhysicalDevice(), &mCommands),
-          mReadPixels(mPlatform->getDevice(), mContext, mPlatform->getGraphicsQueue(),
+          mReadPixels(mPlatform->getDevice(), mAllocator, mContext, mPlatform->getGraphicsQueue(),
                   mPlatform->getGraphicsQueueFamilyIndex(),
                   [this](PixelBufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); }),
-          mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
           mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager,
-                  mCommands.getAgeCounter()),
+                  mCommands.getAgeCounter(), &mDescriptorSetLayoutCache),
           mQueryManager(mContext, mPlatform->getDevice()),
           mExternalImageManager(&mSamplerCache, &mYcbcrConversionCache, &mDescriptorSetCache,
                   &mDescriptorSetLayoutCache),
@@ -524,13 +513,17 @@ void VulkanDriver::terminate() {
 
     mPipelineCache.terminate();
     mFramebufferCache.terminate();
-    mSamplerCache.terminate();
-    mDescriptorSetLayoutCache.terminate();
     mDescriptorSetCache.terminate();
-    mPipelineLayoutCache.terminate();
 
     // Before terminating ResourceManager, we must make sure all of the resource_ptrs have been unset.
     mResourceManager.terminate();
+
+    // Destroy metadata caches in reverse dependency order after ResourceManager has destroyed all
+    // textures (VkImageViews), descriptor sets, and descriptor set layouts.
+    mPipelineLayoutCache.terminate();
+    mDescriptorSetLayoutCache.terminate();
+    mSamplerCache.terminate();
+    mYcbcrConversionCache.terminate();
 
     // Must come after `mResourceManager`.
     // Before terminating the memory pool, we must make sure all the VulkanBufferMemory are yielded
@@ -592,6 +585,14 @@ void VulkanDriver::collectGarbage() {
     mPipelineCache.gc();
 
     mResourceManager.gc();
+
+    // Evict metadata caches in reverse dependency order after pipelines, descriptor sets, and
+    // resources have released their references.
+    mPipelineLayoutCache.gc(mDescriptorSetCache);
+    mDescriptorSetLayoutCache.gc(mDescriptorSetCache);
+    mSamplerCache.gc();
+    mYcbcrConversionCache.gc();
+    mReadPixels.gcFrame();
 
 #if FVK_ENABLED(FVK_DEBUG_RESOURCE_LEAK)
     mResourceManager.print();
@@ -677,6 +678,12 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
         mResourceManager.drain();
         mStagePool.evictAll();
         mBufferCache.evictAll();
+        mReadPixels.evictAll();
+        mPipelineLayoutCache.evictAll(mDescriptorSetCache);
+        mDescriptorSetLayoutCache.evictAll(mDescriptorSetCache);
+        mDescriptorSetCache.evictAll();
+        mSamplerCache.evictAll();
+        mYcbcrConversionCache.evictAll();
     } else {
         // Free what the retired command buffers released so the stage pool sees completed
         // segments as empty, then age out ref-counted transient caches.
@@ -685,6 +692,7 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
         mBufferCache.gc();
         mFramebufferCache.gcFramebuffers();
         mResourceManager.gc();
+        mReadPixels.gcFrame();
     }
 
     // Do not advance mPipelineCache (or render passes in mFramebufferCache, which mPipelineCache
@@ -743,7 +751,8 @@ void VulkanDriver::updateDescriptorSetTexture(
         // For YUV staging we need to perform a copy each time the descriptor set is updated
         // not that this is brittle and should the video patch change,  this will break.
         if (texture->isYUVStaging() &&
-                !updateYUVStagingTexture(mPlatform, mCommands.get(), texture)) {
+                !updateYUVStagingTexture(mPlatform, mStagePool, mAllocator, mCommands.get(),
+                        texture)) {
             FVK_LOGE << "Failed to update YUV staging texture; it keeps its previous contents.";
         }
 
@@ -1122,21 +1131,35 @@ void VulkanDriver::createTextureExternalImage2R(Handle<HwTexture> th, backend::S
 
     uint32_t textureWidth = metadata.width;
     uint32_t textureHeight = metadata.height;
-    if (imgData.internal.stagingBuffer != VK_NULL_HANDLE) {
+    bool const isYUVStaging = imgData.internal.stagingBufferSize > 0 ||
+            imgData.internal.stagingBuffer != VK_NULL_HANDLE;
+    VkDeviceSize stagingBufferSize = imgData.internal.stagingBufferSize;
+    if (isYUVStaging) {
         auto const layout = getYUVStagingLayout(imgData.internal,
                 mContext.getPhysicalDeviceLimits().maxImageDimension2D);
         textureWidth = layout.imageWidth;
         textureHeight = layout.imageHeight;
+        if (stagingBufferSize == 0) {
+            stagingBufferSize = layout.totalBufferSize;
+        }
+    }
+    // Software-YUV staging now acquires transient buffers from VulkanStagePool. Destroy any
+    // legacy staging buffer/memory if a custom VulkanPlatform subclass still allocated them.
+    if (imgData.internal.stagingBuffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(mPlatform->getDevice(), imgData.internal.stagingBuffer, VKALLOC);
+    }
+    if (imgData.internal.stagingMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(mPlatform->getDevice(), imgData.internal.stagingMemory, VKALLOC);
     }
 
+    Platform::ExternalImageHandle stagingHandle =
+            isYUVStaging ? externalImage : Platform::ExternalImageHandle();
     auto texture = resource_ptr<VulkanTexture>::make(&mResourceManager, th, mContext,
             mPlatform->getDevice(), mAllocator, &mResourceManager, &mCommands, resolved.vkimage,
-            resolved.memory, resolved.vkformat, resolved.conversion,
-            imgData.internal.stagingMemory, imgData.internal.stagingBuffer,
-            externalImage, static_cast<uint8_t>(metadata.mipLevels), metadata.samples,
-            textureWidth, textureHeight, metadata.layers, usage, mStagePool,
-            imgData.internal.stagingBufferSize, imgData.internal.stagingWidth,
-            imgData.internal.stagingHeight);
+            resolved.memory, resolved.vkformat, resolved.conversion, std::move(stagingHandle),
+            static_cast<uint8_t>(metadata.mipLevels), metadata.samples, textureWidth,
+            textureHeight, metadata.layers, usage, mStagePool, &mYcbcrConversionCache,
+            stagingBufferSize, imgData.internal.stagingWidth, imgData.internal.stagingHeight);
     auto& commands = mCommands.get();
     // Unlike uploaded textures or swapchains, we need to explicit transition this
     // texture into the read layout.
@@ -1832,26 +1855,37 @@ void VulkanDriver::updateStreams(CommandStream* driver) {
 
                     uint32_t textureWidth = metadata.width;
                     uint32_t textureHeight = metadata.height;
-                    if (imgData.internal.stagingBuffer != VK_NULL_HANDLE) {
+                    bool const isYUVStaging = imgData.internal.stagingBufferSize > 0 ||
+                            imgData.internal.stagingBuffer != VK_NULL_HANDLE;
+                    VkDeviceSize stagingBufferSize = imgData.internal.stagingBufferSize;
+                    if (isYUVStaging) {
                         auto const layout = getYUVStagingLayout(imgData.internal,
                                 mContext.getPhysicalDeviceLimits().maxImageDimension2D);
                         textureWidth = layout.imageWidth;
                         textureHeight = layout.imageHeight;
+                        if (stagingBufferSize == 0) {
+                            stagingBufferSize = layout.totalBufferSize;
+                        }
+                    }
+                    if (imgData.internal.stagingBuffer != VK_NULL_HANDLE) {
+                        vkDestroyBuffer(mPlatform->getDevice(), imgData.internal.stagingBuffer,
+                                VKALLOC);
+                    }
+                    if (imgData.internal.stagingMemory != VK_NULL_HANDLE) {
+                        vkFreeMemory(mPlatform->getDevice(), imgData.internal.stagingMemory,
+                                VKALLOC);
                     }
 
                     Platform::ExternalImageHandle stagingHandle =
-                            imgData.internal.stagingBuffer != VK_NULL_HANDLE
-                                    ? externalImage
-                                    : Platform::ExternalImageHandle();
+                            isYUVStaging ? externalImage : Platform::ExternalImageHandle();
                     auto newTexture = resource_ptr<VulkanTexture>::construct(&mResourceManager,
                             mContext, mPlatform->getDevice(), mAllocator, &mResourceManager,
                             &mCommands, resolved.vkimage, resolved.memory, resolved.vkformat,
-                            resolved.conversion, imgData.internal.stagingMemory,
-                            imgData.internal.stagingBuffer, std::move(stagingHandle),
+                            resolved.conversion, std::move(stagingHandle),
                             static_cast<uint8_t>(metadata.mipLevels), metadata.samples,
                             textureWidth, textureHeight, metadata.layers,
-                            metadata.filamentUsage, mStagePool,
-                            imgData.internal.stagingBufferSize, imgData.internal.stagingWidth,
+                            metadata.filamentUsage, mStagePool, &mYcbcrConversionCache,
+                            stagingBufferSize, imgData.internal.stagingWidth,
                             imgData.internal.stagingHeight);
 
                     // A staging texture reaches the read layout once its first update succeeds.
@@ -1864,7 +1898,7 @@ void VulkanDriver::updateStreams(CommandStream* driver) {
                     }
 
                     // Staging textures are cached too, so that a recycled AHB only costs the CPU
-                    // copy below instead of a new image and staging buffer.
+                    // copy below instead of a new image.
                     if (imgData.external.valid() || newTexture->isYUVStaging()) {
                         // Cache the AHB backed image. Acquires the image here.
                         mStreamedImageManager.pushImage(stream, image, newTexture);
@@ -1874,7 +1908,8 @@ void VulkanDriver::updateStreams(CommandStream* driver) {
                 }
 
                 if (texture->isYUVStaging() &&
-                        !updateYUVStagingTexture(mPlatform, mCommands.get(), texture)) {
+                        !updateYUVStagingTexture(mPlatform, mStagePool, mAllocator, mCommands.get(),
+                                texture)) {
                     FVK_LOGE << "Failed to update streamed YUV staging texture; skipping frame.";
                     return;
                 }
@@ -3126,6 +3161,7 @@ void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
 
     mPipelineCache.bindLayout(pipelineLayout);
     mPipelineCache.bindPipeline(mCurrentRenderPass.commandBuffer);
+    mPipelineLayoutCache.referencedBy(pipelineLayout, commands->age());
 }
 
 void VulkanDriver::bindRenderPrimitive(Handle<HwRenderPrimitive> rph) {
@@ -3248,6 +3284,7 @@ void VulkanDriver::prepareDraw() {
         mPipelineState.bindInDraw.first = false;
     }
     VulkanCommandBuffer* commands = mCurrentRenderPass.commandBuffer;
+    mPipelineLayoutCache.referencedBy(mPipelineState.pipelineLayout, commands->age());
     mDescriptorSetCache.commit(commands, mPipelineState.pipelineLayout,
             mPipelineState.descriptorSetMask);
 }
@@ -3398,6 +3435,7 @@ void VulkanDriver::endCommandRecording() {
 void VulkanDriver::invalidateBoundState() {
     mPipelineCache.resetBoundPipeline();
     mDescriptorSetCache.resetCachedState();
+    mPipelineState.pipelineLayout = VK_NULL_HANDLE;
 }
 
 bool VulkanDriver::acquireNextSwapchainImage() {

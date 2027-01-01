@@ -275,6 +275,8 @@ if (FILAMENT_SUPPORTS_VULKAN)
             src/vulkan/utils/Helper.h
             src/vulkan/utils/Image.cpp
             src/vulkan/utils/Image.h
+            src/vulkan/utils/RefCountedHandleCache.cpp
+            src/vulkan/utils/RefCountedHandleCache.h
             src/vulkan/utils/Spirv.cpp
             src/vulkan/utils/Spirv.h
             src/vulkan/utils/StaticVector.h
@@ -650,6 +652,7 @@ if (FILAMENT_BUILD_TESTING)
                     test/test_VulkanCommandBufferAgeCounter.cpp
                     test/test_VulkanExternalImageFallback.cpp
                     test/test_VulkanFboCache.cpp
+                    test/test_VulkanMetadataEviction.cpp
                     test/test_VulkanSpirvUtils.cpp
                     test/test_VulkanStagingBufferBypass.cpp
                     test/test_VulkanYuvStaging.cpp

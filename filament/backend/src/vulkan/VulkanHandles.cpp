@@ -16,6 +16,8 @@
 
 #include "VulkanHandles.h"
 
+#include "VulkanDescriptorSetCache.h"
+#include "VulkanDescriptorSetLayoutCache.h"
 #include "VulkanDriver.h"
 #include "VulkanMemory.h"
 
@@ -177,10 +179,21 @@ VulkanAttachment createSwapchainAttachment(const fvkmemory::resource_ptr<VulkanT
 } // anonymous namespace
 
 VulkanDescriptorSetLayout::VulkanDescriptorSetLayout(DescriptorSetLayout&& layout,
-        VkDescriptorSetLayout vkLayout)
+        VkDescriptorSetLayout vkLayout, VulkanDescriptorSetLayoutCache* layoutCache)
     : bitmask(fromBackendLayout(layout)),
       count(Count::fromLayoutBitmask(bitmask)),
-      mVkLayout(vkLayout) {}
+      mVkLayout(vkLayout),
+      mLayoutCache(layoutCache) {
+    if (mLayoutCache) {
+        mLayoutCache->acquire(mVkLayout);
+    }
+}
+
+VulkanDescriptorSetLayout::~VulkanDescriptorSetLayout() {
+    if (mLayoutCache) {
+        mLayoutCache->release(mVkLayout);
+    }
+}
 
 VulkanDescriptorSetLayout::Bitmask VulkanDescriptorSetLayout::Bitmask::fromLayoutDescription(
         DescriptorSetLayout const& layout) {
@@ -188,6 +201,9 @@ VulkanDescriptorSetLayout::Bitmask VulkanDescriptorSetLayout::Bitmask::fromLayou
 }
 
 VulkanDescriptorSet::~VulkanDescriptorSet() {
+    if (mSetCache) {
+        mSetCache->unregisterSet(this);
+    }
     for (auto const& setBundle: mSets) {
         // recycleRetiredSets() may have already returned this VkDescriptorSet to the pool (and
         // nulled out vkSet).
@@ -195,17 +211,41 @@ VulkanDescriptorSet::~VulkanDescriptorSet() {
             setBundle.onRecycleFn(this);
         }
     }
+    if (mLayout && mLayout->getLayoutCache()) {
+        mLayout->getLayoutCache()->release(boundLayout);
+    }
 }
 
 VulkanDescriptorSet::VulkanDescriptorSet(fvkmemory::resource_ptr<VulkanDescriptorSetLayout> layout,
-        OnRecycle&& onRecycleFn, VkDescriptorSet vkSet)
+        OnRecycle&& onRecycleFn, VkDescriptorSet vkSet, VulkanDescriptorSetCache* setCache)
     : boundLayout(layout->getVkLayout()),
       dynamicUboMask(layout->bitmask.dynamicUbo),
       uniqueDynamicUboCount(layout->count.dynamicUbo),
       mLayout(layout),
+      mSetCache(setCache),
       mCurrentSetIndex(0) {
+    if (mLayout && mLayout->getLayoutCache()) {
+        mLayout->getLayoutCache()->acquire(boundLayout);
+    }
     // There are no older sets to recycle yet, so this does not go through addNewSet().
     mSets.push_back({ vkSet, std::move(onRecycleFn) });
+}
+
+void VulkanDescriptorSet::acquireExternalTexture(
+        fvkmemory::resource_ptr<fvkmemory::Resource> texture) {
+    mSets[mCurrentSetIndex].externalTextures.push_back(std::move(texture));
+}
+
+void VulkanDescriptorSet::setBoundLayout(VkDescriptorSetLayout newLayout) noexcept {
+    if (boundLayout == newLayout) {
+        return;
+    }
+    if (mLayout && mLayout->getLayoutCache()) {
+        auto* cache = mLayout->getLayoutCache();
+        cache->acquire(newLayout);
+        cache->release(boundLayout);
+    }
+    boundLayout = newLayout;
 }
 
 void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands,
@@ -221,41 +261,72 @@ void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands,
     ageCounter.markInFlight(mSets[mCurrentSetIndex].ages, commands.age());
 }
 
+bool VulkanDescriptorSet::hasRetiredSets() const noexcept {
+    for (size_t i = 0; i < mSets.size(); ++i) {
+        if (i != mCurrentSetIndex && mSets[i].vkSet != VK_NULL_HANDLE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VulkanDescriptorSet::recycleCompletedRetiredSets(
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
+    return recycleRetiredSetsImpl(ageCounter, /*keepCurrent=*/true);
+}
 
 void VulkanDescriptorSet::recycleRetiredSets(
         fvkutils::CommandBufferAgeCounter const& ageCounter) {
+    recycleRetiredSetsImpl(ageCounter, /*keepCurrent=*/false);
+}
+
+bool VulkanDescriptorSet::recycleRetiredSetsImpl(
+        fvkutils::CommandBufferAgeCounter const& ageCounter, bool keepCurrent) {
     size_t empty = 0;
-    for (auto& setBundle: mSets) {
-        assert_invariant(setBundle.onRecycleFn);
+    bool hasRemaining = false;
+    for (size_t i = 0; i < mSets.size(); ++i) {
+        if (keepCurrent && i == mCurrentSetIndex) {
+            continue;
+        }
+        auto& setBundle = mSets[i];
         if (setBundle.vkSet == VK_NULL_HANDLE) {
             empty++;
             continue;
         }
-        // The GPU may still be using the set if any command buffer that bound it is recording or
-        // executing. A set that was never bound has no ages, so it is recycled right away. This is
-        // only safe because the caller (addNewSet()) is about to replace the current set, see the
-        // declaration.
         if (!ageCounter.isInFlight(setBundle.ages)) {
-            setBundle.onRecycleFn(this);
+            if (setBundle.onRecycleFn) {
+                setBundle.onRecycleFn(this);
+            }
             setBundle.vkSet = VK_NULL_HANDLE;
             setBundle.ages = {};
+            setBundle.externalTextures.clear();
             empty++;
+        } else {
+            hasRemaining = true;
         }
     }
 
     if (empty > DESCRIPTOR_SET_GC_LIMIT) {
-        std::vector<InternalVkSet> retainedSets;
-        for (auto& setBundle: mSets) {
-            if (setBundle.vkSet != VK_NULL_HANDLE) {
-                retainedSets.push_back({
-                    setBundle.vkSet,
-                    std::move(setBundle.onRecycleFn),
-                    setBundle.ages,
-                });
+        size_t write = 0;
+        size_t newCurrentIndex = 0;
+        for (size_t i = 0; i < mSets.size(); ++i) {
+            if (mSets[i].vkSet != VK_NULL_HANDLE) {
+                if (keepCurrent && i == mCurrentSetIndex) {
+                    newCurrentIndex = write;
+                }
+                if (write != i) {
+                    mSets[write] = std::move(mSets[i]);
+                }
+                ++write;
             }
         }
-        std::swap(mSets, retainedSets);
+        mSets.erase(mSets.begin() + write, mSets.end());
+        if (keepCurrent) {
+            mCurrentSetIndex = newCurrentIndex;
+        }
     }
+
+    return hasRemaining;
 }
 
 void VulkanDescriptorSet::addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn,
