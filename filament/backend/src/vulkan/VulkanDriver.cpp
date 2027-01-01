@@ -2001,8 +2001,19 @@ bool VulkanDriver::isTextureFormatMipmappable(TextureFormat format) {
         case TextureFormat::DEPTH24_STENCIL8:
         case TextureFormat::DEPTH32F_STENCIL8:
             return false;
-        default:
-            return isRenderTargetFormatSupported(format);
+        default: {
+            if (!isRenderTargetFormatSupported(format)) {
+                return false;
+            }
+            VkFormat const vkformat = fvkutils::getVkFormat(format);
+            VkFormatProperties info;
+            vkGetPhysicalDeviceFormatProperties(mPlatform->getPhysicalDevice(), vkformat, &info);
+            constexpr VkFormatFeatureFlags kRequired =
+                    VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                    VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            return (info.optimalTilingFeatures & kRequired) == kRequired;
+        }
     }
 }
 
@@ -2420,49 +2431,7 @@ void VulkanDriver::setExternalStream(Handle<HwTexture> th, Handle<HwStream> sh) 
 void VulkanDriver::generateMipmaps(Handle<HwTexture> th) {
     auto t = resource_ptr<VulkanTexture>::cast(&mResourceManager, th);
     assert_invariant(t);
-
-    uint32_t layerCount = uint32_t(t->depth);
-    if (t->target == SamplerType::SAMPLER_CUBEMAP_ARRAY ||
-        t->target == SamplerType::SAMPLER_CUBEMAP) {
-        layerCount *= 6;
-    }
-
-    assert_invariant(layerCount < 1 << (sizeof(VulkanAttachment::layerCount) * 8));
-
-    // FIXME: the loop below can perform many layout transitions and back. We should be
-    //        able to optimize that.
-    uint8_t level = 0;
-    int32_t srcw = int32_t(t->width);
-    int32_t srch = int32_t(t->height);
-    do {
-        int32_t const dstw = std::max(srcw >> 1, 1);
-        int32_t const dsth = std::max(srch >> 1, 1);
-        const VkOffset3D srcOffsets[2] = {{ 0, 0, 0 }, { srcw, srch, 1 }};
-        const VkOffset3D dstOffsets[2] = {{ 0, 0, 0 }, { dstw, dsth, 1 }};
-
-        // TODO: there should be a way to do this using layerCount in vkBlitImage
-        // TODO: vkBlitImage should be able to handle 3D textures too
-        for (uint32_t layer = 0; layer < layerCount; layer++) {
-            VulkanAttachment dst {
-                .level = uint8_t(level + 1),
-                .layer = uint8_t(layer),
-            };
-            dst.texture = t;
-            VulkanAttachment src {
-                .level = uint8_t(level),
-                .layer = uint8_t(layer),
-            };
-            src.texture = t;
-            mBlitter.blit(VK_FILTER_LINEAR, dst, dstOffsets, src, srcOffsets);
-        }
-
-        srcw = dstw;
-        srch = dsth;
-    } while ((srcw > 1 || srch > 1) && ++level < t->levels - 1);
-
-    VulkanCommandBuffer* commandBuffer = &mCommands.get();
-    // Here we transition to the whole image to the most likely next layout.
-    t->transitionLayout(commandBuffer, t->getPrimaryViewRange(), t->getDefaultLayout());
+    mBlitter.generateMipmaps(t);
 }
 
 void VulkanDriver::compilePrograms(CompilerPriorityQueue priority,
@@ -2571,6 +2540,8 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
             mFramebufferCache.getRenderPass(rpkey, &mResourceManager);
 
     mPipelineCache.bindRenderPass(renderPass, 0);
+
+    mCommands.flushPendingTextureUploads();
 
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
