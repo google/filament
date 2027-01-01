@@ -23,6 +23,8 @@
 
 #include <backend/DriverEnums.h>
 
+#include <private/utils/Tracing.h>
+
 #include <utils/debug.h>
 #include <utils/ostream.h>
 #include <utils/sstream.h>
@@ -31,6 +33,14 @@
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
+
+// 1 when FILAMENT_TRACING_EVENT evaluates its key-value arguments.
+#if defined(__ANDROID__) && FILAMENT_TRACING_ENABLED && \
+        defined(FILAMENT_ENABLE_PERFETTO)
+#define FVK_HAS_PERFETTO_TRACING 1
+#else
+#define FVK_HAS_PERFETTO_TRACING 0
+#endif
 
 using namespace bluevk;
 
@@ -113,9 +123,11 @@ VulkanProgram::VulkanProgram(VulkanContext const& context, VkDevice device,
           mInfo(new(std::nothrow) PipelineInfo(builder)),
           mDevice(device) {
 
+#if FVK_HAS_PERFETTO_TRACING
     utils::io::sstream ss;
     ss << builder;
     programString = utils::CString(ss.c_str());
+#endif
 
     Program::ShaderSource const& blobs = builder.getShadersSource();
     auto& modules = mInfo->shaders;

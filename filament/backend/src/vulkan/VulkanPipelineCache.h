@@ -28,7 +28,6 @@
 
 #include <utils/bitset.h>
 #include <utils/compiler.h>
-#include <utils/CString.h>
 #include <utils/Hash.h>
 
 #include <tsl/robin_map.h>
@@ -357,8 +356,9 @@ private:
 
     [[maybe_unused]] VulkanContext const& mContext;
 
-    // Name of the bound program, used for perfetto tracing.
-    utils::CString mBoundProgram;
+    // Name of the bound program, used for Perfetto tracing. Non-owning pointer into the bound
+    // VulkanProgram::programString; valid while the program stays bound in VulkanDriver.
+    char const* mBoundProgramName = "";
 };
 
 } // namespace filament::backend
