@@ -315,15 +315,17 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return mInfo->attachments[mInfo->msaaDepthStencilIndex];
     }
 
-    inline VulkanFboCache::CompatibleRenderPassKey getBaseRenderPassKey(
-            uint16_t subpassMask) const noexcept {
-        VulkanFboCache::CompatibleRenderPassKey key = mInfo->baseRpKey;
-        key.subpassMask = uint8_t(subpassMask);
+    // Returns the key of a render pass that preserves the contents of every attachment.
+    inline VulkanFboCache::RenderPassKey getRenderPassKey(uint16_t subpassMask) const noexcept {
+        VulkanFboCache::RenderPassKey key = {
+            .base = mInfo->baseRpKey,
+            .finalDepthStencilLayout = mInfo->finalDepthStencilLayout,
+            .usesLazilyAllocatedMemory = mInfo->usesLazilyAllocatedMemory,
+            .sampleableColorMask = mInfo->sampleableColorMask,
+            .partialCoverage = mInfo->partialCoverage,
+        };
+        key.base.subpassMask = uint8_t(subpassMask);
         return key;
-    }
-
-    inline uint8_t getUsesLazilyAllocatedMemory() const noexcept {
-        return mInfo->usesLazilyAllocatedMemory;
     }
 
     inline VulkanFboCache::FboAttachments const& getFboAttachments() const noexcept {
@@ -349,11 +351,20 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return isSwapChain() && mInfo->colors[0];
     }
 
-    void emitBarriersBeginRenderPass(VulkanCommandBuffer& commands);
+    // Transitions the attachments that are not in a layout from which the render pass is able to
+    // transition them. This must be called right before the beginning of the render pass.
+    void emitBarriersBeginRenderPass(VulkanCommandBuffer& commands,
+            VulkanFboCache::RenderPassKey const& key);
 
-    void emitBarriersEndRenderPass(VulkanCommandBuffer& commands);
+    // Tracks the transitions that the render pass did. This must be called after its end.
+    void updateLayoutsEndRenderPass();
 
 private:
+    // Calls `func` with each attachment used by a render pass, the layout that it has inside of the
+    // render pass, and its VulkanFboCache::AttachmentLayouts.
+    template<typename F>
+    void forEachRenderPassAttachment(VulkanFboCache::RenderPassKey const& key, F func) const;
+
     void swap(VulkanRenderTarget&& target) {
         std::swap(width, target.width);
         std::swap(height, target.height);
@@ -373,7 +384,11 @@ private:
         // Parallel to attachments[0..colors.count()-1]: cached clear-kind per color attachment.
         std::array<ColorClearKind, MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT> colorClearKinds = {};
         utils::bitset32 colors;
+        // See VulkanFboCache::RenderPassKey.
+        VulkanLayout finalDepthStencilLayout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
         uint8_t usesLazilyAllocatedMemory = 0;
+        uint8_t sampleableColorMask = 0;
+        uint8_t partialCoverage = 0;
         int8_t depthStencilIndex = UNDEFINED_INDEX;
         int8_t msaaDepthStencilIndex = UNDEFINED_INDEX;
         int8_t msaaIndex = UNDEFINED_INDEX;

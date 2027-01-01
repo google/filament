@@ -54,8 +54,9 @@ VulkanFboCache::RenderPassKey makeBaseRenderPassKey() {
     key.clear = TargetBufferFlags::COLOR0 | TargetBufferFlags::DEPTH;
     key.discardStart = TargetBufferFlags::COLOR0 | TargetBufferFlags::DEPTH;
     key.discardEnd = TargetBufferFlags::DEPTH;
-    key.initialDepthStencilLayout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
+    key.finalDepthStencilLayout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
     key.usesLazilyAllocatedMemory = 1;
+    key.sampleableColorMask = 1;
     return key;
 }
 
@@ -109,20 +110,38 @@ void main() {
 
 } // anonymous namespace
 
-// Verifies that load/store/clear flags, initial depth layout, and lazy-memory state produce
-// distinct RenderPassKeys while yielding identical CompatibleRenderPassKey hashes and FboKeys,
-// ensuring compatible render passes share a cached VkFramebuffer.
+// Verifies that load/store/clear flags, attachment layouts, and lazy-memory state produce distinct
+// RenderPassKeys while yielding identical CompatibleRenderPassKey hashes and FboKeys, ensuring
+// compatible render passes share a cached VkFramebuffer.
 TEST(VulkanFboCacheKeyTest, CompatibleHashIgnoresLoadStoreAndLayout) {
     VulkanFboCache::RenderPassKey const k1 = makeBaseRenderPassKey();
     VulkanFboCache::RenderPassKey k2 = k1;
     k2.clear = TargetBufferFlags::NONE;
     k2.discardStart = TargetBufferFlags::NONE;
     k2.discardEnd = TargetBufferFlags::NONE;
-    k2.initialDepthStencilLayout = VulkanLayout::DEPTH_SAMPLER;
+    k2.finalDepthStencilLayout = VulkanLayout::DEPTH_SAMPLER;
     k2.usesLazilyAllocatedMemory = 0;
+    k2.sampleableColorMask = 0;
+    k2.partialCoverage = 1;
 
     VulkanFboCache::RenderPassEq rpEq;
+    VulkanFboCache::RenderPassHash const rpHash;
     EXPECT_FALSE(rpEq(k1, k2));
+
+    // Each of these fields changes the VkRenderPass on its own.
+    auto const expectDistinct = [&](VulkanFboCache::RenderPassKey const& mutated) {
+        EXPECT_FALSE(rpEq(k1, mutated));
+        EXPECT_NE(rpHash(k1), rpHash(mutated));
+    };
+    VulkanFboCache::RenderPassKey k3 = k1;
+    k3.finalDepthStencilLayout = VulkanLayout::DEPTH_SAMPLER;
+    expectDistinct(k3);
+    k3 = k1;
+    k3.sampleableColorMask = 0;
+    expectDistinct(k3);
+    k3 = k1;
+    k3.partialCoverage = 1;
+    expectDistinct(k3);
 
     uint64_t const h1 = VulkanFboCache::hashCompatibleRenderPass(k1.base);
     uint64_t const h2 = VulkanFboCache::hashCompatibleRenderPass(k2.base);

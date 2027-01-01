@@ -88,9 +88,15 @@ public:
         TargetBufferFlags clear; // 4 bytes
         TargetBufferFlags discardStart; // 4 bytes
         TargetBufferFlags discardEnd; // 4 bytes
-        VulkanLayout initialDepthStencilLayout; // 1 byte
+        // The layout of the depth/stencil attachment between render passes.
+        VulkanLayout finalDepthStencilLayout; // 1 byte
         uint8_t usesLazilyAllocatedMemory; // 1 byte
-        uint8_t padding[2];
+        // Bit `i` is set if shaders can sample color attachment `i`, or the texture that it
+        // resolves into.
+        uint8_t sampleableColorMask; // 1 byte
+        // Non-zero if the render pass does not cover its attachments entirely. What it does not
+        // cover must be preserved, even if the attachments are cleared.
+        uint8_t partialCoverage; // 1 byte
     };
     static_assert(0 == MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT % 8);
     static_assert(sizeof(TargetBufferFlags) == 4, "TargetBufferFlags has unexpected size.");
@@ -102,6 +108,21 @@ public:
     struct RenderPassEq {
         bool operator()(const RenderPassKey& k1, const RenderPassKey& k2) const;
     };
+
+    // The layouts that an attachment has right before and right after a render pass. If the initial
+    // layout is UNDEFINED, the attachment can be in any layout and its contents are discarded.
+    struct AttachmentLayouts {
+        VulkanLayout initialLayout;
+        VulkanLayout finalLayout;
+    };
+
+    // Returns the layouts of color attachment `index`.
+    static AttachmentLayouts getColorLayouts(RenderPassKey const& key, uint32_t index) noexcept;
+
+    // Returns the layouts of the attachment that color attachment `index` resolves into.
+    static AttachmentLayouts getResolveLayouts(RenderPassKey const& key, uint32_t index) noexcept;
+
+    static AttachmentLayouts getDepthStencilLayouts(RenderPassKey const& key) noexcept;
 
     // FboAttachments is a small POD representing the attachment geometry and image views owned
     // by a VulkanRenderTarget, independent of any render pass.
@@ -170,6 +191,10 @@ public:
             fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget) const;
 
     // Retrieves or creates a VkRenderPass handle.
+    //
+    // The render pass transitions its attachments according to the AttachmentLayouts above, and it
+    // synchronizes them with earlier color/depth/stencil attachment accesses and vertex/fragment
+    // shader reads, and with later vertex/fragment shader reads. Anything else needs a barrier.
     fvkmemory::resource_ptr<VulkanRenderPass> getRenderPass(
         RenderPassKey const& config, fvkmemory::ResourceManager* resManager) noexcept;
 

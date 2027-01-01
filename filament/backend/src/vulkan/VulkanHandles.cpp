@@ -31,6 +31,8 @@
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>    // ASSERT_POSTCONDITION
 
+#include <algorithm>
+
 using namespace bluevk;
 
 namespace filament::backend {
@@ -146,8 +148,8 @@ BitmaskGroup fromBackendLayout(DescriptorSetLayout const& layout) {
 fvkmemory::resource_ptr<VulkanTexture> initMsaaTexture(
         fvkmemory::resource_ptr<VulkanTexture> texture, VkDevice device,
         VkPhysicalDevice physicalDevice, VulkanContext const& context, VmaAllocator allocator,
-        VulkanCommands* commands, fvkmemory::ResourceManager* resManager, uint8_t levels,
-        uint8_t samples, VulkanStagePool& stagePool, VulkanSmallImagePool const& smallImagePool) {
+        VulkanCommands* commands, fvkmemory::ResourceManager* resManager, uint8_t samples,
+        VulkanStagePool& stagePool, VulkanSmallImagePool const& smallImagePool) {
     assert_invariant(texture);
     auto msTexture = texture->getSidecar();
     if (UTILS_UNLIKELY(!msTexture)) {
@@ -156,6 +158,8 @@ fvkmemory::resource_ptr<VulkanTexture> initMsaaTexture(
         const TextureUsage usage = texture->usage & TextureUsage::ALL_ATTACHMENTS;
         assert_invariant(static_cast<uint16_t>(usage) != 0U);
 
+        // Multisampled images can only have one level.
+        constexpr uint8_t levels = 1;
         msTexture = resource_ptr<VulkanTexture>::construct(resManager, device, physicalDevice,
                 context, allocator, resManager, commands, texture->target, levels, texture->format,
                 samples, texture->width, texture->height, texture->depth, usage, stagePool,
@@ -172,6 +176,61 @@ VulkanAttachment createSwapchainAttachment(const fvkmemory::resource_ptr<VulkanT
         .layerCount = static_cast<uint8_t>(texture ? texture->getPrimaryViewRange().layerCount : 1),
         .layer = 0,
     };
+}
+
+// Returns the subresources that change layout along with the given attachment.
+VkImageSubresourceRange getTransitionRange(VulkanAttachment const& attachment) {
+    VkImageSubresourceRange range = attachment.getSubresourceRange();
+    if (attachment.texture->target == SamplerType::SAMPLER_3D) {
+        // `layer` is a slice of the image, which only has one array layer.
+        range.baseArrayLayer = 0;
+        range.layerCount = 1;
+    }
+    range.layerCount = std::max(1u, range.layerCount);
+    return range;
+}
+
+void setAttachmentLayout(VulkanAttachment const& attachment, VulkanLayout layout) {
+    auto texture = attachment.texture;
+    VkImageSubresourceRange range = getTransitionRange(attachment);
+    if (texture->target == SamplerType::SAMPLER_3D) {
+        // The slices of a 3D image are transitioned together, but are looked up as layers.
+        range.layerCount = std::max(1u, texture->depth >> attachment.level);
+    }
+    texture->setLayout(range, layout);
+}
+
+// Returns true if a render pass that discards an attachment waits for the last access to it, given
+// the layout in which that access left it. See VulkanFboCache::getRenderPass().
+bool isSynchronizedByRenderPass(VulkanAttachment const& attachment) {
+    VkImageSubresourceRange const range = getTransitionRange(attachment);
+    for (uint32_t layer = range.baseArrayLayer, end = layer + range.layerCount; layer < end;
+            ++layer) {
+        switch (attachment.texture->getLayout(layer, range.baseMipLevel)) {
+            case VulkanLayout::UNDEFINED:
+            case VulkanLayout::FRAG_READ:
+            case VulkanLayout::VERT_READ:
+            case VulkanLayout::DEPTH_STENCIL_ATTACHMENT:
+            case VulkanLayout::DEPTH_SAMPLER:
+            case VulkanLayout::PRESENT:
+            case VulkanLayout::COLOR_ATTACHMENT:
+            case VulkanLayout::COLOR_ATTACHMENT_RESOLVE:
+                break;
+            case VulkanLayout::STAGING:
+            case VulkanLayout::TRANSFER_SRC:
+            case VulkanLayout::TRANSFER_DST:
+                return false;
+        }
+    }
+    return true;
+}
+
+// Returns true if rendering to the given area covers all the subresources of the attachment.
+bool isCovered(VulkanAttachment const& attachment, uint32_t width, uint32_t height) {
+    VkExtent2D const extent = attachment.getExtent2D();
+    bool const isSlice = attachment.texture->target == SamplerType::SAMPLER_3D &&
+            (attachment.texture->depth >> attachment.level) > 1;
+    return !isSlice && extent.width == width && extent.height == height;
 }
 
 } // anonymous namespace
@@ -372,6 +431,13 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                         VulkanRenderTarget::ColorClearKind::SignedInt :
                         VulkanRenderTarget::ColorClearKind::Float;
 
+        if (texture->isSampleable()) {
+            mInfo->sampleableColorMask |= (1 << index);
+        }
+        if (!isCovered(attachment, width, height)) {
+            mInfo->partialCoverage = 1;
+        }
+
         baseRpKey.colorFormat[index] = attachment.getFormat();
         fboAttachments.color[index] = attachment.getImageView();
         fboAttachments.resolve[index] = VK_NULL_HANDLE;
@@ -380,8 +446,7 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
             VulkanAttachment msaaAttachment = {};
             if (texture->samples == 1) {
                 auto msaaTexture = initMsaaTexture(texture, device, physicalDevice, context,
-                        allocator, commands, resourceManager, texture->levels, samples, stagePool,
-                        smallImagePool);
+                        allocator, commands, resourceManager, samples, stagePool, smallImagePool);
                 if (msaaTexture && msaaTexture->isTransientAttachment()) {
                     mInfo->usesLazilyAllocatedMemory |= (1 << index);
                 }
@@ -400,6 +465,10 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                     .layerCount = layerCount,
                 };
             }
+            // The multisampled attachment is always the first level of its texture.
+            if (!isCovered(msaaAttachment, width, height)) {
+                mInfo->partialCoverage = 1;
+            }
             fboAttachments.color[index] = msaaAttachment.getImageView();
             msaaAttachments.push_back(msaaAttachment);
         }
@@ -415,23 +484,31 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
         mInfo->depthStencilIndex = (uint8_t) attachments.size();
         attachments.push_back(depthStencil);
         fboAttachments.depthStencil = depthStencil.getImageView();
+        if (depthStencilTexture->isSampleable()) {
+            mInfo->finalDepthStencilLayout = VulkanLayout::DEPTH_SAMPLER;
+        }
+        if (!isCovered(depthStencil, width, height)) {
+            mInfo->partialCoverage = 1;
+        }
         if (samples > 1) {
             mInfo->msaaDepthStencilIndex = mInfo->depthStencilIndex;
             if (depthStencilTexture->samples == 1) {
-                // MSAA depth texture must have the mipmap count of 1
-                uint8_t const msLevel = 1;
                 // Create sidecar MSAA texture for the depth attachment if it does not already
                 // exist.
                 auto msaaTexture = initMsaaTexture(depthStencilTexture, device, physicalDevice, context,
-                        allocator, commands, resourceManager, msLevel, samples, stagePool,
-                        smallImagePool);
+                        allocator, commands, resourceManager, samples, stagePool, smallImagePool);
                 mInfo->msaaDepthStencilIndex = (uint8_t) attachments.size();
                 VulkanAttachment msaaAttachment = {
                     .texture = msaaTexture,
                     .layerCount = layerCount,
                 };
+                if (!isCovered(msaaAttachment, width, height)) {
+                    mInfo->partialCoverage = 1;
+                }
                 attachments.push_back(msaaAttachment);
                 fboAttachments.depthStencil = msaaAttachment.getImageView();
+                // The sidecar is never sampled.
+                mInfo->finalDepthStencilLayout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
             }
         }
     }
@@ -462,62 +539,57 @@ uint8_t VulkanRenderTarget::getColorTargetCount(const VulkanRenderPassContext& p
     return count;
 }
 
-void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& commands) {
-    auto& attachments = mInfo->attachments;
-    auto samples = mInfo->baseRpKey.samples;
-    auto barrier = [&commands](VulkanAttachment& attachment, VulkanLayout const layout) {
-        auto tex = attachment.texture;
-        auto const& range = attachment.getSubresourceRange();
-        if (tex->getLayout(range.baseMipLevel, range.baseArrayLayer) != layout &&
-                !tex->transitionLayout(&commands, range, layout)) {
-            // If the layout transition did not emit a barrier, we do it manually here.
-            tex->samplerToAttachmentBarrier(&commands, range);
+template<typename F>
+void VulkanRenderTarget::forEachRenderPassAttachment(VulkanFboCache::RenderPassKey const& key,
+        F func) const {
+    std::vector<VulkanAttachment>& attachments = mInfo->attachments;
+    size_t const firstColor =
+            mInfo->msaaIndex != Auxiliary::UNDEFINED_INDEX ? size_t(mInfo->msaaIndex) : 0;
+    size_t compactIdx = 0;
+    mInfo->colors.forEachSetBit([&](size_t index) {
+        func(attachments[firstColor + compactIdx], VulkanLayout::COLOR_ATTACHMENT,
+                VulkanFboCache::getColorLayouts(key, index));
+        if (key.base.needsResolveMask & (1u << index)) {
+            func(attachments[compactIdx], VulkanLayout::COLOR_ATTACHMENT,
+                    VulkanFboCache::getResolveLayouts(key, index));
         }
-    };
-
-    for (uint8_t i = 0, count = uint8_t(mInfo->colors.count()); i < count; ++i) {
-        auto& attachment = attachments[i];
-        auto tex = attachment.texture;
-        if (samples == 1 || tex->samples == 1) {
-            barrier(attachment, VulkanLayout::COLOR_ATTACHMENT);
-        }
-    }
-    if (mInfo->msaaIndex != Auxiliary::UNDEFINED_INDEX) {
-        for (size_t i = mInfo->msaaIndex, count = mInfo->msaaIndex + mInfo->colors.count();
-                i < count; ++i) {
-            barrier(attachments[i], VulkanLayout::COLOR_ATTACHMENT);
-        }
-    }
-    if (mInfo->depthStencilIndex != Auxiliary::UNDEFINED_INDEX) {
-        barrier(attachments[mInfo->depthStencilIndex], VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
-    }
-    if (mInfo->msaaDepthStencilIndex != Auxiliary::UNDEFINED_INDEX) {
-        barrier(attachments[mInfo->msaaDepthStencilIndex], VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
+        compactIdx++;
+    });
+    if (hasDepthStencil()) {
+        func(getDepthStencil(), VulkanLayout::DEPTH_STENCIL_ATTACHMENT,
+                VulkanFboCache::getDepthStencilLayouts(key));
     }
 }
 
-void VulkanRenderTarget::emitBarriersEndRenderPass(VulkanCommandBuffer& commands) {
-    if (isSwapChain()) {
-        return;
-    }
-
-    for (auto& attachment: mInfo->attachments) {
-        auto const& range = attachment.getSubresourceRange();
-        bool const isDepth = attachment.isDepth();
+void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& commands,
+        VulkanFboCache::RenderPassKey const& key) {
+    fvkutils::ImageBarrierBatch batch;
+    forEachRenderPassAttachment(key, [&](VulkanAttachment const& attachment,
+            VulkanLayout const layout, VulkanFboCache::AttachmentLayouts const& layouts) {
         auto texture = attachment.texture;
-        if (isDepth) {
-            texture->setLayout(range, VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
-            if (!texture->transitionLayout(&commands, range, VulkanLayout::DEPTH_SAMPLER)) {
-                texture->attachmentToSamplerBarrier(&commands, range);
-            }
-        } else {
-            texture->setLayout(range, VulkanLayout::COLOR_ATTACHMENT);
-            if (texture->isSampleable() &&
-                    !texture->transitionLayout(&commands, range, VulkanLayout::FRAG_READ)) {
-                texture->attachmentToSamplerBarrier(&commands, range);
-            }
+        VkImageSubresourceRange const range = getTransitionRange(attachment);
+        if (layouts.initialLayout != VulkanLayout::UNDEFINED) {
+            texture->collectTransition(batch, range, layouts.initialLayout);
+        } else if (!isSynchronizedByRenderPass(attachment)) {
+            // The contents are discarded, but the last access must complete first.
+            texture->collectTransition(batch, range, layout);
         }
-    }
+
+        // The command buffer retains this render target, and therefore its attachments, except for
+        // those of the swap chain, which change.
+        if (isSwapChain()) {
+            commands.acquire(texture);
+        }
+    });
+    batch.flush(commands.buffer());
+}
+
+void VulkanRenderTarget::updateLayoutsEndRenderPass() {
+    // The final layouts do not depend on the subpasses.
+    forEachRenderPassAttachment(getRenderPassKey(0), [](VulkanAttachment const& attachment,
+            VulkanLayout, VulkanFboCache::AttachmentLayouts const& layouts) {
+        setAttachmentLayout(attachment, layouts.finalLayout);
+    });
 }
 
 VulkanVertexBufferInfo::VulkanVertexBufferInfo(

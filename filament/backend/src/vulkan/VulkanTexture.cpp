@@ -863,6 +863,14 @@ bool VulkanTexture::transitionLayout(VulkanCommandBuffer* commands,
 
 bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceRange const& range,
         VulkanLayout newLayout) {
+    fvkutils::ImageBarrierBatch batch;
+    bool const hasTransitions = collectTransition(batch, range, newLayout);
+    batch.flush(cmdbuf);
+    return hasTransitions;
+}
+
+bool VulkanTexture::collectTransition(fvkutils::ImageBarrierBatch& batch,
+        VkImageSubresourceRange const& range, VulkanLayout newLayout) {
     VulkanLayout const oldLayout = getLayout(range.baseArrayLayer, range.baseMipLevel);
 
     uint32_t const firstLayer = range.baseArrayLayer;
@@ -875,7 +883,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
     // trigger the validation layer saying that the `oldLayout` provided is incorrect.
     // TODO: transition by multiple slices with more sophisticated range finding.
     bool transitionSliceBySlice = false;
-    for (uint32_t i = firstLayer; i < lastLayer; ++i) {
+    for (uint32_t i = firstLayer; i < lastLayer && !transitionSliceBySlice; ++i) {
         for (uint32_t j = firstLevel; j < lastLevel; ++j) {
             if (oldLayout != getLayout(i, j)) {
                 transitionSliceBySlice = true;
@@ -892,7 +900,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
                 if (layout == newLayout) {
                     continue;
                 }
-                hasTransitions = hasTransitions || fvkutils::transitionLayout(cmdbuf, {
+                hasTransitions |= batch.addTransition({
                     .image = mState->mTextureImage,
                     .oldLayout = layout,
                     .newLayout = newLayout,
@@ -907,7 +915,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
             }
         }
     } else if (newLayout != oldLayout) {
-        hasTransitions = fvkutils::transitionLayout(cmdbuf, {
+        hasTransitions = batch.addTransition({
             .image = mState->mTextureImage,
             .oldLayout = oldLayout,
             .newLayout = newLayout,
@@ -938,48 +946,6 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
     }
 
     return hasTransitions;
-}
-
-void VulkanTexture::samplerToAttachmentBarrier(VulkanCommandBuffer* commands,
-        VkImageSubresourceRange const& range) {
-    VkCommandBuffer const cmdbuf = commands->buffer();
-    VkImageLayout const layout =
-            fvkutils::getVkLayout(getLayout(range.baseArrayLayer, range.baseMipLevel));
-    VkImageMemoryBarrier barrier = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        .oldLayout = layout,
-        .newLayout = layout,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = mState->mTextureImage,
-        .subresourceRange = range,
-    };
-    vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            0, 0, nullptr, 0, nullptr, 1, &barrier);
-}
-
-void VulkanTexture::attachmentToSamplerBarrier(VulkanCommandBuffer* commands,
-        VkImageSubresourceRange const& range) {
-    VkCommandBuffer const cmdbuf = commands->buffer();
-    VkImageLayout const layout
-            = fvkutils::getVkLayout(getLayout(range.baseArrayLayer, range.baseMipLevel));
-    VkImageMemoryBarrier barrier = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .oldLayout = layout,
-        .newLayout = layout,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = mState->mTextureImage,
-        .subresourceRange = range,
-    };
-    vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
 void VulkanTexture::setLayout(VkImageSubresourceRange const& range, VulkanLayout newLayout) {

@@ -2523,10 +2523,6 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
     }
 #endif
 
-    // We need to determine whether the same depth texture is both sampled and set as an attachment.
-    // If that's the case, we need to change the layout of the texture to DEPTH_SAMPLER, which is a
-    // more general layout. Otherwise, we prefer the DEPTH_ATTACHMENT layout, which is optimal for
-    // the non-sampling case.
     VkCommandBuffer const cmdbuffer = commandBuffer->buffer();
 
     // Scissor is reset with each render pass
@@ -2534,7 +2530,6 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
     VkRect2D const scissor{ .offset = { 0, 0 }, .extent = extent };
     vkCmdSetScissor(cmdbuffer, 0, 1, &scissor);
 
-    VulkanLayout currentDepthStencilLayout = VulkanLayout::UNDEFINED;
     TargetBufferFlags clearVal = params.flags.clear;
     TargetBufferFlags discardEndVal = params.flags.discardEnd;
     if (rt->hasDepthStencil()) {
@@ -2551,28 +2546,22 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         if (depthStencil.texture->isTransientAttachment()) {
             discardEndVal |= TargetBufferFlags::DEPTH_AND_STENCIL;
         }
-
-        currentDepthStencilLayout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
     }
 
 
     // Create the VkRenderPass or fetch it from cache.
 
-    VulkanFboCache::RenderPassKey const rpkey {
-        .base = rt->getBaseRenderPassKey(params.subpassMask),
-        .clear = clearVal,
-        .discardStart = discardStart,
-        .discardEnd = discardEndVal,
-        .initialDepthStencilLayout = currentDepthStencilLayout,
-        .usesLazilyAllocatedMemory = rt->getUsesLazilyAllocatedMemory(),
-    };
+    VulkanFboCache::RenderPassKey rpkey = rt->getRenderPassKey(params.subpassMask);
+    rpkey.clear = clearVal;
+    rpkey.discardStart = discardStart;
+    rpkey.discardEnd = discardEndVal;
 
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass =
             mFramebufferCache.getRenderPass(rpkey, &mResourceManager);
 
     mPipelineCache.bindRenderPass(renderPass, 0);
 
-    rt->emitBarriersBeginRenderPass(*commandBuffer);
+    rt->emitBarriersBeginRenderPass(*commandBuffer, rpkey);
 
     // Create the VkFramebuffer or fetch it from cache.
     VulkanFboCache::FboAttachments const& fboAttachments = rt->getFboAttachments();
@@ -2711,9 +2700,9 @@ void VulkanDriver::endRenderPass(int) {
     auto rt = mCurrentRenderPass.renderTarget;
     assert_invariant(rt);
 
-    // Since we might soon be sampling from the render target that we just wrote to, we need a
-    // pipeline barrier between framebuffer writes and shader reads.
-    rt->emitBarriersEndRenderPass(*mCurrentRenderPass.commandBuffer);
+    // We might soon be sampling from the render target that we just wrote to. The render pass has
+    // already transitioned it, and synchronizes framebuffer writes with shader reads.
+    rt->updateLayoutsEndRenderPass();
 
     mCurrentRenderPass.renderTarget = {};
     mCurrentRenderPass.renderPass = {};
