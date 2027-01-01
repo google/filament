@@ -25,6 +25,7 @@
 
 #include <backend/DriverEnums.h>
 
+#include <cstdint>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -39,6 +40,7 @@ struct SkipFrameTestPeer;
 namespace filament::backend {
 
 class VulkanCommands;
+class VulkanStagePool;
 
 // Object representing a shared CPU-GPU staging area, which can be subdivided
 // into smaller buffers as needed.
@@ -56,22 +58,18 @@ public:
     VulkanStage& operator=(const VulkanStage& other) = delete;
     VulkanStage& operator=(VulkanStage&& other) = delete;
 
-    class Segment : public fvkmemory::Resource {
+    class Segment : public fvkmemory::BackendOnlyResource {
     public:
-        using OnRecycle = std::function<void(uint32_t offset)>;
-
+        // `largeStagePool` must be set if, and only if, the segment owns the whole `parentStage`,
+        // which then returns to that pool when the segment is destroyed.
         Segment(VulkanStage* parentStage, uint32_t capacity, uint32_t offset,
-                OnRecycle&& onRecycleFn)
+                VulkanStagePool* largeStagePool = nullptr)
             : mParentStage(parentStage),
               mCapacity(capacity),
               mOffset(offset),
-              mOnRecycleFn(onRecycleFn) {}
+              mLargeStagePool(largeStagePool) {}
 
-        ~Segment() {
-            if (mOnRecycleFn) {
-                mOnRecycleFn(offset());
-            }
-        }
+        ~Segment();
 
         // Should not be copying this around.
         Segment(const Segment& other) = delete;
@@ -97,7 +95,7 @@ public:
         VulkanStage* const mParentStage;
         const uint32_t mCapacity;
         const uint32_t mOffset;
-        OnRecycle mOnRecycleFn;
+        VulkanStagePool* const mLargeStagePool;
     };
 
     inline VmaAllocation memory() const { return mMemory; }
@@ -137,20 +135,15 @@ private:
 
 class VulkanStageImage {
   public:
-    class Resource : public fvkmemory::Resource {
+    class Resource : public fvkmemory::BackendOnlyResource {
       public:
-        using RecycleFn = std::function<void(VulkanStageImage*)>;
-
-        Resource(VulkanStageImage* image, RecycleFn&& onRecycleFn)
+        // `image` returns to `pool` when this object is destroyed.
+        Resource(VulkanStageImage* image, VulkanStagePool* pool)
             : mImage(image),
-              mOnRecycleFn(onRecycleFn)
+              mPool(pool)
         {}
 
-        ~Resource() {
-            if (mOnRecycleFn) {
-                mOnRecycleFn(mImage);
-            }
-        }
+        ~Resource();
 
         inline VkFormat format() const { return mImage->format(); }
         inline uint32_t width() const { return mImage->width(); }
@@ -167,7 +160,7 @@ class VulkanStageImage {
         Resource& operator=(Resource&& other) = delete;
 
         VulkanStageImage* const mImage;
-        RecycleFn mOnRecycleFn;
+        VulkanStagePool* const mPool;
     };
 
     VulkanStageImage(VkFormat format, uint32_t width, uint32_t height, VkImageTiling tiling,
@@ -255,6 +248,9 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    // These call releaseLargeStage() and releaseImage() respectively.
+    friend class VulkanStage::Segment;
+    friend class VulkanStageImage::Resource;
     VmaAllocator mAllocator;
     fvkmemory::ResourceManager* mResManager;
     VulkanCommands* mCommands;
@@ -279,6 +275,10 @@ private:
     // offset 0, so it is either in use (owned by its live segment and absent from any map) or
     // free (in mFreeLargeStages). Releasing the segment returns the stage to the free map.
     fvkmemory::resource_ptr<VulkanStage::Segment> acquireLargeStage(uint32_t numBytes);
+    void releaseLargeStage(VulkanStage* stage);
+
+    // Makes `image` available to acquireImage() again.
+    void releaseImage(VulkanStageImage* image);
 
     // Performs any bookkeeping required to delete a VulkanStage object; namely,
     // unmapping memory, freeing the allocation, and deleting the VulkanStage

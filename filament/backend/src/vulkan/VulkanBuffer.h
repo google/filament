@@ -27,26 +27,20 @@
 #include <utils/debug.h>
 
 #include <cstdint>
-#include <functional>
-#include <utility>
 
 namespace filament::backend {
 
-class VulkanBuffer : public fvkmemory::Resource {
+class VulkanBufferCache;
+
+class VulkanBuffer : public fvkmemory::BackendOnlyResource {
 public:
-    // Because we need to recycle the unused `VulkanGpuBuffer`, we allow for a callback that the
-    // "Pool" can use to acquire the buffer back.
-    using OnRecycle = std::function<void(VulkanGpuBuffer const*)>;
-
-    VulkanBuffer(VulkanGpuBuffer const* gpuBuffer, OnRecycle&& onRecycleFn)
+    // `cache` must outlive this object.
+    VulkanBuffer(VulkanGpuBuffer const* gpuBuffer, VulkanBufferCache* cache)
         : mGpuBuffer(gpuBuffer),
-          mOnRecycleFn(std::move(onRecycleFn)) {}
+          mCache(cache) {}
 
-    ~VulkanBuffer() {
-        if (mOnRecycleFn) {
-            mOnRecycleFn(mGpuBuffer);
-        }
-    }
+    // Returns the unused `VulkanGpuBuffer` to the cache.
+    ~VulkanBuffer();
 
     VulkanGpuBuffer const* getGpuBuffer() const { return mGpuBuffer; }
 
@@ -70,7 +64,7 @@ public:
 
 private:
     VulkanGpuBuffer const* mGpuBuffer;
-    OnRecycle mOnRecycleFn;
+    VulkanBufferCache* mCache;
 
     fvkutils::AgeSet mAges;
 };

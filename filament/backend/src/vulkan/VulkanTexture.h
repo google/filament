@@ -28,9 +28,12 @@
 #include "vulkan/memory/ResourcePointer.h"
 #include "vulkan/utils/Image.h"
 
+#include <utils/compiler.h>
 #include <utils/Hash.h>
-#include <utils/RangeMap.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <unordered_map>
 
 namespace filament::backend {
@@ -74,11 +77,11 @@ private:
     } backend_thread;
 };
 
-struct VulkanTextureState : public fvkmemory::Resource {
+struct VulkanTextureState : public fvkmemory::BackendOnlyResource {
     VulkanTextureState(VulkanStagePool& stagePool, VulkanCommands* commands, VmaAllocator allocator,
             VkDevice device, VkImage image, VkDeviceMemory deviceMemory, VmaAllocation allocation,
             VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
-            VkFormat format, VkImageViewType viewType, uint8_t levels, uint8_t layerCount,
+            VkFormat format, VkImageViewType viewType, uint8_t levels, uint32_t layerCount,
             VkSamplerYcbcrConversion ycbcrConversion, VkImageUsageFlags usage, bool isProtected,
             VkDeviceSize stagingBufferSize = 0, uint32_t stagingLogicalWidth = 0,
             uint32_t stagingLogicalHeight = 0);
@@ -106,8 +109,37 @@ struct VulkanTextureState : public fvkmemory::Resource {
 
     VkImageView getImageView(VkImageSubresourceRange range, VkImageViewType viewType,
             VkComponentMapping swizzle);
+
+    // The range that covers every subresource of the image.
+    VkImageSubresourceRange getFullViewRange() const;
+
+    // Returns the subresources of the image that `range` designates. This resolves
+    // VK_REMAINING_MIP_LEVELS and VK_REMAINING_ARRAY_LAYERS. Also, Filament designates a slice of a
+    // 3D image as a layer, but such an image has a single layer, which is what this returns. All of
+    // its slices therefore share the same layout.
+    // This is for layouts and barriers only: views of a 3D image do designate its slices as layers.
+    VkImageSubresourceRange resolveRange(VkImageSubresourceRange const& range) const;
+
+    VulkanLayout getLayout(uint32_t layer, uint32_t level) const {
+        if (UTILS_LIKELY(hasUniformLayout())) {
+            return mUniformLayout;
+        }
+        return mSubresourceLayouts[getLayoutIndex(layer, level)];
+    }
+
+    void setLayout(VkImageSubresourceRange const& range, VulkanLayout newLayout);
+
+    // Returns whether every subresource of `range` is in `layout`.
+    bool isInLayout(VkImageSubresourceRange const& range, VulkanLayout layout) const;
+
+    // Returns whether all the subresources are known to be in the same layout, in which case there
+    // is no need to compare them.
+    bool hasUniformLayout() const { return !mSubresourceLayouts; }
+
 private:
+    size_t getLayoutIndex(uint32_t layer, uint32_t level) const;
     void clearCachedImageViews() noexcept;
+
     VulkanStagePool& mStagePool;
     VulkanCommands* const mCommands;
     VmaAllocator const mAllocator;
@@ -126,9 +158,6 @@ private:
     // If neither is set, the image is owned elsewhere (e.g. swapchain images).
     VkDeviceMemory const mTextureImageMemory;
     VmaAllocation const mTextureImageAllocation;
-    VkFormat const mVkFormat;
-    VkImageViewType const mViewType;
-    VkImageSubresourceRange const mFullViewRange;
 
     // Note that this parameter is not constant due to the fact that AHB can force a change in the
     // conversion matrix per-frame.
@@ -145,6 +174,21 @@ private:
 
     } mYcbcr;
 
+    // The view of the whole image with its own view type and no swizzle. Most textures only ever
+    // need this one.
+    VkImageView mPrimaryView = VK_NULL_HANDLE;
+
+    // All the other views, which include those with a swizzle or a subset of the mip levels. Only
+    // allocated once there is such a view.
+    using ImageViewHash = utils::hash::MurmurHashFn<ImageViewKey>;
+    using ImageViewCache = std::unordered_map<ImageViewKey, VkImageView, ImageViewHash>;
+    std::unique_ptr<ImageViewCache> mExtraViews;
+
+    // Tracks the layout of each subresource, as mLayerCount rows of mLevelCount entries. This is
+    // only allocated while the subresources are in different layouts. Otherwise, they are all in
+    // mUniformLayout.
+    std::unique_ptr<VulkanLayout[]> mSubresourceLayouts;
+
     // Note: In the case of a software decoded YUV frame we introduced a staging buffer
     // we need to copy the data from this source every time the data changes
     struct SoftwareYUVStaging{
@@ -156,18 +200,21 @@ private:
         // Note: this may or may not be acceptable on one hand this is a platform object
         // by definition it is platform agnostic. On the other hand this would be the
         // only place where a platform specific object is tied to the VulkanTexture.
+        // External images that do not need the staging buffer also set it, in order to keep a
+        // reference to the image.
         Platform::ExternalImageHandle ahbuffer;
-    } mSoftwareYUVStaging;
+    };
+    // Only allocated for external images.
+    std::unique_ptr<SoftwareYUVStaging> mSoftwareYUVStaging;
 
-    VulkanLayout const mDefaultLayout;
+    VkFormat const mVkFormat;
+    VkImageViewType const mViewType;
     VkImageUsageFlags const mUsage;
+    uint32_t const mLayerCount;
+    uint8_t const mLevelCount;
+    VulkanLayout const mDefaultLayout;
+    VulkanLayout mUniformLayout = VulkanLayout::UNDEFINED;
     bool const mIsProtected;
-
-    // Track the image layout of each subresource using a sparse range map.
-    utils::RangeMap<uint32_t, VulkanLayout> mSubresourceLayouts;
-    using ImageViewHash = utils::hash::MurmurHashFn<ImageViewKey>;
-    std::unordered_map<ImageViewKey, VkImageView, ImageViewHash> mCachedImageViews;
-
 
     friend struct VulkanTexture;
 };
@@ -239,7 +286,9 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
         return mState->mTextureImage;
     }
 
-    VulkanLayout getLayout(uint32_t layer, uint32_t level) const;
+    VulkanLayout getLayout(uint32_t layer, uint32_t level) const {
+        return mState->getLayout(layer, level);
+    }
 
     void setSidecar(fvkmemory::resource_ptr<VulkanTexture> sidecar) {
         mState->mSidecarMSAA = sidecar;
@@ -269,32 +318,38 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
         return mState->mIsProtected;
     }
 
-    bool isYUVStaging() {
-        return (mState->mSoftwareYUVStaging.buffer != VK_NULL_HANDLE);
+    bool isYUVStaging() const {
+        return getYUVStagingBuffer() != VK_NULL_HANDLE;
     }
 
-    VkDeviceMemory getYUVStagingMemory() {
-        return mState->mSoftwareYUVStaging.memory;
+    VkDeviceMemory getYUVStagingMemory() const {
+        auto const& staging = mState->mSoftwareYUVStaging;
+        return staging ? staging->memory : VK_NULL_HANDLE;
     }
 
-    VkBuffer getYUVStagingBuffer() {
-        return mState->mSoftwareYUVStaging.buffer;
+    VkBuffer getYUVStagingBuffer() const {
+        auto const& staging = mState->mSoftwareYUVStaging;
+        return staging ? staging->buffer : VK_NULL_HANDLE;
     }
 
-    Platform::ExternalImageHandle getYUVStagingHandle() {
-        return mState->mSoftwareYUVStaging.ahbuffer;
+    Platform::ExternalImageHandle getYUVStagingHandle() const {
+        auto const& staging = mState->mSoftwareYUVStaging;
+        return staging ? staging->ahbuffer : Platform::ExternalImageHandle();
     }
 
     VkDeviceSize getYUVStagingBufferSize() const noexcept {
-        return mState->mSoftwareYUVStaging.size;
+        auto const& staging = mState->mSoftwareYUVStaging;
+        return staging ? staging->size : 0;
     }
 
     uint32_t getYUVStagingLogicalWidth() const noexcept {
-        return mState->mSoftwareYUVStaging.logicalWidth;
+        auto const& staging = mState->mSoftwareYUVStaging;
+        return staging ? staging->logicalWidth : 0;
     }
 
     uint32_t getYUVStagingLogicalHeight() const noexcept {
-        return mState->mSoftwareYUVStaging.logicalHeight;
+        auto const& staging = mState->mSoftwareYUVStaging;
+        return staging ? staging->logicalHeight : 0;
     }
 
     bool isExternallySampled() const { return mState->mYcbcr.conversion != VK_NULL_HANDLE; }
@@ -315,9 +370,16 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
     // For now this always returns either DEPTH or COLOR.
     VkImageAspectFlags getImageAspect() const;
 
+    // Returns whether every subresource of `range` is in `layout`.
+    bool isInLayout(VkImageSubresourceRange const& range, VulkanLayout layout) const {
+        return mState->isInLayout(range, layout);
+    }
+
     // For implicit transition like the end of a render pass, we need to be able to set the layout
     // manually (outside of calls to transitionLayout).
-    void setLayout(VkImageSubresourceRange const& range, VulkanLayout newLayout);
+    void setLayout(VkImageSubresourceRange const& range, VulkanLayout newLayout) {
+        mState->setLayout(range, newLayout);
+    }
 
     // This is used in the case of external images and external samplers. AHB might update the
     // conversion per-frame. This implies that we need to invalidate the view cache when that

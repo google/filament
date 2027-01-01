@@ -134,6 +134,11 @@ private:
     friend struct resource_ptr;
 };
 
+// Base of the resources that are only created, used and destroyed on the backend thread, and that
+// never back a handle given out to the frontend. Their storage comes from a pool that takes no lock
+// (see BackendPool).
+struct BackendOnlyResource : public Resource {};
+
 struct ThreadSafeResource {
     ThreadSafeResource()
         : resManager(nullptr),

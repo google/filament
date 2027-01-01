@@ -38,6 +38,9 @@
 #include <utils/StructureOfArrays.h>
 
 #include <array>
+#include <functional>
+#include <memory>
+#include <vector>
 
 namespace filament::backend {
 
@@ -470,23 +473,23 @@ private:
     utils::FixedCapacityVector<VkBuffer> mBuffers;
     // The buffer object attached at each buffer index. Command buffers that read from a buffer
     // object hold its backing memory via referencedBy(), so replacing an entry here is safe.
-    std::array<fvkmemory::resource_ptr<VulkanBufferObject>, MAX_VERTEX_BUFFER_COUNT> mResources;
+    utils::FixedCapacityVector<fvkmemory::resource_ptr<VulkanBufferObject>> mResources;
     VulkanVertexBufferInfo::AttributeBitSet mAttributes;
 };
 
 struct VulkanIndexBuffer : public HwIndexBuffer, fvkmemory::Resource {
-    VulkanIndexBuffer(VulkanContext const& context, VmaAllocator allocator,
-            VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, uint8_t elementSize,
-            uint32_t indexCount)
+    VulkanIndexBuffer(VulkanBufferCache& bufferCache, uint8_t elementSize, uint32_t indexCount)
         : HwIndexBuffer(elementSize, indexCount, false),
           indexType(elementSize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32),
-          mBuffer(context, allocator, stagePool, bufferCache, VulkanBufferBinding::INDEX,
-                  BufferUsage::STATIC, elementSize * indexCount) {}
+          mBuffer(bufferCache, VulkanBufferBinding::INDEX, BufferUsage::STATIC,
+                  elementSize * indexCount) {}
 
     // See VulkanBufferProxy::loadFromCpu().
-    inline VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
+    inline VulkanCommandBuffer* loadFromCpu(VulkanContext const& context, VmaAllocator allocator,
+            VulkanStagePool& stagePool, VulkanCommands& commands, const void* cpuData,
             uint32_t byteOffset, uint32_t numBytes) {
-        return mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
+        return mBuffer.loadFromCpu(context, allocator, stagePool, commands, cpuData, byteOffset,
+                numBytes);
     }
 
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
@@ -503,14 +506,15 @@ private:
 };
 
 struct VulkanBufferObject : public HwBufferObject, fvkmemory::Resource {
-    VulkanBufferObject(VulkanContext const& context, VmaAllocator allocator,
-            VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, uint32_t byteCount,
+    VulkanBufferObject(VulkanBufferCache& bufferCache, uint32_t byteCount,
             BufferObjectBinding bindingType, BufferUsage usage);
 
     // See VulkanBufferProxy::loadFromCpu().
-    inline VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
+    inline VulkanCommandBuffer* loadFromCpu(VulkanContext const& context, VmaAllocator allocator,
+            VulkanStagePool& stagePool, VulkanCommands& commands, const void* cpuData,
             uint32_t byteOffset, uint32_t numBytes) {
-        return mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
+        return mBuffer.loadFromCpu(context, allocator, stagePool, commands, cpuData, byteOffset,
+                numBytes);
     }
 
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
@@ -535,7 +539,7 @@ struct VulkanRenderPrimitive : public HwRenderPrimitive, fvkmemory::Resource {
     fvkmemory::resource_ptr<VulkanIndexBuffer> indexBuffer;
 };
 
-struct VulkanFramebuffer : public fvkmemory::Resource {
+struct VulkanFramebuffer : public fvkmemory::BackendOnlyResource {
     VulkanFramebuffer(VkDevice device,
             VkFramebuffer framebuffer,
             fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget);
@@ -555,7 +559,7 @@ private:
     fvkmemory::resource_ptr<VulkanRenderTarget> mRenderTarget;
 };
 
-struct VulkanRenderPass : public fvkmemory::Resource {
+struct VulkanRenderPass : public fvkmemory::BackendOnlyResource {
     VulkanRenderPass(VkDevice device, VkRenderPass renderPass, uint64_t compatibleHash);
     ~VulkanRenderPass();
 

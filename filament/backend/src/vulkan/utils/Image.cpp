@@ -420,7 +420,7 @@ bool validateAndroidExternalImageDesc(AndroidExternalImageDesc const& desc,
                    << " (maxImageDimension2D=" << maxImageDimension2D << ")";
         return false;
     }
-    // VulkanTextureState stores layerCount as uint8_t, so cap at 255 to avoid truncation.
+    // VulkanAttachment designates layers with a uint8_t, so cap at 255 to avoid truncation.
     uint32_t const maxLayers = std::min(
             maxImageArrayLayers, uint32_t(std::numeric_limits<uint8_t>::max()));
     if (desc.layers == 0 || desc.layers > maxLayers) {

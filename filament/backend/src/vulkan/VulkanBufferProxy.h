@@ -37,15 +37,15 @@ struct VulkanCommandBuffer;
 // `VulkanBuffer` it references at runtime, wihtout affecting any external objects.
 class VulkanBufferProxy {
 public:
-    VulkanBufferProxy(VulkanContext const& context, VmaAllocator allocator,
-            VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, VulkanBufferBinding binding,
+    VulkanBufferProxy(VulkanBufferCache& bufferCache, VulkanBufferBinding binding,
             BufferUsage usage, uint32_t numBytes);
 
     // Uploads `numBytes` of `cpuData` at `byteOffset`. This either writes straight into the
     // buffer's memory, or records a staging copy into the recording command buffer of `commands`.
     // A command buffer is only started (via VulkanCommands::get()) for the staging copy. Returns
     // the command buffer that the copy was recorded into, or nullptr if no GPU work was needed.
-    VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
+    VulkanCommandBuffer* loadFromCpu(VulkanContext const& context, VmaAllocator allocator,
+            VulkanStagePool& stagePool, VulkanCommands& commands, const void* cpuData,
             uint32_t byteOffset, uint32_t numBytes);
 
     VkBuffer getVkBuffer() const noexcept;
@@ -59,11 +59,6 @@ public:
 
 private:
     VulkanBufferBinding getBinding() const noexcept;
-
-    bool const mStagingBufferBypassEnabled;
-    VmaAllocator mAllocator;
-    VulkanStagePool& mStagePool;
-    VulkanBufferCache& mBufferCache;
 
     fvkmemory::resource_ptr<VulkanBuffer> mBuffer;
 

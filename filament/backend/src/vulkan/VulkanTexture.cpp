@@ -32,6 +32,12 @@
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
+
 using namespace bluevk;
 
 namespace filament::backend {
@@ -44,7 +50,7 @@ namespace {
 // 1-2 MiB gave the lowest steady-state GPU memory in a sweep from 256 KiB to 32 MiB.
 constexpr VkDeviceSize DEDICATED_ALLOCATION_THRESHOLD = 2u * 1024u * 1024u;
 
-inline uint8_t getLayerCount(SamplerType const target, uint32_t const depth) {
+inline uint32_t getLayerCount(SamplerType const target, uint32_t const depth) {
     switch (target) {
         case SamplerType::SAMPLER_2D:
         case SamplerType::SAMPLER_3D:
@@ -160,7 +166,7 @@ SamplerType getSamplerTypeFromDepth(uint32_t const depth) {
                                   : SamplerType::SAMPLER_2D;
 }
 
-uint8_t getLayerCountFromDepth(uint32_t const depth) {
+uint32_t getLayerCountFromDepth(uint32_t const depth) {
     return getLayerCount(getSamplerTypeFromDepth(depth), depth);
 }
 
@@ -310,11 +316,16 @@ uint8_t getAlignmentForBufferToImageCopy(VkFormat format) {
 
 } // anonymous namespace
 
+// There is one of these per texture, so keep it compact. Note that the size is already exactly 160
+// on 64-bit Windows, where fvkmemory::Resource takes 24 bytes instead of 16, because MSVC does not
+// pack bitfields of different types together.
+static_assert(sizeof(VulkanTextureState) <= 160);
+
 VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommands* commands,
         VmaAllocator allocator, VkDevice device, VkImage image, VkDeviceMemory deviceMemory,
         VmaAllocation allocation, VkDeviceMemory stagingMemory, VkBuffer stagingBuffer,
         Platform::ExternalImageHandle ahBuffer, VkFormat format, VkImageViewType viewType,
-        uint8_t levels, uint8_t layerCount, VkSamplerYcbcrConversion ycbcrConversion,
+        uint8_t levels, uint32_t layerCount, VkSamplerYcbcrConversion ycbcrConversion,
         VkImageUsageFlags usage, bool isProtected, VkDeviceSize stagingBufferSize,
         uint32_t stagingLogicalWidth, uint32_t stagingLogicalHeight)
     : mStagePool(stagePool),
@@ -324,17 +335,25 @@ VulkanTextureState::VulkanTextureState(VulkanStagePool& stagePool, VulkanCommand
       mTextureImage(image),
       mTextureImageMemory(deviceMemory),
       mTextureImageAllocation(allocation),
+      mYcbcr{ ycbcrConversion },
       mVkFormat(format),
       mViewType(viewType),
-      mFullViewRange{ fvkutils::getImageAspect(format), 0, levels, 0, layerCount },
-      mYcbcr{ ycbcrConversion },
-      mSoftwareYUVStaging{ stagingMemory, stagingBuffer, stagingBufferSize, stagingLogicalWidth,
-              stagingLogicalHeight, std::move(ahBuffer) },
-      mDefaultLayout(getDefaultLayoutImpl(usage)),
       mUsage(usage),
+      mLayerCount(layerCount),
+      mLevelCount(levels),
+      mDefaultLayout(getDefaultLayoutImpl(usage)),
       mIsProtected(isProtected) {
     assert_invariant(mTextureImageMemory == VK_NULL_HANDLE ||
                      mTextureImageAllocation == VK_NULL_HANDLE);
+    if (stagingBuffer != VK_NULL_HANDLE || ahBuffer) {
+        mSoftwareYUVStaging = std::make_unique<SoftwareYUVStaging>();
+        mSoftwareYUVStaging->memory = stagingMemory;
+        mSoftwareYUVStaging->buffer = stagingBuffer;
+        mSoftwareYUVStaging->size = stagingBufferSize;
+        mSoftwareYUVStaging->logicalWidth = stagingLogicalWidth;
+        mSoftwareYUVStaging->logicalHeight = stagingLogicalHeight;
+        mSoftwareYUVStaging->ahbuffer = std::move(ahBuffer);
+    }
 }
 
 VulkanTextureState::~VulkanTextureState() {
@@ -346,27 +365,121 @@ VulkanTextureState::~VulkanTextureState() {
         vkDestroyImage(mDevice, mTextureImage, VKALLOC);
         vkFreeMemory(mDevice, mTextureImageMemory, VKALLOC);
     }
-    if (mSoftwareYUVStaging.buffer != VK_NULL_HANDLE) {
-        vkDestroyBuffer(mDevice, mSoftwareYUVStaging.buffer, VKALLOC);
-        if (mSoftwareYUVStaging.memory != VK_NULL_HANDLE) {
-            vkFreeMemory(mDevice, mSoftwareYUVStaging.memory, VKALLOC);
+    if (mSoftwareYUVStaging && mSoftwareYUVStaging->buffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(mDevice, mSoftwareYUVStaging->buffer, VKALLOC);
+        if (mSoftwareYUVStaging->memory != VK_NULL_HANDLE) {
+            vkFreeMemory(mDevice, mSoftwareYUVStaging->memory, VKALLOC);
         }
-        mSoftwareYUVStaging.ahbuffer = Platform::ExternalImageHandle();
     }
 }
 
 void VulkanTextureState::clearCachedImageViews() noexcept {
-    for (auto entry: mCachedImageViews) {
-        vkDestroyImageView(mDevice, entry.second, VKALLOC);
+    if (mPrimaryView != VK_NULL_HANDLE) {
+        vkDestroyImageView(mDevice, mPrimaryView, VKALLOC);
+        mPrimaryView = VK_NULL_HANDLE;
     }
-    mCachedImageViews.clear();
+    if (mExtraViews) {
+        for (auto const& entry: *mExtraViews) {
+            vkDestroyImageView(mDevice, entry.second, VKALLOC);
+        }
+        mExtraViews.reset();
+    }
+}
+
+VkImageSubresourceRange VulkanTextureState::getFullViewRange() const {
+    return { fvkutils::getImageAspect(mVkFormat), 0, mLevelCount, 0, mLayerCount };
+}
+
+VkImageSubresourceRange VulkanTextureState::resolveRange(
+        VkImageSubresourceRange const& range) const {
+    VkImageSubresourceRange resolved = range;
+    if (mViewType == VK_IMAGE_VIEW_TYPE_3D) {
+        resolved.baseArrayLayer = 0;
+        resolved.layerCount = 1;
+    }
+    assert_invariant(resolved.baseArrayLayer < mLayerCount);
+    assert_invariant(resolved.baseMipLevel < mLevelCount);
+    resolved.layerCount = std::min(resolved.layerCount,
+            mLayerCount - std::min(resolved.baseArrayLayer, mLayerCount));
+    resolved.levelCount = std::min(resolved.levelCount,
+            mLevelCount - std::min(resolved.baseMipLevel, uint32_t(mLevelCount)));
+    return resolved;
+}
+
+size_t VulkanTextureState::getLayoutIndex(uint32_t layer, uint32_t level) const {
+    if (mViewType == VK_IMAGE_VIEW_TYPE_3D) {
+        layer = 0; // see resolveRange()
+    }
+    assert_invariant(layer < mLayerCount);
+    assert_invariant(level < mLevelCount);
+    return size_t(layer) * mLevelCount + level;
+}
+
+bool VulkanTextureState::isInLayout(VkImageSubresourceRange const& range,
+        VulkanLayout layout) const {
+    if (hasUniformLayout()) {
+        return mUniformLayout == layout;
+    }
+    auto const [aspect, firstLevel, levelCount, firstLayer, layerCount] = resolveRange(range);
+    for (uint32_t i = firstLayer; i < firstLayer + layerCount; ++i) {
+        for (uint32_t j = firstLevel; j < firstLevel + levelCount; ++j) {
+            if (getLayout(i, j) != layout) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void VulkanTextureState::setLayout(VkImageSubresourceRange const& range, VulkanLayout newLayout) {
+    auto const [aspect, firstLevel, levelCount, firstLayer, layerCount] = resolveRange(range);
+    if (layerCount == 0 || levelCount == 0) {
+        return;
+    }
+
+    if (layerCount == mLayerCount && levelCount == mLevelCount) {
+        mUniformLayout = newLayout;
+        mSubresourceLayouts.reset();
+        return;
+    }
+
+    size_t const count = size_t(mLayerCount) * mLevelCount;
+    if (!mSubresourceLayouts) {
+        if (newLayout == mUniformLayout) {
+            return;
+        }
+        mSubresourceLayouts.reset(new VulkanLayout[count]);
+        std::fill_n(mSubresourceLayouts.get(), count, mUniformLayout);
+    }
+
+    for (uint32_t layer = firstLayer; layer < firstLayer + layerCount; ++layer) {
+        std::fill_n(&mSubresourceLayouts[getLayoutIndex(layer, firstLevel)], levelCount, newLayout);
+    }
+
+    // Uploading every level or layer one by one is common, and ends with all of them being in the
+    // same layout again.
+    VulkanLayout const* const layouts = mSubresourceLayouts.get();
+    if (std::all_of(layouts, layouts + count,
+                [newLayout](VulkanLayout layout) { return layout == newLayout; })) {
+        mUniformLayout = newLayout;
+        mSubresourceLayouts.reset();
+    }
 }
 
 VkImageView VulkanTextureState::getImageView(VkImageSubresourceRange range, VkImageViewType viewType,
         VkComponentMapping swizzle) {
     ImageViewKey const key{ range, viewType, swizzle };
-    if (auto iter = mCachedImageViews.find(key); iter != mCachedImageViews.end()) {
-        return iter->second;
+    // This state is shared with the textures that are views of a subset of the levels, or that have
+    // a swizzle, so the whole key must match.
+    bool const isPrimaryView = key == ImageViewKey{ getFullViewRange(), mViewType, {} };
+    if (isPrimaryView) {
+        if (mPrimaryView != VK_NULL_HANDLE) {
+            return mPrimaryView;
+        }
+    } else if (mExtraViews) {
+        if (auto iter = mExtraViews->find(key); iter != mExtraViews->end()) {
+            return iter->second;
+        }
     }
 
     VkSamplerYcbcrConversionInfo conversionInfo = {
@@ -384,9 +497,16 @@ VkImageView VulkanTextureState::getImageView(VkImageSubresourceRange range, VkIm
         .components = swizzle,
         .subresourceRange = range,
     };
-    VkImageView imageView;
+    VkImageView imageView = VK_NULL_HANDLE;
     vkCreateImageView(mDevice, &viewInfo, VKALLOC, &imageView);
-    mCachedImageViews.emplace(key, imageView);
+    if (isPrimaryView) {
+        mPrimaryView = imageView;
+    } else {
+        if (!mExtraViews) {
+            mExtraViews = std::make_unique<ImageViewCache>();
+        }
+        mExtraViews->emplace(key, imageView);
+    }
     return imageView;
 }
 
@@ -408,7 +528,7 @@ VulkanTexture::VulkanTexture(VulkanContext const& context, VkDevice device, VmaA
               getUsage(context, samples, VK_NULL_HANDLE, format, tusage),
               any(tusage & TextureUsage::PROTECTED),
               stagingBufferSize, stagingLogicalWidth, stagingLogicalHeight)) {
-    mPrimaryViewRange = mState->mFullViewRange;
+    mPrimaryViewRange = mState->getFullViewRange();
 }
 
 // Constructor for user facing texture
@@ -566,7 +686,7 @@ VulkanTexture::VulkanTexture(VkDevice device, VkPhysicalDevice physicalDevice,
             VK_NULL_HANDLE /* ycbcrConversion */, imageInfo.usage, isProtected);
 
     // Spec out the "primary" VkImageView that shaders use to sample from the image.
-    mPrimaryViewRange = mState->mFullViewRange;
+    mPrimaryViewRange = mState->getFullViewRange();
 }
 
 // Constructor for creating a texture view
@@ -861,8 +981,9 @@ bool VulkanTexture::transitionLayout(VulkanCommandBuffer* commands,
     return false;
 }
 
-bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceRange const& range,
-        VulkanLayout newLayout) {
+bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf,
+        VkImageSubresourceRange const& requestedRange, VulkanLayout newLayout) {
+    VkImageSubresourceRange const range = mState->resolveRange(requestedRange);
     VulkanLayout const oldLayout = getLayout(range.baseArrayLayer, range.baseMipLevel);
 
     uint32_t const firstLayer = range.baseArrayLayer;
@@ -874,15 +995,7 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
     // all of the same layer.  If not, we need to transition slice-by-slice. Otherwise it would
     // trigger the validation layer saying that the `oldLayout` provided is incorrect.
     // TODO: transition by multiple slices with more sophisticated range finding.
-    bool transitionSliceBySlice = false;
-    for (uint32_t i = firstLayer; i < lastLayer; ++i) {
-        for (uint32_t j = firstLevel; j < lastLevel; ++j) {
-            if (oldLayout != getLayout(i, j)) {
-                transitionSliceBySlice = true;
-                break;
-            }
-        }
-    }
+    bool const transitionSliceBySlice = !isInLayout(range, oldLayout);
 
     bool hasTransitions = false;
     if (transitionSliceBySlice) {
@@ -892,7 +1005,8 @@ bool VulkanTexture::transitionLayout(VkCommandBuffer cmdbuf, VkImageSubresourceR
                 if (layout == newLayout) {
                     continue;
                 }
-                hasTransitions = hasTransitions || fvkutils::transitionLayout(cmdbuf, {
+                // Every slice needs its own barrier, so this must not short-circuit.
+                hasTransitions |= fvkutils::transitionLayout(cmdbuf, {
                     .image = mState->mTextureImage,
                     .oldLayout = layout,
                     .newLayout = newLayout,
@@ -954,7 +1068,7 @@ void VulkanTexture::samplerToAttachmentBarrier(VulkanCommandBuffer* commands,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = mState->mTextureImage,
-        .subresourceRange = range,
+        .subresourceRange = mState->resolveRange(range),
     };
     vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
@@ -976,34 +1090,10 @@ void VulkanTexture::attachmentToSamplerBarrier(VulkanCommandBuffer* commands,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = mState->mTextureImage,
-        .subresourceRange = range,
+        .subresourceRange = mState->resolveRange(range),
     };
     vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-}
-
-void VulkanTexture::setLayout(VkImageSubresourceRange const& range, VulkanLayout newLayout) {
-    uint32_t const firstLayer = range.baseArrayLayer;
-    uint32_t const lastLayer = firstLayer + range.layerCount;
-    uint32_t const firstLevel = range.baseMipLevel;
-    uint32_t const lastLevel = firstLevel + range.levelCount;
-
-    assert_invariant(firstLevel <= 0xffff && lastLevel <= 0xffff);
-    assert_invariant(firstLayer <= 0xffff && lastLayer <= 0xffff);
-
-    if (newLayout == VulkanLayout::UNDEFINED) {
-        for (uint32_t layer = firstLayer; layer < lastLayer; ++layer) {
-            uint32_t const first = (layer << 16) | firstLevel;
-            uint32_t const last = (layer << 16) | lastLevel;
-            mState->mSubresourceLayouts.clear(first, last);
-        }
-    } else {
-        for (uint32_t layer = firstLayer; layer < lastLayer; ++layer) {
-            uint32_t const first = (layer << 16) | firstLevel;
-            uint32_t const last = (layer << 16) | lastLevel;
-            mState->mSubresourceLayouts.add(first, last, newLayout);
-        }
-    }
 }
 
 void VulkanTexture::setYcbcrConversion(VkSamplerYcbcrConversion conversion) {
@@ -1019,21 +1109,12 @@ void VulkanTexture::setYcbcrConversion(VkSamplerYcbcrConversion conversion) {
     }
 }
 
-VulkanLayout VulkanTexture::getLayout(uint32_t layer, uint32_t level) const {
-    assert_invariant(level <= 0xffff && layer <= 0xffff);
-    const uint32_t key = (layer << 16) | level;
-    if (!mState->mSubresourceLayouts.has(key)) {
-        return VulkanLayout::UNDEFINED;
-    }
-    return mState->mSubresourceLayouts.get(key);
-}
-
 #if FVK_ENABLED(FVK_DEBUG_TEXTURE)
 void VulkanTexture::print() const {
     uint32_t const firstLayer = 0;
-    uint32_t const lastLayer = firstLayer + mState->mFullViewRange.layerCount;
+    uint32_t const lastLayer = firstLayer + mState->mLayerCount;
     uint32_t const firstLevel = 0;
-    uint32_t const lastLevel = firstLevel + mState->mFullViewRange.levelCount;
+    uint32_t const lastLevel = firstLevel + mState->mLevelCount;
 
     for (uint32_t layer = firstLayer; layer < lastLayer; ++layer) {
         for (uint32_t level = firstLevel; level < lastLevel; ++level) {
@@ -1048,7 +1129,14 @@ void VulkanTexture::print() const {
         }
     }
 
-    for (auto view: mState->mCachedImageViews) {
+    if (mState->mPrimaryView != VK_NULL_HANDLE) {
+        FVK_LOGD << "[" << mState->mTextureImage << ", primary imageView=" << mState->mPrimaryView
+                      << "]";
+    }
+    if (!mState->mExtraViews) {
+        return;
+    }
+    for (auto const& view: *mState->mExtraViews) {
         auto& range = view.first.range;
         FVK_LOGD << "[" << mState->mTextureImage << ", imageView=" << view.second << "]=>"
                       << " (" << range.baseArrayLayer << "," << range.baseMipLevel << ")"

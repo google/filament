@@ -468,8 +468,7 @@ void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& comman
     auto barrier = [&commands](VulkanAttachment& attachment, VulkanLayout const layout) {
         auto tex = attachment.texture;
         auto const& range = attachment.getSubresourceRange();
-        if (tex->getLayout(range.baseMipLevel, range.baseArrayLayer) != layout &&
-                !tex->transitionLayout(&commands, range, layout)) {
+        if (!tex->isInLayout(range, layout) && !tex->transitionLayout(&commands, range, layout)) {
             // If the layout transition did not emit a barrier, we do it manually here.
             tex->samplerToAttachmentBarrier(&commands, range);
         }
@@ -501,17 +500,23 @@ void VulkanRenderTarget::emitBarriersEndRenderPass(VulkanCommandBuffer& commands
         return;
     }
 
+    // Several attachments can be slices of the same 3D image, which share a single layout. So
+    // before transitioning any attachment, set the layout that the render pass left all of them in.
+    for (auto& attachment: mInfo->attachments) {
+        attachment.texture->setLayout(attachment.getSubresourceRange(),
+                attachment.isDepth() ? VulkanLayout::DEPTH_STENCIL_ATTACHMENT
+                                     : VulkanLayout::COLOR_ATTACHMENT);
+    }
+
     for (auto& attachment: mInfo->attachments) {
         auto const& range = attachment.getSubresourceRange();
         bool const isDepth = attachment.isDepth();
         auto texture = attachment.texture;
         if (isDepth) {
-            texture->setLayout(range, VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
             if (!texture->transitionLayout(&commands, range, VulkanLayout::DEPTH_SAMPLER)) {
                 texture->attachmentToSamplerBarrier(&commands, range);
             }
         } else {
-            texture->setLayout(range, VulkanLayout::COLOR_ATTACHMENT);
             if (texture->isSampleable() &&
                     !texture->transitionLayout(&commands, range, VulkanLayout::FRAG_READ)) {
                 texture->attachmentToSamplerBarrier(&commands, range);
@@ -569,12 +574,17 @@ VulkanVertexBufferInfo::VulkanVertexBufferInfo(
     }
 }
 
+// There can be many of these, so keep them out of the larger buckets of HandleAllocatorVK.
+static_assert(sizeof(VulkanBufferObject) <= 64);
+static_assert(sizeof(VulkanIndexBuffer) <= 64);
+static_assert(sizeof(VulkanVertexBuffer) <= 160);
+
 VulkanVertexBuffer::VulkanVertexBuffer(VulkanContext& context, VulkanStagePool& stagePool,
         uint32_t vertexCount, fvkmemory::resource_ptr<VulkanVertexBufferInfo> vbi)
     : HwVertexBuffer(vertexCount),
       vbi(vbi),
-      // TODO: Seems a bit wasteful. can we do better here?
-      mBuffers(MAX_VERTEX_BUFFER_COUNT) {
+      mBuffers(vbi->getAttributeCount()),
+      mResources(vbi->bufferCount) {
 }
 
 void VulkanVertexBuffer::setBuffer(fvkmemory::resource_ptr<VulkanBufferObject> bufferObject,
@@ -601,13 +611,11 @@ void VulkanVertexBuffer::referencedBy(VulkanCommandBuffer& commands,
     }
 }
 
-VulkanBufferObject::VulkanBufferObject(VulkanContext const& context, VmaAllocator allocator,
-        VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, uint32_t byteCount,
+VulkanBufferObject::VulkanBufferObject(VulkanBufferCache& bufferCache, uint32_t byteCount,
         BufferObjectBinding bindingType, BufferUsage usage)
     : HwBufferObject(byteCount, false),
       bindingType(bindingType),
-      mBuffer(context, allocator, stagePool, bufferCache, getBufferObjectBinding(bindingType),
-              usage, byteCount) {}
+      mBuffer(bufferCache, getBufferObjectBinding(bindingType), usage, byteCount) {}
 
 VulkanRenderPrimitive::VulkanRenderPrimitive(PrimitiveType pt,
         fvkmemory::resource_ptr<VulkanVertexBuffer> vb,

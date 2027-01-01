@@ -260,6 +260,8 @@ if (FILAMENT_SUPPORTS_VULKAN)
             src/vulkan/VulkanTexture.h
             src/vulkan/VulkanYcbcrConversionCache.cpp
             src/vulkan/VulkanYcbcrConversionCache.h
+            src/vulkan/memory/BackendPool.cpp
+            src/vulkan/memory/BackendPool.h
             src/vulkan/memory/Resource.cpp
             src/vulkan/memory/Resource.h
             src/vulkan/memory/ResourceManager.cpp
@@ -647,11 +649,13 @@ if (FILAMENT_BUILD_TESTING)
         )
         if (FILAMENT_SUPPORTS_VULKAN)
             list(APPEND BACKEND_TEST_SRC
+                    test/test_VulkanBackendPool.cpp
                     test/test_VulkanCommandBufferAgeCounter.cpp
                     test/test_VulkanExternalImageFallback.cpp
                     test/test_VulkanFboCache.cpp
                     test/test_VulkanSpirvUtils.cpp
                     test/test_VulkanStagingBufferBypass.cpp
+                    test/test_VulkanTextureState.cpp
                     test/test_VulkanYuvStaging.cpp
             )
         endif()
