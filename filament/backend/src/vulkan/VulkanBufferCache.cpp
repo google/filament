@@ -48,6 +48,10 @@ VkBufferUsageFlags getVkBufferUsage(VulkanBufferBinding usage) {
 
 } // namespace
 
+VulkanBuffer::~VulkanBuffer() {
+    mCache->release(mGpuBuffer);
+}
+
 VulkanBufferCache::VulkanBufferCache(VulkanContext const& context,
         fvkmemory::ResourceManager& resourceManager, VmaAllocator allocator)
     : mContext(context),
@@ -66,15 +70,13 @@ fvkmemory::resource_ptr<VulkanBuffer> VulkanBufferCache::acquire(VulkanBufferBin
     if (iter != bufferPool.end()) {
         VulkanGpuBuffer const* gpuBuffer = iter->second.gpuBuffer;
         bufferPool.erase(iter);
-        return fvkmemory::resource_ptr<VulkanBuffer>::construct(&mResourceManager, gpuBuffer,
-                [this](VulkanGpuBuffer const* gpuBuffer) { this->release(gpuBuffer); });
+        return fvkmemory::resource_ptr<VulkanBuffer>::construct(&mResourceManager, gpuBuffer, this);
     }
 
     // We were not able to find a sufficiently large allocation, so create a new one that is
     // recycled after being yielded.
     VulkanGpuBuffer const* gpuBuffer = allocate(binding, numBytes);
-    return fvkmemory::resource_ptr<VulkanBuffer>::construct(&mResourceManager, gpuBuffer,
-            [this](VulkanGpuBuffer const* gpuBuffer) { this->release(gpuBuffer); });
+    return fvkmemory::resource_ptr<VulkanBuffer>::construct(&mResourceManager, gpuBuffer, this);
 }
 
 void VulkanBufferCache::gc() noexcept {

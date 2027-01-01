@@ -33,18 +33,14 @@ using namespace bluevk;
 
 namespace filament::backend {
 
-VulkanBufferProxy::VulkanBufferProxy(VulkanContext const& context, VmaAllocator allocator,
-        VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, VulkanBufferBinding binding,
+VulkanBufferProxy::VulkanBufferProxy(VulkanBufferCache& bufferCache, VulkanBufferBinding binding,
         BufferUsage usage, uint32_t numBytes)
-        : mStagingBufferBypassEnabled(context.stagingBufferBypassEnabled()),
-          mAllocator(allocator),
-          mStagePool(stagePool),
-          mBufferCache(bufferCache),
-          mBuffer(mBufferCache.acquire(binding, numBytes)),
+        : mBuffer(bufferCache.acquire(binding, numBytes)),
           mUsage(usage) {}
 
-VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, const void* cpuData,
-        uint32_t byteOffset, uint32_t numBytes) {
+VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanContext const& context,
+        VmaAllocator allocator, VulkanStagePool& stagePool, VulkanCommands& commands,
+        const void* cpuData, uint32_t byteOffset, uint32_t numBytes) {
     // The frontend is what actually enforces this, via always-on preconditions on setBuffer() and
     // friends. This is only a debug-time invariant check on internal callers, catching a bad range
     // before it reaches the memcpy below or the vkCmdCopyBuffer on the staging path.
@@ -68,7 +64,8 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
 
     // Writing directly into a buffer that is not being read is gated behind the staging buffer
     // bypass feature flag.
-    bool const isSafeToWrite = isShared || (mStagingBufferBypassEnabled && !isBeingRead);
+    bool const isSafeToWrite = isShared ||
+            (context.stagingBufferBypassEnabled() && !isBeingRead);
 
     // Proceed with memcpy directly into the buffer. This records no GPU work, so it neither needs
     // a command buffer nor starts one. Nor does any command buffer need to hold mBuffer: the ones
@@ -77,7 +74,7 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
         char* dest = static_cast<char*>(mBuffer->getGpuBuffer()->allocationInfo.pMappedData) +
                      byteOffset;
         memcpy(dest, cpuData, numBytes);
-        vmaFlushAllocation(mAllocator, mBuffer->getGpuBuffer()->vmaAllocation, byteOffset,
+        vmaFlushAllocation(allocator, mBuffer->getGpuBuffer()->vmaAllocation, byteOffset,
                 numBytes);
         return nullptr;
     }
@@ -92,11 +89,11 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
 
     // Note: this should be stored within the command buffer before going out of
     // scope, so that the command buffer can manage its lifecycle.
-    fvkmemory::resource_ptr<VulkanStage::Segment> stage = mStagePool.acquireStage(numBytes);
+    fvkmemory::resource_ptr<VulkanStage::Segment> stage = stagePool.acquireStage(numBytes);
     assert_invariant(stage->memory());
     cmdbuf.acquire(stage);
     memcpy(stage->mapping(), cpuData, numBytes);
-    vmaFlushAllocation(mAllocator, stage->memory(), stage->offset(), numBytes);
+    vmaFlushAllocation(allocator, stage->memory(), stage->offset(), numBytes);
 
     // This means that we're recording a write into a command buffer that has already used this
     // buffer, so it needs to add a barrier (to protect the write from writing over a read).

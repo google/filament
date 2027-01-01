@@ -58,6 +58,8 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    // Calls release().
+    friend class VulkanBuffer;
     struct UnusedGpuBuffer {
         uint64_t lastAccessed;
         VulkanGpuBuffer const* gpuBuffer;

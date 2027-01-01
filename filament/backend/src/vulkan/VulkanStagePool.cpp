@@ -52,11 +52,23 @@ VkDeviceSize alignValue(VkDeviceSize valueToAlign, VkDeviceSize alignment) {
 
 }// namespace
 
+VulkanStage::Segment::~Segment() {
+    if (mLargeStagePool) {
+        mLargeStagePool->releaseLargeStage(mParentStage);
+    } else {
+        mParentStage->mSegments.erase(mOffset);
+    }
+}
+
+VulkanStageImage::Resource::~Resource() {
+    mPool->releaseImage(mImage);
+}
+
 fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStage::acquireSegment(
         fvkmemory::ResourceManager* resManager, uint32_t segmentOffset, uint32_t numBytes) {
     assert_invariant(numBytes <= mCapacity && segmentOffset <= mCapacity - numBytes);
     auto segment = fvkmemory::resource_ptr<Segment>::construct(resManager, this, numBytes,
-            segmentOffset, [this](uint32_t offset) { mSegments.erase(offset); });
+            segmentOffset);
     mSegments.insert({ segmentOffset, segment.get() });
     mCurrentOffset = segmentOffset + numBytes;
     return segment;
@@ -171,9 +183,15 @@ fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireLargeStage
     // The segment is not tracked by the stage's segment list; instead, its release returns the
     // whole stage to the free map.
     return fvkmemory::resource_ptr<VulkanStage::Segment>::construct(mResManager, pStage,
-            numBytes, 0, [this, pStage](uint32_t) {
-                mFreeLargeStages.insert({ pStage->capacity(), { pStage, mCurrentFrame } });
-            });
+            numBytes, 0, this);
+}
+
+void VulkanStagePool::releaseLargeStage(VulkanStage* stage) {
+    mFreeLargeStages.insert({ stage->capacity(), { stage, mCurrentFrame } });
+}
+
+void VulkanStagePool::releaseImage(VulkanStageImage* image) {
+    mFreeImages.insert(image);
 }
 
 VkDeviceSize VulkanStagePool::alignToNonCoherentAtomSize(VkDeviceSize bytes) {
@@ -267,11 +285,8 @@ fvkmemory::resource_ptr<VulkanStageImage::Resource> VulkanStagePool::acquireImag
     // Helper lambda so we can return stage images wrapped as resources that can
     // be held by command buffers until no longer needed.
     auto wrapAsResource = [this](VulkanStageImage* image) {
-        auto recycleFn = [this](VulkanStageImage* image) {
-            this->mFreeImages.insert(image);
-        };
         return fvkmemory::resource_ptr<VulkanStageImage::Resource>::construct(
-            this->mResManager, image, recycleFn);
+            this->mResManager, image, this);
     };
 
     const VkFormat vkformat = fvkutils::getVkFormat(format, type);

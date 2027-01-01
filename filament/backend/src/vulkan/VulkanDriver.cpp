@@ -440,15 +440,15 @@ Driver* VulkanDriver::create(VulkanPlatform* platform, VulkanContext& context,
     //    HwStream                      :  24       few
     //    VulkanFence                   :  32       few
     //    VulkanProgram                 :  32       moderate
-    //    VulkanIndexBuffer             :  64       moderate
-    //    VulkanBufferObject            :  64       many
+    //    VulkanIndexBuffer             :  48       moderate
+    //    VulkanBufferObject            :  48       many
     // -- less than or equal 64 bytes
     //    VulkanRenderPrimitive         :  72       many
+    //    VulkanVertexBuffer            :  72       moderate
     //    VulkanVertexBufferInfo        :  96       moderate
     //    VulkanSwapChain               : 104       few
     //    VulkanTimerQuery              : 160       few
     // -- less than or equal 160 bytes
-    //    VulkanVertexBuffer            : 192       moderate
     //    VulkanTexture                 : 224       moderate
     //    VulkanRenderTarget            : 312       few
     // -- less than or equal to 312 bytes
@@ -896,8 +896,8 @@ void VulkanDriver::destroyVertexBuffer(Handle<HwVertexBuffer> vbh) {
 void VulkanDriver::createIndexBufferCommon(Handle<HwIndexBuffer> ibh, ElementType elementType,
         uint32_t indexCount, bool asynchronous, utils::ImmutableCString&& tag) {
     auto elementSize = (uint8_t) getElementTypeSize(elementType);
-    auto ib = resource_ptr<VulkanIndexBuffer>::make(&mResourceManager, ibh, mContext, mAllocator,
-            mStagePool, mBufferCache, elementSize, indexCount);
+    auto ib = resource_ptr<VulkanIndexBuffer>::make(&mResourceManager, ibh, mBufferCache,
+            elementSize, indexCount);
     ib->asynchronous = asynchronous;
     ib.inc();
     mResourceManager.associateHandle(ibh.getId(), std::move(tag));
@@ -945,8 +945,8 @@ void VulkanDriver::destroyIndexBuffer(Handle<HwIndexBuffer> ibh) {
 void VulkanDriver::createBufferObjectCommon(Handle<HwBufferObject> boh, uint32_t byteCount,
         BufferObjectBinding bindingType, BufferUsage usage, bool asynchronous,
         utils::ImmutableCString&& tag) {
-    auto bo = resource_ptr<VulkanBufferObject>::make(&mResourceManager, boh, mContext, mAllocator,
-            mStagePool, mBufferCache, byteCount, bindingType, usage);
+    auto bo = resource_ptr<VulkanBufferObject>::make(&mResourceManager, boh, mBufferCache,
+            byteCount, bindingType, usage);
     bo->asynchronous = asynchronous;
     bo.inc();
     mResourceManager.associateHandle(boh.getId(), std::move(tag));
@@ -1318,6 +1318,10 @@ void VulkanDriver::createRenderTargetR(Handle<HwRenderTarget> rth,
     UTILS_UNUSED_IN_RELEASE math::vec2<uint32_t> tmin = {std::numeric_limits<uint32_t>::max()};
     UTILS_UNUSED_IN_RELEASE math::vec2<uint32_t> tmax = {0};
     UTILS_UNUSED_IN_RELEASE size_t attachmentCount = 0;
+
+    // Render targets that don't use multiview may have a layer count of 0, but they still render
+    // into one layer, which the ranges of the attachments must include.
+    layerCount = std::max(layerCount, uint8_t(1));
 
     VulkanAttachment colorTargets[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT] = {};
     for (int i = 0; i < MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT; i++) {
@@ -2246,7 +2250,9 @@ void VulkanDriver::setVertexBufferObjectAsyncR(AsyncCallId jobId, Handle<HwVerte
 void VulkanDriver::updateIndexBufferCommon(resource_ptr<VulkanIndexBuffer> ib,
         BufferDescriptor&& p, uint32_t byteOffset) {
     // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
-    if (VulkanCommandBuffer* commands = ib->loadFromCpu(mCommands, p.buffer, byteOffset, p.size)) {
+    if (VulkanCommandBuffer* commands =
+                    ib->loadFromCpu(mContext, mAllocator, mStagePool, mCommands, p.buffer,
+                            byteOffset, p.size)) {
         commands->acquire(ib);
     }
     scheduleDestroy(std::move(p));
@@ -2282,7 +2288,8 @@ void VulkanDriver::updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo,
         BufferDescriptor&& bd, uint32_t byteOffset) {
     // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
     if (VulkanCommandBuffer* commands =
-                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
+                    bo->loadFromCpu(mContext, mAllocator, mStagePool, mCommands, bd.buffer,
+                            byteOffset, bd.size)) {
         commands->acquire(bo);
     }
     scheduleDestroy(std::move(bd));
@@ -2320,7 +2327,8 @@ void VulkanDriver::updateBufferObjectUnsynchronized(Handle<HwBufferObject> boh,
     // TODO: implement unsynchronized version
     // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
     if (VulkanCommandBuffer* commands =
-                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
+                    bo->loadFromCpu(mContext, mAllocator, mStagePool, mCommands, bd.buffer,
+                            byteOffset, bd.size)) {
         commands->acquire(bo);
     }
     scheduleDestroy(std::move(bd));

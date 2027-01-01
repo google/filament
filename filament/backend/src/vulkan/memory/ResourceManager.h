@@ -17,6 +17,7 @@
 #ifndef TNT_FILAMENT_BACKEND_VULKAN_MEMORY_RESOURCEMANAGER_H
 #define TNT_FILAMENT_BACKEND_VULKAN_MEMORY_RESOURCEMANAGER_H
 
+#include "vulkan/memory/BackendPool.h"
 #include "vulkan/memory/Resource.h"
 #include "vulkan/VulkanAsyncHandles.h"
 
@@ -25,7 +26,10 @@
 #include <utils/ImmutableCString.h>
 #include <utils/Panic.h>
 
+#include <cstddef>
+#include <new>
 #include <type_traits>
+#include <utility>
 
 namespace test {
 struct SkipFrameTestPeer;
@@ -39,7 +43,13 @@ public:
 
     template<typename D>
     inline Handle<D> allocHandle() noexcept {
-        return mHandleAllocatorImpl.allocate<D>();
+        if constexpr (is_backend_only<D>::value) {
+            static_assert(sizeof(D) <= BackendPool::MAX_SIZE);
+            static_assert(alignof(D) <= alignof(std::max_align_t));
+            return Handle<D>{ mBackendPool.allocate(sizeof(D)) };
+        } else {
+            return mHandleAllocatorImpl.allocate<D>();
+        }
     }
 
     inline void associateHandle(HandleBase::HandleId id, utils::ImmutableCString&& tag) noexcept {
@@ -58,10 +68,25 @@ private:
     template<typename D>
     using requires_thread_safety = std::is_base_of<ThreadSafeResource, D>;
 
+    template<typename D>
+    using is_backend_only = std::is_base_of<BackendOnlyResource, D>;
+
+    // Backend-only resources are always designated by their own type, since they have no frontend
+    // counterpart, and they don't need an atomic reference count.
+    template<typename D, typename B>
+    static constexpr bool is_valid_backend_only =
+            std::is_same_v<D, B> && !requires_thread_safety<D>::value;
+
     template<typename D, typename B, typename... ARGS>
     inline D* construct(Handle<B> const& handle, ARGS&&... args) noexcept {
         constexpr bool THREAD_SAFETY = requires_thread_safety<D>::value;
-        D* obj = mHandleAllocatorImpl.construct<D, B>(handle, std::forward<ARGS>(args)...);
+        D* obj = nullptr;
+        if constexpr (is_backend_only<D>::value) {
+            static_assert(is_valid_backend_only<D, B>);
+            obj = new (mBackendPool.get(handle.getId())) D(std::forward<ARGS>(args)...);
+        } else {
+            obj = mHandleAllocatorImpl.construct<D, B>(handle, std::forward<ARGS>(args)...);
+        }
         if constexpr (THREAD_SAFETY) {
             ((ThreadSafeResource*) obj)->template init<D>(handle.getId(), this);
         } else {
@@ -75,13 +100,24 @@ private:
     inline typename std::enable_if_t<
             std::is_pointer_v<Dp> && std::is_base_of_v<B, typename std::remove_pointer_t<Dp>>, Dp>
     handle_cast(Handle<B> const& handle) noexcept {
-        return mHandleAllocatorImpl.handle_cast<Dp, B>(handle);
+        if constexpr (is_backend_only<std::remove_pointer_t<Dp>>::value) {
+            static_assert(is_valid_backend_only<std::remove_pointer_t<Dp>, B>);
+            return static_cast<Dp>(mBackendPool.get(handle.getId()));
+        } else {
+            return mHandleAllocatorImpl.handle_cast<Dp, B>(handle);
+        }
     }
 
     template<typename D, typename B>
     inline void destruct(Handle<B> handle) noexcept {
         D* obj = handle_cast<D*>(handle);
-        mHandleAllocatorImpl.deallocate(handle, obj);
+        if constexpr (is_backend_only<D>::value) {
+            static_assert(is_valid_backend_only<D, B>);
+            obj->~D();
+            mBackendPool.free(handle.getId());
+        } else {
+            mHandleAllocatorImpl.deallocate(handle, obj);
+        }
     }
 
     // This will post the destruction to a list that will be processed when gc is called from the
@@ -100,6 +136,7 @@ private:
     void traceConstruction(ResourceType type, HandleId id);
 
     AllocatorImpl mHandleAllocatorImpl;
+    BackendPool mBackendPool;
 
     using GcList = std::vector<std::pair<ResourceType, HandleId>>;
     utils::Mutex mThreadSafeGcListMutex;
