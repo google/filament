@@ -1404,7 +1404,9 @@ error:
     // For finding properties and running semantic analysis, we always use the same code gen
     // permutation. This is the first permutation generated with default arguments passed to matc.
     CodeGenParams const semanticCodeGenParams = {
-            .shaderModel = ShaderModel::MOBILE,
+            .shaderModel = (mPlatform == Platform::DESKTOP)
+                    ? ShaderModel::DESKTOP
+                    : ShaderModel::MOBILE,
             .targetApi = TargetApi::OPENGL,
             .targetLanguage = TargetLanguage::SPIRV,
             .featureLevel = info.featureLevel,
