@@ -71,7 +71,7 @@ struct SkipFrameTestPeer {
     }
 
     static bool anyStageInUse(VulkanDriver const& driver) noexcept {
-        for (auto const& [remaining, stage] : driver.mStagePool.mStages) {
+        for (VulkanStage const* stage : driver.mStagePool.mStages) {
             if (stage->currentOffset() > 0 || !stage->isSafeToReset()) {
                 return true;
             }
@@ -80,7 +80,7 @@ struct SkipFrameTestPeer {
     }
 
     static bool allStagesReset(VulkanDriver const& driver) noexcept {
-        for (auto const& [remaining, stage] : driver.mStagePool.mStages) {
+        for (VulkanStage const* stage : driver.mStagePool.mStages) {
             if (stage->currentOffset() != 0 || !stage->isSafeToReset()) {
                 return false;
             }
