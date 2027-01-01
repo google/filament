@@ -85,6 +85,11 @@ WebGPUDescriptorSetLayout::WebGPUDescriptorSetLayout(DescriptorSetLayout const& 
         FILAMENT_CHECK_PRECONDITION(fEntry.binding < MAX_DESCRIPTOR_COUNT)
                 << "Descriptor binding " << +fEntry.binding << " exceeds MAX_DESCRIPTOR_COUNT ("
                 << MAX_DESCRIPTOR_COUNT << ").";
+        if (fEntry.type == DescriptorType::INPUT_ATTACHMENT) {
+            // WebGPU doesn't have subpasses, and the WGSL generated for a material that uses a
+            // subpass input doesn't declare it, so there is nothing to bind.
+            continue;
+        }
         auto& wEntry = wEntries.emplace_back();
         auto& entryInfo = mBindGroupEntries.emplace_back();
         wEntry.visibility = filamentStageToWGPUStage(fEntry.stageFlags);
@@ -147,7 +152,7 @@ WebGPUDescriptorSetLayout::WebGPUDescriptorSetLayout(DescriptorSetLayout const& 
                 break;
             }
             case DescriptorType::INPUT_ATTACHMENT: {
-                PANIC_POSTCONDITION("Input Attachment is not supported");
+                // Skipped above.
                 break;
             }
             case DescriptorType::SHADER_STORAGE_BUFFER: {

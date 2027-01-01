@@ -65,8 +65,15 @@ public:
     void updateSampler(fvkmemory::resource_ptr<VulkanDescriptorSet> set, uint8_t binding,
             fvkmemory::resource_ptr<VulkanTexture> texture, VkSampler sampler) noexcept;
 
-    void updateInputAttachment(fvkmemory::resource_ptr<VulkanDescriptorSet> set,
-            VulkanAttachment const& attachment) noexcept;
+    // Sets the attachment that the subpass inputs of the current subpass read from. commit() makes
+    // the sets that have a subpass input refer to it, so it doesn't matter whether they are bound
+    // before or after this. The attachment must be reset at the end of the render pass, which is
+    // responsible for keeping it alive until then.
+    void setInputAttachment(VulkanDescriptorSet::InputAttachment attachment) noexcept {
+        mInputAttachment = attachment;
+    }
+
+    void resetInputAttachment() noexcept { mInputAttachment = {}; }
 
     void bind(uint8_t setIndex, fvkmemory::resource_ptr<VulkanDescriptorSet> set,
             backend::DescriptorSetOffsetArray&& offsets);
@@ -99,9 +106,16 @@ public:
 
     void resetCachedState() noexcept { mLastBoundInfo = {}; }
 
+    // Call this when the command buffer loses its bindings. Unlike with resetCachedState(), the
+    // sets that were bound are bound again by the next commit() that uses them.
+    void invalidateBindings() noexcept { mLastBoundInfo.boundVkSets = {}; }
+
 private:
     void copySet(VkDescriptorSet srcSet, VkDescriptorSet destSet,
             fvkutils::SamplerBitmask copyBindings) const;
+
+    // Makes the subpass input of `set` refer to mInputAttachment.
+    void updateInputAttachment(fvkmemory::resource_ptr<VulkanDescriptorSet> set) noexcept;
 
     class DescriptorInfinitePool;
 
@@ -111,7 +125,7 @@ private:
     // bind a set, and to only recycle a retired VkDescriptorSet once all of them have completed.
     fvkutils::CommandBufferAgeCounter const& mAgeCounter;
     std::unique_ptr<DescriptorInfinitePool> mDescriptorPool;
-    std::pair<VulkanAttachment, VkDescriptorImageInfo> mInputAttachment;
+    VulkanDescriptorSet::InputAttachment mInputAttachment;
     DescriptorSetArray mStashedSets = {};
 
     // What vkCmdBindDescriptorSets has bound in the command buffer of age `age`. Descriptor set

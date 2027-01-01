@@ -140,11 +140,9 @@ public:
 
     VkDescriptorSet obtainSet(VkDescriptorSetLayout vklayout) {
         auto itr = findSets(vklayout);
-        if (itr != mUnused.end()) {
-            // If we don't have any unused, then just return an empty handle.
-            if (itr->second.empty()) {
-                return VK_NULL_HANDLE;
-            }
+        // The list of unused sets is empty once they have all been reused, in which case new sets
+        // can still be allocated until the pool reaches its capacity.
+        if (itr != mUnused.end() && !itr->second.empty()) {
             std::vector<VkDescriptorSet>& sets = itr->second;
             auto set = sets.back();
             sets.pop_back();
@@ -289,6 +287,7 @@ void VulkanDescriptorSetCache::terminate() noexcept{
     mDescriptorPool.reset();
     mStashedSets = {};
     mLastBoundInfo = {};
+    mInputAttachment = {};
 }
 
 // bind() is not really binding the set but just stashing until we have all the info
@@ -335,6 +334,16 @@ void VulkanDescriptorSetCache::commit(VulkanCommandBuffer* commands,
             [&](size_t index) -> fvkmemory::resource_ptr<VulkanDescriptorSet> const& {
         return mStashedSets[index] ? mStashedSets[index] : last.boundSets[index];
     };
+
+    // This must come first, because it may replace the VkDescriptorSet of a set.
+    if (UTILS_UNLIKELY(mInputAttachment.view != VK_NULL_HANDLE)) {
+        setMask.forEachSetBit([&](size_t index) {
+            auto const& set = getSet(index);
+            if (set && set->mLayout->count.inputAttachment > 0) {
+                updateInputAttachment(set);
+            }
+        });
+    }
 
     // Work out which sets need to be bound. setMask indicates the sets the draw uses, and
     // bindMask the ones that actually need a vkCmdBindDescriptorSets. This must go in ascending
@@ -471,11 +480,40 @@ void VulkanDescriptorSetCache::updateSampler(fvkmemory::resource_ptr<VulkanDescr
 }
 
 void VulkanDescriptorSetCache::updateInputAttachment(
-        fvkmemory::resource_ptr<VulkanDescriptorSet> set,
-        VulkanAttachment const& attachment) noexcept {
-    // TOOD: fill this in.
-}
+        fvkmemory::resource_ptr<VulkanDescriptorSet> set) noexcept {
+    if (set->mSets[set->mCurrentSetIndex].inputAttachment == mInputAttachment) {
+        return;
+    }
 
+    // A VkDescriptorSet can't be updated while a command buffer uses it, e.g. when a material
+    // instance is used by several views, or by consecutive frames whose color buffers differ.
+    if (mAgeCounter.isInFlight(set->mSets[set->mCurrentSetIndex].ages)) {
+        cloneSet(set, {});
+    }
+
+    VkDescriptorImageInfo const info = {
+        .sampler = VK_NULL_HANDLE,
+        .imageView = mInputAttachment.view,
+        // The attachment is both an input and a color attachment, see VulkanFboCache.
+        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+    };
+    foldBitsInHalf(set->mLayout->bitmask.inputAttachment).forEachSetBit([&](size_t binding) {
+        VkWriteDescriptorSet const descriptorWrite = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set->getVkSet(),
+            .dstBinding = uint32_t(binding),
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+            .pImageInfo = &info,
+        };
+        vkUpdateDescriptorSets(mDevice, 1, &descriptorWrite, 0, nullptr);
+    });
+
+    // The texture is deliberately not acquired by the set, because a set can outlive the
+    // attachments it's used with by a lot (e.g. after a resize). The command buffer already keeps
+    // the render target, and therefore its attachments, alive.
+    set->mSets[set->mCurrentSetIndex].inputAttachment = mInputAttachment;
+}
 
 fvkmemory::resource_ptr<VulkanDescriptorSet> VulkanDescriptorSetCache::createSet(
         Handle<HwDescriptorSet> handle, fvkmemory::resource_ptr<VulkanDescriptorSetLayout> layout) {

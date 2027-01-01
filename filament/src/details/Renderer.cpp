@@ -901,11 +901,44 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
     // whether we're scaled at all
     bool scaled = any(notEqual(scale, float2(1.0f)));
 
+    // vp is the user defined viewport within the View
+    filament::Viewport const& vp = view.getViewport();
+
+    // svp is the "rendering" viewport. That is the viewport after dynamic-resolution is applied
+    // as well as other adjustment, such as the guard band.
+    filament::Viewport svp = {
+            0, 0, // this is ignored
+            uint32_t(float(vp.width ) * scale.x),
+            uint32_t(float(vp.height) * scale.y)
+    };
+    if (svp.empty()) {
+        return;
+    }
+
+    // If fxaa and scaling are not enabled, we're essentially in a very fast rendering path -- in
+    // this case, we would need an extra blit to "resolve" the buffer padding (because there are no
+    // other pass that can do it as a side effect). In this case, it is better to skip the padding,
+    // which won't be helping much.
+    const bool noBufferPadding = (isSubpassPossible &&
+            !hasFXAA && !scaled) || engine.debug.renderer.disable_buffer_padding;
+
+    // Whether the color buffer is larger than svp, see below.
+    const bool hasBufferPadding = hasPostProcess && !noBufferPadding &&
+            (guardBandOptions.enabled || svp.width % 16u != 0 || svp.height % 16u != 0);
+
+    // When color grading is a pass of its own, it also removes the padding of the color buffer.
+    // As a subpass it can't, so the vignette is computed for the padded buffer, and FXAA filters
+    // the edges of the image with the padding.
+    // TODO: fix this, and remove this restriction, which only applies to Vulkan so that the other
+    //       backends keep the performance they had.
+    const bool isSubpassAccurate =
+            !(hasBufferPadding && engine.getBackend() == Backend::VULKAN);
+
     // asSubpass is disabled with TAA (although it's supported) because performance was degraded
     // on qualcomm hardware -- we might need a backend dependent toggle at some point
     const PostProcessManager::ColorGradingConfig colorGradingConfig{
             .asSubpass =
-                    isSubpassPossible &&
+                    isSubpassPossible && isSubpassAccurate &&
                     mIsFrameBufferFetchSupported &&
                     !engine.debug.renderer.disable_subpasses,
             .customResolve =
@@ -924,33 +957,12 @@ void FRenderer::renderJob(DriverApi& driver, LinearAllocatorArena& arena, FView&
     // by construction (msaaSampleCount) both asSubpass and customResolve can't be true
     assert_invariant(colorGradingConfig.asSubpass + colorGradingConfig.customResolve < 2);
 
-    // vp is the user defined viewport within the View
-    filament::Viewport const& vp = view.getViewport();
-
-    // svp is the "rendering" viewport. That is the viewport after dynamic-resolution is applied
-    // as well as other adjustment, such as the guard band.
-    filament::Viewport svp = {
-            0, 0, // this is ignored
-            uint32_t(float(vp.width ) * scale.x),
-            uint32_t(float(vp.height) * scale.y)
-    };
-    if (svp.empty()) {
-        return;
-    }
-
     FColorGrading const* const colorGrading = hasColorGrading ? view.getColorGrading() : nullptr;
 
     // xvp is the viewport relative to svp containing the "interesting" rendering
     filament::Viewport xvp = svp;
 
     CameraInfo cameraInfo = view.computeCameraInfo(engine);
-
-    // If fxaa and scaling are not enabled, we're essentially in a very fast rendering path -- in
-    // this case, we would need an extra blit to "resolve" the buffer padding (because there are no
-    // other pass that can do it as a side effect). In this case, it is better to skip the padding,
-    // which won't be helping much.
-    const bool noBufferPadding = (isSubpassPossible &&
-            !hasFXAA && !scaled) || engine.debug.renderer.disable_buffer_padding;
 
     // guardBand must be a multiple of 16 to guarantee the same exact rendering up to 4 mip levels.
     float const guardBand = guardBandOptions.enabled ? 16.0f : 0.0f;

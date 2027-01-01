@@ -29,6 +29,8 @@
 #include "shaders/SibGenerator.h"
 
 #include <private/filament/DescriptorSets.h>
+#include <private/filament/SamplerInterfaceBlock.h>
+#include <private/filament/SubpassInfo.h>
 
 #include <filament/MaterialEnums.h>
 
@@ -122,11 +124,12 @@ static const char* prettyPrintSamplerType(SamplerType const type) {
     }
 }
 
-DescriptorSetLayout getPerMaterialDescriptorSet(SamplerInterfaceBlock const& sib) noexcept {
+DescriptorSetLayout getPerMaterialDescriptorSet(SamplerInterfaceBlock const& sib,
+        SubpassInfo const& subpass) noexcept {
     auto const& samplers = sib.getSamplerInfoList();
 
     DescriptorSetLayout layout;
-    layout.descriptors.reserve(1 + samplers.size());
+    layout.descriptors.reserve(1 + samplers.size() + (subpass.isValid ? 1 : 0));
 
     layout.descriptors.push_back(DescriptorSetLayoutDescriptor{ DescriptorType::UNIFORM_BUFFER,
         ShaderStageFlags::VERTEX | ShaderStageFlags::FRAGMENT,
@@ -143,6 +146,12 @@ DescriptorSetLayout getPerMaterialDescriptorSet(SamplerInterfaceBlock const& sib
             descriptor.type = descriptor_sets::getDescriptorType(sampler.type, sampler.format);
         }
         layout.descriptors.push_back(descriptor);
+    }
+
+    if (subpass.isValid) {
+        layout.descriptors.push_back(DescriptorSetLayoutDescriptor{
+            DescriptorType::INPUT_ATTACHMENT, ShaderStageFlags::FRAGMENT, subpass.binding,
+            DescriptorFlags::NONE, 0 });
     }
 
     return layout;
@@ -166,7 +175,8 @@ static void collectDescriptorsForSet(DescriptorSetBindingPoints set,
             case DescriptorSetBindingPoints::PER_RENDERABLE:
                 return descriptor_sets::getPerRenderableLayout();
             case DescriptorSetBindingPoints::PER_MATERIAL:
-                return getPerMaterialDescriptorSet(config.materialInfo->sib);
+                return getPerMaterialDescriptorSet(config.materialInfo->sib,
+                        config.materialInfo->subpass);
             default:
                 return DescriptorSetLayout {};
         }
@@ -191,8 +201,14 @@ static void collectDescriptorsForSet(DescriptorSetBindingPoints set,
             SamplerInterfaceBlock::filterSamplerList(std::move(samplerList), descriptorSetLayout);
 
     // helper to get the name of a descriptor for this set, given a binding.
-    auto getDescriptorName = [set, &descriptorSetSamplerList](descriptor_binding_t binding) {
+    auto getDescriptorName = [set, &material, &descriptorSetSamplerList](
+            descriptor_binding_t binding) {
         if (set == DescriptorSetBindingPoints::PER_MATERIAL) {
+            SubpassInfo const& subpass = material.subpass;
+            if (subpass.isValid && subpass.binding == binding) {
+                return SamplerInterfaceBlock::generateUniformName(
+                        subpass.block.c_str(), subpass.name.c_str());
+            }
             auto pos = std::find_if(descriptorSetSamplerList.begin(), descriptorSetSamplerList.end(),
                     [&](const auto& entry) { return entry.binding == binding; });
             if (pos == descriptorSetSamplerList.end()) {
@@ -506,7 +522,8 @@ void GLSLPostProcessor::spirvToMsl(const SpirvBlob* spirv, std::string* outMsl,
             }
             switch (info.type) {
                 case DescriptorType::INPUT_ATTACHMENT:
-                    // TODO: Handle INPUT_ATTACHMENT case
+                    // Subpass inputs are read with programmable blending (i.e. [[color(n)]]), so
+                    // they're not part of the argument buffer.
                     break;
                 case DescriptorType::UNIFORM_BUFFER:
                 case DescriptorType::SHADER_STORAGE_BUFFER: {

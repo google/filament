@@ -147,6 +147,9 @@ private:
     // buffer level.
     void endCommandRecording();
 
+    // Sets the initial state of the current subpass.
+    void initializeSubpassState();
+
     // Invalidates all the states whose scope is at the command buffer level
     // (pipeline, descriptor sets, etc..).
     void invalidateBoundState();

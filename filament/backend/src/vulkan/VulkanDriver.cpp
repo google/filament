@@ -1218,6 +1218,17 @@ void VulkanDriver::createProgramR(Handle<HwProgram> ph, Program&& program, utils
         return;
     }
 
+    // Prewarming uses dynamic rendering, which doesn't support input attachments (unless
+    // VK_KHR_dynamic_rendering_local_read is enabled).
+    for (auto const& layoutBinding : program.getDescriptorSetLayouts()) {
+        auto const& descriptors = layoutBinding.layout.descriptors;
+        if (std::any_of(descriptors.begin(), descriptors.end(), [](auto const& descriptor) {
+                return descriptor.type == DescriptorType::INPUT_ATTACHMENT;
+            })) {
+            return;
+        }
+    }
+
     // If async prewarming is enabled, let's find the proper layout and build the pipeline.
     std::array<resource_ptr<VulkanDescriptorSetLayout>, MAX_DESCRIPTOR_SET_COUNT> layouts {};
     VulkanDescriptorSetLayout::DescriptorSetLayoutArray vkLayouts {};
@@ -2030,9 +2041,7 @@ bool VulkanDriver::isRenderTargetFormatSupported(TextureFormat format) {
 }
 
 bool VulkanDriver::isFrameBufferFetchSupported() {
-    // TODO: we must fix this before landing descriptor set change.  Otherwise, the scuba tests will fail.
-    //return true;
-    return false;
+    return true;
 }
 
 bool VulkanDriver::isFrameBufferFetchMultiSampleSupported() {
@@ -2529,11 +2538,6 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
     // the non-sampling case.
     VkCommandBuffer const cmdbuffer = commandBuffer->buffer();
 
-    // Scissor is reset with each render pass
-    // This also takes care of VUID-vkCmdDrawIndexed-None-07832.
-    VkRect2D const scissor{ .offset = { 0, 0 }, .extent = extent };
-    vkCmdSetScissor(cmdbuffer, 0, 1, &scissor);
-
     VulkanLayout currentDepthStencilLayout = VulkanLayout::UNDEFINED;
     TargetBufferFlags clearVal = params.flags.clear;
     TargetBufferFlags discardEndVal = params.flags.discardEnd;
@@ -2688,7 +2692,6 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
     };
 
     rt->transformViewportToPlatform(&viewport);
-    vkCmdSetViewport(cmdbuffer, 0, 1, &viewport);
 
     mCurrentRenderPass = {
         .commandBuffer = commandBuffer,
@@ -2696,7 +2699,26 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         .renderPass = renderPass,
         .params = params,
         .currentSubpass = 0,
+        .viewport = viewport,
+        // Scissor is reset with each render pass
+        // This also takes care of VUID-vkCmdDrawIndexed-None-07832.
+        .scissor = { .offset = { 0, 0 }, .extent = extent },
     };
+
+    initializeSubpassState();
+}
+
+void VulkanDriver::initializeSubpassState() {
+    VkCommandBuffer const cmdbuffer = mCurrentRenderPass.commandBuffer->buffer();
+    vkCmdSetViewport(cmdbuffer, 0, 1, &mCurrentRenderPass.viewport);
+    vkCmdSetScissor(cmdbuffer, 0, 1, &mCurrentRenderPass.scissor);
+
+    // With multiview, all the state of the command buffer (besides the render pass) is undefined at
+    // the beginning of each subpass.
+    if (UTILS_UNLIKELY(mCurrentRenderPass.renderTarget->isMultiview())) {
+        mPipelineCache.resetBoundPipeline();
+        mDescriptorSetCache.invalidateBindings();
+    }
 }
 
 void VulkanDriver::endRenderPass(int) {
@@ -2719,6 +2741,7 @@ void VulkanDriver::endRenderPass(int) {
     mCurrentRenderPass.renderPass = {};
     mCurrentRenderPass.commandBuffer = nullptr;
 
+    mDescriptorSetCache.resetInputAttachment();
     mPipelineCache.resetBoundDynamicState();
     mPipelineCache.unbindRenderPass();
 }
@@ -2737,13 +2760,19 @@ void VulkanDriver::nextSubpass(int) {
 
     vkCmdNextSubpass(mCurrentRenderPass.commandBuffer->buffer(),
             VK_SUBPASS_CONTENTS_INLINE);
+    initializeSubpassState();
 
     mPipelineCache.bindRenderPass(mCurrentRenderPass.renderPass,
             ++mCurrentRenderPass.currentSubpass);
 
     if (mCurrentRenderPass.params.subpassMask & 0x1) {
+        // See isFrameBufferFetchMultiSampleSupported().
+        assert_invariant(renderTarget->getSamples() == 1);
         VulkanAttachment& subpassInput = renderTarget->getColor(0);
-        mDescriptorSetCache.updateInputAttachment({}, subpassInput);
+        mDescriptorSetCache.setInputAttachment({
+            .view = subpassInput.getImageView(),
+            .storageId = subpassInput.texture->getStorageId(),
+        });
     }
 }
 
@@ -3327,6 +3356,7 @@ void VulkanDriver::scissor(Viewport scissorBox) {
     auto rt = mCurrentRenderPass.renderTarget;
     rt->transformClientRectToPlatform(&scissor);
     vkCmdSetScissor(cmdbuffer, 0, 1, &scissor);
+    mCurrentRenderPass.scissor = scissor;
 }
 
 void VulkanDriver::beginTimerQuery(Handle<HwTimerQuery> tqh) {

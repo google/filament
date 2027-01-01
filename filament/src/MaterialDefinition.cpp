@@ -30,6 +30,7 @@
 #include <private/filament/DescriptorSets.h>
 #include <private/filament/EngineEnums.h>
 #include <private/filament/PushConstantInfo.h>
+#include <private/filament/SubpassInfo.h>
 
 #include <filament/MaterialEnums.h>
 
@@ -202,6 +203,28 @@ std::unique_ptr<MaterialDefinition> MaterialDefinition::create(FEngine& engine,
             LOG(ERROR) << "The material '" << name.c_str_safe()
                        << "' has a sampler binding (" << +sampler.binding
                        << ") that does not match its descriptor set layout.";
+            return nullptr;
+        }
+    }
+
+    // Vulkan materials with a subpass input used to be built without a descriptor for that input,
+    // whose binding was also the one of the uniform buffer. Their version is the current one, so
+    // they can only be recognized by their layout. The other backends don't need the descriptor.
+    SubpassInfo subpass;
+    if (engine.getBackend() == Backend::VULKAN && parser->getSubpasses(&subpass) &&
+            subpass.isValid) {
+        bool const found = std::any_of(layoutDescriptors.begin(), layoutDescriptors.end(),
+                [&subpass](DescriptorSetLayoutDescriptor const& d) {
+                    return d.binding == subpass.binding &&
+                            d.type == DescriptorType::INPUT_ATTACHMENT &&
+                            any(d.stageFlags & ShaderStageFlags::FRAGMENT);
+                });
+        if (!found) {
+            CString name;
+            parser->getName(&name);
+            LOG(ERROR) << "The material '" << name.c_str_safe()
+                       << "' has a subpass input without a descriptor. It must be recompiled with "
+                          "the latest version of matc.";
             return nullptr;
         }
     }

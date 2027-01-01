@@ -203,6 +203,18 @@ public:
     bool isLayoutDirty = false;
     bool isAnExternalSamplerBound = false;
 
+    // The attachment that the subpass input of a VkDescriptorSet refers to. This doesn't keep the
+    // texture alive, so a VkImageView isn't enough to identify an attachment: its handle can be
+    // reused once the texture is destroyed.
+    struct InputAttachment {
+        VkImageView view = VK_NULL_HANDLE;
+        uint64_t storageId = 0; // see VulkanTexture::getStorageId()
+
+        bool operator==(InputAttachment const& rhs) const noexcept {
+            return view == rhs.view && storageId == rhs.storageId;
+        }
+    };
+
 private:
     friend class VulkanDescriptorSetCache;
 
@@ -227,6 +239,8 @@ private:
         // have completed before the VkDescriptorSet can be recycled. A single fence would not do,
         // because the regular and the protected queues may complete out of order.
         fvkutils::AgeSet ages;
+        // What was last written to the input attachment binding of this VkDescriptorSet, if any.
+        InputAttachment inputAttachment;
     };
 
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> mLayout;
@@ -332,6 +346,10 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
 
     inline uint8_t getSamples() const {
         return mInfo->baseRpKey.samples;
+    }
+
+    inline bool isMultiview() const {
+        return mInfo->baseRpKey.viewCount > 1;
     }
 
     uint8_t getColorTargetCount(VulkanRenderPassContext const& pass) const;

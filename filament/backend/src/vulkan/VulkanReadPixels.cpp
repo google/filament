@@ -235,7 +235,7 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
 #if FVK_ENABLED(FVK_DEBUG_READ_PIXELS)
     FVK_LOGD << "readPixels created staging area buffer"
              << " to copy from image=" << srcTexture->getVkImage()
-             << " src-layout=" << srcTexture->getLayout(level, layer);
+             << " src-layout=" << srcTexture->getLayout(layer, level);
 #endif
 
     VkDeviceMemory stagingMemory;
@@ -297,7 +297,7 @@ void VulkanReadPixels::run(fvkmemory::resource_ptr<VulkanTexture> srcTexture, ui
     // needed: those are for ordering across queues.
     //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-pipeline-barriers
     //   https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-submission-order
-    VulkanLayout const srcLayout = srcTexture->getLayout(level, layer);
+    VulkanLayout const srcLayout = srcTexture->getLayout(layer, level);
     if (!srcTexture->transitionLayout(cmdbuffer, srcRange, VulkanLayout::TRANSFER_SRC)) {
         // transitionLayout() emits nothing when the image is already in TRANSFER_SRC, which would
         // leave this command buffer with no barrier at all, and therefore nothing tying the copy to
