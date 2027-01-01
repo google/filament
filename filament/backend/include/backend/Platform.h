@@ -177,6 +177,7 @@ public:
         using time_point_ns = int64_t;
         static constexpr time_point_ns INVALID = -1;    //!< value not supported
         static constexpr time_point_ns PENDING = -2;    //!< value not yet available
+        static constexpr time_point_ns INITIAL = -3;    //!< caller-side state before the first result
 
         /**
          * The time the application requested this frame be presented.
