@@ -60,9 +60,8 @@ public:
         // By default, place the ground plane so that it aligns with the targetPosition position.
         // This is used only when PANNING.
         if (resolved.groundPlane == vec4(0)) {
-            const FLOAT d = length(resolved.targetPosition);
             const vec3 n = normalize(resolved.orbitHomePosition - resolved.targetPosition);
-            resolved.groundPlane = vec4(n, -d);
+            resolved.groundPlane = vec4(n, dot(n, resolved.targetPosition));
         }
 
         Base::setProperties(resolved);
@@ -77,7 +76,14 @@ public:
         mGrabWinX = x;
         mGrabWinY = y;
         mGrabFar = Base::raycastFarPlane(x, y);
-        Base::raycast(x, y, &mGrabScene);
+        if (!Base::raycast(x, y, &mGrabScene)) {
+            // The ground plane is one-sided, so rays miss it when the camera is behind it. Grab the
+            // point that is as deep as the pivot instead.
+            vec3 origin, dir;
+            Base::getRay(x, y, &origin, &dir);
+            const vec3 gaze = normalize(Base::mTarget - Base::mEye);
+            mGrabScene = origin + dir * (dot(mPivot - origin, gaze) / dot(dir, gaze));
+        }
     }
 
     void grabUpdate(int x, int y) override {
@@ -99,7 +105,7 @@ public:
 
         if (mGrabState == PANNING) {
             const FLOAT ulen = distance(mGrabScene, mGrabEye);
-            const FLOAT vlen = distance(mGrabFar, mGrabScene);
+            const FLOAT vlen = distance(mGrabFar, mGrabEye);
             const vec3 translation = (mGrabFar - Base::raycastFarPlane(x, y)) * ulen / vlen;
             mPivot = mGrabPivot + translation;
             Base::mEye = mGrabEye + translation;

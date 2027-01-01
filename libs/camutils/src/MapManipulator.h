@@ -59,7 +59,7 @@ public:
     void grabUpdate(int x, int y) override {
         if (mGrabbing) {
             const FLOAT ulen = distance(mGrabScene, mGrabEye);
-            const FLOAT vlen = distance(mGrabFar, mGrabScene);
+            const FLOAT vlen = distance(mGrabFar, mGrabEye);
             const vec3 translation = (mGrabFar - Base::raycastFarPlane(x, y)) * ulen / vlen;
             const vec3 eyePosition = mGrabEye + translation;
             const vec3 targetPosition = mGrabTarget + translation;
