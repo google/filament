@@ -48,6 +48,7 @@
 #include <backend/DriverEnums.h>
 #include <backend/Handle.h>
 
+#include <utils/bitset.h>
 #include <utils/Entity.h>
 #include <utils/EntityManager.h>
 #include <utils/Range.h>
@@ -103,6 +104,11 @@ public:
         uint32_t size = 0;
     };
 
+    struct DescriptorTextureUpdate {
+        DescriptorSetHandle dsh;
+        descriptor_binding_t binding = 0;
+    };
+
     struct DescriptorBind {
         DescriptorSetHandle dsh;
         descriptor_set_t set = 0;
@@ -146,6 +152,11 @@ public:
         descriptorBufferUpdates.push_back({ dsh, binding, boh, offset, size });
     }
 
+    void updateDescriptorSetTexture(DescriptorSetHandle dsh, descriptor_binding_t binding,
+            TextureHandle, SamplerParams) {
+        descriptorTextureUpdates.push_back({ dsh, binding });
+    }
+
     void bindDescriptorSet(DescriptorSetHandle dsh, descriptor_set_t set,
             DescriptorSetOffsetArray&& offsets) {
         uint32_t const dynamicOffset0 = offsets.empty() ? 0u : offsets[0];
@@ -160,6 +171,7 @@ public:
         createdBuffers.clear();
         uploads.clear();
         descriptorBufferUpdates.clear();
+        descriptorTextureUpdates.clear();
         descriptorBinds.clear();
         draws.clear();
     }
@@ -167,6 +179,7 @@ public:
     std::vector<CreatedBuffer> createdBuffers;
     std::vector<BufferUpload> uploads;
     std::vector<DescriptorBufferUpdate> descriptorBufferUpdates;
+    std::vector<DescriptorTextureUpdate> descriptorTextureUpdates;
     std::vector<DescriptorBind> descriptorBinds;
     std::vector<IndexedDraw> draws;
 };
@@ -295,12 +308,13 @@ protected:
         return vr;
     }
 
-    RenderPass buildDepthPass(Range<uint32_t> vr) {
+    RenderPass buildDepthPass(Range<uint32_t> vr, DynamicSpecConstKey specKey = {}) {
         return RenderPassBuilder{ mCommandArena }
                 .geometry(mSceneCache.renderableData, vr)
                 .camera({ 0.0f, 0.0f, 5.0f }, { 0.0f, 0.0f, -1.0f })
                 .commandTypeFlags(RenderPass::CommandTypeFlags::SSAO)
                 .variant(Variant{ Variant::DEPTH_VARIANT })
+                .dynamicSpecConstKey(specKey)
                 .visibilityMask(0x1)
                 .build(*mFEngine, mDriverApi);
     }
@@ -505,9 +519,13 @@ TEST_F(RenderPassAutoInstancingTest, MultiChunkAutoInstancingAndDynamicOffsets) 
     }
 
     // Verify descriptor-set bound range and dynamic offsets stay strictly within uboByteCount.
-    ASSERT_EQ(mSpyDriver.descriptorBufferUpdates.size(), 1u);
-    DescriptorSetHandle const instancedDsh = mSpyDriver.descriptorBufferUpdates[0].dsh;
-    uint32_t const boundRange = mSpyDriver.descriptorBufferUpdates[0].size;
+    auto const objectUniforms = std::find_if(mSpyDriver.descriptorBufferUpdates.begin(),
+            mSpyDriver.descriptorBufferUpdates.end(), [](auto const& update) {
+                return update.binding == +PerRenderableBindingPoints::OBJECT_UNIFORMS;
+            });
+    ASSERT_NE(objectUniforms, mSpyDriver.descriptorBufferUpdates.end());
+    DescriptorSetHandle const instancedDsh = objectUniforms->dsh;
+    uint32_t const boundRange = objectUniforms->size;
     EXPECT_EQ(boundRange, sizeof(PerRenderableUib));
 
     std::vector<uint32_t> perRenderableOffsets;
@@ -610,4 +628,51 @@ TEST_F(RenderPassAutoInstancingTest, DifferentFogStatesAreNotMerged) {
     DynamicSpecConstKey fog;
     fog.setFog(true);
     expectNotMerged(0, fog);
+}
+
+// A program can declare any binding of the per-renderable layout.
+TEST_F(RenderPassAutoInstancingTest, InstancedDescriptorSetFillsEveryBinding) {
+    MaterialInstance* const sharedMi = createMaterialInstance();
+    addRenderable(sharedMi, 1.0f);
+    addRenderable(sharedMi, 2.0f);
+
+    Range<uint32_t> const vr = prepareScene();
+    flushAndExecute();
+    mSpyDriver.resetSpyRecords();
+
+    RenderPass pass = buildDepthPass(vr);
+    ASSERT_EQ(std::distance(pass.begin(), pass.end()), 1);
+    pass.finalize(*mFEngine, mDriverApi);
+    flushAndExecute();
+
+    DescriptorSetHandle const instancedDsh = pass.begin()->info.dsh;
+    ASSERT_TRUE(bool(instancedDsh));
+
+    utils::bitset64 filled;
+    for (auto const& update : mSpyDriver.descriptorBufferUpdates) {
+        if (update.dsh == instancedDsh) {
+            filled.set(update.binding);
+        }
+    }
+    for (auto const& update : mSpyDriver.descriptorTextureUpdates) {
+        if (update.dsh == instancedDsh) {
+            filled.set(update.binding);
+        }
+    }
+    EXPECT_EQ(filled, mFEngine->getPerRenderableDescriptorSetLayout().getValidDescriptors());
+}
+
+// Depth programs take none of the color pass specializations.
+TEST_F(RenderPassAutoInstancingTest, DepthCommandsDropColorSpecializations) {
+    MaterialInstance* const sharedMi = createMaterialInstance();
+    addRenderable(sharedMi, 1.0f);
+    addRenderable(sharedMi, 2.0f);
+
+    Range<uint32_t> const vr = prepareScene();
+    DynamicSpecConstKey const everyBit{
+        DynamicSpecConstKey::type_t(DYNAMIC_SPEC_CONST_KEY_COUNT - 1) };
+    RenderPass pass = buildDepthPass(vr, everyBit);
+    ASSERT_EQ(std::distance(pass.begin(), pass.end()), 1);
+    EXPECT_EQ(pass.begin()->info.instanceCount, 2u);
+    EXPECT_EQ(pass.begin()->info.dynamicSpecConstKey.key, 0u);
 }

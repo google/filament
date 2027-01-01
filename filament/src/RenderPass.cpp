@@ -22,8 +22,10 @@
 
 #include "components/RenderableManager.h"
 
+#include "details/Engine.h"
 #include "details/Material.h"
 #include "details/MaterialInstance.h"
+#include "details/MorphTargetBuffer.h"
 #include "details/View.h"
 
 #include <private/filament/EngineEnums.h>
@@ -414,10 +416,7 @@ void RenderPass::finalize(FEngine const& engine, DriverApi& driver) {
             driver.createBufferObject(uboSize,
                     BufferObjectBinding::UNIFORM, BufferUsage::STATIC), driver };
 
-        // We also need a descriptor-set to hold the custom UBO. This works because
-        // we currently assume the descriptor-set only needs to hold this UBO in the
-        // instancing case (it wouldn't be true if we supported skinning/morphing, and
-        // in this case we would need to preserve the default descriptor-set content).
+        // We also need a descriptor-set to hold the custom UBO.
         // This has the same lifetime as the UBO (see above).
 
         mInstancedDescriptorSetHandle = DescriptorSetSharedHandle{
@@ -427,6 +426,25 @@ void RenderPass::finalize(FEngine const& engine, DriverApi& driver) {
         driver.updateDescriptorSetBuffer(mInstancedDescriptorSetHandle,
                 +PerRenderableBindingPoints::OBJECT_UNIFORMS,
                 mInstancedUboHandle, 0, sizeof(PerRenderableUib));
+
+        // Instanced draws have no skinning or morphing, but their program may still declare
+        // these bindings. Same dummies as FView::mCommonRenderableDescriptorSet.
+        FMorphTargetBuffer const* const dummyMtb = engine.getDummyMorphTargetBuffer();
+        driver.updateDescriptorSetBuffer(mInstancedDescriptorSetHandle,
+                +PerRenderableBindingPoints::BONES_UNIFORMS,
+                engine.getDummyUniformBuffer(), 0, sizeof(PerRenderableBoneUib));
+        driver.updateDescriptorSetBuffer(mInstancedDescriptorSetHandle,
+                +PerRenderableBindingPoints::MORPHING_UNIFORMS,
+                engine.getDummyUniformBuffer(), 0, sizeof(PerRenderableMorphingUib));
+        driver.updateDescriptorSetTexture(mInstancedDescriptorSetHandle,
+                +PerRenderableBindingPoints::MORPH_TARGET_POSITIONS,
+                dummyMtb->getPositionsHandle(), {});
+        driver.updateDescriptorSetTexture(mInstancedDescriptorSetHandle,
+                +PerRenderableBindingPoints::MORPH_TARGET_TANGENTS,
+                dummyMtb->getTangentsHandle(), {});
+        driver.updateDescriptorSetTexture(mInstancedDescriptorSetHandle,
+                +PerRenderableBindingPoints::BONES_INDICES_AND_WEIGHTS,
+                engine.getZeroTexture(), {});
 
         driver.updateBufferObjectUnsynchronized(
                 mInstancedUboHandle, std::move(mInstancingStagingBuffer), 0);
@@ -637,9 +655,8 @@ RenderPass::Command* RenderPass::generateCommandsImpl(CommandTypeFlags extraFlag
     Command cmd;
 
     if constexpr (isDepthPass) {
+        assert_invariant(Variant::isValidDepthVariant(variant));
         cmd.info.materialVariant = variant;
-        cmd.info.dynamicSpecConstKey = DynamicSpecConstKey::filterProgramSpecKey(
-                variant, specKey, MaterialDomain::SURFACE, true);
         cmd.info.rasterState = {};
         cmd.info.rasterState.colorWrite = depthColorWrite;
         cmd.info.rasterState.depthWrite = !motionVectorsReuseDepth;
@@ -875,8 +892,7 @@ RenderPass::Command* RenderPass::generateCommandsImpl(CommandTypeFlags extraFlag
                 // others only write depth, as occluders (including materials without a MOT
                 // variant). When a channel clears the depth buffer mid-pass, static renderables
                 // with a MOT variant also write their (zero) motion vectors to overwrite any
-                // previous channel's motion vectors. Note that the dynamic specialization constants
-                // key, computed above for the DEPTH variant, is the same with MOT.
+                // previous channel's motion vectors.
                 bool const mot = isMotionVectorsPass &&
                         ((renderableMoved | motionVectorsChannelDepthClear) &
                          ma->hasMotionVectorsVariant());
@@ -887,6 +903,14 @@ RenderPass::Command* RenderPass::generateCommandsImpl(CommandTypeFlags extraFlag
                 if (isMotionVectorsPass) {
                     cmd.info.materialVariant.setMotionVectors(mot);
                 }
+
+                // The specialization depends on the material, like in setupColorCommand().
+                // Materials never change a depth variant.
+                auto const resolved = ma->getDefinition().resolveProgram(
+                        cmd.info.materialVariant, renderableSpecKey);
+                assert_invariant(resolved.variant == cmd.info.materialVariant);
+                cmd.info.dynamicSpecConstKey = resolved.specKey;
+
                 cmd.info.rasterState.colorWrite = depthColorWrite | mot;
                 cmd.info.rasterState.culling = cullingMode;
 

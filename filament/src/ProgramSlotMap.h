@@ -59,7 +59,7 @@ public:
     uint32_t size() const noexcept { return mSize; }
 
     // `specKey` must be filtered (see MaterialDefinition::filterProgramSpecKey()), panics if
-    // there's no slot. Depth variants ignore `specKey`.
+    // there's no slot. Depth variants ignore the `specKey` bits they don't support.
     Index map(Variant const variant, DynamicSpecConstKey const specKey) const {
         uint16_t const slot = lookup(variant, specKey);
         if (UTILS_VERY_UNLIKELY(slot == NO_SLOT)) {
