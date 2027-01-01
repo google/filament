@@ -17,10 +17,10 @@
 #ifndef TNT_FILAMENT_BACKEND_VULKANPIPELINECACHE_H
 #define TNT_FILAMENT_BACKEND_VULKANPIPELINECACHE_H
 
-#include "CallbackManager.h"
 #include "CompilerThreadPool.h"
 #include "VulkanCommands.h"
 
+#include <backend/CallbackHandler.h>
 #include <backend/DriverEnums.h>
 #include <backend/TargetBufferInfo.h>
 
@@ -30,14 +30,18 @@
 #include <utils/compiler.h>
 #include <utils/CString.h>
 #include <utils/Hash.h>
+#include <utils/Mutex.h>
 
 #include <tsl/robin_map.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <type_traits>
 
 namespace test {
+struct PipelineCacheTestPeer;
 struct SkipFrameTestPeer;
 } // namespace test
 
@@ -124,10 +128,11 @@ public:
                            StereoscopicType stereoscopicType, uint8_t stereoscopicViewCount,
                            CompilerPriorityQueue priority);
 
-    // Notifies the callback once all in-flight async cache prewarm jobs are complete.
-    // This typically signals that it is safe to use a material at draw time without
-    // hitching.
-    void addCachePrewarmCallback(CallbackHandler* handler,
+    // Notifies the callback once all previously queued async cache prewarm jobs of the same or
+    // higher urgency (<= priority) are complete (or have been canceled). This typically signals
+    // that it is safe to use a material at draw time without hitching.
+    void addCachePrewarmCallback(CompilerPriorityQueue priority,
+                                 CallbackHandler* handler,
                                  const CallbackHandler::Callback callback,
                                  void* user);
 
@@ -158,6 +163,7 @@ public:
     void gc() noexcept;
 
 private:
+    friend struct ::test::PipelineCacheTestPeer;
     friend struct ::test::SkipFrameTestPeer;
 
     // PIPELINE CACHE KEY
@@ -279,11 +285,16 @@ private:
 
     void bindDynamicState(VkCommandBuffer cmdbuffer, uint16_t dirtyMask);
 
+    // Marks a prewarm job complete and schedules any pending callbacks whose priority-aware
+    // watermark is now satisfied (outside mPrewarmCallbackLock).
+    void onPrewarmJobComplete(CompilerPriorityQueue priority, uint64_t jobId) noexcept;
+
     // Writes mPipelineCache to the platform's blob cache if its size changed. Returns false if the
     // data could not be read. Runs on the compiler thread, or in terminate() once it has stopped.
     bool savePipelineCache() noexcept;
 
     // Immutable state.
+    DriverBase& mDriver;
     VkDevice mDevice = VK_NULL_HANDLE;
 
     // Vuklan Driver pipeline cache handle. In the cases a pipeline has been  evicted by the `gc`,
@@ -301,6 +312,10 @@ private:
     uint32_t mPipelinesSeen = 0;
     Timestamp mPipelinesSeenAt = 0;
     std::atomic<bool> mPipelinesUnsaved = false;
+
+    // Whether a pipeline cache save job is currently queued or running on the compiler pool.
+    // Serializes access to mSavedCacheSize and mPlatform.insertBlob() across worker threads.
+    std::atomic<bool> mSaveInFlight = false;
 
     // Size of the data last read or written, so a save that finds the cache the same size writes
     // nothing. Only savePipelineCache() uses it after construction.
@@ -341,9 +356,29 @@ private:
     // pipeline compilation time.
     CompilerThreadPool mCompilerThreadPool;
 
-    // Callback manager that allows us to notify the frontend when a set of pipelines have
-    // been prewarmed, signifying that it is safe to compile pipelines at draw time.
-    CallbackManager mCallbackManager;
+    static constexpr size_t PRIORITY_COUNT = 3; // CRITICAL (0), HIGH (1), LOW (2)
+
+    struct PrewarmQueueTracker {
+        uint64_t submitted = 0;
+        uint64_t retired = 0;
+        std::deque<bool> completed;
+    };
+
+    struct PendingPrewarmCallback {
+        std::array<uint64_t, PRIORITY_COUNT> targets{};
+        CallbackHandler* handler = nullptr;
+        CallbackHandler::Callback callback = nullptr;
+        void* user = nullptr;
+    };
+
+    // Tracks cumulative prewarm job retirement per priority queue across multi-threaded workers
+    // so a ready callback never fires while any earlier-submitted job of the same or higher
+    // urgency is still running, without stalling urgent callbacks behind lower-priority backlogs.
+    utils::Mutex mPrewarmCallbackLock;
+    std::array<PrewarmQueueTracker, PRIORITY_COUNT> mPrewarmTrackers
+            UTILS_GUARDED_BY(mPrewarmCallbackLock);
+    std::array<std::deque<PendingPrewarmCallback>, PRIORITY_COUNT> mPendingPrewarmCallbacks
+            UTILS_GUARDED_BY(mPrewarmCallbackLock);
 
     // Cached context capabilities for dynamic state extensions
     bool const mHasVertexInputDynamicState;
@@ -351,6 +386,12 @@ private:
     bool const mHasDynamicState2;
     bool const mHasColorWriteEnable;
     bool const mHasPipelineProtectedAccess;
+
+    // Cached attachment formats for dynamic-rendering pipeline prewarming so worker threads never
+    // query physical device format properties.
+    VkFormat mPrewarmColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat mPrewarmDepthFormat = VK_FORMAT_UNDEFINED;
+    VkFormat mPrewarmStencilFormat = VK_FORMAT_UNDEFINED;
 
     // Total accumulated binary size (in bytes) of all entries currently in mPipelines.
     size_t mTotalPipelineBinarySize = 0;
