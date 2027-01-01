@@ -450,6 +450,20 @@ Java_com_google_android_filament_Engine_nDestroySwapChain(JNIEnv *env, jclass,
     });
 }
 
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_google_android_filament_Engine_nGetSwapChainNativeWindow(JNIEnv*, jclass,
+        jlong nativeEngine, jlong nativeObject) {
+    Engine* engine = (Engine*) nativeEngine;
+    SwapChain* obj = (SwapChain*) nativeObject;
+    return engine->isValid(obj) ? (jlong) obj->getNativeWindow() : 0;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_google_android_filament_Engine_nReleaseNativeWindow(JNIEnv*, jclass,
+        jlong nativeWindow) {
+    releaseNativeWindow((void*) nativeWindow);
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_google_android_filament_Engine_nDestroyEntity(JNIEnv*, jclass,
         jlong nativeEngine, jint entity_) {

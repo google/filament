@@ -310,6 +310,38 @@ public class Engine {
         swapChain.clearNativeObject();
     }
 
+    /**
+     * Destroys a {@link SwapChain} like {@link #destroySwapChain}, without waiting for the
+     * driver thread, and hands its native window reference to the caller.
+     *
+     * <p>A swap chain created with {@link #createSwapChain(Object)} holds a reference to the
+     * surface's {@code ANativeWindow}. {@link #destroySwapChain} releases it after waiting for
+     * pending commands to run. Here the caller closes the returned reference once the commands
+     * queued before this call have run: a {@link Fence} created after this call has signaled, or
+     * {@link #flushAndWait} has returned.</p>
+     *
+     * <p>While the Engine is paused (see {@link #setPaused}), queued commands do not run and such
+     * a Fence does not signal: keep the reference open until the Engine is resumed.</p>
+     *
+     * @param swapChain the {@link SwapChain} to destroy
+     * @return the window reference to close, or <code>null</code> if the swap chain holds none
+     *         (headless, or created with {@link #createSwapChainFromNativeSurface})
+     */
+    @Nullable
+    public NativeWindowReference destroySwapChainKeepingWindow(@NonNull SwapChain swapChain) {
+        boolean holdsWindow = Platform.get().validateSurface(swapChain.getNativeWindow());
+        long nativeWindow = holdsWindow ?
+                nGetSwapChainNativeWindow(getNativeObject(), swapChain.getNativeObject()) : 0;
+        assertDestroy(nDestroySwapChain(getNativeObject(), swapChain.getNativeObject(), false));
+        swapChain.clearNativeObject();
+        return nativeWindow != 0 ? new NativeWindowReference(nativeWindow) : null;
+    }
+
+    // Called by NativeWindowReference.close().
+    static void releaseNativeWindow(long nativeWindow) {
+        nReleaseNativeWindow(nativeWindow);
+    }
+
     public void destroyView(@NonNull View view) {
         assertDestroy(nDestroyView(getNativeObject(), view.getNativeObject()));
         view.clearNativeObject();
@@ -1554,6 +1586,8 @@ public class Engine {
     private static native boolean nDestroySkybox(long nativeEngine, long nativeSkybox);
     private static native boolean nDestroyStream(long nativeEngine, long nativeStream);
     private static native boolean nDestroySwapChain(long nativeEngine, long nativeSwapChain, boolean releaseNativeWindow);
+    private static native long nGetSwapChainNativeWindow(long nativeEngine, long nativeSwapChain);
+    private static native void nReleaseNativeWindow(long nativeWindow);
     private static native boolean nDestroyTexture(long nativeEngine, long nativeTexture);
     private static native boolean nDestroyVertexBuffer(long nativeEngine, long nativeVertexBuffer);
     private static native boolean nDestroyView(long nativeEngine, long nativeView);
