@@ -40,9 +40,7 @@
 #include <chrono>
 #include <functional>
 #include <list>
-#include <type_traits>
 #include <utility>
-#include <variant>
 
 namespace filament::backend {
 
@@ -73,12 +71,8 @@ struct VulkanCommandBuffer {
     VulkanCommandBuffer(VulkanCommandBuffer const&) = delete;
     VulkanCommandBuffer& operator=(VulkanCommandBuffer const&) = delete;
 
-    template <typename T,
-              typename = std::enable_if_t<
-                std::is_base_of_v<fvkmemory::Resource, T> ||
-                std::is_base_of_v<fvkmemory::ThreadSafeResource, T>>>
-    inline void acquire(fvkmemory::resource_ptr<T> resource) {
-        mResources.push_back(resource);
+    inline void acquire(fvkmemory::resource_ptr<fvkmemory::Resource> resource) {
+        mResources.push_back(std::move(resource));
     }
 
     void reset() noexcept;
@@ -125,9 +119,6 @@ struct VulkanCommandBuffer {
     }
 
 private:
-    using HeldResource = std::variant<fvkmemory::resource_ptr<Resource>,
-                                      fvkmemory::resource_ptr<ThreadSafeResource>>;
-
     VulkanContext const& mContext;
     VulkanFencePool& mFencePool;
     uint8_t mMarkerCount;
@@ -139,7 +130,7 @@ private:
     VkCommandBuffer mBuffer;
     fvkmemory::resource_ptr<VulkanSemaphore> mSubmission;
     std::shared_ptr<VulkanCmdFence> mFenceStatus;
-    std::vector<HeldResource> mResources;
+    std::vector<fvkmemory::resource_ptr<Resource>> mResources;
     uint64_t mAge;
 };
 

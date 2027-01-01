@@ -57,7 +57,7 @@ public:
     // A pipeline layout depends on the descriptor set layout and the push constant ranges, which
     // are described in the program.
     VkPipelineLayout getLayout(DescriptorSetLayoutArray const& descriptorSetLayouts,
-            fvkmemory::resource_ptr<VulkanProgram> program);
+            fvkmemory::resource_ptr<VulkanProgram> const& program);
 
 private:
     using Timestamp = uint64_t;

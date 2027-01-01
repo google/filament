@@ -2719,6 +2719,7 @@ void VulkanDriver::endRenderPass(int) {
     mCurrentRenderPass.renderPass = {};
     mCurrentRenderPass.commandBuffer = nullptr;
 
+    mPipelineState = {};
     mPipelineCache.resetBoundDynamicState();
     mPipelineCache.unbindRenderPass();
 }
@@ -3068,15 +3069,11 @@ void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
         return;
     }
 
-    auto commands = mCurrentRenderPass.commandBuffer;
     auto vbi = resource_ptr<VulkanVertexBufferInfo>::cast(&mResourceManager,
             pipelineState.vertexBufferInfo);
 
     RasterState const& rasterState = pipelineState.rasterState;
     PolygonOffset const& depthOffset = pipelineState.polygonOffset;
-
-    auto program = resource_ptr<VulkanProgram>::cast(&mResourceManager, pipelineState.program);
-    commands->acquire(program);
 
     // Update the VK raster state.
     auto rt = mCurrentRenderPass.renderTarget;
@@ -3112,6 +3109,7 @@ void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
     VkVertexInputBindingDescription const* bufferDesc =  vbi->getBufferDescriptions();
 
     // Push state changes to the VulkanPipelineCache instance. This is fast and does not make VK calls.
+    auto program = resource_ptr<VulkanProgram>::cast(&mResourceManager, pipelineState.program);
     mPipelineCache.bindProgram(program);
     mPipelineCache.bindRasterState(vulkanRasterState);
     mPipelineCache.bindStencilState(pipelineState.stencilState);
