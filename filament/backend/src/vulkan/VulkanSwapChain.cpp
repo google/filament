@@ -25,6 +25,8 @@
 #include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>
 
+#include <utility>
+
 using namespace bluevk;
 using namespace utils;
 
@@ -70,6 +72,7 @@ VulkanSwapChain::~VulkanSwapChain() {
         semaphore = {};
     }
     mFinishedDrawing.clear();
+    mRetiredFinishedDrawing.clear();
     mPlatform->destroy(swapChain);
 }
 
@@ -87,6 +90,18 @@ void VulkanSwapChain::update() {
 
     mFramebuffers.reserve(swapChainCount);
     mFramebuffers.resize(swapChainCount);
+
+    for (auto const& semaphore: mFinishedDrawing) {
+        if (semaphore) {
+            mRetiredFinishedDrawing.push_back(semaphore);
+        }
+    }
+    // Resizing continuously might never let acquire() release these. Waiting for the queue to be
+    // idle is the best that we can do in that case.
+    if (UTILS_UNLIKELY(mRetiredFinishedDrawing.size() > FVK_MAX_COMMAND_BUFFERS) &&
+            vkQueueWaitIdle(mPlatform->getGraphicsQueue()) == VK_SUCCESS) {
+        mRetiredFinishedDrawing.clear();
+    }
 
     mFinishedDrawing.clear();
     mFinishedDrawing.reserve(swapChainCount);
@@ -124,6 +139,10 @@ void VulkanSwapChain::update() {
 
     mExtent = bundle.extent;
     mLayerCount = bundle.layerCount;
+}
+
+VulkanCommandBuffer& VulkanSwapChain::getCommandBuffer() {
+    return isProtected() ? mCommands->getProtected() : mCommands->get();
 }
 
 void VulkanSwapChain::present(DriverBase& driver) {
@@ -171,6 +190,9 @@ void VulkanSwapChain::present(DriverBase& driver) {
         FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR ||
                 result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR)
                 << "Cannot present in swapchain. error=" << static_cast<int32_t>(result);
+        // VK_SUBOPTIMAL_KHR is ignored because Android reports it for as long as the device is
+        // rotated. On other platforms, the next acquire reports it too.
+        mNeedsRecreate = result == VK_ERROR_OUT_OF_DATE_KHR;
     }
 
     // We presented the last acquired buffer.
@@ -193,6 +215,7 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
 
     // Final result of the call to acquire a swapchain image.
     VkResult result = VK_NOT_READY;
+    bool acquired = false;
 
     // It's ok to call acquire multiple times due to it being linked to Driver::makeCurrent(). If a
     // valid swapchain has already been acquired, then this method is no-op.
@@ -200,23 +223,25 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
         return { mAcquired, swapchainRecreated };
     }
 
-    // Check if the surface has resized; if so, we need to recreate a swapchain, which is done in
-    // the while loop.
-    if (mPlatform->hasResized(swapChain)) {
-        // This indicates a surface size change and a need to recreate swapchain.
+    // Check if the last present failed or if the surface has resized; if so, we need to recreate a
+    // swapchain, which is done in the while loop.
+    bool const needsRecreate = std::exchange(mNeedsRecreate, false);
+    if (needsRecreate || mPlatform->hasResized(swapChain)) {
         result = VK_ERROR_OUT_OF_DATE_KHR;
     }
 
     VulkanPlatform::ImageSyncData imageSyncData;
 
     // Following is written as a loop to cover a few cases:
-    //   - If resize is true from hasResized() above, then result == VK_ERROR_OUT_OF_DATE_KHR.
+    //   - If a recreation is needed from the above, then result == VK_ERROR_OUT_OF_DATE_KHR.
     //     And we will first recreate the swapchain before acquiring (on tryCount == 0).
-    //   - If resize is not true, then just try to acquire (on tryCount == 0)
+    //   - If it isn't needed, then just try to acquire (on tryCount == 0)
     //       - If the acquire succeeds, then result == VK_SUCCESS, break loop
     //       - if acquire fails and result = VK_SUBOPTIMAL_KHR or VK_ERROR_OUT_OF_DATE_KHR
     //         (on tryCount == 1), then
     //           - recreate swapchain and try to acquire again (on tryCount == 1).
+    //   - VK_SUBOPTIMAL_KHR does return an image, so use it if that is still the result after the
+    //     last try.
 
     for (uint8_t tryCount = 0; result != VK_SUCCESS && tryCount < 2; tryCount++) {
         if (result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -226,7 +251,18 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
             if (mFlushAndWaitOnResize) {
                 mCommands->flush();
                 mCommands->wait();
+            } else {
+                // Previous frames may still be rendering to the old images. Keep the image views
+                // alive until the next command buffer completes, which is after all of them.
+                VulkanCommandBuffer& commands = getCommandBuffer();
+                for (auto const& color: mColors) {
+                    commands.acquire(color);
+                }
+                if (mDepth) {
+                    commands.acquire(mDepth);
+                }
             }
+            acquired = false;
             if (UTILS_LIKELY(mPlatform->recreate(swapChain) == VK_SUCCESS)) {
                 update();
                 swapchainRecreated = true;
@@ -242,9 +278,10 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
             }
         }
         result = mPlatform->acquire(swapChain, &imageSyncData);
+        acquired = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
     }
 
-    if (result != VK_SUCCESS) {
+    if (!acquired) {
         // We just don't set mAcquired here so the next present will just skip.
         FVK_LOGD << "Failed to acquire next image in the swapchain result=" << (int) result;
         return { false, swapchainRecreated };
@@ -254,7 +291,19 @@ std::pair<bool, bool> VulkanSwapChain::acquire() {
 
     mCurrentSwapIndex = imageSyncData.imageIndex;
     assert_invariant(mCurrentSwapIndex < mFinishedDrawing.size());
-    mFinishedDrawing[mCurrentSwapIndex] = {};
+    if (mFinishedDrawing[mCurrentSwapIndex]) {
+        // This image was presented and it is going to be available again. Once it is, that present
+        // is done and so are all the presents that came before it, including those of the previous
+        // swapchains. This command buffer waits for the image to be available, so the semaphores of
+        // these presents can be recycled when it completes.
+        VulkanCommandBuffer& commands = getCommandBuffer();
+        commands.acquire(mFinishedDrawing[mCurrentSwapIndex]);
+        for (auto const& semaphore: mRetiredFinishedDrawing) {
+            commands.acquire(semaphore);
+        }
+        mRetiredFinishedDrawing.clear();
+        mFinishedDrawing[mCurrentSwapIndex] = {};
+    }
 
     if (imageSyncData.imageReadySemaphore != VK_NULL_HANDLE) {
         mCommands->injectDependency(imageSyncData.imageReadySemaphore,

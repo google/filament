@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2026 The Android Open Source Project
+ * Copyright (C) 2027 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -70,6 +70,30 @@ namespace bluevk {
     UTILS_SHARED_LINKING bool initialize();
 
     UTILS_SHARED_LINKING void bindInstance(VkInstance instance);
+
+    // Must be called before destroying an instance that was bound, if none of its devices was ever
+    // bound. Otherwise, unbindDevice() is enough and this does nothing.
+    UTILS_SHARED_LINKING void unbindInstance(VkInstance instance);
+
+    // Lets device functions skip the loader and call the driver of `device` directly. This only
+    // happens while `device` is the only bound device. Otherwise, device functions go through the
+    // loader.
+    //
+    // A device can be bound several times, and must be unbound as many times. `instance` must
+    // outlive the binding. While a device is bound, device functions must not be used with a device
+    // that isn't.
+    //
+    // The function pointers are shared by the whole process and they are not atomic. So no other
+    // thread can be calling Vulkan functions while this, bindInstance() or unbindDevice() changes
+    // them. They don't change when binding an instance or a device that is already in use, which is
+    // the case when sharing a context.
+    //
+    // When using devices of different instances at the same time, the instances must have the same
+    // extensions and layers, because all the devices use the functions of one of the instances.
+    UTILS_SHARED_LINKING void bindDevice(VkInstance instance, VkDevice device);
+
+    // Must be called before destroying a bound device. Does nothing if `device` isn't bound.
+    UTILS_SHARED_LINKING void unbindDevice(VkDevice device);
 
 #if defined(VK_VERSION_1_0)
 extern PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers;

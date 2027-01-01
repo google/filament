@@ -15,6 +15,7 @@
  */
 
 #include "vulkan/platform/VulkanPlatformSwapChainImpl.h"
+#include "vulkan/utils/Conversion.h"
 #include "vulkan/utils/Helper.h"
 #include "vulkan/VulkanConstants.h"
 #include "vulkan/VulkanContext.h"
@@ -644,14 +645,25 @@ VkQueueGlobalPriorityKHR getVkQueueGlobalPriority(
 
 using SwapChainPtr = VulkanPlatform::SwapChainPtr;
 
+// The function loaded by BlueVK might come from another instance.
+static PFN_vkDestroyInstance getDestroyInstance(VkInstance instance) noexcept {
+    return (PFN_vkDestroyInstance) vkGetInstanceProcAddr(instance, "vkDestroyInstance");
+}
+
 void VulkanPlatform::terminate() {
+    // Unbinding can change vkDestroyDevice to one that doesn't work for our device.
+    PFN_vkDestroyDevice const destroyDevice = vkDestroyDevice;
+    if (mImpl->mDevice != VK_NULL_HANDLE) {
+        bluevk::unbindDevice(mImpl->mDevice);
+    }
+
     if (!mImpl->mSharedContext) {
         if (mImpl->mDevice != VK_NULL_HANDLE) {
-            vkDestroyDevice(mImpl->mDevice, VKALLOC);
+            destroyDevice(mImpl->mDevice, VKALLOC);
             mImpl->mDevice = VK_NULL_HANDLE;
         }
         if (mImpl->mInstance != VK_NULL_HANDLE) {
-            vkDestroyInstance(mImpl->mInstance, VKALLOC);
+            getDestroyInstance(mImpl->mInstance)(mImpl->mInstance, VKALLOC);
             mImpl->mInstance = VK_NULL_HANDLE;
         }
     }
@@ -715,8 +727,11 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
     // VkInstance and clear initialized handles/fields so callers do not leak resources or observe
     // dangling handles via getters or terminate().
     auto cleanupOnFailure = [this]() noexcept {
-        if (!mImpl->mSharedContext && mImpl->mInstance != VK_NULL_HANDLE) {
-            vkDestroyInstance(mImpl->mInstance, VKALLOC);
+        if (mImpl->mInstance != VK_NULL_HANDLE) {
+            bluevk::unbindInstance(mImpl->mInstance);
+            if (!mImpl->mSharedContext) {
+                getDestroyInstance(mImpl->mInstance)(mImpl->mInstance, VKALLOC);
+            }
         }
         mImpl->mDevice = VK_NULL_HANDLE;
         mImpl->mInstance = VK_NULL_HANDLE;
@@ -877,6 +892,8 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
         cleanupOnFailure();
         return nullptr;
     }
+    bluevk::bindDevice(mImpl->mInstance, mImpl->mDevice);
+
     assert_invariant(mImpl->mGraphicsQueue.family != INVALID_VK_INDEX);
     assert_invariant(mImpl->mGraphicsQueue.index != INVALID_VK_INDEX);
 
@@ -994,8 +1011,9 @@ SwapChainPtr VulkanPlatform::createSwapChain(void* nativeWindow, uint64_t flags,
     auto [surface, fallbackExtent] = createVkSurfaceKHR(nativeWindow, mImpl->mInstance, flags);
     // The VulkanPlatformSurfaceSwapChain now `owns` the surface.
     VulkanPlatformSurfaceSwapChain* swapchain = new VulkanPlatformSurfaceSwapChain(mImpl->mContext,
-            mImpl->mPhysicalDevice, mImpl->mDevice, mImpl->mGraphicsQueueHandle, mImpl->mInstance,
-            surface, fallbackExtent, nativeWindow, flags);
+            mImpl->mPhysicalDevice, mImpl->mDevice, mImpl->mGraphicsQueueHandle,
+            mImpl->mProtectedGraphicsQueueHandle, mImpl->mInstance, surface, fallbackExtent,
+            nativeWindow, flags);
     return swapchain;
 }
 
@@ -1389,6 +1407,14 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
     context.mBlittableDepthStencilFormats =
             findBlittableDepthStencilFormats(mImpl->mPhysicalDevice);
     context.mFenceExportFlags = getFenceExportFlags();
+
+    for (size_t i = 0; i < context.mFormatProperties.size(); ++i) {
+        VkFormat const format = fvkutils::getVkFormat(static_cast<TextureFormat>(i));
+        if (format != VK_FORMAT_UNDEFINED) {
+            vkGetPhysicalDeviceFormatProperties(mImpl->mPhysicalDevice, format,
+                    &context.mFormatProperties[i]);
+        }
+    }
 }
 
 QueueAssignment VulkanPlatform::getQueueAssignment(VkPhysicalDevice physicalDevice,
