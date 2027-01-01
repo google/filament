@@ -242,8 +242,8 @@ if (FILAMENT_SUPPORTS_VULKAN)
             src/vulkan/VulkanPipelineLayoutCache.h
             src/vulkan/VulkanQueryManager.cpp
             src/vulkan/VulkanQueryManager.h
-            src/vulkan/VulkanReadPixels.cpp
-            src/vulkan/VulkanReadPixels.h
+            src/vulkan/VulkanReadData.cpp
+            src/vulkan/VulkanReadData.h
             src/vulkan/VulkanSamplerCache.cpp
             src/vulkan/VulkanSamplerCache.h
             src/vulkan/VulkanSemaphore.cpp

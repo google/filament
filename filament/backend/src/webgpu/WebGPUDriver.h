@@ -173,6 +173,10 @@ private:
 
 #include "private/backend/DriverAPI.inc"
 
+    template<typename Desc, typename CopyFn>
+    void mapReadStagingBuffer(wgpu::Buffer stagingBuffer, uint64_t mapSize, Desc&& descriptor,
+            CopyFn&& copyFn);
+
     /*
      * Memory management
      */

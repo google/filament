@@ -88,8 +88,10 @@ WebGPUBufferObject::WebGPUBufferObject(wgpu::Device const& device,
         mVertexState = std::make_unique<VertexState>();
         return;
     }
-    createBuffer(device, wgpu::BufferUsage::CopyDst | getBufferObjectUsage(bindingType), byteCount,
-            "buffer_object");
+    createBuffer(device,
+            wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::CopySrc |
+                    getBufferObjectUsage(bindingType),
+            byteCount, "buffer_object");
 }
 
 WebGPUBufferObject::~WebGPUBufferObject() = default;
@@ -187,7 +189,9 @@ void WebGPUBufferObject::attachToVertexBuffer(WebGPUVertexBuffer& vertexBuffer,
                 }
                 state.path = VertexState::Path::TRANSFORM;
             } else {
-                createBuffer(device, wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Vertex,
+                createBuffer(device,
+                        wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::CopySrc |
+                                wgpu::BufferUsage::Vertex,
                         byteCount, "buffer_object");
                 if (!state.pendingData.empty()) {
                     uint8_t const* const pendingData = state.pendingData.data();
@@ -222,6 +226,29 @@ void WebGPUBufferObject::attachToVertexBuffer(WebGPUVertexBuffer& vertexBuffer,
             .buffer = getBuffer(),
             .offset = transformed ? slots[i].dstOffset : slots[i].srcOffset,
         };
+    }
+}
+
+bool WebGPUBufferObject::readPendingVertexData(
+        uint32_t const offset, uint32_t const size, void* const dst) const {
+    if (!mVertexState) {
+        return false;
+    }
+    switch (mVertexState->path) {
+        case VertexState::Path::UNATTACHED:
+            if (mVertexState->pendingData.empty()) {
+                memset(dst, 0, size);
+            } else {
+                memcpy(dst, mVertexState->pendingData.data() + offset, size);
+            }
+            return true;
+        case VertexState::Path::DIRECT:
+            return false;
+        case VertexState::Path::TRANSFORM:
+            FILAMENT_CHECK_PRECONDITION(false)
+                    << "Cannot readBufferSubData from a WebGPU vertex buffer that required format "
+                       "repacking.";
+            return true;
     }
 }
 

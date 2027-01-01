@@ -377,9 +377,9 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mYcbcrConversionCache(mPlatform->getDevice()),
           mSamplerCache(mPlatform->getDevice()),
           mBlitter(mPlatform->getPhysicalDevice(), &mCommands),
-          mReadPixels(mPlatform->getDevice(), mContext, mPlatform->getGraphicsQueue(),
+          mReadData(mPlatform->getDevice(), mContext, mPlatform->getGraphicsQueue(),
                   mPlatform->getGraphicsQueueFamilyIndex(),
-                  [this](PixelBufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); }),
+                  [this](BufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); }),
           mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
           mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager,
                   mCommands.getAgeCounter()),
@@ -508,7 +508,7 @@ void VulkanDriver::terminate() {
     mQueryManager.terminate();
 
     mBlitter.terminate();
-    mReadPixels.terminate();
+    mReadData.terminate();
 
     // Allow the stage pool to clean up.
     mStagePool.gc();
@@ -573,7 +573,7 @@ void VulkanDriver::tick(int) {
     mCommands.updateFences();
 
     // Destroy the resources of the readbacks that completed on the readPixels thread.
-    mReadPixels.gc();
+    mReadData.gc();
 }
 
 // Garbage collection should not occur too frequently, only about once per frame. Internally, the
@@ -662,7 +662,7 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
     // unconditionally so completed GPU work and explicitly destroyed handles can be reclaimed
     // regardless of flags, and before mResourceManager.gc()/drain() below.
     mCommands.updateFences();
-    mReadPixels.gc();
+    mReadData.gc();
     mCommands.gc();
     mDescriptorSetCache.gc();
 
@@ -802,7 +802,7 @@ void VulkanDriver::finish(int dummy) {
     // lets the buffer updates that follow finish() take the staging buffer bypass.
     mCommands.gc();
 
-    mReadPixels.runUntilComplete();
+    mReadData.runUntilComplete();
 }
 
 void VulkanDriver::createRenderPrimitiveR(Handle<HwRenderPrimitive> rph,
@@ -2848,7 +2848,7 @@ void VulkanDriver::readPixels(Handle<HwRenderTarget> src, uint32_t x, uint32_t y
         uint32_t height, PixelBufferDescriptor&& pbd) {
     auto srcTarget = resource_ptr<VulkanRenderTarget>::cast(&mResourceManager, src);
     endCommandRecording();
-    mReadPixels.run(srcTarget, x, y, width, height, std::move(pbd));
+    mReadData.run(srcTarget, x, y, width, height, std::move(pbd));
 }
 
 void VulkanDriver::readTexture(Handle<HwTexture> src, uint8_t level, uint16_t layer, uint32_t x,
@@ -2859,13 +2859,19 @@ void VulkanDriver::readTexture(Handle<HwTexture> src, uint8_t level, uint16_t la
     assert_invariant(srcTexture->target != SamplerType::SAMPLER_3D);
 
     endCommandRecording();
-    mReadPixels.run(srcTexture, level, layer, x, y, width, height, std::move(pbd));
+    mReadData.run(srcTexture, level, layer, x, y, width, height, std::move(pbd));
 }
 
 void VulkanDriver::readBufferSubData(backend::BufferObjectHandle boh,
         uint32_t offset, uint32_t size, backend::BufferDescriptor&& p) {
-    // TODO: implement readBufferSubData
-    scheduleDestroy(std::move(p));
+    FILAMENT_CHECK_PRECONDITION(!mCurrentRenderPass.renderPass)
+            << "readBufferSubData() cannot be invoked inside a render pass.";
+    auto srcBuffer = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
+    FILAMENT_CHECK_PRECONDITION(
+            offset <= srcBuffer->byteCount && size <= srcBuffer->byteCount - offset)
+            << "readBufferSubData out of bounds.";
+    endCommandRecording();
+    mReadData.run(srcBuffer, offset, size, std::move(p));
 }
 
 void VulkanDriver::resolve(
