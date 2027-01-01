@@ -94,6 +94,7 @@ add_library(filament-jni SHARED
     src/main/cpp/ACESLegacyToneMapper.cpp
     src/main/cpp/ACESToneMapper.cpp
     src/main/cpp/AgxToneMapper.cpp
+    src/main/cpp/BlobCache.cpp
     src/main/cpp/Box.cpp
     src/main/cpp/BufferObject.cpp
     src/main/cpp/Camera.cpp

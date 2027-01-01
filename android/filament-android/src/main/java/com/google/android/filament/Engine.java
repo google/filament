@@ -549,6 +549,24 @@ public class Engine {
         }
 
         /**
+         * Sets the cache the backend can keep compiled data in (for instance OpenGL program
+         * binaries, or the Vulkan pipeline cache), so that a later run can reuse it instead of
+         * compiling again. Filament does not read or write files for it: the application
+         * decides where the data is kept. See {@link BlobCache}.
+         *
+         * <p>The cache is used from the time the Engine is built until it is destroyed, by the
+         * platform the Engine creates.</p>
+         *
+         * @param blobCache the cache, or <code>null</code> for none
+         * @return A reference to this Builder for chaining calls.
+         */
+        @NonNull
+        public Builder blobCache(@Nullable BlobCache blobCache) {
+            nSetBuilderBlobCache(mNativeBuilder, blobCache);
+            return this;
+        }
+
+        /**
          * Creates an instance of Engine
          *
          * @return A newly created <code>Engine</code>, or <code>null</code> if the GPU driver couldn't
@@ -1579,6 +1597,7 @@ public class Engine {
     private static native void nSetBuilderPaused(long nativeBuilder, boolean paused);
     private static native void nSetBuilderFeature(long nativeBuilder, String name, boolean value);
     private static native void nSetBuilderColorGrading(long nativeBuilder, long nativeColorGradingBuilder);
+    private static native void nSetBuilderBlobCache(long nativeBuilder, BlobCache blobCache);
     private static native long nBuilderBuild(long nativeBuilder);
 }
 

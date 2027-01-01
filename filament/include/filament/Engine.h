@@ -586,6 +586,26 @@ public:
         Builder& platform(Platform* UTILS_NULLABLE platform) noexcept;
 
         /**
+         * Sets the cache functions of the Platform the Engine creates (see
+         * Platform::setBlobFunc()). They are set before the backend is initialized, so the
+         * backend can use them from the start, for instance to retrieve compiled programs.
+         *
+         * Filament performs no I/O for this cache: the application decides where its data is
+         * kept (memory, disk, network...). The functions may be called from any of Filament's
+         * threads, concurrently, until the Engine is destroyed.
+         *
+         * Ignored when a Platform is given with platform(): call Platform::setBlobFunc() on that
+         * Platform instead.
+         *
+         * @param insertBlob    stores a value for a key, or nullptr
+         * @param retrieveBlob  retrieves the value of a key, or nullptr
+         * @return A reference to this Builder for chaining calls.
+         */
+        UTILS_NOAPIGEN
+        Builder& blobFunc(Platform::InsertBlobFunc&& insertBlob,
+                Platform::RetrieveBlobFunc&& retrieveBlob) noexcept;
+
+        /**
          * @param config    A pointer to optional parameters to specify memory size
          *                  configuration options.  If nullptr, then defaults used.
          *

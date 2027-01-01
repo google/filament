@@ -171,6 +171,9 @@ struct Engine::BuilderDetails {
     bool mPaused = false;
     std::unordered_map<CString, bool> mFeatureFlags;
     std::optional<ColorGrading::Builder> mColorGradingBuilder;
+    // shared_ptr because Builder is copyable and Invocable is not
+    std::shared_ptr<Platform::InsertBlobFunc> mInsertBlob;
+    std::shared_ptr<Platform::RetrieveBlobFunc> mRetrieveBlob;
 
     static Config validateConfig(Config config) noexcept;
 };
@@ -194,6 +197,9 @@ Engine* FEngine::create(Builder const& builder) {
             platform = PlatformFactory::create(&instance->mBackend);
             instance->mPlatform = platform;
             instance->mOwnPlatform = true;
+            if (platform) {
+                instance->setPlatformBlobFunc();
+            }
         }
         if (platform == nullptr) {
             LOG(ERROR) << "Selected backend not supported in this build.";
@@ -313,7 +319,9 @@ FEngine::FEngine(Builder const& builder, Config const& validatedConfig) :
         mDriverBarrier(1),
         mMainThreadId(ThreadUtils::getThreadId()),
         mConfig(validatedConfig),
-        mColorGradingBuilder(builder->mColorGradingBuilder)
+        mColorGradingBuilder(builder->mColorGradingBuilder),
+        mInsertBlob(builder->mInsertBlob),
+        mRetrieveBlob(builder->mRetrieveBlob)
 {
     // update all the features flags specified in the builder
     for (auto const& [feature, value] : builder->mFeatureFlags) {
@@ -935,6 +943,30 @@ bool FEngine::flushAndWait(uint64_t const timeout) {
 // Render thread / command queue
 // -----------------------------------------------------------------------------------------------
 
+void FEngine::setPlatformBlobFunc() noexcept {
+    // Only called for a Platform created by this Engine: one given with Builder::platform()
+    // keeps its own blob functions.
+    assert_invariant(mPlatform && mOwnPlatform);
+    if (!mInsertBlob && !mRetrieveBlob) {
+        return;
+    }
+    Platform::InsertBlobFunc insertBlob;
+    if (mInsertBlob) {
+        insertBlob = [f = mInsertBlob](void const* key, size_t keySize,
+                void const* value, size_t valueSize) {
+            (*f)(key, keySize, value, valueSize);
+        };
+    }
+    Platform::RetrieveBlobFunc retrieveBlob;
+    if (mRetrieveBlob) {
+        retrieveBlob = [f = mRetrieveBlob](void const* key, size_t keySize,
+                void* value, size_t valueSize) {
+            return (*f)(key, keySize, value, valueSize);
+        };
+    }
+    mPlatform->setBlobFunc(std::move(insertBlob), std::move(retrieveBlob));
+}
+
 int FEngine::loop() {
     if (mPlatform == nullptr) {
         mPlatform = PlatformFactory::create(&mBackend);
@@ -945,6 +977,7 @@ int FEngine::loop() {
             mDriverBarrier.latch();
             return 0;
         }
+        setPlatformBlobFunc();
     }
 
     JobSystem::setThreadName("FEngine::loop");
@@ -1944,6 +1977,15 @@ Engine::Builder& Engine::Builder::backend(Backend const backend) noexcept {
 
 Engine::Builder& Engine::Builder::platform(Platform* platform) noexcept {
     mImpl->mPlatform = platform;
+    return *this;
+}
+
+Engine::Builder& Engine::Builder::blobFunc(Platform::InsertBlobFunc&& insertBlob,
+        Platform::RetrieveBlobFunc&& retrieveBlob) noexcept {
+    mImpl->mInsertBlob = insertBlob
+            ? std::make_shared<Platform::InsertBlobFunc>(std::move(insertBlob)) : nullptr;
+    mImpl->mRetrieveBlob = retrieveBlob
+            ? std::make_shared<Platform::RetrieveBlobFunc>(std::move(retrieveBlob)) : nullptr;
     return *this;
 }
 
