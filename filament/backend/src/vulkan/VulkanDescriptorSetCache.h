@@ -99,6 +99,11 @@ public:
 
     void resetCachedState() noexcept { mLastBoundInfo = {}; }
 
+#ifndef NDEBUG
+    bool isImageRangeBoundInActiveSet(uint64_t commandBufferAge, size_t setIndex,
+            VkImage image, VkImageSubresourceRange const& range) const noexcept;
+#endif
+
 private:
     void copySet(VkDescriptorSet srcSet, VkDescriptorSet destSet,
             fvkutils::SamplerBitmask copyBindings) const;
@@ -134,6 +139,16 @@ private:
         // one command buffer equal handles mean the same descriptors.
         std::array<VkDescriptorSet, UNIQUE_DESCRIPTOR_SET_COUNT> boundVkSets = {};
     } mLastBoundInfo;
+
+#ifndef NDEBUG
+    struct DebugBoundTexture {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageSubresourceRange range = {};
+    };
+    tsl::robin_map<VkDescriptorSet,
+            std::array<DebugBoundTexture, VulkanDescriptorSetLayout::MAX_BINDINGS>>
+            mDebugBoundTextures;
+#endif
 };
 
 }// namespace filament::backend

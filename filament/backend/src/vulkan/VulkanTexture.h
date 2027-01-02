@@ -318,10 +318,12 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
             VkImageSubresourceRange const& range);
 
     void depthAttachmentBarrier(VulkanCommandBuffer* commands,
-            VkImageSubresourceRange const& range);
+            VkImageSubresourceRange const& range,
+            VulkanLayout layout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
 
     void depthAttachmentBarrier(VkCommandBuffer cmdbuf,
-            VkImageSubresourceRange const& range);
+            VkImageSubresourceRange const& range,
+            VulkanLayout layout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
 
     // Returns the preferred data plane of interest for all image views.
     // For now this always returns either DEPTH or COLOR.

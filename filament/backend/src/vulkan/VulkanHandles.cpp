@@ -463,7 +463,8 @@ uint8_t VulkanRenderTarget::getColorTargetCount(const VulkanRenderPassContext& p
     return count;
 }
 
-void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& commands) {
+void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& commands,
+        VulkanLayout subpassDsLayout, bool storeOpNoneSupported) {
     auto& attachments = mInfo->attachments;
     auto samples = mInfo->baseRpKey.samples;
     auto barrier = [&commands](VulkanAttachment& attachment, VulkanLayout const layout) {
@@ -500,14 +501,15 @@ void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& comman
         auto& attachment = getDepthStencil();
         auto tex = attachment.texture;
         auto const& range = attachment.getSubresourceRange();
-        constexpr VulkanLayout layout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
+        bool const isPureReadOnly =
+                subpassDsLayout == VulkanLayout::DEPTH_SAMPLER && storeOpNoneSupported;
 
         bool needsTransition = false;
         bool hasAlreadyAttached = false;
         uint32_t const firstLayer = range.baseArrayLayer;
         uint32_t const endLayer = firstLayer + range.layerCount;
         for (uint32_t layer = firstLayer; layer < endLayer; ++layer) {
-            if (tex->getLayout(layer, range.baseMipLevel) == layout) {
+            if (tex->getLayout(layer, range.baseMipLevel) == subpassDsLayout) {
                 hasAlreadyAttached = true;
             } else {
                 needsTransition = true;
@@ -515,40 +517,45 @@ void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& comman
         }
 
         if (hasAlreadyAttached && !needsTransition) {
-            // All layers are already in DEPTH_STENCIL_ATTACHMENT; emit a same-layout barrier to
-            // synchronize prior depth/stencil writes before this pass's load/clear/writes
-            // (VulkanFboCache does not emit an external subpass dependency).
-            tex->depthAttachmentBarrier(&commands, range);
+            if (!isPureReadOnly) {
+                // All layers are already in subpassDsLayout; emit a same-layout barrier to
+                // synchronize prior depth/stencil writes before this pass's load/clear/writes
+                // (VulkanFboCache does not emit an external subpass dependency).
+                tex->depthAttachmentBarrier(&commands, range, subpassDsLayout);
+            }
         } else {
-            if (hasAlreadyAttached) {
+            if (hasAlreadyAttached && !isPureReadOnly) {
                 // Emit attachment-to-attachment barriers for contiguous runs of already-attached
                 // layers before transitionLayout() updates the whole range's tracked layout.
                 uint32_t layer = firstLayer;
                 while (layer < endLayer) {
-                    if (tex->getLayout(layer, range.baseMipLevel) != layout) {
+                    if (tex->getLayout(layer, range.baseMipLevel) != subpassDsLayout) {
                         ++layer;
                         continue;
                     }
                     uint32_t runEnd = layer + 1;
                     while (runEnd < endLayer &&
-                            tex->getLayout(runEnd, range.baseMipLevel) == layout) {
+                            tex->getLayout(runEnd, range.baseMipLevel) == subpassDsLayout) {
                         ++runEnd;
                     }
                     VkImageSubresourceRange runRange = range;
                     runRange.baseArrayLayer = layer;
                     runRange.layerCount = runEnd - layer;
-                    tex->depthAttachmentBarrier(&commands, runRange);
+                    tex->depthAttachmentBarrier(&commands, runRange, subpassDsLayout);
                     layer = runEnd;
                 }
             }
-            if (needsTransition && !tex->transitionLayout(&commands, range, layout)) {
-                tex->samplerToAttachmentBarrier(&commands, range);
+            if (needsTransition && !tex->transitionLayout(&commands, range, subpassDsLayout)) {
+                if (!isPureReadOnly) {
+                    tex->samplerToAttachmentBarrier(&commands, range);
+                }
             }
         }
     }
 }
 
-void VulkanRenderTarget::emitBarriersEndRenderPass(VulkanCommandBuffer& commands) {
+void VulkanRenderTarget::emitBarriersEndRenderPass(VulkanCommandBuffer& commands,
+        VulkanLayout subpassDsLayout, bool storeOpNoneSupported) {
     if (isSwapChain()) {
         return;
     }
@@ -582,8 +589,14 @@ void VulkanRenderTarget::emitBarriersEndRenderPass(VulkanCommandBuffer& commands
         assert_invariant(attachment.isDepthStencil());
         auto texture = attachment.texture;
         auto const& range = attachment.getSubresourceRange();
-        texture->setLayout(range, VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
-        if (texture->isSampleable() && !texture->isTransientAttachment()) {
+        texture->setLayout(range, subpassDsLayout);
+        if (subpassDsLayout == VulkanLayout::DEPTH_SAMPLER) {
+            if (!storeOpNoneSupported) {
+                // Without STORE_OP_NONE, the render pass ended with STORE_OP_STORE, which
+                // performs a logical depth/stencil write. Synchronize it for subsequent reads.
+                texture->depthAttachmentBarrier(&commands, range, VulkanLayout::DEPTH_SAMPLER);
+            }
+        } else if (texture->isSampleable() && !texture->isTransientAttachment()) {
             if (!texture->transitionLayout(&commands, range, VulkanLayout::DEPTH_SAMPLER)) {
                 texture->attachmentToSamplerBarrier(&commands, range);
             }

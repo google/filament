@@ -1017,28 +1017,38 @@ void VulkanTexture::attachmentToSamplerBarrier(VkCommandBuffer cmdbuf,
 }
 
 void VulkanTexture::depthAttachmentBarrier(VulkanCommandBuffer* commands,
-        VkImageSubresourceRange const& range) {
-    depthAttachmentBarrier(commands->buffer(), range);
+        VkImageSubresourceRange const& range, VulkanLayout layout) {
+    depthAttachmentBarrier(commands->buffer(), range, layout);
 }
 
 void VulkanTexture::depthAttachmentBarrier(VkCommandBuffer cmdbuf,
-        VkImageSubresourceRange const& range) {
+        VkImageSubresourceRange const& range, VulkanLayout layout) {
+    VkImageLayout const vkLayout = fvkutils::getVkLayout(layout);
+    bool const isReadOnly = (layout == VulkanLayout::DEPTH_SAMPLER);
+    VkPipelineStageFlags const srcStage =
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    VkPipelineStageFlags const dstStage = isReadOnly
+            ? VkPipelineStageFlags(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | srcStage)
+            : srcStage;
+    VkAccessFlags const dstAccessMask = isReadOnly
+            ? VkAccessFlags(VK_ACCESS_SHADER_READ_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+            : VkAccessFlags(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
     VkImageMemoryBarrier barrier = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .dstAccessMask = dstAccessMask,
+        .oldLayout = vkLayout,
+        .newLayout = vkLayout,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = mState->mTextureImage,
         .subresourceRange = range,
     };
-    VkPipelineStageFlags const stage =
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    vkCmdPipelineBarrier(cmdbuf, stage, stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    vkCmdPipelineBarrier(cmdbuf, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
 void VulkanTexture::setLayout(VkImageSubresourceRange const& range, VulkanLayout newLayout) {

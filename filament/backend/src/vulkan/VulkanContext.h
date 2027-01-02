@@ -66,6 +66,8 @@ struct VulkanRenderPassContext {
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass {};
     RenderPassParams params = {};
     int currentSubpass = 0;
+    VulkanLayout subpassDepthStencilLayout = VulkanLayout::UNDEFINED;
+    uint8_t readOnlyDepthStencil = 0;
 };
 
 /** 
@@ -314,6 +316,10 @@ public:
         return mGoogleDisplayTimingEnabled;
     }
 
+    inline bool isStoreOpNoneSupported() const noexcept {
+        return mStoreOpNoneSupported;
+    }
+
 private:
     VkPhysicalDeviceMemoryProperties mMemoryProperties = {};
     VkPhysicalDeviceProperties2 mPhysicalDeviceProperties = {
@@ -377,6 +383,7 @@ private:
 
     // VK_GOOGLE_display_timing device extension
     bool mGoogleDisplayTimingEnabled = false;
+    bool mStoreOpNoneSupported = false;
 
     // These are options that can be enabled or disabled at an application level.
     bool mAsyncPipelineCachePrewarmingEnabled = false;
@@ -397,6 +404,11 @@ private:
     // For convenience so that VulkanPlatform can initialize the private fields.
     friend class VulkanPlatform;
 };
+
+namespace fvkutils {
+// Keeps at most one STORE_OP_NONE extension in priority order (KHR > EXT > QCOM).
+void pruneStoreOpNoneExtensions(VulkanPlatform::ExtensionSet& deviceExts) noexcept;
+} // namespace fvkutils
 
 }// namespace filament::backend
 

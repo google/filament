@@ -363,6 +363,12 @@ ExtensionSet getDeviceExtensions(VkPhysicalDevice device, bool enableDebugUtils 
         // It is only enabled on the device if protected memory is also supported.
         VK_EXT_PIPELINE_PROTECTED_ACCESS_EXTENSION_NAME,
 
+        // Allows read-only depth/stencil attachments to use VK_ATTACHMENT_STORE_OP_NONE in
+        // VkRenderPass. pruneExtensions() keeps at most one in priority order (KHR > EXT > QCOM).
+        VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME,
+        VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME,
+        VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME,
+
 #if FVK_ENABLED(FVK_DEBUG_SHADER_MODULE)
         VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
 #endif
@@ -418,6 +424,8 @@ std::tuple<ExtensionSet, ExtensionSet> pruneExtensions(VkPhysicalDevice device,
     if (driverConfig.stereoscopicType != StereoscopicType::MULTIVIEW) {
         setErase(newDeviceExts, VK_KHR_MULTIVIEW_EXTENSION_NAME);
     }
+
+    fvkutils::pruneStoreOpNoneExtensions(newDeviceExts);
 
     return std::tuple(newInstExts, newDeviceExts);
 }
@@ -1298,6 +1306,16 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
         context.mGlobalPrioritySupported = globalPriorityFeatures.globalPriorityQuery == VK_TRUE;
         context.mGoogleDisplayTimingEnabled =
                 setContains(deviceExts, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+        // Core Vulkan 1.3 STORE_OP_NONE is only active when both the requested instance apiVersion
+        // and the physical device apiVersion are >= 1.3; otherwise an extension is required.
+        constexpr uint32_t kInstanceApiVersion =
+                VK_MAKE_API_VERSION(0, FVK_REQUIRED_VERSION_MAJOR, FVK_REQUIRED_VERSION_MINOR, 0);
+        bool const coreStoreOpNone = kInstanceApiVersion >= VK_API_VERSION_1_3 &&
+                context.mPhysicalDeviceProperties.properties.apiVersion >= VK_API_VERSION_1_3;
+        context.mStoreOpNoneSupported = coreStoreOpNone ||
+                setContains(deviceExts, VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME) ||
+                setContains(deviceExts, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) ||
+                setContains(deviceExts, VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME);
     }
 
     // Pass along relevant driver config (feature flags)
@@ -1682,5 +1700,18 @@ bool VulkanPlatform::isPresentationTimeSupported() const noexcept {
 void VulkanPlatform::setPresentationTime(int64_t presentTime) noexcept {
     mImpl->mPresentationTime = presentTime;
 }
+
+namespace fvkutils {
+
+void pruneStoreOpNoneExtensions(VulkanPlatform::ExtensionSet& deviceExts) noexcept {
+    if (setContains(deviceExts, VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
+        setErase(deviceExts, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+        setErase(deviceExts, VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME);
+    } else if (setContains(deviceExts, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
+        setErase(deviceExts, VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME);
+    }
+}
+
+} // namespace fvkutils
 
 } // namespace filament::backend

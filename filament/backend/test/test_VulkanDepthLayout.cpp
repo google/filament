@@ -42,6 +42,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1297,6 +1298,124 @@ TEST_F(VulkanDepthLayoutTest, CombinedDepthStencilSampleableViewUsesDepthAspectO
     uint8_t const expectedNear = static_cast<uint8_t>(std::lround(0.25 * 255.0));
     expectPixel(samplePixels, kSize / 2, kSize / 2, expectedNear, expectedNear, expectedNear, 3);
     expectPixel(samplePixels, 0, 0, 255, 255, 255, 2);
+}
+
+// Verifies Vulkan 1.1 partial read-only depth/stencil layouts map to exact VkImageLayout values
+// and emit valid stage/access masks for layout transitions and same-layout barriers.
+TEST(VulkanDepthLayoutUnitTest, PartialReadOnlyLayoutsAndBarriers) {
+    auto makeFakeVkHandle = []<typename VkHandle>(uint64_t value) -> VkHandle {
+        if constexpr (std::is_pointer_v<VkHandle>) {
+            return reinterpret_cast<VkHandle>(static_cast<uintptr_t>(value));
+        } else {
+            return static_cast<VkHandle>(value);
+        }
+    };
+
+    EXPECT_EQ(fvkutils::getVkLayout(VulkanLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT),
+            VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(fvkutils::getVkLayout(VulkanLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY),
+            VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL);
+
+    VulkanContext const context;
+    fvkmemory::ResourceManager resourceManager(1024 * 1024, false, true);
+    VulkanStagePool stagePool(VK_NULL_HANDLE, &resourceManager, nullptr, VK_NULL_HANDLE, nullptr);
+
+    ScopedBarrierRecorder recorder(/* forwardToDriver */ false);
+    VkCommandBuffer const fakeCmdBuf =
+            reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(0x3003));
+    VkImage const fakeImage = makeFakeVkHandle.template operator()<VkImage>(0x301);
+    VkImageSubresourceRange const range = {
+        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1
+    };
+
+    constexpr VkPipelineStageFlags kDepthAttachStages =
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    constexpr VkPipelineStageFlags kPartialRoStages =
+            kDepthAttachStages | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    constexpr VkAccessFlags kPartialRoAccess =
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_SHADER_READ_BIT;
+
+    EXPECT_TRUE(fvkutils::transitionLayout(fakeCmdBuf, {
+        .image = fakeImage,
+        .oldLayout = VulkanLayout::DEPTH_SAMPLER,
+        .newLayout = VulkanLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT,
+        .subresources = range,
+    }));
+    EXPECT_TRUE(fvkutils::transitionLayout(fakeCmdBuf, {
+        .image = fakeImage,
+        .oldLayout = VulkanLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT,
+        .newLayout = VulkanLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY,
+        .subresources = range,
+    }));
+    EXPECT_TRUE(fvkutils::transitionLayout(fakeCmdBuf, {
+        .image = fakeImage,
+        .oldLayout = VulkanLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY,
+        .newLayout = VulkanLayout::DEPTH_SAMPLER,
+        .subresources = range,
+    }));
+
+    {
+        auto dsTex = makeUnitTestTexture(context, resourceManager, stagePool, fakeImage,
+                VK_FORMAT_D32_SFLOAT_S8_UINT, 1, 1,
+                TextureUsage::DEPTH_ATTACHMENT | TextureUsage::STENCIL_ATTACHMENT);
+        dsTex->depthAttachmentBarrier(fakeCmdBuf, range,
+                VulkanLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT);
+        dsTex->depthAttachmentBarrier(fakeCmdBuf, range, VulkanLayout::DEPTH_SAMPLER);
+    }
+
+    ASSERT_EQ(recorder.barriers().size(), 5u);
+
+    // 0: DEPTH_SAMPLER -> DEPTH_READ_ONLY_STENCIL_ATTACHMENT
+    EXPECT_EQ(recorder.barriers()[0].oldLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    EXPECT_EQ(recorder.barriers()[0].newLayout,
+            VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(recorder.barriers()[0].srcStageMask, kPartialRoStages);
+    EXPECT_EQ(recorder.barriers()[0].dstStageMask, kPartialRoStages);
+    EXPECT_EQ(recorder.barriers()[0].dstAccessMask, kPartialRoAccess);
+
+    // 1: DEPTH_READ_ONLY_STENCIL_ATTACHMENT -> DEPTH_ATTACHMENT_STENCIL_READ_ONLY
+    EXPECT_EQ(recorder.barriers()[1].oldLayout,
+            VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(recorder.barriers()[1].newLayout,
+            VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL);
+    EXPECT_EQ(recorder.barriers()[1].srcAccessMask, kPartialRoAccess);
+    EXPECT_EQ(recorder.barriers()[1].dstAccessMask, kPartialRoAccess);
+
+    // 2: DEPTH_ATTACHMENT_STENCIL_READ_ONLY -> DEPTH_SAMPLER
+    EXPECT_EQ(recorder.barriers()[2].oldLayout,
+            VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL);
+    EXPECT_EQ(recorder.barriers()[2].newLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    EXPECT_EQ(recorder.barriers()[2].srcAccessMask, kPartialRoAccess);
+    EXPECT_EQ(recorder.barriers()[2].dstAccessMask,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+
+    // 3: Same-layout barrier in DEPTH_READ_ONLY_STENCIL_ATTACHMENT
+    EXPECT_EQ(recorder.barriers()[3].oldLayout,
+            VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(recorder.barriers()[3].newLayout,
+            VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(recorder.barriers()[3].srcStageMask, kDepthAttachStages);
+    EXPECT_EQ(recorder.barriers()[3].dstStageMask, kDepthAttachStages);
+    EXPECT_EQ(recorder.barriers()[3].srcAccessMask, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    EXPECT_EQ(recorder.barriers()[3].dstAccessMask,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+    // 4: Same-layout barrier in DEPTH_SAMPLER (fallback when STORE_OP_NONE is unavailable)
+    EXPECT_EQ(recorder.barriers()[4].oldLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    EXPECT_EQ(recorder.barriers()[4].newLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    EXPECT_EQ(recorder.barriers()[4].srcStageMask, kDepthAttachStages);
+    EXPECT_EQ(recorder.barriers()[4].dstStageMask, kPartialRoStages);
+    EXPECT_EQ(recorder.barriers()[4].srcAccessMask, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    EXPECT_EQ(recorder.barriers()[4].dstAccessMask,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+    resourceManager.drain();
+    resourceManager.terminate();
 }
 
 } // namespace test

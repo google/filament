@@ -1121,7 +1121,7 @@ FrameGraphId<FrameGraphTexture> PostProcessManager::screenSpaceAmbientOcclusion(
      * Vulkan. The Metal situation is unclear.
      * In this case, we need to duplicate the depth texture to use it as an attachment.
      *
-     * This is also needed in Vulkan for a similar reason.
+     * This is also needed in Vulkan when VK_ATTACHMENT_STORE_OP_NONE is not supported.
      */
     FrameGraphId<FrameGraphTexture> duplicateDepthOutput = {};
     if (!mWorkaroundAllowReadOnlyAncillaryFeedbackLoop) {
