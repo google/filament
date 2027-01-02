@@ -272,6 +272,8 @@ if (FILAMENT_SUPPORTS_VULKAN)
             src/vulkan/utils/Conversion.cpp
             src/vulkan/utils/Conversion.h
             src/vulkan/utils/Definitions.h
+            src/vulkan/utils/DynamicStateWorkarounds.cpp
+            src/vulkan/utils/DynamicStateWorkarounds.h
             src/vulkan/utils/Helper.h
             src/vulkan/utils/Image.cpp
             src/vulkan/utils/Image.h
@@ -648,6 +650,7 @@ if (FILAMENT_BUILD_TESTING)
         if (FILAMENT_SUPPORTS_VULKAN)
             list(APPEND BACKEND_TEST_SRC
                     test/test_VulkanCommandBufferAgeCounter.cpp
+                    test/test_VulkanDynamicState.cpp
                     test/test_VulkanExternalImageFallback.cpp
                     test/test_VulkanFboCache.cpp
                     test/test_VulkanSpirvUtils.cpp

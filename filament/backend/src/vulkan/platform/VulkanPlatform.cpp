@@ -15,6 +15,7 @@
  */
 
 #include "vulkan/platform/VulkanPlatformSwapChainImpl.h"
+#include "vulkan/utils/DynamicStateWorkarounds.h"
 #include "vulkan/utils/Helper.h"
 #include "vulkan/VulkanConstants.h"
 #include "vulkan/VulkanContext.h"
@@ -825,6 +826,22 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
         setErase(deviceExts, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
     }
 
+    if (!mImpl->mContext.isVertexInputDynamicStateSupported()) {
+        setErase(deviceExts, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    }
+
+    if (!mImpl->mContext.isExtendedDynamicStateSupported()) {
+        setErase(deviceExts, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    }
+
+    if (!mImpl->mContext.isExtendedDynamicState2Supported()) {
+        setErase(deviceExts, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+    }
+
+    if (!mImpl->mContext.isColorWriteEnableSupported()) {
+        setErase(deviceExts, VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
+    }
+
     if (!mImpl->mContext.isMaintenance5Supported() ||
             !mImpl->mContext.isPipelineBinarySupported()) {
         setErase(deviceExts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
@@ -1316,11 +1333,37 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
     context.mPipelineDynamicStateEnabled =
             (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend
                                                        .vulkan.enable_pipeline_dynamic_state
-                                             : false);
+                                             : true);
     context.mPipelineCachePersistenceEnabled =
             (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend
                                                        .vulkan.enable_pipeline_cache_persistence
-                                             : false);
+                                             : true);
+
+    {
+        // Don't use the dynamic state extensions that the driver has bugs with. The other ones are
+        // not affected.
+        fvkutils::DynamicStateWorkarounds const workarounds =
+                fvkutils::getDynamicStateWorkarounds(context.getPhysicalDeviceVendorId(),
+                        context.mDriverProperties.driverID,
+                        context.getPhysicalDeviceProperties().driverVersion);
+        if (workarounds.disableVertexInputDynamicState) {
+            context.mVertexInputDynamicStateFeatures.vertexInputDynamicState = VK_FALSE;
+        }
+        if (workarounds.disableExtendedDynamicState) {
+            context.mExtendedDynamicStateFeatures.extendedDynamicState = VK_FALSE;
+        }
+        if (workarounds.disableExtendedDynamicState2) {
+            context.mExtendedDynamicState2Features.extendedDynamicState2 = VK_FALSE;
+        }
+        if (workarounds.disableColorWriteEnable) {
+            context.mColorWriteEnableFeatures.colorWriteEnable = VK_FALSE;
+        }
+        context.mLosesDynamicStateOnPipelineBind = workarounds.setStateAfterPipelineBind;
+
+        // These are not used.
+        context.mExtendedDynamicState2Features.extendedDynamicState2LogicOp = VK_FALSE;
+        context.mExtendedDynamicState2Features.extendedDynamicState2PatchControlPoints = VK_FALSE;
+    }
 
     {
         // http://b/208458772. ARM proprietary driver supports this protected memory extension but

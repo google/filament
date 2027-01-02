@@ -38,6 +38,8 @@
 #include <type_traits>
 
 namespace test {
+struct VulkanDynamicStateTestPeer;
+struct VulkanPipelineCacheTestPeer;
 struct SkipFrameTestPeer;
 } // namespace test
 
@@ -53,6 +55,10 @@ class VulkanPlatform;
 //
 // Please note the following limitations:
 // - Assumes that viewport and scissor should be dynamic. (not baked into VkPipeline)
+//
+// The depth bias factors and the stencil masks and reference are always dynamic too, because that
+// is part of Vulkan 1.0. More state is dynamic with backend.vulkan.enable_pipeline_dynamic_state,
+// depending on the extensions that are supported.
 class VulkanPipelineCache {
 public:
     VulkanPipelineCache(VulkanPipelineCache const&) = delete;
@@ -108,7 +114,7 @@ public:
      *                 persists the driver's VkPipelineCache across runs: read here, so the blob
      *                 functions must be set before the Engine is created; written on the
      *                 compiler thread once gc() sees pipeline creation go quiet, and by
-     *                 terminate().
+     *                 terminate(). Nothing happens if the blob functions aren't set.
      * @param context Information about the current instance of Vulkan, such as supported extensions,
      *                and enabled features.
      */
@@ -146,11 +152,9 @@ public:
     void bindVertexArray(VkVertexInputAttributeDescription const* attribDesc,
             VkVertexInputBindingDescription const* bufferDesc, uint8_t count);
 
-    // Force recording all the dynamic state on the next bindPipeline call by setting
-    // all the dynamic states as dirty.
-    void resetBoundDynamicState() noexcept;
-
-    // Set the current bindings for the pipeline and descriptor sets back to empty.
+    // Forgets the pipeline and the dynamic state recorded in the command buffer, so that the next
+    // bindPipeline() records them all again. This is needed when they become undefined within a
+    // command buffer. bindPipeline() itself detects when the command buffer changes.
     void resetBoundPipeline();
 
     // Destroys all managed Vulkan objects. This should be called before changing the VkDevice.
@@ -158,6 +162,8 @@ public:
     void gc() noexcept;
 
 private:
+    friend struct ::test::VulkanDynamicStateTestPeer;
+    friend struct ::test::VulkanPipelineCacheTestPeer;
     friend struct ::test::SkipFrameTestPeer;
 
     // PIPELINE CACHE KEY
@@ -279,6 +285,12 @@ private:
 
     void bindDynamicState(VkCommandBuffer cmdbuffer, uint16_t dirtyMask);
 
+    // Forgets the dynamic state recorded in the command buffer, but not the pipeline.
+    void resetBoundDynamicState() noexcept;
+
+    // Creates the compiler thread if it doesn't exist yet.
+    void initCompilerThreadPool();
+
     // Writes mPipelineCache to the platform's blob cache if its size changed. Returns false if the
     // data could not be read. Runs on the compiler thread, or in terminate() once it has stopped.
     bool savePipelineCache() noexcept;
@@ -321,25 +333,35 @@ private:
     // Current bindings for the pipeline.
     PipelineKey mBoundPipeline = {};
 
-    // Dynamic state currently recorded in the active command buffer.
+    // Dynamic state currently recorded in the active command buffer. It carries over from one
+    // render pass to the next. rasterState.colorTargetCount is the attachment count last given to
+    // vkCmdSetColorWriteEnableEXT(), or 0 if a pipeline bound since then invalidated it.
     PipelineKey mBoundDynamicState = {};
 
-    // Dynamic vertex input hash computed in bindVertexArray.
-    uint32_t mDynamicVertexHash = 0;
-    uint32_t mBoundVertexHash = 0;
+    // Whether the depth bias factors of mBoundDynamicState.rasterState were recorded in the active
+    // command buffer.
+    bool mBoundDepthBiasValid = false;
+
+    // Whether the stencil test is enabled in the active command buffer. This can't be deduced from
+    // mBoundDynamicState.stencilState, which isn't recorded while the test is disabled.
+    bool mBoundStencilTestEnabled = false;
+
+    // Whether mBoundDynamicState.stencilState was recorded in the active command buffer.
+    bool mBoundStencilStateValid = false;
 
     // Set to true on command buffer resets to force all dynamic states to emit on the first draw.
     bool mForceDirtyDynamicState = true;
 
-    // Age of the command buffer that mBoundPipeline, mBoundDynamicState and mBoundVertexHash were
-    // recorded into. Bound state does not carry over to another command buffer, so bindPipeline()
-    // discards it when the age changes. Age 0 is never handed out, so the initial value never
-    // matches.
+    // Age of the command buffer that mBoundPipeline and mBoundDynamicState were recorded into.
+    // Bound state does not carry over to another command buffer, so bindPipeline() discards it when
+    // the age changes. Age 0 is never handed out, so the initial value never matches.
     uint64_t mBoundAge = 0;
 
     // Thread pool that allows us to "prewarm" the pipeline cache, reducing draw-time
-    // pipeline compilation time.
+    // pipeline compilation time. It also saves the pipeline cache. Only initialized when needed,
+    // see initCompilerThreadPool().
     CompilerThreadPool mCompilerThreadPool;
+    bool mCompilerThreadPoolInitialized = false;
 
     // Callback manager that allows us to notify the frontend when a set of pipelines have
     // been prewarmed, signifying that it is safe to compile pipelines at draw time.
@@ -351,6 +373,10 @@ private:
     bool const mHasDynamicState2;
     bool const mHasColorWriteEnable;
     bool const mHasPipelineProtectedAccess;
+
+    // Workaround for drivers that don't keep the dynamic state when a pipeline is bound. This only
+    // changes in tests.
+    bool mLosesDynamicStateOnPipelineBind;
 
     // Total accumulated binary size (in bytes) of all entries currently in mPipelines.
     size_t mTotalPipelineBinarySize = 0;
