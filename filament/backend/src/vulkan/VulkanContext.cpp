@@ -135,6 +135,11 @@ bool VulkanAttachment::isDepth() const {
     return texture->getImageAspect() & VK_IMAGE_ASPECT_DEPTH_BIT;
 }
 
+bool VulkanAttachment::isDepthStencil() const {
+    return texture && (texture->getImageAspect() &
+            (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+}
+
 VkImageSubresourceRange VulkanAttachment::getSubresourceRange() const {
     assert_invariant(texture);
     return {
@@ -142,7 +147,7 @@ VkImageSubresourceRange VulkanAttachment::getSubresourceRange() const {
         .baseMipLevel = uint32_t(level),
         .levelCount = 1,
         .baseArrayLayer = uint32_t(layer),
-        .layerCount = layerCount,
+        .layerCount = std::max<uint32_t>(1u, layerCount),
     };
 }
 

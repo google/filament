@@ -49,6 +49,10 @@ enum class VulkanLayout : uint8_t {
     DEPTH_STENCIL_ATTACHMENT,
     // For using a depth texture both as an attachment and as a sampler.
     DEPTH_SAMPLER,
+    // For using depth as read-only (and sampleable) while stencil remains a writable attachment.
+    DEPTH_READ_ONLY_STENCIL_ATTACHMENT,
+    // For using depth as a writable attachment while stencil is read-only.
+    DEPTH_ATTACHMENT_STENCIL_READ_ONLY,
     // For swapchain images that will be presented.
     PRESENT,
     // For color attachments, but also used when the image is a sampler.
@@ -83,7 +87,11 @@ constexpr inline VkImageLayout getVkLayout(VulkanLayout layout) {
         case VulkanLayout::DEPTH_STENCIL_ATTACHMENT:
             return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         case VulkanLayout::DEPTH_SAMPLER:
-            return VK_IMAGE_LAYOUT_GENERAL;
+            return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        case VulkanLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT:
+            return VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+        case VulkanLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY:
+            return VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
         case VulkanLayout::PRESENT:
             return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         case VulkanLayout::COLOR_ATTACHMENT:

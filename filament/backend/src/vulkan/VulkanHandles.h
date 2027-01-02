@@ -349,9 +349,13 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
         return isSwapChain() && mInfo->colors[0];
     }
 
-    void emitBarriersBeginRenderPass(VulkanCommandBuffer& commands);
+    void emitBarriersBeginRenderPass(VulkanCommandBuffer& commands,
+            VulkanLayout subpassDsLayout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT,
+            bool storeOpNoneSupported = false);
 
-    void emitBarriersEndRenderPass(VulkanCommandBuffer& commands);
+    void emitBarriersEndRenderPass(VulkanCommandBuffer& commands,
+            VulkanLayout subpassDsLayout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT,
+            bool storeOpNoneSupported = false);
 
 private:
     void swap(VulkanRenderTarget&& target) {

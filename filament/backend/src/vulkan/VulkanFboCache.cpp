@@ -43,16 +43,38 @@ bool VulkanFboCache::RenderPassEq::operator()(const RenderPassKey& k1,
     if (k1.discardEnd != k2.discardEnd) return false;
     if (k1.initialDepthStencilLayout != k2.initialDepthStencilLayout) return false;
     if (k1.usesLazilyAllocatedMemory != k2.usesLazilyAllocatedMemory) return false;
+    if (k1.readOnlyDepthStencil != k2.readOnlyDepthStencil) return false;
     return true;
+}
+
+VulkanLayout VulkanFboCache::getSubpassDepthStencilLayout(
+        VkFormat depthStencilFormat, uint8_t readOnlyDepthStencil) noexcept {
+    bool const hasDepth = fvkutils::isVkDepthFormat(depthStencilFormat);
+    bool const hasStencil = fvkutils::isVkStencilFormat(depthStencilFormat);
+    assert_invariant(hasDepth || hasStencil);
+    bool const roDepth = hasDepth && (readOnlyDepthStencil & RenderPassParams::READONLY_DEPTH);
+    bool const roStencil = hasStencil && (readOnlyDepthStencil & RenderPassParams::READONLY_STENCIL);
+    if ((roDepth || !hasDepth) && (roStencil || !hasStencil)) {
+        return VulkanLayout::DEPTH_SAMPLER;
+    }
+    if (roDepth) {
+        return VulkanLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT;
+    }
+    if (roStencil) {
+        return VulkanLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY;
+    }
+    return VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
 }
 
 bool VulkanFboCache::FboKeyEqualFn::operator()(const FboKey& k1, const FboKey& k2) const {
     return std::memcmp(&k1, &k2, sizeof(k1)) == 0;
 }
 
-VulkanFboCache::VulkanFboCache(VkDevice device, uint32_t timeBeforeEvictionFbo)
+VulkanFboCache::VulkanFboCache(VkDevice device, uint32_t timeBeforeEvictionFbo,
+        bool storeOpNoneSupported)
         : mDevice(device),
-          mTimeBeforeEvictionFbo(timeBeforeEvictionFbo) {}
+          mTimeBeforeEvictionFbo(timeBeforeEvictionFbo),
+          mStoreOpNoneSupported(storeOpNoneSupported) {}
 
 VulkanFboCache::~VulkanFboCache() {
     FILAMENT_CHECK_POSTCONDITION(mFramebufferCache.empty() && mRenderPassCache.empty())
@@ -322,17 +344,41 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
         const bool discardStartStencil = any(config.discardStart & TargetBufferFlags::STENCIL);
         const bool discardEndStencil = any(config.discardEnd & TargetBufferFlags::STENCIL);
 
-        depthStencilAttachmentRef.layout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
+        bool const roDepth =
+                hasDepth && (config.readOnlyDepthStencil & RenderPassParams::READONLY_DEPTH);
+        bool const roStencil =
+                hasStencil && (config.readOnlyDepthStencil & RenderPassParams::READONLY_STENCIL);
+        VulkanLayout const subpassDsLayout = getSubpassDepthStencilLayout(
+                config.base.depthStencilFormat, config.readOnlyDepthStencil);
+        VkImageLayout const vkSubpassDsLayout = fvkutils::getVkLayout(subpassDsLayout);
+
+        VkAttachmentStoreOp const kStoreNone =
+                mStoreOpNoneSupported ? VK_ATTACHMENT_STORE_OP_NONE : kEnableStore;
+        VkAttachmentLoadOp const depthLoadOp = !hasDepth
+                ? kDontCare
+                : (roDepth ? kKeep : (clearDepth ? kClear : (discardStartDepth ? kDontCare : kKeep)));
+        VkAttachmentStoreOp const depthStoreOp = !hasDepth
+                ? kDisableStore
+                : (roDepth ? kStoreNone : (discardEndDepth ? kDisableStore : kEnableStore));
+        VkAttachmentLoadOp const stencilLoadOp = !hasStencil
+                ? kDontCare
+                : (roStencil ? kKeep
+                             : (clearStencil ? kClear : (discardStartStencil ? kDontCare : kKeep)));
+        VkAttachmentStoreOp const stencilStoreOp = !hasStencil
+                ? kDisableStore
+                : (roStencil ? kStoreNone : (discardEndStencil ? kDisableStore : kEnableStore));
+
+        depthStencilAttachmentRef.layout = vkSubpassDsLayout;
         depthStencilAttachmentRef.attachment = attachmentIndex;
         attachments[attachmentIndex++] = {
             .format = config.base.depthStencilFormat,
             .samples = (VkSampleCountFlagBits) config.base.samples,
-            .loadOp = hasDepth ? (clearDepth ? kClear : (discardStartDepth ? kDontCare : kKeep)) : kDontCare,
-            .storeOp = hasDepth ? (discardEndDepth ? kDisableStore : kEnableStore) : kDisableStore,
-            .stencilLoadOp = hasStencil ? (clearStencil ? kClear : (discardStartStencil ? kDontCare : kKeep)) : kDontCare,
-            .stencilStoreOp = hasStencil ? (discardEndStencil ? kDisableStore : kEnableStore) : kDisableStore,
+            .loadOp = depthLoadOp,
+            .storeOp = depthStoreOp,
+            .stencilLoadOp = stencilLoadOp,
+            .stencilStoreOp = stencilStoreOp,
             .initialLayout = fvkutils::getVkLayout(config.initialDepthStencilLayout),
-            .finalLayout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT),
+            .finalLayout = vkSubpassDsLayout,
         };
     }
     renderPassInfo.attachmentCount = attachmentIndex;
@@ -359,6 +405,7 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
              << "samples = " << int(config.base.samples) << ", "
              << "needsResolveMask = " << int(config.base.needsResolveMask) << ", "
              << "usesLazilyAllocatedMemory = " << int(config.usesLazilyAllocatedMemory) << ", "
+             << "readOnlyDepthStencil = " << int(config.readOnlyDepthStencil) << ", "
              << "viewCount = " << int(config.base.viewCount) << ", "
              << "colorAttachmentCount[0] = " << subpasses[0].colorAttachmentCount;
 #endif

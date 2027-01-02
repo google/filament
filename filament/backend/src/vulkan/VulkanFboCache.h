@@ -90,7 +90,8 @@ public:
         TargetBufferFlags discardEnd; // 4 bytes
         VulkanLayout initialDepthStencilLayout; // 1 byte
         uint8_t usesLazilyAllocatedMemory; // 1 byte
-        uint8_t padding[2];
+        uint8_t readOnlyDepthStencil; // 1 byte
+        uint8_t padding[1];
     };
     static_assert(0 == MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT % 8);
     static_assert(sizeof(TargetBufferFlags) == 4, "TargetBufferFlags has unexpected size.");
@@ -148,7 +149,11 @@ public:
         uint32_t timestamp;
     };
 
-    explicit VulkanFboCache(VkDevice device, uint32_t timeBeforeEvictionFbo);
+    static VulkanLayout getSubpassDepthStencilLayout(
+            VkFormat depthStencilFormat, uint8_t readOnlyDepthStencil) noexcept;
+
+    explicit VulkanFboCache(VkDevice device, uint32_t timeBeforeEvictionFbo,
+            bool storeOpNoneSupported = false);
     ~VulkanFboCache();
 
     // Retrieves or creates a VkFramebuffer handle. Note that renderPass only needs to be valid for
@@ -197,6 +202,7 @@ private:
     uint32_t mCurrentTime = 0;
     uint32_t mRenderPassTime = 0;
     uint32_t mTimeBeforeEvictionFbo;
+    bool const mStoreOpNoneSupported;
 };
 
 } // namespace filament::backend

@@ -289,6 +289,9 @@ void VulkanDescriptorSetCache::terminate() noexcept{
     mDescriptorPool.reset();
     mStashedSets = {};
     mLastBoundInfo = {};
+#ifndef NDEBUG
+    mDebugBoundTextures.clear();
+#endif
 }
 
 // bind() is not really binding the set but just stashing until we have all the info
@@ -468,6 +471,11 @@ void VulkanDescriptorSetCache::updateSampler(fvkmemory::resource_ptr<VulkanDescr
     };
     vkUpdateDescriptorSets(mDevice, 1, &descriptorWrite, 0, nullptr);
     set->acquire(texture);
+#ifndef NDEBUG
+    if (binding < VulkanDescriptorSetLayout::MAX_BINDINGS) {
+        mDebugBoundTextures[vkset][binding] = { texture->getVkImage(), range };
+    }
+#endif
 }
 
 void VulkanDescriptorSetCache::updateInputAttachment(
@@ -507,6 +515,20 @@ void VulkanDescriptorSetCache::cloneSet(fvkmemory::resource_ptr<VulkanDescriptor
 
     VkDescriptorSet const srcSet = set->getVkSet();
     copySet(srcSet, newSet, copyBindings);
+#ifndef NDEBUG
+    if (auto it = mDebugBoundTextures.find(srcSet); it != mDebugBoundTextures.end()) {
+        // Snapshot before inserting newSet: tsl::robin_map::operator[] can rehash or displace
+        // buckets and invalidate `it`.
+        auto const srcBindings = it->second;
+        auto& dstBindings = mDebugBoundTextures[newSet];
+        dstBindings = {};
+        copyBindings.forEachSetBit([&](size_t index) {
+            if (index < dstBindings.size()) {
+                dstBindings[index] = srcBindings[index];
+            }
+        });
+    }
+#endif
     set->addNewSet(newSet,
             [this, layoutCount = layout->count, genLayout, newSet](
                     VulkanDescriptorSet*) { this->manualRecycle(layoutCount, genLayout, newSet); },
@@ -520,12 +542,60 @@ VkDescriptorSet VulkanDescriptorSetCache::getVkSet(DescriptorCount const& count,
 
 void VulkanDescriptorSetCache::manualRecycle(VulkanDescriptorSetLayout::Count const& count,
         VkDescriptorSetLayout vklayout, VkDescriptorSet vkSet) {
+#ifndef NDEBUG
+    mDebugBoundTextures.erase(vkSet);
+#endif
     // Note that mDescriptorPool could be gone due to terminate (when the backend shuts
     // down).
     if (mDescriptorPool) {
         mDescriptorPool->recycle(count, vklayout, vkSet);
     }
 }
+
+#ifndef NDEBUG
+namespace {
+bool subresourceRangesOverlap(VkImageSubresourceRange const& a,
+        VkImageSubresourceRange const& b) noexcept {
+    auto const intervalsOverlap = [](uint32_t startA, uint32_t countA,
+                                          uint32_t startB, uint32_t countB,
+                                          uint32_t remainingSentinel) noexcept {
+        uint64_t const endA =
+                (countA == remainingSentinel) ? UINT64_MAX : uint64_t(startA) + countA;
+        uint64_t const endB =
+                (countB == remainingSentinel) ? UINT64_MAX : uint64_t(startB) + countB;
+        return uint64_t(startA) < endB && uint64_t(startB) < endA;
+    };
+    return intervalsOverlap(a.baseMipLevel, a.levelCount, b.baseMipLevel, b.levelCount,
+                   VK_REMAINING_MIP_LEVELS) &&
+           intervalsOverlap(a.baseArrayLayer, a.layerCount, b.baseArrayLayer, b.layerCount,
+                   VK_REMAINING_ARRAY_LAYERS);
+}
+} // anonymous namespace
+
+bool VulkanDescriptorSetCache::isImageRangeBoundInActiveSet(uint64_t commandBufferAge,
+        size_t setIndex, VkImage image, VkImageSubresourceRange const& range) const noexcept {
+    if (setIndex >= UNIQUE_DESCRIPTOR_SET_COUNT || image == VK_NULL_HANDLE) {
+        return false;
+    }
+    auto const& set = mStashedSets[setIndex]
+            ? mStashedSets[setIndex]
+            : (mLastBoundInfo.age == commandBufferAge ? mLastBoundInfo.boundSets[setIndex]
+                                                      : fvkmemory::resource_ptr<VulkanDescriptorSet>{});
+    if (!set) {
+        return false;
+    }
+    auto it = mDebugBoundTextures.find(set->getVkSet());
+    if (it == mDebugBoundTextures.end()) {
+        return false;
+    }
+    for (DebugBoundTexture const& bound : it->second) {
+        if (bound.image == image && subresourceRangesOverlap(bound.range, range)) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 void VulkanDescriptorSetCache::gc() { mStashedSets = {}; }
 

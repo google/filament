@@ -373,7 +373,8 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           mBufferCache(mContext, mResourceManager, mAllocator),
           mSmallImagePool(mAllocator, mContext),
           mFramebufferCache(mPlatform->getDevice(),
-                  mPlatform->getCustomization().timeBeforeEvictionFbo),
+                  mPlatform->getCustomization().timeBeforeEvictionFbo,
+                  mContext.isStoreOpNoneSupported()),
           mYcbcrConversionCache(mPlatform->getDevice()),
           mSamplerCache(mPlatform->getDevice()),
           mBlitter(mPlatform->getPhysicalDevice(), &mCommands),
@@ -2109,26 +2110,11 @@ bool VulkanDriver::isWorkaroundNeeded(Workaround workaround) {
             return vendorId == 0x1010; // ImgTec (PowerVR)
         }
         case Workaround::ALLOW_READ_ONLY_ANCILLARY_FEEDBACK_LOOP:
-            // Supporting depth attachment as both sampler and attachment is only possible if we set
-            // the depth attachment as read-only (e.g. during SSAO pass), however note that the
-            // store-ops for attachments wrt VkRenderPass only has VK_ATTACHMENT_STORE_OP_DONT_CARE
-            // and VK_ATTACHMENT_STORE_OP_STORE for versions below 1.3. Only at 1.3 and above do we
-            // have a true read-only choice VK_ATTACHMENT_STORE_OP_NONE. That means for < 1.3, we
-            // will trigger a validation sync error if we use the depth attachment also as a
-            // sampler. See full error below:
-            //
-            // SYNC-HAZARD-WRITE-AFTER-READ(ERROR / SPEC): msgNum: 929810911 - Validation Error:
-            // [ SYNC-HAZARD-WRITE-AFTER-READ ] Object 0: handle = 0x6160000c3680,
-            // type = VK_OBJECT_TYPE_RENDER_PASS; | MessageID = 0x376bc9df | vkCmdEndRenderPass:
-            // Hazard WRITE_AFTER_READ in subpass 0 for attachment 1 depth aspect during store with
-            // storeOp VK_ATTACHMENT_STORE_OP_STORE. Access info (usage:
-            // SYNC_LATE_FRAGMENT_TESTS_DEPTH_STENCIL_ATTACHMENT_WRITE, prior_usage:
-            // SYNC_FRAGMENT_SHADER_SHADER_STORAGE_READ, read_barriers: VK_PIPELINE_STAGE_2_NONE,
-            // command: vkCmdDrawIndexed, seq_no: 177, reset_no: 1)
-            //
-            // Therefore we apply the existing workaround of an extra blit until a better
-            // resolution.
-            return false;
+            // Reading the depth attachment both for depth testing and as a sampled texture in the
+            // same render pass requires VK_ATTACHMENT_STORE_OP_NONE so vkCmdEndRenderPass does not
+            // emit a logical depth write (which would trigger a SYNC-HAZARD-WRITE-AFTER-READ
+            // against the fragment shader read).
+            return mContext.isStoreOpNoneSupported();
         case Workaround::ADRENO_UNIFORM_ARRAY_CRASH:
             return false;
         case Workaround::DISABLE_BLIT_INTO_TEXTURE_ARRAY:
@@ -2534,25 +2520,34 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
     VkRect2D const scissor{ .offset = { 0, 0 }, .extent = extent };
     vkCmdSetScissor(cmdbuffer, 0, 1, &scissor);
 
-    VulkanLayout currentDepthStencilLayout = VulkanLayout::UNDEFINED;
+    uint8_t readOnlyDepthStencil = 0;
+    VulkanLayout subpassDsLayout = VulkanLayout::UNDEFINED;
     TargetBufferFlags clearVal = params.flags.clear;
     TargetBufferFlags discardEndVal = params.flags.discardEnd;
     if (rt->hasDepthStencil()) {
-        if (params.readOnlyDepthStencil & RenderPassParams::READONLY_DEPTH) {
+        VulkanAttachment& depthStencil = rt->getDepthStencil();
+        VkFormat const dsFormat = depthStencil.getFormat();
+        bool const hasDepth = fvkutils::isVkDepthFormat(dsFormat);
+        bool const hasStencil = fvkutils::isVkStencilFormat(dsFormat);
+        if (hasDepth && (params.readOnlyDepthStencil & RenderPassParams::READONLY_DEPTH)) {
+            readOnlyDepthStencil |= RenderPassParams::READONLY_DEPTH;
+            discardStart &= ~TargetBufferFlags::DEPTH;
             discardEndVal &= ~TargetBufferFlags::DEPTH;
             clearVal &= ~TargetBufferFlags::DEPTH;
         }
-        if (params.readOnlyDepthStencil & RenderPassParams::READONLY_STENCIL) {
+        if (hasStencil && (params.readOnlyDepthStencil & RenderPassParams::READONLY_STENCIL)) {
+            readOnlyDepthStencil |= RenderPassParams::READONLY_STENCIL;
+            discardStart &= ~TargetBufferFlags::STENCIL;
             discardEndVal &= ~TargetBufferFlags::STENCIL;
             clearVal &= ~TargetBufferFlags::STENCIL;
         }
 
-        VulkanAttachment& depthStencil = rt->getDepthStencil();
         if (depthStencil.texture->isTransientAttachment()) {
             discardEndVal |= TargetBufferFlags::DEPTH_AND_STENCIL;
         }
 
-        currentDepthStencilLayout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
+        subpassDsLayout = VulkanFboCache::getSubpassDepthStencilLayout(
+                dsFormat, readOnlyDepthStencil);
     }
 
 
@@ -2563,8 +2558,9 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         .clear = clearVal,
         .discardStart = discardStart,
         .discardEnd = discardEndVal,
-        .initialDepthStencilLayout = currentDepthStencilLayout,
+        .initialDepthStencilLayout = subpassDsLayout,
         .usesLazilyAllocatedMemory = rt->getUsesLazilyAllocatedMemory(),
+        .readOnlyDepthStencil = readOnlyDepthStencil,
     };
 
     fvkmemory::resource_ptr<VulkanRenderPass> renderPass =
@@ -2572,7 +2568,8 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     mPipelineCache.bindRenderPass(renderPass, 0);
 
-    rt->emitBarriersBeginRenderPass(*commandBuffer);
+    rt->emitBarriersBeginRenderPass(*commandBuffer, subpassDsLayout,
+            mContext.isStoreOpNoneSupported());
 
     // Create the VkFramebuffer or fetch it from cache.
     VulkanFboCache::FboAttachments const& fboAttachments = rt->getFboAttachments();
@@ -2696,6 +2693,8 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         .renderPass = renderPass,
         .params = params,
         .currentSubpass = 0,
+        .subpassDepthStencilLayout = subpassDsLayout,
+        .readOnlyDepthStencil = readOnlyDepthStencil,
     };
 }
 
@@ -2713,11 +2712,14 @@ void VulkanDriver::endRenderPass(int) {
 
     // Since we might soon be sampling from the render target that we just wrote to, we need a
     // pipeline barrier between framebuffer writes and shader reads.
-    rt->emitBarriersEndRenderPass(*mCurrentRenderPass.commandBuffer);
+    rt->emitBarriersEndRenderPass(*mCurrentRenderPass.commandBuffer,
+            mCurrentRenderPass.subpassDepthStencilLayout, mContext.isStoreOpNoneSupported());
 
     mCurrentRenderPass.renderTarget = {};
     mCurrentRenderPass.renderPass = {};
     mCurrentRenderPass.commandBuffer = nullptr;
+    mCurrentRenderPass.subpassDepthStencilLayout = VulkanLayout::UNDEFINED;
+    mCurrentRenderPass.readOnlyDepthStencil = 0;
 
     mPipelineCache.resetBoundDynamicState();
     mPipelineCache.unbindRenderPass();
@@ -3075,6 +3077,14 @@ void VulkanDriver::bindPipelineImpl(PipelineState const& pipelineState,
     RasterState const& rasterState = pipelineState.rasterState;
     PolygonOffset const& depthOffset = pipelineState.polygonOffset;
 
+    assert_invariant(!(mCurrentRenderPass.readOnlyDepthStencil & RenderPassParams::READONLY_DEPTH) ||
+            !rasterState.depthWrite);
+    assert_invariant(
+            !(mCurrentRenderPass.readOnlyDepthStencil & RenderPassParams::READONLY_STENCIL) ||
+            !pipelineState.stencilState.stencilWrite ||
+            (pipelineState.stencilState.front.writeMask == 0 &&
+             pipelineState.stencilState.back.writeMask == 0));
+
     auto program = resource_ptr<VulkanProgram>::cast(&mResourceManager, pipelineState.program);
     commands->acquire(program);
 
@@ -3248,6 +3258,29 @@ void VulkanDriver::prepareDraw() {
         mPipelineState.bindInDraw.first = false;
     }
     VulkanCommandBuffer* commands = mCurrentRenderPass.commandBuffer;
+#ifndef NDEBUG
+    // Conservatively forbid sampling an overlapping subresource of a combined depth-stencil
+    // attachment while either aspect is writable: partial read-only depth/stencil feedback loops
+    // are unsupported here (and sampling a writable depth aspect would be a feedback hazard).
+    if (mCurrentRenderPass.subpassDepthStencilLayout ==
+                    VulkanLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT ||
+            mCurrentRenderPass.subpassDepthStencilLayout ==
+                    VulkanLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY) {
+        auto const& rt = mCurrentRenderPass.renderTarget;
+        if (rt && rt->hasDepthStencil()) {
+            VulkanAttachment const& dsAttachment = rt->getDepthStencil();
+            VkImage const dsImage = dsAttachment.getImage();
+            VkImageSubresourceRange const dsRange = dsAttachment.getSubresourceRange();
+            uint64_t const age = commands->age();
+            for (size_t i = 0; i < VulkanDescriptorSetCache::UNIQUE_DESCRIPTOR_SET_COUNT; ++i) {
+                if (mPipelineState.descriptorSetMask[i]) {
+                    assert_invariant(!mDescriptorSetCache.isImageRangeBoundInActiveSet(
+                            age, i, dsImage, dsRange));
+                }
+            }
+        }
+    }
+#endif
     mDescriptorSetCache.commit(commands, mPipelineState.pipelineLayout,
             mPipelineState.descriptorSetMask);
 }
