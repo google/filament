@@ -93,10 +93,7 @@ BackendTest::~BackendTest() {
 }
 
 Platform::DriverConfig BackendTest::getDriverConfig() {
-    // Features that are off by default but have tests of their own. Each one does nothing until a
-    // test sets it up (the pipeline cache persistence needs blob functions).
     static utils::FeatureFlagManager featureFlags;
-    featureFlags.features.backend.vulkan.enable_pipeline_cache_persistence = true;
 
     Platform::DriverConfig driverConfig;
     driverConfig.featureFlagManager = &featureFlags;

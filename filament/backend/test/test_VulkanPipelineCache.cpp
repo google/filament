@@ -22,6 +22,10 @@
 #include "TrianglePrimitive.h"
 
 #include "vulkan/VulkanConstants.h"
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+#include "vulkan/VulkanDriver.h"
+#include "vulkan/VulkanPipelineCache.h"
+#endif
 
 #include <private/backend/Driver.h>
 #include <private/backend/PlatformFactory.h>
@@ -29,6 +33,8 @@
 #include <backend/DriverEnums.h>
 #include <backend/PixelBufferDescriptor.h>
 #include <backend/Platform.h>
+
+#include <private/utils/FeatureFlagManager.h>
 
 #include <gtest/gtest.h>
 
@@ -48,6 +54,14 @@ namespace test {
 using namespace filament;
 using namespace filament::backend;
 using namespace filament::math;
+
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+struct VulkanPipelineCacheTestPeer {
+    static bool hasCompilerThread(Driver& driver) {
+        return static_cast<VulkanDriver&>(driver).mPipelineCache.mCompilerThreadPoolInitialized;
+    }
+};
+#endif
 
 namespace {
 
@@ -115,6 +129,9 @@ void main() {
 class VulkanPipelineCacheTest : public BackendTest {
 protected:
     static constexpr uint32_t kSize = 64;
+
+    VulkanPipelineCacheTest() = default;
+    explicit VulkanPipelineCacheTest(Platform::DriverConfig const& config) : BackendTest(config) {}
 
     Handle<HwSwapChain> createHeadless() {
         DriverApi& api = getDriverApi();
@@ -255,6 +272,53 @@ TEST_F(VulkanPipelineCacheTest, SavesOncePipelineCreationSettles) {
     EXPECT_EQ(store->inserts, 1);
     EXPECT_FALSE(store->value.empty());
 }
+
+#if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
+// Prewarming also needs the thread.
+class VulkanPipelineCacheWithoutPrewarmingTest : public VulkanPipelineCacheTest {
+protected:
+    VulkanPipelineCacheWithoutPrewarmingTest() : VulkanPipelineCacheTest(makeConfig()) {}
+
+private:
+    static Platform::DriverConfig makeConfig() {
+        static utils::FeatureFlagManager flags;
+        flags.features.backend.vulkan.enable_pipeline_cache_prewarming = false;
+        Platform::DriverConfig config = getDriverConfig();
+        config.featureFlagManager = &flags;
+        return config;
+    }
+};
+
+// Most applications don't have blob functions, so they must not pay for a thread. The functions can
+// still be set at any time.
+TEST_F(VulkanPipelineCacheWithoutPrewarmingTest, OnlyCreatesThreadToSave) {
+    SKIP_IF_NOT(Backend::VULKAN, "The pipeline cache is a Vulkan backend feature");
+
+    using Peer = VulkanPipelineCacheTestPeer;
+    EXPECT_FALSE(Peer::hasCompilerThread(getDriver()));
+    drawThenSettle();
+    EXPECT_FALSE(Peer::hasCompilerThread(getDriver()));
+
+    // The pipelines that were created before are saved by the next frame.
+    auto store = std::make_shared<BlobStore>();
+    BlobStore::attach(store, *getPlatform());
+    {
+        RenderFrame frame(getDriverApi());
+    }
+    flushAndWait();
+    EXPECT_TRUE(Peer::hasCompilerThread(getDriver()));
+    ASSERT_TRUE(store->waitForInsert());
+
+    // Nothing changed since then, so there is nothing more to save.
+    for (int i = 0; i < SETTLE_FRAMES; i++) {
+        RenderFrame frame(getDriverApi());
+    }
+    flushAndWait();
+    std::lock_guard const guard(store->lock);
+    EXPECT_EQ(store->inserts, 1);
+    EXPECT_FALSE(store->value.empty());
+}
+#endif
 
 TEST_F(VulkanPipelineCacheTest, LoadsWhatItSaved) {
     SKIP_IF_NOT(Backend::VULKAN, "The pipeline cache is a Vulkan backend feature");

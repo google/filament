@@ -229,6 +229,8 @@ public:
         return mIsUnifiedMemoryArchitecture;
     }
 
+    // The dynamic state extensions are not supported if the driver has bugs with them, see
+    // fvkutils::getDynamicStateWorkarounds().
     inline bool isVertexInputDynamicStateSupported() const noexcept {
         return mVertexInputDynamicStateFeatures.vertexInputDynamicState == VK_TRUE;
     }
@@ -243,6 +245,12 @@ public:
 
     inline bool isColorWriteEnableSupported() const noexcept {
         return mColorWriteEnableFeatures.colorWriteEnable == VK_TRUE;
+    }
+
+    // True if the driver can lose the dynamic state when a pipeline is bound, in which case it must
+    // be set again.
+    inline bool losesDynamicStateOnPipelineBind() const noexcept {
+        return mLosesDynamicStateOnPipelineBind;
     }
 
     inline bool isHostQueryResetSupported() const noexcept {
@@ -276,10 +284,13 @@ public:
         return mStagingBufferBypassEnabled;
     }
 
+    // The vertex input isn't known when a program is created, so prewarming a pipeline without
+    // making it dynamic would mean making it up, which isn't valid for all shaders.
     inline bool shouldUsePipelineCachePrewarming() const noexcept {
         return asyncPipelineCachePrewarmingEnabled() &&
                !parallelShaderCompilationDisabled() &&
                isVertexInputDynamicStateSupported() &&
+               isPipelineDynamicStateEnabled() &&
                isDynamicRenderingSupported();
     }
 
@@ -373,6 +384,7 @@ private:
     bool mPipelineProtectedAccessSupported = false;
     bool mGlobalPrioritySupported = false;
     bool mDriverPropertiesSupported = false;
+    bool mLosesDynamicStateOnPipelineBind = false;
 
     // VK_GOOGLE_display_timing device extension
     bool mGoogleDisplayTimingEnabled = false;

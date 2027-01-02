@@ -53,6 +53,7 @@
 
 namespace test {
 struct VulkanDynamicStateTestPeer;
+struct VulkanPipelineCacheTestPeer;
 struct SkipFrameTestPeer;
 } // namespace test
 
@@ -71,6 +72,7 @@ public:
 
 private:
     friend struct ::test::VulkanDynamicStateTestPeer;
+    friend struct ::test::VulkanPipelineCacheTestPeer;
     friend struct ::test::SkipFrameTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;

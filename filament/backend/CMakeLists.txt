@@ -272,6 +272,8 @@ if (FILAMENT_SUPPORTS_VULKAN)
             src/vulkan/utils/Conversion.cpp
             src/vulkan/utils/Conversion.h
             src/vulkan/utils/Definitions.h
+            src/vulkan/utils/DynamicStateWorkarounds.cpp
+            src/vulkan/utils/DynamicStateWorkarounds.h
             src/vulkan/utils/Helper.h
             src/vulkan/utils/Image.cpp
             src/vulkan/utils/Image.h

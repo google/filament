@@ -88,9 +88,10 @@ public:
                 bool enable_acquire_swapchain_in_make_current = false;
                 // Allow the usage of dynamic state when creating pipelines. This will reduce
                 // the pipeline count and compilation related hitching.
-                bool enable_pipeline_dynamic_state = false;
-                // Persist the VkPipelineCache across runs through the Platform's blob cache.
-                bool enable_pipeline_cache_persistence = false;
+                bool enable_pipeline_dynamic_state = true;
+                // Persist the VkPipelineCache across runs through the Platform's blob cache. This
+                // does nothing if the Platform doesn't have blob functions.
+                bool enable_pipeline_cache_persistence = true;
             } vulkan;
             bool disable_parallel_shader_compile = false;
             bool disable_amortized_shader_compile = true;
